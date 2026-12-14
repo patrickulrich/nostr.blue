@@ -50,21 +50,90 @@ const ETAG_QTAG_IDS_PER_FILTER: usize = 100;
 const ETAG_QTAG_MAX_SUBSCRIPTIONS: usize = 5;
 /// Per-filter result cap for the e/q-tag REQs (unchanged from before).
 const ETAG_QTAG_FILTER_LIMIT: usize = 100;
-/// Phase 6 staged rollout: when true, the unread badge is DERIVED from the
-/// SDK database via `nostr_client::observe` (initial catch-up of offline
-/// events + debounced live re-queries through a re-derivable
-/// unread-since-last-checked window) instead of increment-only live
-/// counting. Flip to `true` and `dx serve` to validate; leave off until the
-/// live-refresh path is confirmed (plan phase 6 first consumer).
-const OBSERVE_BADGE_ENABLED: bool = false;
+/// When true, the unread badge is derived from the SDK database via
+/// `nostr_client::observe` (initial catch-up of offline events + debounced
+/// live re-queries through a re-derivable unread-since-last-checked window).
+const OBSERVE_BADGE_ENABLED: bool = true;
 static OBSERVE_BADGE_GUARD: GlobalSignal<
     Option<crate::stores::nostr_client::observe::ObserveGuard>,
 > = Signal::global(|| None);
 /// Global signal to track when notifications were last checked
 /// Timestamp in Unix seconds (i64)
 pub static NOTIFICATIONS_CHECKED_AT: GlobalSignal<i64> = Signal::global(|| 0);
+/// Snapshot of `NOTIFICATIONS_CHECKED_AT` immediately before the user opened
+/// `/notifications`, so newly arrived items stay visually highlighted as unread
+/// during that visit.
+pub static PREVIOUS_CHECKED_AT: GlobalSignal<i64> = Signal::global(|| 0);
 /// Track when we last published a NIP-78 event (for throttling)
 pub static LAST_PUBLISHED_AT: GlobalSignal<i64> = Signal::global(|| 0);
+
+static NOTIFIED_OS_EVENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<EventId>>> =
+    std::sync::OnceLock::new();
+
+fn notified_os_events() -> &'static std::sync::Mutex<std::collections::HashSet<EventId>> {
+    NOTIFIED_OS_EVENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Clear the in-memory OS notification dedup set (called on account reset).
+pub fn clear_notified_event_ids() {
+    notified_os_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Record `id` as already OS-notified; returns `true` iff it was newly added.
+fn claim_os_notify_id(id: EventId) -> bool {
+    let mut set = notified_os_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.len() > 2_048 {
+        set.clear();
+    }
+    set.insert(id)
+}
+
+fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
+    use crate::platform::os_notify::{self, NotifyKind};
+    if !claim_os_notify_id(event.id) {
+        return;
+    }
+    match event.kind {
+        Kind::TextNote => {
+            let is_reply = crate::utils::event::is_thread_reply(event);
+            let kind = if is_reply {
+                NotifyKind::Reply
+            } else {
+                NotifyKind::Mention
+            };
+            let title = if is_reply {
+                "New reply"
+            } else {
+                "New mention"
+            };
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a note"
+            } else {
+                event.content.trim()
+            };
+            os_notify::send(kind, title, body, Some("/notifications"), false);
+        }
+        Kind::ZapReceipt => {
+            let body = match crate::services::aggregation::verified_zap(event, None) {
+                Some(z) if z.amount_sats() > 0 => format!("You received {} sats ⚡", z.amount_sats()),
+                _ => "You received a zap ⚡".to_string(),
+            };
+            os_notify::send(
+                NotifyKind::Zap,
+                "Zap received",
+                &body,
+                Some("/notifications"),
+                false,
+            );
+        }
+        _ => {}
+    }
+}
 /// Set the unread notification count
 pub fn set_unread_count(count: usize) {
     *UNREAD_COUNT.write() = count;
@@ -94,9 +163,18 @@ pub fn load_checked_at() {
 pub fn get_checked_at() -> i64 {
     *NOTIFICATIONS_CHECKED_AT.read()
 }
+/// Get the `checked_at` watermark captured just before the current visit to
+/// `/notifications`, used to highlight unread notifications.
+pub fn get_previous_checked_at() -> i64 {
+    *PREVIOUS_CHECKED_AT.read()
+}
 /// Set the checked_at timestamp, updating both the signal and localStorage
 /// Optionally publishes to NIP-78 if sync is enabled (throttled to once per 10 min)
 pub fn set_checked_at(timestamp: i64) {
+    let prev = *NOTIFICATIONS_CHECKED_AT.peek();
+    if prev > 0 && timestamp > prev {
+        *PREVIOUS_CHECKED_AT.write() = prev;
+    }
     *NOTIFICATIONS_CHECKED_AT.write() = timestamp;
     if let Err(e) = storage::set(NOTIFICATIONS_CHECKED_AT_KEY, &timestamp) {
         log::error!("Failed to save checked_at to localStorage: {}", e);
@@ -348,13 +426,24 @@ pub async fn start_realtime_subscription() {
             },
         );
         let my_pk_count = my_pubkey;
+        let initialized_snapshot = Arc::new(AtomicBool::new(false));
         let on_events: Arc<dyn Fn(Vec<nostr::event::Event>) + Send + Sync> = Arc::new(
             move |events: Vec<nostr::event::Event>| {
-                // Mirror the live counter's own-author exclusion.
-                let count = events
-                    .iter()
-                    .filter(|e| e.pubkey != my_pk_count)
-                    .count();
+                let first_pass = !initialized_snapshot.swap(true, Ordering::SeqCst);
+                let mut count = 0usize;
+                for event in &events {
+                    if event.pubkey == my_pk_count {
+                        continue;
+                    }
+                    count += 1;
+                    if first_pass {
+                        // Mark already-present backlog events as seen so boot
+                        // doesn't fire OS banners for historical items.
+                        let _ = claim_os_notify_id(event.id);
+                    } else {
+                        dispatch_os_alert_for_event(event);
+                    }
+                }
                 set_unread_count(count);
             },
         );
@@ -558,6 +647,7 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
                             event_timestamp
                         );
                         increment_unread_count();
+                        dispatch_os_alert_for_event(event);
                     }
                 },
             ))),

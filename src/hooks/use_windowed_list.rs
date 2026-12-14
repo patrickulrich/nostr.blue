@@ -1,9 +1,11 @@
-//! Sliding DOM windowing hook for long variable-height lists (`use_windowed_list`)
+//! Cross-platform measured-height sliding DOM windowing hook for long
+//! variable-height lists (`use_windowed_list` / `use_windowed_list_anchored`)
 //! plus bottom-anchored tail window math for chat views (`compute_chat_tail_window`).
 //!
 //! Keeps live mounted DOM nodes bounded (`<= max_rendered`, default 100) on
-//! deep-scrolled feeds while staying completely transparent (zero spacers,
-//! full slice `0..total`) for normal lists below `activation_threshold` (120).
+//! deep-scrolled feeds across Web (WASM), Desktop, and Android WebView while
+//! staying completely transparent (zero spacers, full slice `0..total`) for
+//! normal lists below `activation_threshold` (120).
 
 use dioxus::prelude::*;
 use std::ops::Range;
@@ -17,7 +19,7 @@ pub struct WindowConfig {
     pub max_rendered: usize,
     /// Extra cards rendered above/below the estimated viewport center.
     pub overscan: usize,
-    /// Estimated average card height in CSS pixels for off-screen spacers.
+    /// Fallback average card height in CSS pixels before DOM heights are measured.
     pub estimated_item_height_px: f64,
     /// Minimum index delta before shifting the window (prevents micro-scroll thrash).
     pub hysteresis_items: usize,
@@ -65,7 +67,6 @@ impl WindowSlice {
 
 /// Pure sliding-window calculation given list length, current scroll position,
 /// viewport height, and previous start index (for hysteresis).
-#[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub fn compute_scroll_window(
     total_items: usize,
     scroll_y_px: f64,
@@ -96,7 +97,10 @@ pub fn compute_scroll_window(
 
     let first_visible = (safe_scroll / item_h).floor() as usize;
     let visible_count = (safe_vh / item_h).ceil() as usize;
-    let window_len = cfg.max_rendered.max(visible_count.saturating_add(1)).min(total_items);
+    let window_len = cfg
+        .max_rendered
+        .max(visible_count.saturating_add(1))
+        .min(total_items);
     let max_start = total_items.saturating_sub(window_len);
 
     let desired_start = first_visible.saturating_sub(cfg.overscan).min(max_start);
@@ -124,7 +128,6 @@ pub fn compute_scroll_window(
 
 /// Adjust a window start index after `prepended` items are inserted at index 0
 /// so the user's current viewport items remain anchored without jumping.
-#[cfg(test)]
 pub fn adjust_start_on_prepend(prev_start: usize, prepended: usize, new_total: usize) -> usize {
     if prev_start == 0 {
         0
@@ -144,14 +147,110 @@ pub fn compute_chat_tail_window(total: usize, visible_limit: usize) -> (Range<us
     }
 }
 
-/// Reactive sliding-window hook bound to window scroll position on web.
-/// Returns a [`WindowSlice`] capping live DOM cards at `cfg.max_rendered`
-/// whenever `total_items > cfg.activation_threshold`.
+#[cfg(feature = "web")]
+fn measure_avg_item_height_web(fallback: f64) -> f64 {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return fallback;
+    };
+    let Ok(nodes) = doc.query_selector_all(".nb-virtual-item") else {
+        return fallback;
+    };
+    let len = nodes.length().min(40);
+    if len == 0 {
+        return fallback;
+    }
+    let mut sum = 0.0_f64;
+    let mut count = 0u32;
+    for i in 0..len {
+        if let Some(el) = nodes
+            .item(i)
+            .and_then(|n| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(n).ok())
+        {
+            let h = el.get_bounding_client_rect().height();
+            if (32.0..=4000.0).contains(&h) {
+                sum += h;
+                count += 1;
+            }
+        }
+    }
+    if count >= 4 {
+        (sum / count as f64).clamp(60.0, 1200.0)
+    } else {
+        fallback
+    }
+}
+
+#[cfg(feature = "web")]
+fn read_metrics_web(w: &web_sys::Window, fallback_h: f64) -> (f64, f64, f64) {
+    let y = w.scroll_y().unwrap_or(0.0);
+    let vh = w
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(900.0);
+    let avg = measure_avg_item_height_web(fallback_h);
+    (y, vh, avg)
+}
+
+#[cfg(not(feature = "web"))]
+const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
+(function() {
+  let lastY = -1;
+  let lastVh = 900;
+  let rafPending = false;
+  function measureAvgHeight(fallback) {
+    const els = document.querySelectorAll('.nb-virtual-item');
+    const n = Math.min(els.length, 40);
+    let sum = 0, count = 0;
+    for (let i = 0; i < n; i++) {
+      const h = els[i].getBoundingClientRect().height;
+      if (h >= 32 && h <= 4000) { sum += h; count++; }
+    }
+    return count >= 4 ? Math.max(60, Math.min(1200, sum / count)) : fallback;
+  }
+  function emit(force) {
+    rafPending = false;
+    const y = window.scrollY || 0;
+    const vh = window.innerHeight || 900;
+    const avg = measureAvgHeight(__FALLBACK_H__);
+    if (force || Math.abs(y - lastY) >= avg * 0.5 || (y <= 1 && lastY > 1) || Math.abs(vh - lastVh) >= 64) {
+      lastY = y;
+      lastVh = vh;
+      dioxus.send([y, vh, avg]);
+    }
+  }
+  function onEvent() {
+    if (!rafPending) {
+      rafPending = true;
+      requestAnimationFrame(() => emit(false));
+    }
+  }
+  window.addEventListener('scroll', onEvent, { passive: true });
+  window.addEventListener('resize', onEvent, { passive: true });
+  emit(true);
+  // Keep eval channel alive until Rust drops the future / component unmounts.
+  return new Promise(() => {});
+})();
+"#;
+
+/// Reactive sliding-window hook bound to window scroll position across Web,
+/// Desktop, and Android WebView, using measured card heights once mounted.
 pub fn use_windowed_list(total_items: usize, cfg: WindowConfig) -> WindowSlice {
-    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
-    let mut scroll_state = use_signal(|| (0.0_f64, 900.0_f64));
-    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
+    use_windowed_list_anchored(total_items, None, cfg)
+}
+
+/// Like [`use_windowed_list`], and additionally preserves the user's scroll
+/// anchor via [`adjust_start_on_prepend`] whenever new items are prepended at
+/// index 0 while the user is scrolled past the top of the feed.
+pub fn use_windowed_list_anchored(
+    total_items: usize,
+    head_item_key: Option<String>,
+    cfg: WindowConfig,
+) -> WindowSlice {
+    // `(scroll_y_px, viewport_height_px, measured_avg_item_height_px)`
+    let mut scroll_state = use_signal(|| (0.0_f64, 900.0_f64, cfg.estimated_item_height_px));
     let mut last_start = use_signal(|| 0usize);
+    let mut prev_head = use_signal(|| (total_items, head_item_key.clone()));
     #[cfg(feature = "web")]
     let mut scroll_listener: Signal<Option<gloo_events::EventListener>> = use_signal(|| None);
 
@@ -161,52 +260,80 @@ pub fn use_windowed_list(total_items: usize, cfg: WindowConfig) -> WindowSlice {
             let Some(window) = web_sys::window() else {
                 return;
             };
-            let read_metrics = |w: &web_sys::Window| -> (f64, f64) {
-                let y = w.scroll_y().unwrap_or(0.0);
-                let vh = w
-                    .inner_height()
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(900.0);
-                (y, vh)
-            };
-            scroll_state.set(read_metrics(&window));
+            let fallback_h = cfg.estimated_item_height_px;
+            scroll_state.set(read_metrics_web(&window, fallback_h));
             let win_clone = window.clone();
             let listener = gloo_events::EventListener::new(&window, "scroll", move |_| {
-                let (next_y, next_vh) = read_metrics(&win_clone);
-                let (cur_y, _) = *scroll_state.peek();
-                // Coarse threshold (~half an item height) avoids waking Dioxus
-                // on every 1px wheel event.
-                if (next_y - cur_y).abs() >= (cfg.estimated_item_height_px * 0.5)
-                    || (next_y <= 1.0 && cur_y > 1.0)
-                {
-                    scroll_state.set((next_y, next_vh));
+                let (next_y, next_vh, next_avg) = read_metrics_web(&win_clone, fallback_h);
+                let (cur_y, _, cur_avg) = *scroll_state.peek();
+                let step = cur_avg.max(60.0) * 0.5;
+                if (next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0) {
+                    scroll_state.set((next_y, next_vh, next_avg));
                 }
             });
             scroll_listener.set(Some(listener));
         });
     }
 
-    #[cfg(feature = "web")]
-    {
-        let (scroll_y, viewport_h) = *scroll_state.read();
-        let prev = *last_start.peek();
-        let slice = compute_scroll_window(total_items, scroll_y, viewport_h, prev, cfg);
-        if slice.start != prev {
-            last_start.set(slice.start);
-        }
-        slice
-    }
     #[cfg(not(feature = "web"))]
     {
-        let _ = (scroll_state, last_start, cfg);
-        WindowSlice {
-            start: 0,
-            end: total_items,
-            top_spacer_px: 0.0,
-            bottom_spacer_px: 0.0,
+        use_effect(move || {
+            let script = NATIVE_SCROLL_OBSERVER_JS.replace(
+                "__FALLBACK_H__",
+                &format!("{:.1}", cfg.estimated_item_height_px),
+            );
+            spawn(async move {
+                let mut eval = document::eval(&script);
+                while let Ok(metrics) = eval.recv::<Vec<f64>>().await {
+                    if metrics.len() >= 3 {
+                        scroll_state.set((
+                            metrics[0].max(0.0),
+                            metrics[1].max(100.0),
+                            metrics[2].clamp(60.0, 1200.0),
+                        ));
+                    }
+                }
+            });
+        });
+    }
+
+    // Detect top-of-feed prepends and preserve the scrolled window anchor.
+    {
+        let (prev_total, prev_key) = prev_head.peek().clone();
+        if prev_total != total_items || prev_key != head_item_key {
+            let prepended = if head_item_key.is_some()
+                && prev_key.is_some()
+                && head_item_key != prev_key
+                && total_items > prev_total
+            {
+                total_items - prev_total
+            } else {
+                0
+            };
+            if prepended > 0 {
+                let prev_start = *last_start.peek();
+                if prev_start > 0 {
+                    let anchored = adjust_start_on_prepend(prev_start, prepended, total_items);
+                    last_start.set(anchored);
+                    let (sy, vh, avg) = *scroll_state.peek();
+                    scroll_state.set((sy + (prepended as f64) * avg, vh, avg));
+                }
+            }
+            prev_head.set((total_items, head_item_key));
         }
     }
+
+    let (scroll_y, viewport_h, measured_h) = *scroll_state.read();
+    let effective_cfg = WindowConfig {
+        estimated_item_height_px: measured_h.clamp(60.0, 1200.0),
+        ..cfg
+    };
+    let prev = *last_start.peek();
+    let slice = compute_scroll_window(total_items, scroll_y, viewport_h, prev, effective_cfg);
+    if slice.start != prev {
+        last_start.set(slice.start);
+    }
+    slice
 }
 
 #[cfg(test)]

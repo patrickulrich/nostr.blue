@@ -263,139 +263,25 @@ fn to_kebab_case(s: &str) -> String {
     out
 }
 
-/// Dispatch a local notification. Platform-specific:
-///
-/// - **Web**: uses `web_sys::Notification` (Web Notifications API).
-///   Requires `Notification.permission == "granted"`.
-/// - **Desktop**: uses `notify_rust` for native desktop notifications.
-/// - **Mobile**: not implemented; trade events still queue via
-///   `MOSTRO_BACKGROUND_TOASTS` and surface on app resume.
+/// Dispatch a local notification via the shared platform notification bridge.
 pub fn show_notification(title: &str, body: &str) {
-    #[cfg(feature = "web")]
-    {
-        show_notification_web(title, body);
-    }
-    #[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-    {
-        show_notification_desktop(title, body);
-    }
-    #[cfg(feature = "mobile_platform")]
-    {
-        // Mobile local notifications are not yet implemented. Trade
-        // events still queue via `MOSTRO_BACKGROUND_TOASTS` and are
-        // drained by `mostro_toast_drainer` when the app returns to
-        // the foreground. Tracked separately from this module.
-        log::info!("Mostro notification (mobile, queued off): {title} — {body}");
-    }
-}
-
-#[cfg(feature = "web")]
-fn show_notification_web(title: &str, body: &str) {
-    use wasm_bindgen::JsCast;
-    let window = match web_sys::window() {
-        Some(w) => w,
-        None => return,
-    };
-
-    // Access the global Notification constructor via Reflect.
-    let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-        Ok(n) if !n.is_undefined() => n,
-        _ => return,
-    };
-
-    // Check permission via the static Notification.permission property.
-    let permission = js_sys::Reflect::get(&notification_ctor, &"permission".into())
-        .ok()
-        .and_then(|p| p.as_string());
-    if permission.as_deref() != Some("granted") {
-        return;
-    }
-
-    // Build options object { body: "..." }.
-    let opts = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&opts, &"body".into(), &wasm_bindgen::JsValue::from_str(body));
-
-    // Call `new Notification(title, opts)` via Reflect::construct.
-    let ctor_fn = match notification_ctor.dyn_into::<js_sys::Function>() {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let title_val = wasm_bindgen::JsValue::from_str(title);
-    let args = js_sys::Array::new();
-    args.push(&title_val);
-    args.push(&opts);
-    let _ = js_sys::Reflect::construct(&ctor_fn, &args);
-}
-
-#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-fn show_notification_desktop(title: &str, body: &str) {
-    // notify-rust is feature-gated to the `desktop` feature. The
-    // `cfg` on this function guarantees the dependency is present
-    // whenever this code compiles. If the desktop feature isn't
-    // enabled (e.g. mobile-only build), this function is absent and
-    // the caller in `show_notification` falls through to the mobile
-    // or web arm.
-    use notify_rust::Notification;
-    if let Err(e) = Notification::new()
-        .appname("nostr.blue")
-        .summary(title)
-        .body(body)
-        .show()
-    {
-        log::warn!("Mostro desktop notification failed: {e}");
-    }
+    crate::platform::os_notify::send(
+        crate::platform::os_notify::NotifyKind::Trade,
+        title,
+        body,
+        Some("/mostro"),
+        true,
+    );
 }
 
 /// Phase 9.7: request notification permission from the user.
-///
-/// On web: calls `Notification.requestPermission()` via JS interop.
-/// On desktop/mobile: no permission needed (or handled by OS).
 pub fn request_permission() {
-    #[cfg(feature = "web")]
-    {
-        use wasm_bindgen::JsCast;
-        let window = match web_sys::window() {
-            Some(w) => w,
-            None => return,
-        };
-        let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-            Ok(n) if !n.is_undefined() => n,
-            _ => return,
-        };
-        let request_fn = js_sys::Reflect::get(&notification_ctor, &"requestPermission".into())
-            .ok()
-            .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-        if let Some(req) = request_fn {
-            let _ = req.call0(&notification_ctor);
-        }
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        // No permission needed on desktop/mobile.
-    }
+    crate::platform::os_notify::request_permission();
 }
 
 /// Phase 9.7: check whether notification permission is granted.
 pub fn has_notification_permission() -> bool {
-    #[cfg(feature = "web")]
-    {
-        let window = match web_sys::window() {
-            Some(w) => w,
-            None => return false,
-        };
-        let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-            Ok(n) if !n.is_undefined() => n,
-            _ => return false,
-        };
-        let permission = js_sys::Reflect::get(&notification_ctor, &"permission".into())
-            .ok()
-            .and_then(|p| p.as_string());
-        permission.as_deref() == Some("granted")
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        true // Always allowed on desktop/mobile
-    }
+    crate::platform::os_notify::has_permission()
 }
 
 #[cfg(test)]

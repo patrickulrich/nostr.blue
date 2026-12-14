@@ -116,6 +116,17 @@ async fn process_dm_event(
         }
     };
 
+    // Privacy-preserving OS alert for incoming live DMs (never exposes plaintext on lock screens).
+    if upserted_msg.sender().to_hex() != our_pk_str {
+        crate::platform::os_notify::send(
+            crate::platform::os_notify::NotifyKind::DirectMessage,
+            "New direct message",
+            "You received an encrypted message",
+            Some("/dms"),
+            false,
+        );
+    }
+
     // 2. If the event belongs to the active conversation, decrypt & append immediately
     if Some(&partner) == active_partner.as_ref() {
         if let Ok(content) = dms::decrypt_dm(&upserted_msg).await {

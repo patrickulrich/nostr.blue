@@ -6202,6 +6202,7 @@ dependencies = [
  "nostr",
  "nostr-sdk",
  "nostrblue-protocol",
+ "notify-rust",
  "reqwest",
  "rfd 0.15.4",
  "serde",

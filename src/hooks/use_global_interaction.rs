@@ -1,15 +1,19 @@
 use crate::services::aggregation::{
     fetch_interaction_counts_batch_micro, fetch_local_db_counts, InteractionCounts,
 };
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
-use lru::LruCache;
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 static INTERACTION_QUEUE: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
-static INTERACTION_GLOBAL_CACHE: GlobalSignal<LruCache<String, InteractionCounts>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(10_000).unwrap()));
+/// O(1) per-event reactive interaction cache backed by `SelectorScope::hash_child_unmapped`.
+/// Replacing `GlobalSignal<LruCache<..>>` eliminates O(N) re-renders across every
+/// card whenever any single event's counts arrive.
+static INTERACTION_REGISTRY: GlobalEntityStore<String, InteractionCounts> =
+    Global::new(|| EntityMap::new(10_000));
+static INTERACTION_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 /// v2 boot-stall plan: above this many mounted events, the processor skips
 /// the RELAY backfill entirely. Large sets are feed surfaces that already
@@ -20,27 +24,41 @@ static INTERACTION_GLOBAL_CACHE: GlobalSignal<LruCache<String, InteractionCounts
 /// bulk backfill for large sets.
 pub const LARGE_INTERACTION_BATCH_SKIP: usize = 30;
 
+/// O(1) per-event reactive lookup for cached interaction counts.
 pub fn get_global_interaction(event_id: &str) -> Option<InteractionCounts> {
-    INTERACTION_GLOBAL_CACHE.read().peek(event_id).cloned()
+    INTERACTION_REGISTRY
+        .resolve()
+        .get_tracked(&event_id.to_string())
 }
 
 pub fn enqueue_interaction_fetch(event_id: &str) {
     // v2 boot-stall plan: don't re-enqueue ids the processor already
     // resolved — feed-state resets remount every card and previously
-    // re-triggered overlapping boot backfills (33→61→71 event batches
-    // observed in the 98630372 smoke). `peek()` (not `read()`) so the
-    // render-scope `use_hook` caller doesn't subscribe to the cache signal.
-    if INTERACTION_GLOBAL_CACHE.peek().peek(event_id).is_some() {
+    // re-triggered overlapping boot backfills. `peek_entry` does not register
+    // a reactive subscription during render-scope `use_hook`.
+    if INTERACTION_REGISTRY
+        .resolve()
+        .peek_entry(&event_id.to_string())
+        .is_some()
+    {
         return;
     }
     let mut queue = INTERACTION_QUEUE.write();
-    if !queue.contains(event_id) {
-        queue.insert(event_id.to_string());
+    if queue.insert(event_id.to_string()) {
+        INTERACTION_NOTIFY.notify_one();
     }
 }
 
 pub fn remove_from_interaction_queue(event_id: &str) {
     INTERACTION_QUEUE.write().remove(event_id);
+}
+
+/// Clear cached per-event interactions (e.g. on logout so `user_reposted` /
+/// `user_zapped` flags never leak across accounts).
+pub fn clear_global_interactions() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        INTERACTION_REGISTRY.resolve().clear_entries();
+    }
 }
 
 pub async fn process_interaction_queue() {
@@ -62,18 +80,12 @@ pub async fn process_interaction_queue() {
 
     let local_counts = fetch_local_db_counts(&parsed).await;
     if !local_counts.is_empty() {
-        let mut cache = INTERACTION_GLOBAL_CACHE.write();
+        let registry = INTERACTION_REGISTRY.resolve();
         for (id, counts) in local_counts {
-            cache.put(id, counts);
+            registry.insert_entry(id, counts);
         }
     }
 
-    // v2 boot-stall plan: large mounted sets are feed surfaces with their
-    // own count paths (engagement live stream, route-level fetches) —
-    // bulk-fetching interactions for all of them dumps a parse+verify burst
-    // onto the main thread during boot (133+95+75 events observed in the
-    // 98630372 smoke). Local counts above still paint instantly; the home
-    // feed's live stream converges the rest.
     if parsed.len() >= LARGE_INTERACTION_BATCH_SKIP {
         log::info!(
             "Interaction processor: {} mounted events, skipping relay backfill (local counts kept)",
@@ -82,17 +94,11 @@ pub async fn process_interaction_queue() {
         return;
     }
 
-    // Micro path (boot-bounded): the shared entry's
-    // `interaction_backfill_limits()` caps are the safety net for
-    // accuracy surfaces (note viewer, polls, AI tools); this processor
-    // fires repeatedly during boot as cards mount, so it uses the
-    // tighter `interaction_pagination_limits()` bounds. Truncated
-    // counts converge via the live interaction stream.
     if let Ok(counts) = fetch_interaction_counts_batch_micro(parsed, Duration::from_secs(5)).await
     {
-        let mut cache = INTERACTION_GLOBAL_CACHE.write();
+        let registry = INTERACTION_REGISTRY.resolve();
         for (id, counts) in counts {
-            cache.put(id, counts);
+            registry.insert_entry(id, counts);
         }
     }
 }
@@ -100,8 +106,12 @@ pub async fn process_interaction_queue() {
 #[component]
 pub fn GlobalInteractionProcessor() -> Element {
     use_future(move || async move {
+        // Event-driven drain with 250ms batching debounce instead of a 300ms busy loop.
         loop {
-            crate::platform::timer::sleep_ms(300).await;
+            if INTERACTION_QUEUE.peek().is_empty() {
+                INTERACTION_NOTIFY.notified().await;
+            }
+            crate::platform::timer::sleep_ms(250).await;
             process_interaction_queue().await;
         }
     });

@@ -233,7 +233,12 @@ self.addEventListener('message', (event) => {
 // the user knows to open the app, and postMessage any controlled clients
 // to trigger a background backfill.
 self.addEventListener('push', (event) => {
-  let payload = { title: 'Mostro', body: 'New trade update', tag: 'mostro' };
+  let payload = {
+    title: 'nostr.blue',
+    body: 'New notification',
+    tag: 'nostr-general',
+    data: { url: '/notifications' },
+  };
   try {
     if (event.data) {
       const json = event.data.json();
@@ -255,8 +260,8 @@ self.addEventListener('push', (event) => {
       body: payload.body,
       icon: '/icons/192.png',
       badge: '/icons/badge-72.png',
-      tag: payload.tag || 'mostro',
-      data: payload.data || {},
+      tag: payload.tag || 'nostr-general',
+      data: payload.data || { url: '/notifications' },
       requireInteraction: false,
     })
   );

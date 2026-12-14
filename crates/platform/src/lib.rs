@@ -22,6 +22,7 @@ pub mod indexeddb;
 pub mod http;
 pub mod lightning;
 pub mod media_session;
+pub mod os_notify;
 pub mod payto;
 pub mod secure_storage;
 pub mod spawn;

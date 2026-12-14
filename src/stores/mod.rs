@@ -62,6 +62,7 @@ pub mod cashu_cdk_bridge;
 pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;
+pub mod entity_store;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod eose_tracker;
 pub mod embedding_store;

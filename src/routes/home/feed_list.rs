@@ -18,7 +18,7 @@
 //! of a deep compare of every event.
 
 use crate::components::{ArticleCard, CardErrorBoundary, NoteCard};
-use crate::hooks::{use_windowed_list, WindowConfig};
+use crate::hooks::{use_windowed_list_anchored, WindowConfig};
 use crate::services::aggregation::InteractionCounts;
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
@@ -62,7 +62,8 @@ impl PartialEq for FeedListBodyProps {
 /// list grows past 120 items so live DOM node count stays bounded.
 #[component]
 pub fn FeedListBody(props: FeedListBodyProps) -> Element {
-    let window = use_windowed_list(props.items.len(), WindowConfig::FEED);
+    let head_key = props.items.first().map(|item| item.event().id.to_hex());
+    let window = use_windowed_list_anchored(props.items.len(), head_key, WindowConfig::FEED);
     let visible = &props.items[window.range()];
     rsx! {
         if window.top_spacer_px > 0.0 {
@@ -75,6 +76,7 @@ pub fn FeedListBody(props: FeedListBodyProps) -> Element {
             {
                 let event = feed_item.event();
                 let repost_info = feed_item.repost_info();
+                let repost_others_count = feed_item.repost_others_count();
                 if event.kind == Kind::LongFormTextNote {
                     rsx! {
                         div { key: "{event.id}", class: "nb-virtual-item",
@@ -90,6 +92,7 @@ pub fn FeedListBody(props: FeedListBodyProps) -> Element {
                                 NoteCard {
                                     event: event.clone(),
                                     repost_info,
+                                    repost_others_count,
                                     counts_signal: props.counts_signal,
                                     collapsible: true,
                                     cached_muted_posts: props.cached_muted_posts.clone(),

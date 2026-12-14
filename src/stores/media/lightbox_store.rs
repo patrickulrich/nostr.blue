@@ -1,9 +1,48 @@
+use crate::stores::media::ImetaEntry;
 use dioxus::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LightboxImage {
     pub url: String,
     pub alt: Option<String>,
+    pub dim: Option<(u32, u32)>,
+    pub blurhash: Option<String>,
+    pub thumbhash: Option<String>,
+    pub fallbacks: Vec<String>,
+    pub sha256: Option<String>,
+    pub author_pubkey: Option<String>,
+}
+
+impl LightboxImage {
+    pub fn simple(url: String, alt: Option<String>) -> Self {
+        Self {
+            url,
+            alt,
+            dim: None,
+            blurhash: None,
+            thumbhash: None,
+            fallbacks: Vec::new(),
+            sha256: None,
+            author_pubkey: None,
+        }
+    }
+
+    pub fn from_imeta(
+        url: String,
+        imeta: Option<&ImetaEntry>,
+        author_pubkey: Option<String>,
+    ) -> Self {
+        Self {
+            url,
+            alt: imeta.and_then(|m| m.alt.clone()),
+            dim: imeta.and_then(|m| m.dim),
+            blurhash: imeta.and_then(|m| m.blurhash.clone()),
+            thumbhash: imeta.and_then(|m| m.thumbhash.clone()),
+            fallbacks: imeta.map(|m| m.fallbacks.clone()).unwrap_or_default(),
+            sha256: imeta.and_then(|m| m.sha256.clone()),
+            author_pubkey,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

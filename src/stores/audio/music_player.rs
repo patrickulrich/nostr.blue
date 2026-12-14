@@ -762,6 +762,7 @@ pub fn play_track(
         state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), index);
     }
     log::info!("Playing track: {}", track.title);
+    crate::stores::media::pause_all_inline_videos();
     #[cfg(feature = "mobile_platform")]
     if let Err(e) = android_media::set_queue(
         &native_queue(&state.playlist),
@@ -915,6 +916,7 @@ pub fn toggle_play() {
         });
         crate::platform::mpris::update_now_playing("", "", "", 0.0, 0.0, false, None);
     } else if let Some(track) = state.current_track.clone() {
+        crate::stores::media::pause_all_inline_videos();
         crate::platform::mpris::update_now_playing(
             &track.title, &track.artist,
             track.album.as_deref().unwrap_or(""),

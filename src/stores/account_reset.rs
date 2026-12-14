@@ -108,10 +108,11 @@ fn reset_account_signals() {
     // undelivered change was reconciled — and resolved its base — under the
     // next account that logged in.
     crate::stores::replaceable_publish::clear_account_state();
-    // Session-scoped relay hints and dynamically approved AUTH relays.
+    // Session-scoped relay hints, interaction cache, and dynamically approved AUTH relays.
     relay::hint_index::clear_for_session();
     relay::nip11_info::clear_nip77_cache();
     crate::stores::eose_tracker::EoseTracker::clear_all_scopes();
+    crate::hooks::use_global_interaction::clear_global_interactions();
     crate::services::admission_policy::clear_dynamic_auth_relays();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
@@ -170,7 +171,10 @@ fn reset_nip78_preference_signals() {
     *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
     *crate::stores::notifications::UNREAD_COUNT.write() = 0;
     *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 0;
+    *crate::stores::notifications::PREVIOUS_CHECKED_AT.write() = 0;
     *crate::stores::notifications::LAST_PUBLISHED_AT.write() = 0;
+    crate::stores::notifications::clear_notified_event_ids();
+    crate::stores::notification_event_cache::clear_notification_event_cache();
 }
 
 /// The unified preference blobs' markers: the applied and the self-published
@@ -419,6 +423,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/notifications.rs", "LAST_PUBLISHED_AT", "stores/account_reset.rs"),
     ("stores/ui/notifications.rs", "NOTIFICATIONS_CHECKED_AT", "stores/account_reset.rs"),
     ("stores/ui/notifications.rs", "OBSERVE_BADGE_GUARD", "stores/ui/notifications.rs"),
+    ("stores/ui/notifications.rs", "PREVIOUS_CHECKED_AT", "stores/account_reset.rs"),
     ("stores/ui/notifications.rs", "REALTIME_SUB", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "SUBSCRIPTION_ID", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "UNREAD_COUNT", "stores/account_reset.rs"),
@@ -449,7 +454,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("components/media/lightbox.rs", "VIEWPORT_SIZE"),
     ("components/viewers/profile_viewer.rs", "REPOST_ORIGINALS"),
     ("feeds/repost_hydration.rs", "HYDRATION_EXHAUSTED"),
-    ("hooks/use_global_interaction.rs", "INTERACTION_GLOBAL_CACHE"),
     ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("hooks/use_viewport_engagement.rs", "ENGAGED_IDS"),
     ("services/nip05.rs", "NIP05_CACHE"),
@@ -508,7 +512,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ndb/mod.rs", "NDB_LIVE_EVENTS"),
     ("stores/nostr_client/signals.rs", "CLIENT_INITIALIZED"),
     ("stores/nostr_client/signals.rs", "CONTACTS_VERSION"),
-    ("stores/notification_event_cache.rs", "NOTIFICATION_EVENT_CACHE"),
     ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_CACHE"),
     ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_VERSION"),
     ("stores/places_store.rs", "BTCMAP_LOADING"),
@@ -1384,6 +1387,7 @@ mod tests {
         *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
         *crate::stores::notifications::UNREAD_COUNT.write() = 3;
         *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 123;
+        *crate::stores::notifications::PREVIOUS_CHECKED_AT.write() = 100;
         *crate::stores::notifications::LAST_PUBLISHED_AT.write() = 456;
     }
     fn nip78_preferences_cleared() -> bool {
@@ -1404,6 +1408,7 @@ mod tests {
                 == Nip78LoadState::default()
             && *crate::stores::notifications::UNREAD_COUNT.peek() == 0
             && *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.peek() == 0
+            && *crate::stores::notifications::PREVIOUS_CHECKED_AT.peek() == 0
             && *crate::stores::notifications::LAST_PUBLISHED_AT.peek() == 0
     }
 

@@ -30,7 +30,6 @@ use nostr_sdk::prelude::{Event, EventId, FromBech32, Kind, Metadata};
 
 use super::RichContent;
 use super::minicards::*;
-use crate::utils::validation::is_valid_http_url;
 
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
@@ -159,49 +158,30 @@ pub fn MentionRenderer(mention: String) -> Element {
         .as_ref()
         .and_then(|pk| profiles::get_profile(&pk.to_hex()));
     let mut metadata = use_signal(move || cached_metadata);
-    // Subscribe to PROFILE_CACHE_VERSION so this effect re-runs when the
-    // batch drain completes and profiles arrive in the cache. The version
-    // must be read *inside* the effect closure (not into a pre-captured
-    // local) for the ReactiveContext subscription to be established.
+    // O(1) per-pubkey reactive lookup: re-runs ONLY when this specific pubkey's
+    // profile arrives in `PROFILE_REGISTRY`, never on unrelated profile inserts.
     use_effect(move || {
-        let _v = *profiles::PROFILE_CACHE_VERSION.read();
         if metadata.read().is_some() {
             return;
         }
         if let Some(pubkey) = &pubkey_result {
             let pubkey_hex = pubkey.to_hex();
-            // Check cache first (may have been populated by the batch drain
-            // since the effect was last scheduled).
-            if let Some(m) = profiles::get_profile(&pubkey_hex) {
+            if let Some(m) = profiles::get_profile_tracked(&pubkey_hex) {
                 metadata.set(Some(m));
                 return;
             }
-            // Enqueue for batched fetching via the app-shell drain instead
-            // of firing an individual `fetch_profile` REQ (N+1 problem).
-            // The effect re-runs when the drain bumps PROFILE_CACHE_VERSION.
             profiles::queue_profile_request(pubkey_hex.clone());
-            // Still resolve relay hints in background for nprofile links —
-            // but one task per pubkey at a time, and none for a pubkey that
-            // resolved recently without a kind-10002 list: while the
-            // profile stays unresolved this effect re-runs on every cache
-            // bump (dozens per feed page), which used to stack a network
-            // resolve per bump per mention.
             let Some(claim) = claim_relay_resolve(&pubkey_hex) else {
                 return;
             };
             let pk_hex_bg = pubkey_hex;
             spawn(async move {
-                // The claim travels into the task so the in-flight mark is
-                // held exactly as long as the resolve (and released if the
-                // task is cancelled by an unmount).
                 let _claim = claim;
                 let _ = crate::stores::relay::coverage::resolve_user_relays(
                     &pk_hex_bg,
                     crate::stores::relay::coverage::RelayPurpose::Write,
                 )
                 .await;
-                // Any outcome starts the cooldown; the claim then drops as
-                // a no-op (already released).
                 relay_resolve_ledger().finish(&pk_hex_bg, instant::Instant::now());
             });
         }
@@ -309,8 +289,15 @@ fn naddr_for_link(event: &Event) -> String {
         .unwrap_or_else(|| event.id.to_hex())
 }
 
+/// Maximum nested inline quote depth before collapsing to a link card.
+pub const MAX_QUOTE_DEPTH: u8 = 2;
+
 #[component]
-pub fn EventMentionRenderer(mention: String) -> Element {
+pub fn EventMentionRenderer(
+    mention: String,
+    #[props(default = 0)] quote_depth: u8,
+    #[props(default)] ancestor_event_ids: Vec<String>,
+) -> Element {
     let lower = mention.to_lowercase();
     let identifier = lower.strip_prefix("nostr:").unwrap_or(&lower);
     let nip19_result = Nip19::from_bech32(identifier).ok();
@@ -323,6 +310,39 @@ pub fn EventMentionRenderer(mention: String) -> Element {
         Some((id, author, kind)) => (Some(id), author, kind),
         None => (None, None, None),
     };
+    let is_depth_capped_or_cycle = event_id_result.is_some_and(|id| {
+        quote_depth >= MAX_QUOTE_DEPTH || ancestor_event_ids.iter().any(|a| a == &id.to_hex())
+    });
+    if is_depth_capped_or_cycle {
+        if let Some(event_id) = event_id_result {
+            let event_hex = event_id.to_hex();
+            let short = if event_hex.len() > 16 {
+                format!(
+                    "{}...{}",
+                    &event_hex[..8],
+                    &event_hex[event_hex.len() - 4..]
+                )
+            } else {
+                event_hex.clone()
+            };
+            let author_hex = author_hint.map(|pk| pk.to_hex());
+            return rsx! {
+                Link {
+                    to: Route::AddressViewer {
+                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(
+                            &event_hex,
+                            author_hex.as_deref(),
+                            kind_hint,
+                        ),
+                    },
+                    class: "my-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground hover:bg-accent/40 transition",
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    span { class: "truncate", "Quoted note ({short})" }
+                    span { class: "shrink-0 font-medium text-foreground", "View →" }
+                }
+            };
+        }
+    }
     let identifier_owned = identifier.to_string();
     let mut embedded_event = use_signal(|| None::<Event>);
     let mut author_metadata = use_signal(|| None::<Metadata>);
@@ -364,13 +384,8 @@ pub fn EventMentionRenderer(mention: String) -> Element {
             loading.set(false);
         });
     });
-    // Author metadata via the batched profile queue (the MentionRenderer
-    // pattern) instead of a per-render `fetch_profile` REQ. The nevent's
-    // author TLV lets the name/avatar resolve while the event itself is
-    // still in flight; reading PROFILE_CACHE_VERSION inside the effect
-    // re-runs it once the app-shell batch drain lands the metadata.
+    // O(1) per-pubkey reactive author lookup for embedded event mentions.
     use_effect(move || {
-        let _version = *profiles::PROFILE_CACHE_VERSION.read();
         if author_metadata.read().is_some() {
             return;
         }
@@ -382,7 +397,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
         let Some(pk_hex) = pk_hex else {
             return;
         };
-        if let Some(meta) = profiles::get_profile(&pk_hex) {
+        if let Some(meta) = profiles::get_profile_tracked(&pk_hex) {
             author_metadata.set(Some(meta));
             return;
         }
@@ -423,7 +438,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -434,7 +449,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -455,7 +470,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -481,7 +496,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -500,7 +515,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -512,7 +527,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref())}
+                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                         }
                     }
                 }
@@ -542,7 +557,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                 }
                 _ => {
                     rsx! {
-                        {render_embedded_note(&event, metadata_clone.as_ref())}
+                        {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
                     }
                 }
             }
@@ -591,8 +606,16 @@ pub fn EventMentionRenderer(mention: String) -> Element {
     }
 }
 
-pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -> Element {
+pub(super) fn render_embedded_note(
+    event: &Event,
+    metadata: Option<&Metadata>,
+    quote_depth: u8,
+    ancestor_event_ids: &[String],
+) -> Element {
     let event_id = event.id.to_hex();
+    let mut next_ancestors = ancestor_event_ids.to_vec();
+    next_ancestors.push(event_id.clone());
+    let next_depth = quote_depth.saturating_add(1);
     let content = event.content.clone();
     let tags = event.tags.iter().cloned().collect();
     let pubkey = event.pubkey;
@@ -661,22 +684,13 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                 });
             },
             div { class: "flex items-center gap-2 mb-2",
-                if let Some(meta) = metadata {
-                    if let Some(picture) = meta.picture.as_ref().filter(|u| is_valid_http_url(u)) {
-                        img {
-                            class: "w-8 h-8 rounded-full",
-                            src: "{picture}",
-                            alt: "Avatar",
-                        }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-accent flex items-center justify-center text-foreground text-xs font-bold",
-                            "{display_name.chars().next().unwrap_or('?').to_uppercase()}"
-                        }
-                    }
-                } else {
-                    div { class: "w-8 h-8 rounded-full bg-muted flex items-center justify-center text-muted-foreground text-xs",
-                        "?"
-                    }
+                crate::components::UserAvatar {
+                    picture: metadata.and_then(|m| m.picture.clone()),
+                    name: display_name.clone(),
+                    class: "w-8 h-8 rounded-full".to_string(),
+                    disc_class: "bg-accent text-foreground text-xs font-bold".to_string(),
+                    alt: "Avatar".to_string(),
+                    author_pubkey: Some(pubkey_str.clone()),
                 }
                 span { class: "font-semibold text-sm", "{display_name}" }
             }
@@ -685,6 +699,9 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                 tags,
                 collapsible: true,
                 interactive_media: true,
+                author_pubkey: Some(pubkey_str.clone()),
+                quote_depth: next_depth,
+                ancestor_event_ids: next_ancestors,
             }
         }
     }

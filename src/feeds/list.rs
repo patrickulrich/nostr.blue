@@ -97,17 +97,50 @@ impl FeedList {
 
     /// Incrementally merge a batch into the list, returning the items that
     /// actually landed (in insertion order, newest-first after the internal
-    /// sort). See [`FeedList::insert_batch`] for the semantics.
+    /// sort). Duplicate reposts of the same underlying note from distinct
+    /// reposters are bundled into a single `FeedItem::Composite` row instead
+    /// of being dropped.
     pub fn insert_batch_returning(&mut self, batch: Vec<FeedItem>) -> Vec<FeedItem> {
-        // Filter to genuinely-new items first (also dedups within the batch).
         let mut landed: Vec<FeedItem> = Vec::with_capacity(batch.len());
-        let mut batch_seen = HashSet::new();
+        let mut batch_index: std::collections::HashMap<EventId, usize> =
+            std::collections::HashMap::new();
+        let mut existing_mutated = false;
+
         for item in batch {
             let id = item.event().id;
-            if self.seen.contains(&id) || !batch_seen.insert(id) {
+            if self.seen.contains(&id) {
+                // Bundle additional reposts onto an already-present Repost / Composite item.
+                if let FeedItem::Repost {
+                    reposted_by,
+                    repost_timestamp,
+                    ..
+                } = item
+                {
+                    if let Some(existing) = self.items.iter_mut().find(|e| e.event().id == id) {
+                        if existing.merge_repost(reposted_by, repost_timestamp) {
+                            existing_mutated = true;
+                        }
+                    }
+                }
                 continue;
             }
+            if let Some(&idx) = batch_index.get(&id) {
+                if let FeedItem::Repost {
+                    reposted_by,
+                    repost_timestamp,
+                    ..
+                } = item
+                {
+                    landed[idx].merge_repost(reposted_by, repost_timestamp);
+                }
+                continue;
+            }
+            batch_index.insert(id, landed.len());
             landed.push(item);
+        }
+        if existing_mutated {
+            self.items
+                .sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
         }
         if landed.is_empty() {
             return landed;
@@ -405,5 +438,25 @@ mod tests {
             300,
             "repost must partition by its own timestamp"
         );
+    }
+
+    #[test]
+    fn multiple_reposts_of_same_note_bundle_into_composite_cluster() {
+        let original = post(100, "viral note");
+        let r1 = repost_at(200, &original);
+        let r2 = repost_at(350, &original);
+        let r3 = repost_at(275, &original);
+
+        let mut list = FeedList::new();
+        assert_eq!(list.insert_batch(vec![r1, r2]), 1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.items()[0].repost_others_count(), 1);
+        assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
+
+        // A third distinct reposter arriving in a later batch merges into the existing item.
+        let _ = list.insert_batch(vec![r3]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.items()[0].repost_others_count(), 2);
+        assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
     }
 }

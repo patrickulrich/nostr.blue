@@ -67,6 +67,10 @@ fn insert_edit(cache: &mut EditCacheInner, key: String, info: EditInfo) {
 
 pub static EDIT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
+/// O(1) per-note reactive edit registry backed by `SelectorScope::hash_child_unmapped`.
+pub static EDIT_REGISTRY: crate::stores::entity_store::GlobalEntityStore<String, EditInfo> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(MAX_CACHED_EDITS));
+
 pub static EDIT_HISTORY: GlobalSignal<HashMap<String, Vec<EditHistoryEntry>>> =
     Signal::global(HashMap::new);
 
@@ -77,6 +81,17 @@ fn bump_version() {
 pub fn get_latest_edit(note_id: &str) -> Option<EditInfo> {
     let cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     cache.edits.get(note_id).cloned()
+}
+
+/// O(1) per-note tracked read of the latest kind-1010 edit for `note_id`.
+/// Subscribes only to `note_id` instead of waking every mounted card via `EDIT_VERSION`.
+pub fn get_latest_edit_tracked(note_id: &str) -> Option<EditInfo> {
+    use crate::stores::entity_store::EntityStoreExt;
+    let key = note_id.to_string();
+    EDIT_REGISTRY
+        .resolve()
+        .get_tracked(&key)
+        .or_else(|| get_latest_edit(note_id))
 }
 
 pub fn get_edit_history(note_id: &str) -> Vec<EditHistoryEntry> {
@@ -97,6 +112,10 @@ pub fn clear_edit_cache() {
     cache.order.clear();
     drop(cache);
     EDIT_HISTORY.with_mut(|history| history.clear());
+    if dioxus_core::Runtime::try_current().is_some() {
+        use crate::stores::entity_store::EntityStoreExt;
+        EDIT_REGISTRY.resolve().clear_entries();
+    }
     bump_version();
 }
 
@@ -174,17 +193,18 @@ pub fn process_edit_event(
     };
     if should_update {
         let edit_count = cache.edits.get(&key).map(|e| e.edit_count + 1).unwrap_or(1);
-        insert_edit(
-            &mut cache,
-            key,
-            EditInfo {
-                edited_content: edit_event.content.clone(),
-                edited_at: new_created_at,
-                edit_event_id: edit_event.id.to_hex(),
-                edit_count,
-            },
-        );
+        let info = EditInfo {
+            edited_content: edit_event.content.clone(),
+            edited_at: new_created_at,
+            edit_event_id: edit_event.id.to_hex(),
+            edit_count,
+        };
+        insert_edit(&mut cache, key.clone(), info.clone());
         drop(cache);
+        if dioxus_core::Runtime::try_current().is_some() {
+            use crate::stores::entity_store::EntityStoreExt;
+            EDIT_REGISTRY.resolve().insert_entry(key, info);
+        }
         bump_version();
     }
 }

@@ -170,6 +170,78 @@ impl FeedItem {
         }
     }
 
+    /// Number of additional reposters beyond the primary reposter shown in
+    /// `repost_info()` (0 for `OriginalPost`/`Repost`, `reposts.len() - 1` for
+    /// `Composite`).
+    pub fn repost_others_count(&self) -> usize {
+        match self {
+            FeedItem::Composite { reposts, .. } => reposts.len().saturating_sub(1),
+            _ => 0,
+        }
+    }
+
+    /// Merge another repost of the same underlying event into `self`, upgrading
+    /// a `Repost` to a `Composite` cluster so multiple reposts of one note
+    /// render as a single card (`"Alice & N others reposted"`).
+    ///
+    /// Returns `true` if a new distinct reposter was added.
+    pub fn merge_repost(&mut self, reposted_by: PublicKey, repost_timestamp: Timestamp) -> bool {
+        match self {
+            FeedItem::OriginalPost(_) => false,
+            FeedItem::Repost {
+                original,
+                reposted_by: existing_by,
+                repost_timestamp: existing_at,
+            } => {
+                if *existing_by == reposted_by {
+                    if repost_timestamp > *existing_at {
+                        *existing_at = repost_timestamp;
+                    }
+                    return false;
+                }
+                let mut reposts = vec![
+                    RepostInfo {
+                        by: *existing_by,
+                        at: *existing_at,
+                    },
+                    RepostInfo {
+                        by: reposted_by,
+                        at: repost_timestamp,
+                    },
+                ];
+                reposts.sort_by_key(|r| std::cmp::Reverse(r.at));
+                let latest = reposts[0].at;
+                let underlying = original.clone();
+                *self = FeedItem::Composite {
+                    underlying,
+                    reposts,
+                    reactions: Vec::new(),
+                    zaps: Vec::new(),
+                    latest_interaction: latest,
+                };
+                true
+            }
+            FeedItem::Composite {
+                reposts,
+                latest_interaction,
+                ..
+            } => {
+                if reposts.iter().any(|r| r.by == reposted_by) {
+                    return false;
+                }
+                reposts.push(RepostInfo {
+                    by: reposted_by,
+                    at: repost_timestamp,
+                });
+                reposts.sort_by_key(|r| std::cmp::Reverse(r.at));
+                if repost_timestamp > *latest_interaction {
+                    *latest_interaction = repost_timestamp;
+                }
+                true
+            }
+        }
+    }
+
     /// Get an interaction summary (counts) for rendering.
     ///
     /// For `OriginalPost` and `Repost`, returns zeros (those variants don't

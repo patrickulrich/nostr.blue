@@ -133,6 +133,20 @@ impl Profile {
 /// Increased from 1000 to better serve power users who follow many accounts
 pub static PROFILE_CACHE: GlobalSignal<LruCache<String, Profile>> =
     Signal::global(|| LruCache::new(NonZeroUsize::new(5000).unwrap()));
+/// O(1) per-pubkey reactive profile registry backed by `SelectorScope::hash_child_unmapped`.
+/// Components using [`get_profile_tracked`] re-render ONLY when their specific
+/// pubkey's metadata changes, avoiding O(N×M) wakeups on `PROFILE_CACHE_VERSION`.
+pub static PROFILE_REGISTRY: crate::stores::entity_store::GlobalEntityStore<String, Profile> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(5000));
+
+fn mirror_profile_to_registry(profile: &Profile) {
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        PROFILE_REGISTRY
+            .resolve()
+            .insert_entry(profile.pubkey.clone(), profile.clone());
+    }
+}
 /// Bumped every time a profile is inserted into `PROFILE_CACHE` (or a
 /// background batch completes). Components drive their memo/effect re-runs
 /// off this signal so they react to cache mutations without polling or
@@ -397,12 +411,24 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
     metadata
 }
 
-/// Get a profile from cache only (synchronous)
+/// Get a profile from cache only (synchronous, untracked)
 pub fn get_profile(pubkey: &str) -> Option<nostr::nips::nip01::Metadata> {
     PROFILE_CACHE
         .peek()
         .peek(pubkey)
         .map(profile_to_metadata)
+}
+
+/// Get a profile reactively with O(1) per-pubkey tracking via [`PROFILE_REGISTRY`].
+/// Falls back to peeking `PROFILE_CACHE` if not yet mirrored.
+pub fn get_profile_tracked(pubkey: &str) -> Option<nostr::nips::nip01::Metadata> {
+    use crate::stores::entity_store::EntityStoreExt;
+    let key = pubkey.to_string();
+    PROFILE_REGISTRY
+        .resolve()
+        .get_tracked(&key)
+        .map(|p| profile_to_metadata(&p))
+        .or_else(|| get_profile(pubkey))
 }
 /// Fetch a profile from relays by pubkey
 /// Returns cached profile immediately if available (even if stale),
@@ -738,7 +764,10 @@ pub fn display_name_or_name(metadata: &Metadata) -> Option<String> {
 pub fn cache_profile(pubkey: &str, metadata: &Metadata, event_created_at: Option<u64>) {
     let mut profile = metadata_to_profile(pubkey.to_string(), metadata);
     profile.event_created_at = event_created_at;
-    PROFILE_CACHE.write().put(profile.pubkey.clone(), profile);
+    PROFILE_CACHE
+        .write()
+        .put(profile.pubkey.clone(), profile.clone());
+    mirror_profile_to_registry(&profile);
     PROFILE_EXHAUSTED.write().remove(pubkey);
     bump_cache_version();
 }
@@ -872,6 +901,7 @@ fn upsert_profile_newest_wins(profile: &Profile) -> Profile {
             PROFILE_CACHE
                 .write()
                 .put(profile.pubkey.clone(), profile.clone());
+            mirror_profile_to_registry(profile);
             profile.clone()
         }
     }
@@ -1067,6 +1097,7 @@ pub async fn fetch_profiles_batch(
                     PROFILE_CACHE
                         .write()
                         .put(profile.pubkey.clone(), profile.clone());
+                    mirror_profile_to_registry(&profile);
                     results.insert(profile.pubkey.clone(), profile);
                     inserted += 1;
                 }

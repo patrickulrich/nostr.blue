@@ -75,6 +75,6 @@ pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 pub use use_passage_actions::{use_passage_actions, PassageActions};
 pub use use_stale_guard::use_stale_guard;
 pub use use_windowed_list::{
-    compute_chat_tail_window, use_windowed_list, WindowConfig,
+    compute_chat_tail_window, use_windowed_list, use_windowed_list_anchored, WindowConfig,
 };
 

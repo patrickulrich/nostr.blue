@@ -1169,6 +1169,8 @@ pub fn NoteViewer(
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let load_generation = use_stale_guard();
     let mut reply_ids: Signal<HashSet<EventId>> = use_signal(HashSet::new);
+    let mut collapsed_ids: Signal<HashSet<EventId>> = use_signal(HashSet::new);
+    let mut collapse_non_followed = use_signal(|| false);
 
     // Memoized thread tree. The closure reads `note_data` and `replies`
     // signals inside its body, so Dioxus auto-subscribes the memo to both.
@@ -1914,8 +1916,10 @@ pub fn NoteViewer(
                         .cloned()
                         .collect();
                     let root_event_id = event.id;
+                    let root_author_pk = event.pubkey;
                     let original_for_proposals = event.clone();
                     let has_content = !thread_tree.is_empty() || !proposals.is_empty();
+                    let thread_tree_for_toggle = thread_tree.clone();
                     if !has_content && !*loading_replies.read() {
                         rsx! {
                             div { class: "flex flex-col items-center justify-center py-10 px-4 text-center text-muted-foreground",
@@ -1925,6 +1929,73 @@ pub fn NoteViewer(
                         }
                     } else {
                         rsx! {
+                            if !thread_tree.is_empty() {
+                                div { class: "flex items-center justify-between px-4 py-2 border-b border-border bg-muted/20 text-xs text-muted-foreground",
+                                    span { class: "font-medium",
+                                        if thread_tree.len() == 1 {
+                                            "1 reply branch"
+                                        } else {
+                                            "{thread_tree.len()} reply branches"
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-2",
+                                        if !collapsed_ids.read().is_empty() {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2 py-1 rounded hover:bg-accent text-foreground transition",
+                                                onclick: move |_| {
+                                                    collapsed_ids.write().clear();
+                                                    collapse_non_followed.set(false);
+                                                },
+                                                "Expand all"
+                                            }
+                                        }
+                                        if crate::stores::auth_store::is_authenticated() {
+                                            button {
+                                                r#type: "button",
+                                                class: if *collapse_non_followed.read() {
+                                                    "px-2 py-1 rounded bg-primary/15 text-primary font-medium transition"
+                                                } else {
+                                                    "px-2 py-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition"
+                                                },
+                                                onclick: move |_| {
+                                                    let next = !*collapse_non_followed.peek();
+                                                    collapse_non_followed.set(next);
+                                                    let mut set = collapsed_ids.write();
+                                                    set.clear();
+                                                    if next {
+                                                        let my_pk = crate::stores::auth_store::get_pubkey().unwrap_or_default();
+                                                        fn collect_unfollowed(
+                                                            nodes: &[ThreadNode],
+                                                            root_author: PublicKey,
+                                                            my_pk: &str,
+                                                            out: &mut HashSet<EventId>,
+                                                        ) {
+                                                            for n in nodes {
+                                                                let pk_hex = n.event.pubkey.to_hex();
+                                                                let keep = n.event.pubkey == root_author
+                                                                    || pk_hex == my_pk
+                                                                    || nostr_client::is_following_cached(&pk_hex);
+                                                                if !keep {
+                                                                    out.insert(n.event.id);
+                                                                } else {
+                                                                    collect_unfollowed(&n.children, root_author, my_pk, out);
+                                                                }
+                                                            }
+                                                        }
+                                                        collect_unfollowed(&thread_tree_for_toggle, root_author_pk, &my_pk, &mut set);
+                                                    }
+                                                },
+                                                if *collapse_non_followed.read() {
+                                                    "Showing followed"
+                                                } else {
+                                                    "Collapse non-followed"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             div { class: "divide-y divide-border",
                                 for proposal in proposals {
                                     EditProposalCard {
@@ -1943,6 +2014,7 @@ pub fn NoteViewer(
                                          cached_muted_posts: cached_muted_posts.read().clone(),
                                          cached_blocked_users: cached_blocked_users.read().clone(),
                                          cached_muted_words: cached_muted_words.read().clone(),
+                                         collapsed_ids: Some(collapsed_ids),
                                          on_reply: move |reply_event: NostrEvent| {
                                             if reply_ids.write().insert(reply_event.id) {
                                                 log::info!("Adding reply optimistically: {}", reply_event.id.to_hex());

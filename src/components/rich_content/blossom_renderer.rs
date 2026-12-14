@@ -107,7 +107,7 @@ fn BlossomImage(uri: BlossomUri) -> Element {
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
                         media::open_lightbox(
-                            vec![LightboxImage { url: url_for_lightbox.clone(), alt: None }],
+                            vec![LightboxImage::simple(url_for_lightbox.clone(), None)],
                             0,
                         );
                     },
@@ -279,7 +279,7 @@ fn BlossomMedia(uri: BlossomUri) -> Element {
         },
         MediaState::Ready { url } => match classify_extension(&uri.extension) {
             BlossomMediaKind::Video => rsx! {
-                super::InlineVideoPlayer { url, imeta_width: None, imeta_height: None }
+                super::InlineVideoPlayer { url }
             },
             _ => rsx! {
                 audio { class: "w-full my-2", controls: true, src: "{url}" }

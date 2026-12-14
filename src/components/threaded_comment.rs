@@ -27,6 +27,14 @@ use wasm_bindgen::JsCast;
 
 const MAX_DEPTH: usize = 8;
 
+/// Total number of descendant replies under a thread node (for collapsed summaries).
+fn count_descendants(node: &ThreadNode) -> usize {
+    node.children
+        .iter()
+        .map(|child| 1 + count_descendants(child))
+        .sum()
+}
+
 #[component]
 pub fn ThreadedComment(
     node: ThreadNode,
@@ -37,7 +45,9 @@ pub fn ThreadedComment(
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
+    #[props(default = None)] collapsed_ids: Option<Signal<HashSet<nostr::event::EventId>>>,
 ) -> Element {
+    let mut local_collapsed = use_signal(|| false);
     let event = &node.event;
     let children = &node.children;
     let author_pubkey = event.pubkey;
@@ -386,11 +396,65 @@ pub fn ThreadedComment(
 
     let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
         && !*show_hidden_anyway.read();
+    let is_collapsed = match collapsed_ids {
+        Some(sig) => sig.read().contains(&event_id_parsed),
+        None => *local_collapsed.read(),
+    };
+    let hidden_descendants = count_descendants(&node);
+    let collapsed_author_name = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| {
+            m.display_name
+                .as_deref()
+                .or(m.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&author_pubkey_str));
+    let toggle_collapse = move |e: MouseEvent| {
+        e.stop_propagation();
+        if let Some(mut sig) = collapsed_ids {
+            let mut set = sig.write();
+            if !set.remove(&event_id_parsed) {
+                set.insert(event_id_parsed);
+            }
+        } else {
+            let cur = *local_collapsed.peek();
+            local_collapsed.set(!cur);
+        }
+    };
 
     rsx! {
         UseGlobalInteraction { event_id: event_id.clone() }
         div { class: "comment-thread", style: "margin-left: {margin_left}px;",
-            if is_hidden {
+            if is_collapsed {
+                div {
+                    class: "border-l-2 border-border pl-3 py-1.5 flex items-center gap-2 text-xs text-muted-foreground hover:bg-accent/20 transition cursor-pointer",
+                    onclick: toggle_collapse,
+                    button {
+                        r#type: "button",
+                        class: "px-1.5 py-0.5 rounded border border-border bg-muted/50 font-mono text-[11px] text-foreground hover:bg-accent",
+                        aria_label: "Expand thread",
+                        "+"
+                    }
+                    span { class: "font-medium text-foreground truncate", "{collapsed_author_name}" }
+                    span { "·" }
+                    span { "{format_relative_time_ex(event.created_at, true, true)}" }
+                    if hidden_descendants > 0 {
+                        span { class: "ml-1 text-primary",
+                            if hidden_descendants == 1 {
+                                "(1 hidden reply)"
+                            } else {
+                                "({hidden_descendants} hidden replies)"
+                            }
+                        }
+                    } else {
+                        span { class: "ml-1", "(collapsed)" }
+                    }
+                }
+            } else if is_hidden {
                 div { class: "border-l-2 border-border pl-3 py-2",
                     div { class: "flex items-center gap-3 py-2",
                         div { class: "flex-1 text-muted-foreground text-sm",
@@ -482,6 +546,14 @@ pub fn ThreadedComment(
                             }
                             span { class: "text-xs text-muted-foreground",
                                 "{format_relative_time_ex(event.created_at, true, true)}"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "ml-auto px-1.5 py-0.5 rounded text-[11px] font-mono text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                aria_label: "Collapse thread",
+                                title: "Collapse branch",
+                                onclick: toggle_collapse,
+                                "−"
                             }
                         }
                         div { class: "text-sm mt-1",
@@ -672,7 +744,7 @@ pub fn ThreadedComment(
                 }
             }
             }
-            if !children.is_empty() && depth < MAX_DEPTH {
+            if !is_collapsed && !children.is_empty() && depth < MAX_DEPTH {
                 div { class: "space-y-1 mt-1",
                     for child in children {
                         ThreadedComment {
@@ -684,10 +756,11 @@ pub fn ThreadedComment(
                             cached_muted_posts: cached_muted_posts.clone(),
                             cached_blocked_users: cached_blocked_users.clone(),
                             cached_muted_words: cached_muted_words.clone(),
+                            collapsed_ids,
                         }
                     }
                 }
-            } else if !children.is_empty() && depth >= MAX_DEPTH {
+            } else if !is_collapsed && !children.is_empty() && depth >= MAX_DEPTH {
                 div { class: "ml-4 mt-2",
                     Link {
                         to: Route::AddressViewer {

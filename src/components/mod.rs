@@ -93,6 +93,8 @@ pub mod profile_badges;
 pub mod profile_editor_modal;
 pub mod radial_menu;
 pub mod reply_composer;
+pub mod resilient_image;
+pub use resilient_image::ResilientImage;
 pub mod link_preview;
 pub mod report_modal;
 pub mod routstr_settings_panel;

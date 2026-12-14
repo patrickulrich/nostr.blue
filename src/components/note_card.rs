@@ -45,8 +45,9 @@ pub(crate) enum NoteModal {
 
 #[component]
 pub fn NoteCard(
-    event: NostrEvent,
+    #[props(into)] event: Rc<NostrEvent>,
     #[props(default = None)] repost_info: Option<(PublicKey, Timestamp)>,
+    #[props(default = 0)] repost_others_count: usize,
     /// Batch-fetched interaction counts, passed as a prop (memoized). When
     /// supplied, the card copies counts into its local action signals via a
     /// card-scope effect. Prefer `counts_signal` for large feed lists: it
@@ -112,25 +113,15 @@ pub fn NoteCard(
             .and_then(|(pk, _)| crate::stores::profiles::get_profile(&pk.to_string()))
     });
 
-    // Author metadata: re-run on a cache version bump or a pubkey change. If
-    // the profile is missing, enqueue it for the app-shell batch drain
-    // (single REQ for the whole batch instead of N per-card REQs). The
-    // version is read *inside* the effect — only the effect re-runs on a
-    // bump — and its guard is dropped at the end of the `let` line, before
-    // `queue_profile_request` -> `bump_cache_version` -> `with_mut` could
-    // alias it. The metadata write is equality-guarded: every bump used to
-    // re-render the card body for an identical profile.
+    // Author metadata: O(1) per-pubkey reactive subscription via PROFILE_REGISTRY
+    // (re-runs ONLY when this author's profile changes, never on unrelated profile inserts).
     use_effect(use_reactive(
         &author_pubkey_for_fetch,
         move |pk: String| {
-            let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
+            if let Some(p) = crate::stores::profiles::get_profile_tracked(&pk) {
                 if *author_metadata.peek() != Some(p.clone()) {
                     author_metadata.set(Some(p.clone()));
                 }
-                // A sparse cached entry (no renderable identity) renders
-                // as-is but still enqueues a background refresh; the
-                // queue's dedup and exhaustion guards keep this cheap.
                 if !crate::stores::profiles::metadata_has_identity(&p) {
                     crate::stores::profiles::queue_profile_request(pk);
                 }
@@ -140,12 +131,11 @@ pub fn NoteCard(
         },
     ));
 
-    // Reposter metadata: same pattern, conditional on `repost_info` being set.
+    // Reposter metadata: same O(1) per-pubkey reactive subscription.
     let reposter_pk = repost_info.as_ref().map(|(pk, _)| pk.to_string());
     use_effect(use_reactive(
         &reposter_pk,
         move |pk_opt: Option<String>| {
-            let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
             let Some(pk) = pk_opt else {
                 let had_metadata = reposter_metadata.peek().is_some();
                 if had_metadata {
@@ -153,12 +143,10 @@ pub fn NoteCard(
                 }
                 return;
             };
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
+            if let Some(p) = crate::stores::profiles::get_profile_tracked(&pk) {
                 if *reposter_metadata.peek() != Some(p.clone()) {
                     reposter_metadata.set(Some(p.clone()));
                 }
-                // Sparse cached entries still enqueue a background refresh
-                // (queue dedup + exhaustion guard this).
                 if !crate::stores::profiles::metadata_has_identity(&p) {
                     crate::stores::profiles::queue_profile_request(pk);
                 }
@@ -168,24 +156,16 @@ pub fn NoteCard(
         },
     ));
 
-    // Enqueue ALL pubkeys from this event (author + p-tags + content
-    // `nostr:npub1…`/`nostr:nprofile1…` mentions) for batched metadata
-    // fetching. This ensures mentioned/tagged users also get their profiles
-    // loaded through the app-shell drain, instead of each MentionRenderer
-    // firing its own individual `fetch_profile` (N+1 problem). The batch
-    // collects the standard mention set for the queue.
-    // The author is already handled by the effect above; the HashSet dedup in
-    // `queue_profile_request` prevents double-enqueuing.
-    let event_for_extract = event.clone();
-    use_effect(move || {
-        let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
+    // Enqueue ALL pubkeys from this event (author + p-tags + content mentions)
+    // ONCE per mounted event (keyed on event.id, NOT PROFILE_CACHE_VERSION!).
+    let event_for_extract = Rc::clone(&event);
+    let event_id_for_extract = event.id;
+    use_effect(use_reactive(&event_id_for_extract, move |_| {
         for pk in
             crate::utils::profile_prefetch::extract_all_pubkeys_from_event(&event_for_extract)
         {
             match crate::stores::profiles::get_profile(&pk) {
                 Some(p) => {
-                    // Sparse cached entries still enqueue a background
-                    // refresh (queue dedup + exhaustion guard this).
                     if !crate::stores::profiles::metadata_has_identity(&p) {
                         crate::stores::profiles::queue_profile_request(pk);
                     }
@@ -193,7 +173,7 @@ pub fn NoteCard(
                 None => crate::stores::profiles::queue_profile_request(pk),
             }
         }
-    });
+    }));
     // Count propagation, two paths:
     //
     // * `counts_signal` (large feed lists): a `NoteCountsSync` leaf below
@@ -413,7 +393,13 @@ pub fn NoteCard(
                             },
                             onclick: move |e: MouseEvent| e.stop_propagation(),
                             class: "hover:underline font-medium text-muted-foreground",
-                            "{reposter_display} reposted"
+                            if repost_others_count == 0 {
+                                "{reposter_display} reposted"
+                            } else if repost_others_count == 1 {
+                                "{reposter_display} & 1 other reposted"
+                            } else {
+                                "{reposter_display} & {repost_others_count} others reposted"
+                            }
                         }
                         span { "·" }
                         span { "{repost_time}" }
@@ -432,6 +418,7 @@ pub fn NoteCard(
                                 class: "w-12 h-12 rounded-full".to_string(),
                                 disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-lg".to_string(),
                                 alt: "Profile picture".to_string(),
+                                author_pubkey: Some(author_pubkey.clone()),
                             }
                         }
                     }
@@ -464,8 +451,7 @@ pub fn NoteCard(
                                     }
                                 }
                                 {
-                                    let _v = edit_cache::EDIT_VERSION.read();
-                                    let edit_info = edit_cache::get_latest_edit(&event_id);
+                                    let edit_info = edit_cache::get_latest_edit_tracked(&event_id);
                                     if let Some(info) = edit_info {
                                         rsx! { EditStatus { edit_info: info, event_id: event_id.clone() } }
                                     } else {
@@ -486,7 +472,7 @@ pub fn NoteCard(
                             NoteMenu {
                                 author_pubkey: author_pubkey.clone(),
                                 event_id: event_id.clone(),
-                                event: event.clone(),
+                                event: (*event).clone(),
                             }
                         }
                         // Topic badge for kind 1111 posts with NIP-73 hashtag
@@ -506,8 +492,7 @@ pub fn NoteCard(
                             }
                         }
                         {
-                            let _v = edit_cache::EDIT_VERSION.read();
-                            let edit_info = edit_cache::get_latest_edit(&event_id);
+                            let edit_info = edit_cache::get_latest_edit_tracked(&event_id);
                             let display_content = edit_info
                                 .as_ref()
                                 .map(|e| e.edited_content.clone())
@@ -522,6 +507,8 @@ pub fn NoteCard(
                                             tags: event.tags.iter().cloned().collect(),
                                             collapsible,
                                             interactive_media: true,
+                                            author_pubkey: Some(author_pubkey.clone()),
+                                            ancestor_event_ids: vec![event_id.clone()],
                                         }
                                     }
                                 }
@@ -542,7 +529,7 @@ pub fn NoteCard(
                             }
                         }
                         NoteActionBar {
-                            event: event.clone(),
+                            event: (*event).clone(),
                             event_id: event_id.clone(),
                             has_signer,
                             active_modal,
@@ -563,7 +550,7 @@ pub fn NoteCard(
         }
         if *active_modal.read() == NoteModal::Reply {
             ReplyComposer {
-                target: event.clone(),
+                target: (*event).clone(),
                 root_event: root_event.clone(),
                 on_close: move |_| {
                     active_modal.set(NoteModal::None);

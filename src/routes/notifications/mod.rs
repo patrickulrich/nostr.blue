@@ -1,4 +1,5 @@
 mod cards;
+mod grouping;
 mod loader;
 
 use crate::components::ClientInitializing;
@@ -7,7 +8,8 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_infinite_scroll_with_generation, use_mute_block_cache};
 use crate::stores::{auth_store, nostr_client, notifications as notif_store};
 use crate::utils::debounced_collector::DebouncedCollector;
-use cards::render_notification;
+use cards::render_notification_item;
+use grouping::group_notifications;
 use dioxus::prelude::*;
 use futures::join;
 use loader::{
@@ -491,6 +493,8 @@ pub fn Notifications() -> Element {
         .filter(|n| active_filter.read().matches(n))
         .cloned()
         .collect();
+    let grouped_notifications = group_notifications(&filtered_notifications);
+    let previous_checked_at = notif_store::get_previous_checked_at();
     let summary = {
         let all = notifications.read();
         let now_secs = crate::platform::timestamp::now_secs();
@@ -530,7 +534,7 @@ pub fn Notifications() -> Element {
         DailySummary { replies, reactions, reposts, mentions, zap_sats }
     };
     let notif_window = crate::hooks::use_windowed_list(
-        filtered_notifications.len(),
+        grouped_notifications.len(),
         crate::hooks::WindowConfig::COMPACT,
     );
     rsx! {
@@ -681,18 +685,25 @@ pub fn Notifications() -> Element {
                                     style: "height: {notif_window.top_spacer_px:.0}px;",
                                 }
                             }
-                            for notification in filtered_notifications[notif_window.range()].iter() {
-                                div {
-                                    key: "{get_event_id(notification)}",
-                                    class: "nb-virtual-item",
-                                    crate::components::CardErrorBoundary {
-                                        {
-                                            render_notification(
-                                                notification,
-                                                cached_muted_posts.read().clone(),
-                                                cached_blocked_users.read().clone(),
-                                                cached_muted_words.read().clone(),
-                                            )
+                            for item in grouped_notifications[notif_window.range()].iter() {
+                                {
+                                    let is_unread = previous_checked_at > 0
+                                        && (item.latest_timestamp() as i64) > previous_checked_at;
+                                    rsx! {
+                                        div {
+                                            key: "{item.key()}",
+                                            class: "nb-virtual-item",
+                                            crate::components::CardErrorBoundary {
+                                                {
+                                                    render_notification_item(
+                                                        item,
+                                                        is_unread,
+                                                        cached_muted_posts.read().clone(),
+                                                        cached_blocked_users.read().clone(),
+                                                        cached_muted_words.read().clone(),
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }

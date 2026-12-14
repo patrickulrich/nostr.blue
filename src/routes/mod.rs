@@ -995,6 +995,143 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
     crate::stores::back_navigation::request_android_back_from_platform();
 }
 
+/// Zero-DOM background watchers extracted out of [`Layout`] so bumps to
+/// `PROFILE_QUEUE_VERSION`, `CREATION_LEDGER_VERSION`, `MOSTRO_KEYS_VERSION`,
+/// or Mostro restore state never re-render the app shell or `<Outlet />`.
+#[component]
+fn LayoutBackgroundWatchers() -> Element {
+    // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
+    // pubkey (200ms debounce collapses bursts to a single batched REQ).
+    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
+    use_effect(use_reactive(
+        &drain_version,
+        move |_v: u64| {
+            spawn(async move {
+                crate::platform::timer::sleep_ms(200).await;
+                crate::stores::profiles::drain_profile_queue().await;
+            });
+        },
+    ));
+
+    // Global Mostro session subscription across all routes.
+    crate::hooks::use_mostro_session::use_mostro_session();
+
+    // Persist Mostro creation ledger to the unified NIP-78 p2p blob.
+    {
+        let ledger_version =
+            *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
+        use_effect(use_reactive(
+            &ledger_version,
+            move |version| {
+                spawn(async move {
+                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
+                        .read()
+                        .clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "creation ledger → p2p blob",
+                    ) {
+                        return;
+                    }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+                });
+            },
+        ));
+    }
+
+    // Back up Mostro mnemonic to the main NIP-78 encrypted blob when keys change.
+    {
+        let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
+        use_effect(use_reactive(
+            &keys_version,
+            move |version| {
+                spawn(async move {
+                    let state =
+                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "Mostro keys → main blob",
+                    ) {
+                        return;
+                    }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                });
+            },
+        ));
+    }
+
+    let _mostro_restore = use_future(move || async move {
+        use crate::stores::mostro::restore::RestoreStage;
+        let mut done = false;
+        let mut failed_attempts = 0u32;
+        loop {
+            crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
+            if done {
+                break;
+            }
+            if !*crate::stores::nostr_client::CLIENT_INITIALIZED.peek() {
+                continue;
+            }
+            if crate::stores::mostro::try_get().is_none() {
+                continue;
+            }
+            if crate::stores::mostro::try_get_node_config().is_none() {
+                continue;
+            }
+            let stage = crate::stores::mostro::restore::RESTORE_STATE.peek().stage;
+            match stage {
+                RestoreStage::Done => {
+                    done = true;
+                }
+                RestoreStage::Idle => {
+                    let relays_ready = crate::stores::relay::wait_for_user_relays(
+                        std::time::Duration::from_secs(10),
+                        "mostro_restore",
+                    )
+                    .await;
+                    if !relays_ready {
+                        continue;
+                    }
+                    if let Err(e) = crate::stores::mostro::request_restore().await {
+                        log::warn!("Mostro restore failed: {e}");
+                        let _ = crate::stores::mostro::restore::request_last_trade_index().await;
+                    }
+                }
+                RestoreStage::Failed => {
+                    failed_attempts = failed_attempts.saturating_add(1);
+                    let backoff_secs = std::cmp::min(
+                        15u64.saturating_mul(2u64.saturating_pow(
+                            failed_attempts.saturating_sub(1).min(5),
+                        )),
+                        300,
+                    );
+                    log::warn!(
+                        "Mostro restore Failed (attempt {}); auto-retrying in {backoff_secs}s",
+                        failed_attempts
+                    );
+                    crate::platform::timer::sleep(std::time::Duration::from_secs(backoff_secs))
+                        .await;
+                    {
+                        let mut s = crate::stores::mostro::restore::RESTORE_STATE.write();
+                        s.stage = RestoreStage::Idle;
+                        s.last_error = None;
+                        s.started_at = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    rsx! {}
+}
+
 #[component]
 fn Layout() -> Element {
     use crate::stores::{
@@ -1030,26 +1167,6 @@ fn Layout() -> Element {
         },
     ));
 
-    // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
-    // pubkey. The effect is keyed on `PROFILE_QUEUE_VERSION` (it moves only
-    // when the queue's length changes — an enqueue or the drain taking the
-    // batch), not on the cache-content version: the drain re-arms when work
-    // is enqueued and stays idle while profiles land in the cache. The
-    // closure fires one batched REQ after a 200ms debounce so a burst of
-    // NoteCards collapses to a single fetch. The version is read into a
-    // local first so the `ReadRef` is dropped before any effect polling
-    // that would bump a version (this guards against future refactors that
-    // switch `use_effect` to `use_memo`, which polls synchronously).
-    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
-    use_effect(use_reactive(
-        &drain_version,
-        move |_v: u64| {
-            spawn(async move {
-                crate::platform::timer::sleep_ms(200).await;
-                crate::stores::profiles::drain_profile_queue().await;
-            });
-        },
-    ));
     let mut radial_menu_open = back_navigation::RADIAL_MENU_OPEN.signal();
     let mut sidebar_customizer_open = back_navigation::SIDEBAR_CUSTOMIZER_OPEN.signal();
     let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
@@ -1112,155 +1229,6 @@ fn Layout() -> Element {
             crate::platform::timer::sleep_ms(50).await;
         }
     });
-    // Global Mostro session subscription: catches daemon replies (restore,
-    // Orders enrichment, LastTradeIndex, per-trade actions) on EVERY route.
-    // Previously mounted only on `/mostro` home, which silently dropped
-    // replies when the user navigated away. No-ops until Mostro keys + node
-    // config exist.
-    crate::hooks::use_mostro_session::use_mostro_session();
-    // Persist the Mostro creation ledger to the unified NIP-78 blob whenever
-    // it changes (create/take/confirm). Lives here rather than in
-    // stores/mostro/ to avoid a circular mostro↔user_prefs dependency.
-    // Debounced inside enqueue_mostro_from_signals (2s), so bursts coalesce.
-    // Gated on authenticated — like the keys-effect below — so the boot-time
-    // Mostro restore (which can complete pre-login via the local Mostro key)
-    // doesn't enqueue a main-signer publish that would fail with
-    // "No signer available" (see sidecar::wait_for_signer_before_publish).
-    // ALSO gated on the p2p blob load having completed (`Loaded`): a bump
-    // that lands before/during the load used to snapshot the EMPTY pre-load
-    // signals and overwrite the user's remote ledger with nothing.
-    {
-        let ledger_version =
-            *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
-        use_effect(use_reactive(
-            &ledger_version,
-            move |version| {
-                spawn(async move {
-                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
-                        .read()
-                        .clone();
-                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
-                        version,
-                        crate::stores::auth_store::is_authenticated(),
-                        &state,
-                        "creation ledger → p2p blob",
-                    ) {
-                        return;
-                    }
-                    let _ =
-                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
-                });
-            },
-        ));
-    }
-    // Back up the Mostro mnemonic to the MAIN NIP-78 blob (nostr.blue/prefs,
-    // main-signer-encrypted) whenever the keys change — generate-at-ToS,
-    // settings import, or restore-from-blob. Lives in the app shell (not
-    // stores/mostro/) to avoid a circular mostro↔user_prefs dependency.
-    // Gated on authenticated so the boot-time `init()` bump (pre-login, no
-    // signer) doesn't fire a pointless publish, and on the main blob being
-    // `Loaded` for the same pre-load-overwrite reason as the ledger effect.
-    {
-        let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
-        use_effect(use_reactive(
-            &keys_version,
-            move |version| {
-                spawn(async move {
-                    let state =
-                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
-                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
-                        version,
-                        crate::stores::auth_store::is_authenticated(),
-                        &state,
-                        "Mostro keys → main blob",
-                    ) {
-                        return;
-                    }
-                    let _ =
-                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
-                });
-            },
-        ));
-    }
-    let _mostro_restore = use_future(move || async move {
-        use crate::stores::mostro::restore::RestoreStage;
-        let mut done = false;
-        let mut failed_attempts = 0u32;
-        loop {
-            crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
-            if done {
-                break;
-            }
-            if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
-                continue;
-            }
-            if crate::stores::mostro::try_get().is_none() {
-                continue;
-            }
-            if crate::stores::mostro::try_get_node_config().is_none() {
-                continue;
-            }
-            // Previously this loop `break`-ed on any non-Idle stage, so a
-            // single 30s reply-timeout (→ Failed) permanently disabled
-            // restore for the session — the user's trades never came back
-            // and Take/Create stayed blocked. Now: Idle→trigger, Failed→
-            // retry with capped exponential backoff, in-flight→wait,
-            // Done→stop.
-            let stage = crate::stores::mostro::restore::RESTORE_STATE.read().stage;
-            match stage {
-                RestoreStage::Done => {
-                    done = true;
-                }
-                RestoreStage::Idle => {
-                    // Gate on relay readiness before enqueueing protocol DMs:
-                    // on launches where the pool is dead (e.g. screen-off
-                    // start), publishing immediately just queues guaranteed
-                    // failures that surface as scary "Direct Message" errors.
-                    let relays_ready = crate::stores::relay::wait_for_user_relays(
-                        std::time::Duration::from_secs(10),
-                        "mostro_restore",
-                    )
-                    .await;
-                    if !relays_ready {
-                        // Loop again (3s) — relays may land shortly.
-                        continue;
-                    }
-                    if let Err(e) = crate::stores::mostro::request_restore().await {
-                        log::warn!("Mostro restore failed: {e}");
-                        let _ = crate::stores::mostro::restore::request_last_trade_index().await;
-                    }
-                }
-                RestoreStage::Failed => {
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    // Capped exponential backoff: 15s, 30s, 60s, 120s, 240s, 300s…
-                    let backoff_secs = std::cmp::min(
-                        15u64
-                            .saturating_mul(2u64.saturating_pow(
-                                failed_attempts.saturating_sub(1).min(5),
-                            )),
-                        300,
-                    );
-                    log::warn!(
-                        "Mostro restore Failed (attempt {}); auto-retrying in {backoff_secs}s",
-                        failed_attempts
-                    );
-                    crate::platform::timer::sleep(std::time::Duration::from_secs(backoff_secs))
-                        .await;
-                    // Reset to Idle so the next iteration re-triggers.
-                    // (request_restore_inner overwrites state regardless, but
-                    // keeping the signal coherent avoids a stuck-looking UI.)
-                    {
-                        let mut s = crate::stores::mostro::restore::RESTORE_STATE.write();
-                        s.stage = RestoreStage::Idle;
-                        s.last_error = None;
-                        s.started_at = 0;
-                    }
-                }
-                // SendingRequest / WaitingResponse: in flight — keep polling.
-                _ => {}
-            }
-        }
-    });
     #[cfg(feature = "mobile_platform")]
     let route_for_android_back = current_route.clone();
     #[cfg(feature = "mobile_platform")]
@@ -1309,8 +1277,11 @@ fn Layout() -> Element {
                     *sidebar_page.write() = 0;
                 }
             },
+            LayoutBackgroundWatchers {}
             div { class: "flex justify-center max-w-[1600px] mx-auto",
+                // Tier 1: Desktop permanent navigation drawer (>= 1024px)
                 aside {
+                    aria_label: "Primary navigation",
                     class: "w-[275px] shrink-0 border-r border-border sticky top-0 h-screen hidden lg:block bg-background",
                     div { class: "h-full flex flex-col p-4 overflow-y-auto scrollbar-hide",
                         SidebarNav { mobile: false }
@@ -1361,6 +1332,12 @@ fn Layout() -> Element {
                         }
                     }
                 }
+                // Tier 2: Tablet compact icon navigation rail (640px..1024px)
+                aside {
+                    aria_label: "Compact navigation rail",
+                    class: "w-[72px] shrink-0 border-r border-border sticky top-0 h-screen hidden sm:flex lg:hidden flex-col items-center py-4 gap-3 bg-background",
+                    CompactNavRail {}
+                }
                 if *sidebar_open.read() {
                     div {
                         class: "fixed inset-0 bg-black/50 z-50 lg:hidden",
@@ -1388,8 +1365,8 @@ fn Layout() -> Element {
                 }
                 main {
                     class: match is_wide_page {
-                        true => "w-full flex-1 min-w-0 overflow-x-hidden border-r border-border pb-safe-player",
-                        false => "w-full max-w-[600px] shrink grow border-r border-border pb-safe-player",
+                        true => "w-full flex-1 min-w-0 overflow-x-hidden border-r border-border pb-20 sm:pb-safe-player",
+                        false => "w-full max-w-[600px] shrink grow border-r border-border pb-20 sm:pb-safe-player",
                     },
                     div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border lg:hidden pt-safe-top",
                         div { class: "flex items-center justify-between p-4",
@@ -1477,6 +1454,8 @@ fn Layout() -> Element {
                     }
                 }
             }
+            // Tier 3: Phone fixed bottom navigation bar (< 640px)
+            MobileBottomBar {}
             crate::components::PanelErrorBoundary { label: "music player",
                 crate::components::PersistentMusicPlayer {}
             }
@@ -1490,6 +1469,238 @@ fn Layout() -> Element {
             if *sidebar_customizer_open.read() {
                 crate::components::PanelErrorBoundary { label: "sidebar customizer",
                     crate::components::SidebarCustomizerModal { on_close: move |_| *sidebar_customizer_open.write() = false }
+                }
+            }
+        }
+    }
+}
+
+/// Tier 2 tablet navigation rail (`640px..1024px`): compact icon-only column
+/// preserving fast access to core destinations + full drawer overflow.
+#[component]
+fn CompactNavRail() -> Element {
+    use crate::stores::{auth_store, back_navigation, notifications as notif_store, sidebar_store::SidebarItem};
+
+    let auth = auth_store::AUTH_STATE.read();
+    let notif_count = use_memo(notif_store::get_unread_count);
+    let current_route = use_route::<Route>();
+    let navigator = navigator();
+    let mut sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
+    let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
+    let is_home = matches!(current_route, Route::Home { .. });
+
+    rsx! {
+        button {
+            r#type: "button",
+            title: "Home",
+            aria_label: "Home",
+            class: "w-11 h-11 bg-blue-500 hover:bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-lg transition cursor-pointer",
+            onclick: move |_| {
+                if is_home {
+                    spawn(async move {
+                        crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
+                    });
+                } else {
+                    navigator.push(Route::Home { list: String::new() });
+                }
+            },
+            "N"
+        }
+        Link {
+            to: Route::Home { list: String::new() },
+            title: "Home",
+            aria_label: "Home",
+            class: if is_home {
+                "p-3 rounded-full bg-accent text-foreground transition"
+            } else {
+                "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
+            },
+            {render_sidebar_icon(&SidebarItem::Home, "w-6 h-6")}
+        }
+        button {
+            r#type: "button",
+            title: "Search",
+            aria_label: "Search",
+            class: "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition",
+            onclick: move |_| mobile_search_open.set(true),
+            crate::components::icons::SearchIcon { class: "w-6 h-6".to_string() }
+        }
+        Link {
+            to: Route::Explore {},
+            title: "Explore",
+            aria_label: "Explore",
+            class: if matches!(current_route, Route::Explore {}) {
+                "p-3 rounded-full bg-accent text-foreground transition"
+            } else {
+                "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
+            },
+            {render_sidebar_icon(&SidebarItem::Explore, "w-6 h-6")}
+        }
+        if auth.is_authenticated {
+            Link {
+                to: Route::Notifications {},
+                title: "Notifications",
+                aria_label: "Notifications",
+                class: if matches!(current_route, Route::Notifications {}) {
+                    "relative p-3 rounded-full bg-accent text-foreground transition"
+                } else {
+                    "relative p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
+                },
+                {render_sidebar_icon(&SidebarItem::Notifications, "w-6 h-6")}
+                if *notif_count.read() > 0 {
+                    span { class: "absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center",
+                        {
+                            let c = *notif_count.read();
+                            if c > 99 { "99+".to_string() } else { c.to_string() }
+                        }
+                    }
+                }
+            }
+            Link {
+                to: Route::DMs {},
+                title: "Messages",
+                aria_label: "Messages",
+                class: if matches!(current_route, Route::DMs {}) {
+                    "p-3 rounded-full bg-accent text-foreground transition"
+                } else {
+                    "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
+                },
+                {render_sidebar_icon(&SidebarItem::Messages, "w-6 h-6")}
+            }
+            if let Some(ref pubkey) = auth.pubkey {
+                Link {
+                    to: Route::AddressViewer {
+                        address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
+                    },
+                    title: "Profile",
+                    aria_label: "Profile",
+                    class: "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition",
+                    {render_sidebar_icon(&SidebarItem::Profile, "w-6 h-6")}
+                }
+            }
+            Link {
+                to: Route::NoteNew { quote: None },
+                title: "New Post",
+                aria_label: "New Post",
+                class: "mt-2 w-12 h-12 rounded-full bg-blue-500 hover:bg-blue-600 text-white flex items-center justify-center shadow transition",
+                crate::components::icons::PenSquareIcon { class: "w-5 h-5" }
+            }
+        }
+        button {
+            r#type: "button",
+            title: "All navigation",
+            aria_label: "Open navigation menu",
+            class: "mt-auto p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition",
+            onclick: move |_| sidebar_open.set(true),
+            "☰"
+        }
+    }
+}
+
+/// Tier 3 phone bottom navigation bar (`< 640px`): thumb-friendly 5-slot bar.
+#[component]
+fn MobileBottomBar() -> Element {
+    use crate::stores::{auth_store, back_navigation, notifications as notif_store, sidebar_store::SidebarItem};
+
+    let auth = auth_store::AUTH_STATE.read();
+    let notif_count = use_memo(notif_store::get_unread_count);
+    let current_route = use_route::<Route>();
+    let navigator = navigator();
+    let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
+    let is_home = matches!(current_route, Route::Home { .. });
+
+    rsx! {
+        nav {
+            aria_label: "Mobile bottom navigation",
+            class: "fixed bottom-0 inset-x-0 z-40 sm:hidden bg-background/95 backdrop-blur-md border-t border-border pb-safe-bottom",
+            div { class: "grid grid-cols-5 items-center h-14 max-w-lg mx-auto px-1",
+                button {
+                    r#type: "button",
+                    aria_label: "Home",
+                    class: if is_home {
+                        "flex flex-col items-center justify-center gap-0.5 py-1 text-primary font-semibold"
+                    } else {
+                        "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                    },
+                    onclick: move |_| {
+                        if is_home {
+                            spawn(async move {
+                                crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
+                            });
+                        } else {
+                            navigator.push(Route::Home { list: String::new() });
+                        }
+                    },
+                    {render_sidebar_icon(&SidebarItem::Home, "w-6 h-6")}
+                }
+                button {
+                    r#type: "button",
+                    aria_label: "Search",
+                    class: "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground",
+                    onclick: move |_| mobile_search_open.set(true),
+                    crate::components::icons::SearchIcon { class: "w-6 h-6".to_string() }
+                }
+                if auth.is_authenticated {
+                    Link {
+                        to: Route::NoteNew { quote: None },
+                        aria_label: "New Post",
+                        class: "flex items-center justify-center",
+                        span { class: "w-10 h-10 rounded-full bg-blue-500 text-white flex items-center justify-center shadow",
+                            crate::components::icons::PenSquareIcon { class: "w-5 h-5" }
+                        }
+                    }
+                } else {
+                    Link {
+                        to: Route::Explore {},
+                        aria_label: "Explore",
+                        class: if matches!(current_route, Route::Explore {}) {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
+                        } else {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                        },
+                        {render_sidebar_icon(&SidebarItem::Explore, "w-6 h-6")}
+                    }
+                }
+                Link {
+                    to: Route::Notifications {},
+                    aria_label: "Notifications",
+                    class: if matches!(current_route, Route::Notifications {}) {
+                        "relative flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
+                    } else {
+                        "relative flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                    },
+                    {render_sidebar_icon(&SidebarItem::Notifications, "w-6 h-6")}
+                    if *notif_count.read() > 0 {
+                        span { class: "absolute top-1 right-3 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center",
+                            {
+                                let c = *notif_count.read();
+                                if c > 99 { "99+".to_string() } else { c.to_string() }
+                            }
+                        }
+                    }
+                }
+                if auth.is_authenticated {
+                    Link {
+                        to: Route::DMs {},
+                        aria_label: "Messages",
+                        class: if matches!(current_route, Route::DMs {}) {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
+                        } else {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                        },
+                        {render_sidebar_icon(&SidebarItem::Messages, "w-6 h-6")}
+                    }
+                } else {
+                    Link {
+                        to: Route::Settings {},
+                        aria_label: "Settings",
+                        class: if matches!(current_route, Route::Settings {}) {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
+                        } else {
+                            "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                        },
+                        {render_sidebar_icon(&SidebarItem::Settings, "w-6 h-6")}
+                    }
                 }
             }
         }

@@ -1,22 +1,38 @@
+use super::grouping::{
+    ActorSummary, MultiSetKind, NotificationDisplayItem, NotificationMultiSet, ProfileZapGroup,
+};
 use super::NotificationType;
 use crate::components::icons::LockIcon;
 use crate::components::{
-    ArticleCard, NoteCard, PhotoCard, PollCard, VideoCard, VoiceMessageCard,
+    ArticleCard, NoteCard, PhotoCard, PollCard, UserAvatar, VideoCard, VoiceMessageCard,
 };
 use crate::routes::Route;
 use crate::services::payments::lnurl;
-use crate::stores::{auth_store, nostr_client, profiles};
+use crate::stores::{auth_store, notification_event_cache, profiles};
 use crate::utils::nips::dip03;
 use crate::utils::nips::nip57_verify::{self, ZapError, ZapExpectation};
 use dioxus::prelude::*;
-use futures::join;
-use nostr_sdk::prelude::{Event as NostrEvent, Filter};
+use nostr_sdk::prelude::Event as NostrEvent;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::Duration;
 
 fn route_for_event(event: &NostrEvent) -> Route {
     crate::utils::route_for_kind::route_for_event(event)
+}
+
+fn display_name_for_tracked(pubkey: &str, meta: Option<&nostr::nips::nip01::Metadata>) -> String {
+    if pubkey.is_empty() {
+        return "Anonymous".to_string();
+    }
+    if let Some(m) = meta {
+        if let Some(dn) = m.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return dn.to_string();
+        }
+        if let Some(n) = m.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return n.to_string();
+        }
+    }
+    crate::utils::format::truncate_pubkey(pubkey)
 }
 
 #[component]
@@ -45,8 +61,49 @@ fn EventCard(
     }
 }
 
+pub(super) fn render_notification_item(
+    item: &NotificationDisplayItem,
+    is_unread: bool,
+    cached_muted_posts: Option<Rc<HashSet<String>>>,
+    cached_blocked_users: Option<Rc<HashSet<String>>>,
+    cached_muted_words: Option<Rc<HashSet<String>>>,
+) -> Element {
+    let unread_class = if is_unread {
+        "bg-primary/5 border-l-2 border-l-primary"
+    } else {
+        ""
+    };
+    let inner = match item {
+        NotificationDisplayItem::Single(notif) => render_notification(
+            notif,
+            cached_muted_posts,
+            cached_blocked_users,
+            cached_muted_words,
+        ),
+        NotificationDisplayItem::MultiSet(group) => rsx! {
+            MultiSetCard {
+                key: "{group.key}",
+                group: group.clone(),
+                cached_muted_posts,
+                cached_blocked_users,
+                cached_muted_words,
+            }
+        },
+        NotificationDisplayItem::ProfileZapSet(group) => rsx! {
+            ProfileZapSetCard {
+                key: "{group.key}",
+                group: group.clone(),
+            }
+        },
+    };
+    rsx! {
+        div { class: "{unread_class}",
+            {inner}
+        }
+    }
+}
 
-pub(super) fn render_notification(
+fn render_notification(
     notification: &NotificationType,
     cached_muted_posts: Option<Rc<HashSet<String>>>,
     cached_blocked_users: Option<Rc<HashSet<String>>>,
@@ -123,6 +180,367 @@ pub(super) fn render_notification(
         }
     }
 }
+
+#[component]
+fn ActorAvatarChip(actor: ActorSummary) -> Element {
+    let pk = actor.pubkey.clone();
+    let meta = if pk.is_empty() {
+        None
+    } else {
+        profiles::get_profile_tracked(&pk)
+    };
+    let name = display_name_for_tracked(&pk, meta.as_ref());
+    let picture = meta.as_ref().and_then(|m| m.picture.clone());
+    if pk.is_empty() {
+        rsx! {
+            div {
+                class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-bold text-muted-foreground",
+                title: "Anonymous",
+                "?"
+            }
+        }
+    } else {
+        rsx! {
+            Link {
+                to: Route::AddressViewer {
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
+                },
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                title: "{name}",
+                UserAvatar {
+                    picture,
+                    name,
+                    class: "w-8 h-8 rounded-full border-2 border-background".to_string(),
+                    disc_class: "bg-accent text-foreground text-xs font-bold".to_string(),
+                    alt: "Actor avatar".to_string(),
+                    author_pubkey: Some(pk),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MultiSetCard(
+    group: NotificationMultiSet,
+    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
+    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
+    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
+) -> Element {
+    let mut expanded = use_signal(|| false);
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    // Queue any missing actor profiles once via the shared batching queue.
+    let actor_pubkeys: Vec<String> = group
+        .actors
+        .iter()
+        .map(|a| a.pubkey.clone())
+        .filter(|pk| !pk.is_empty())
+        .collect();
+    use_effect(use_reactive!(|actor_pubkeys| {
+        for pk in actor_pubkeys.iter().take(12) {
+            if profiles::get_profile(pk).is_none() {
+                profiles::queue_profile_request(pk.clone());
+            }
+        }
+    }));
+
+    // O(1) tracked lookup of the batch-prefetched target post.
+    let target_post = notification_event_cache::get_cached_referenced_event_tracked(&group.target_event_id);
+    if let Some(ref post) = target_post {
+        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+            return rsx! {};
+        }
+    }
+
+    let first_actor = group.actors.first();
+    let second_actor = group.actors.get(1);
+    let first_meta = first_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let second_meta = second_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let first_name = first_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, first_meta.as_ref()))
+        .unwrap_or_else(|| "Someone".to_string());
+    let second_name = second_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, second_meta.as_ref()));
+
+    let total_actors = group.actors.len();
+    let actor_summary_text = match (total_actors, second_name) {
+        (1, _) => first_name,
+        (2, Some(second)) => format!("{first_name} and {second}"),
+        (n, Some(second)) => {
+            let others = n.saturating_sub(2);
+            if others == 1 {
+                format!("{first_name}, {second} and 1 other")
+            } else {
+                format!("{first_name}, {second} and {others} others")
+            }
+        }
+        (n, None) => format!("{first_name} and {} others", n.saturating_sub(1)),
+    };
+
+    let (badge_icon, verb) = match group.kind {
+        MultiSetKind::Reaction => (
+            first_actor
+                .and_then(|a| a.emoji.clone())
+                .unwrap_or_else(|| "❤️".to_string()),
+            "reacted to",
+        ),
+        MultiSetKind::Repost => ("🔁".to_string(), "reposted"),
+        MultiSetKind::Zap => ("⚡".to_string(), "zapped"),
+    };
+
+    let post_route = target_post.as_ref().map(route_for_event);
+    let visible_avatars = group.actors.iter().take(8).cloned().collect::<Vec<_>>();
+    let overflow_count = total_actors.saturating_sub(8);
+
+    rsx! {
+        div { class: "p-4 hover:bg-accent/50 transition",
+            div { class: "flex items-center justify-between gap-2 mb-2",
+                div { class: "flex items-center gap-2 min-w-0",
+                    span { class: "text-xl shrink-0", "{badge_icon}" }
+                    div { class: "flex -space-x-2 overflow-hidden",
+                        for (idx, actor) in visible_avatars.into_iter().enumerate() {
+                            div { key: "av-{idx}-{actor.pubkey}",
+                                ActorAvatarChip { actor }
+                            }
+                        }
+                        if overflow_count > 0 {
+                            div { class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-semibold text-muted-foreground",
+                                "+{overflow_count}"
+                            }
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-accent transition shrink-0",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let cur = *expanded.peek();
+                        expanded.set(!cur);
+                    },
+                    if *expanded.read() { "Hide" } else { "View all ({total_actors})" }
+                }
+            }
+            div { class: "flex items-center gap-1.5 text-sm flex-wrap mb-2",
+                span { class: "font-semibold", "{actor_summary_text}" }
+                span { class: "text-muted-foreground", "{verb}" }
+                if let Some(route) = post_route {
+                    Link {
+                        to: route,
+                        class: "text-muted-foreground hover:underline",
+                        "your post"
+                    }
+                } else {
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::note_route_id(
+                                &group.target_event_id,
+                                None,
+                            ),
+                        },
+                        class: "text-muted-foreground hover:underline",
+                        "your post"
+                    }
+                }
+                if group.kind == MultiSetKind::Zap && group.total_zap_sats > 0 {
+                    span { class: "text-yellow-600 dark:text-yellow-400 font-bold",
+                        "· {group.total_zap_sats} sats"
+                    }
+                }
+            }
+            if *expanded.read() {
+                div { class: "mb-2 flex flex-wrap gap-2 rounded-lg bg-muted/40 p-2",
+                    for (idx, actor) in group.actors.iter().enumerate() {
+                        {
+                            let pk = actor.pubkey.clone();
+                            let meta = if pk.is_empty() {
+                                None
+                            } else {
+                                profiles::get_profile_tracked(&pk)
+                            };
+                            let name = display_name_for_tracked(&pk, meta.as_ref());
+                            let detail = match group.kind {
+                                MultiSetKind::Reaction => actor.emoji.clone().unwrap_or_default(),
+                                MultiSetKind::Zap => actor
+                                    .zap_sats
+                                    .map(|s| format!("⚡ {s}"))
+                                    .unwrap_or_default(),
+                                MultiSetKind::Repost => String::new(),
+                            };
+                            rsx! {
+                                div {
+                                    key: "exp-{idx}-{pk}",
+                                    class: "inline-flex items-center gap-1.5 rounded-full bg-background border border-border px-2.5 py-1 text-xs",
+                                    if pk.is_empty() {
+                                        span { "{name}" }
+                                    } else {
+                                        Link {
+                                            to: Route::AddressViewer {
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
+                                            },
+                                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                                            class: "font-medium hover:underline",
+                                            "{name}"
+                                        }
+                                    }
+                                    if !detail.is_empty() {
+                                        span { class: "text-muted-foreground", "{detail}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "mt-2",
+                    EventCard {
+                        event: post,
+                        collapsible: true,
+                        cached_muted_posts: cached_muted_posts.clone(),
+                        cached_blocked_users: cached_blocked_users.clone(),
+                        cached_muted_words: cached_muted_words.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ProfileZapSetCard(group: ProfileZapGroup) -> Element {
+    let mut expanded = use_signal(|| false);
+    let actor_pubkeys: Vec<String> = group
+        .actors
+        .iter()
+        .map(|a| a.pubkey.clone())
+        .filter(|pk| !pk.is_empty())
+        .collect();
+    use_effect(use_reactive!(|actor_pubkeys| {
+        for pk in actor_pubkeys.iter().take(12) {
+            if profiles::get_profile(pk).is_none() {
+                profiles::queue_profile_request(pk.clone());
+            }
+        }
+    }));
+
+    let first_actor = group.actors.first();
+    let second_actor = group.actors.get(1);
+    let first_meta = first_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let second_meta = second_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let first_name = first_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, first_meta.as_ref()))
+        .unwrap_or_else(|| "Someone".to_string());
+    let second_name = second_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, second_meta.as_ref()));
+    let total_actors = group.actors.len();
+    let summary = match (total_actors, second_name) {
+        (1, _) => first_name,
+        (2, Some(second)) => format!("{first_name} and {second}"),
+        (n, Some(second)) => {
+            let others = n.saturating_sub(2);
+            if others == 1 {
+                format!("{first_name}, {second} and 1 other")
+            } else {
+                format!("{first_name}, {second} and {others} others")
+            }
+        }
+        (n, None) => format!("{first_name} and {} others", n.saturating_sub(1)),
+    };
+    let visible_avatars = group.actors.iter().take(8).cloned().collect::<Vec<_>>();
+    let overflow_count = total_actors.saturating_sub(8);
+
+    rsx! {
+        div { class: "p-4 hover:bg-accent/50 transition",
+            div { class: "flex items-center justify-between gap-2 mb-2",
+                div { class: "flex items-center gap-2 min-w-0",
+                    span { class: "text-yellow-500 text-2xl shrink-0", "⚡" }
+                    div { class: "flex -space-x-2 overflow-hidden",
+                        for (idx, actor) in visible_avatars.into_iter().enumerate() {
+                            div { key: "pz-av-{idx}-{actor.pubkey}",
+                                ActorAvatarChip { actor }
+                            }
+                        }
+                        if overflow_count > 0 {
+                            div { class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-semibold text-muted-foreground",
+                                "+{overflow_count}"
+                            }
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-accent transition shrink-0",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let cur = *expanded.peek();
+                        expanded.set(!cur);
+                    },
+                    if *expanded.read() { "Hide" } else { "View all ({total_actors})" }
+                }
+            }
+            div { class: "flex items-center gap-1.5 text-sm flex-wrap",
+                span { class: "font-semibold", "{summary}" }
+                span { class: "text-muted-foreground", "zapped your profile" }
+                if group.total_zap_sats > 0 {
+                    span { class: "text-yellow-600 dark:text-yellow-400 font-bold",
+                        "· {group.total_zap_sats} sats"
+                    }
+                }
+            }
+            if *expanded.read() {
+                div { class: "mt-2 flex flex-wrap gap-2 rounded-lg bg-muted/40 p-2",
+                    for (idx, actor) in group.actors.iter().enumerate() {
+                        {
+                            let pk = actor.pubkey.clone();
+                            let meta = if pk.is_empty() {
+                                None
+                            } else {
+                                profiles::get_profile_tracked(&pk)
+                            };
+                            let name = display_name_for_tracked(&pk, meta.as_ref());
+                            let sats_label = actor
+                                .zap_sats
+                                .map(|s| format!("⚡ {s}"))
+                                .unwrap_or_default();
+                            rsx! {
+                                div {
+                                    key: "pz-exp-{idx}-{pk}",
+                                    class: "inline-flex items-center gap-1.5 rounded-full bg-background border border-border px-2.5 py-1 text-xs",
+                                    if pk.is_empty() {
+                                        span { "{name}" }
+                                    } else {
+                                        Link {
+                                            to: Route::AddressViewer {
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
+                                            },
+                                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                                            class: "font-medium hover:underline",
+                                            "{name}"
+                                        }
+                                    }
+                                    if !sats_label.is_empty() {
+                                        span { class: "text-yellow-600 dark:text-yellow-400 font-semibold", "{sats_label}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn ReactionNotification(
     event: NostrEvent,
@@ -130,11 +548,7 @@ fn ReactionNotification(
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
-    let mut profile = use_signal(|| None::<profiles::Profile>);
-    let mut reacted_post = use_signal(|| None::<NostrEvent>);
-    let mut loading = use_signal(|| true);
-    let mut hidden = use_signal(|| false);
-    let reactor_pubkey = event.pubkey.to_string();
+    let reactor_pubkey = event.pubkey.to_hex();
     let custom_emoji_url = if event.content.starts_with(':') && event.content.ends_with(':') {
         let shortcode = event.content.trim_matches(':');
         event.tags.iter().find_map(|tag| {
@@ -166,98 +580,52 @@ fn ReactionNotification(
         })
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
-    let reactor_pubkey_for_effect = reactor_pubkey.clone();
-    let reactor_pubkey_for_display = reactor_pubkey.clone();
-    let reactor_pubkey_for_avatar = reactor_pubkey.clone();
-    let reactor_pubkey_for_link = reactor_pubkey.clone();
-    let reacted_eid_for_link = reacted_event_id.clone();
-    let validated_reacted_eid = reacted_eid_for_link
+    let validated_reacted_eid = reacted_event_id
         .as_ref()
         .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
         .cloned();
-    let my_pubkey_for_verify = auth_store::get_pubkey().unwrap_or_default();
-    use_effect(move || {
-        let pubkey = reactor_pubkey_for_effect.clone();
-        let event_id = reacted_event_id.clone();
-        let my_pk = my_pubkey_for_verify.clone();
-        spawn(async move {
-            let profile_fut = async {
-                if let Ok(p) = profiles::fetch_profile(pubkey).await {
-                    profile.set(Some(p));
-                }
-            };
-            let post_fut = async {
-                if let Some(eid) = event_id {
-                    if let Some(cached) =
-                        crate::stores::notification_event_cache::get_cached_referenced_event(&eid)
-                    {
-                        if cached.pubkey.to_hex() != my_pk {
-                            hidden.set(true);
-                        } else {
-                            reacted_post.set(Some(cached));
-                        }
-                    } else if let Ok(event_id) = nostr::event::EventId::from_hex(&eid) {
-                        let filter = Filter::new().id(event_id).limit(1);
-                        match nostr_client::fetch_events_aggregated(
-                            filter,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            Ok(events) => {
-                                if let Some(original_event) = events.into_iter().next() {
-                                    if original_event.pubkey.to_hex() != my_pk {
-                                        hidden.set(true);
-                                    } else {
-                                        reacted_post.set(Some(original_event));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Failed to fetch referenced event: {}", e)
-                            }
-                        }
-                    }
-                }
-            };
-            join!(profile_fut, post_fut);
-            loading.set(false);
-        });
-    });
-    if *hidden.read() {
-        return rsx! {};
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    // O(1) tracked profile lookup + batched prefetch queue (zero per-card REQ!).
+    let meta = profiles::get_profile_tracked(&reactor_pubkey);
+    let pk_for_queue = reactor_pubkey.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    // O(1) tracked target post lookup populated by batch prefetch_notification_posts.
+    let reacted_post = validated_reacted_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    if let Some(ref post) = reacted_post {
+        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+            return rsx! {};
+        }
     }
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&reactor_pubkey_for_display));
-    let avatar_url = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_avatar_url())
-        .unwrap_or_else(|| {
-            nostrblue_protocol::identicon::identicon_data_url(&reactor_pubkey_for_avatar)
-        });
-    let post_route = reacted_post
-        .read()
-        .as_ref()
-        .map(route_for_event);
+
+    let display_name = display_name_for_tracked(&reactor_pubkey, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let post_route = reacted_post.as_ref().map(route_for_event);
+
     rsx! {
         div { class: "p-4 hover:bg-accent/50 transition",
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    img {
-                        src: "{avatar_url}",
-                        alt: "{display_name}",
-                        class: "w-10 h-10 rounded-full object-cover shrink-0",
+                    UserAvatar {
+                        picture: avatar_picture,
+                        name: display_name.clone(),
+                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                        alt: display_name.clone(),
+                        author_pubkey: Some(reactor_pubkey.clone()),
                     }
                 }
-                div { class: "flex items-center gap-2 text-sm",
+                div { class: "flex items-center gap-2 text-sm flex-wrap",
                     if let Some(emoji_url) = custom_emoji_url {
                         img {
                             src: "{emoji_url}",
@@ -269,7 +637,7 @@ fn ReactionNotification(
                     }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -295,22 +663,21 @@ fn ReactionNotification(
                     }
                 }
             }
-            if let Some(post) = reacted_post.read().as_ref() {
+            if let Some(post) = reacted_post {
                 div { class: "ml-13 mt-2",
                     EventCard {
-                        event: post.clone(),
+                        event: post,
                         collapsible: true,
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
                         cached_muted_words: cached_muted_words.clone(),
                     }
                 }
-            } else if *loading.read() {
-                div { class: "ml-13 mt-2 text-sm text-muted-foreground", "Loading post..." }
             }
         }
     }
 }
+
 #[component]
 fn RepostNotification(
     event: NostrEvent,
@@ -318,11 +685,7 @@ fn RepostNotification(
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
-    let mut profile = use_signal(|| None::<profiles::Profile>);
-    let mut reposted_post = use_signal(|| None::<NostrEvent>);
-    let mut loading = use_signal(|| true);
-    let mut hidden = use_signal(|| false);
-    let reposter_pubkey = event.pubkey.to_string();
+    let reposter_pubkey = event.pubkey.to_hex();
     let reposted_event_id = event
         .tags
         .iter()
@@ -332,102 +695,54 @@ fn RepostNotification(
         })
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
-    let reposter_pubkey_for_effect = reposter_pubkey.clone();
-    let reposter_pubkey_for_display = reposter_pubkey.clone();
-    let reposter_pubkey_for_avatar = reposter_pubkey.clone();
-    let reposter_pubkey_for_link = reposter_pubkey.clone();
-    let reposted_eid_for_link = reposted_event_id.clone();
-    let validated_reposted_eid = reposted_eid_for_link
+    let validated_reposted_eid = reposted_event_id
         .as_ref()
         .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
         .cloned();
-    let my_pubkey_for_verify = auth_store::get_pubkey().unwrap_or_default();
-    use_effect(move || {
-        let pubkey = reposter_pubkey_for_effect.clone();
-        let event_id = reposted_event_id.clone();
-        let my_pk = my_pubkey_for_verify.clone();
-        spawn(async move {
-            let profile_fut = async {
-                if let Ok(p) = profiles::fetch_profile(pubkey).await {
-                    profile.set(Some(p));
-                }
-            };
-            let post_fut = async {
-                if let Some(eid) = event_id {
-                    if let Some(cached) =
-                        crate::stores::notification_event_cache::get_cached_referenced_event(&eid)
-                    {
-                        if cached.pubkey.to_hex() != my_pk {
-                            hidden.set(true);
-                        } else {
-                            reposted_post.set(Some(cached));
-                        }
-                    } else if let Ok(event_id) = nostr::event::EventId::from_hex(&eid) {
-                        let filter = Filter::new().id(event_id).limit(1);
-                        match nostr_client::fetch_events_aggregated(
-                            filter,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            Ok(events) => {
-                                if let Some(original_event) = events.into_iter().next() {
-                                    if original_event.pubkey.to_hex() != my_pk {
-                                        hidden.set(true);
-                                    } else {
-                                        reposted_post.set(Some(original_event));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Failed to fetch referenced event: {}", e)
-                            }
-                        }
-                    }
-                }
-            };
-            join!(profile_fut, post_fut);
-            loading.set(false);
-        });
-    });
-    if *hidden.read() {
-        return rsx! {};
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    let meta = profiles::get_profile_tracked(&reposter_pubkey);
+    let pk_for_queue = reposter_pubkey.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let reposted_post = validated_reposted_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    if let Some(ref post) = reposted_post {
+        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+            return rsx! {};
+        }
     }
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&reposter_pubkey_for_display));
-    let avatar_url = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_avatar_url())
-        .unwrap_or_else(|| {
-            nostrblue_protocol::identicon::identicon_data_url(&reposter_pubkey_for_avatar)
-        });
-    let post_route = reposted_post
-        .read()
-        .as_ref()
-        .map(route_for_event);
+
+    let display_name = display_name_for_tracked(&reposter_pubkey, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let post_route = reposted_post.as_ref().map(route_for_event);
+
     rsx! {
         div { class: "p-4 hover:bg-accent/50 transition",
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    img {
-                        src: "{avatar_url}",
-                        alt: "{display_name}",
-                        class: "w-10 h-10 rounded-full object-cover shrink-0",
+                    UserAvatar {
+                        picture: avatar_picture,
+                        name: display_name.clone(),
+                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                        alt: display_name.clone(),
+                        author_pubkey: Some(reposter_pubkey.clone()),
                     }
                 }
-                div { class: "flex items-center gap-2 text-sm",
+                div { class: "flex items-center gap-2 text-sm flex-wrap",
                     span { class: "text-green-500 text-2xl", "🔁" }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -453,22 +768,21 @@ fn RepostNotification(
                     }
                 }
             }
-            if let Some(post) = reposted_post.read().as_ref() {
+            if let Some(post) = reposted_post {
                 div { class: "ml-13 mt-2",
                     EventCard {
-                        event: post.clone(),
+                        event: post,
                         collapsible: true,
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
                         cached_muted_words: cached_muted_words.clone(),
                     }
                 }
-            } else if *loading.read() {
-                div { class: "ml-13 mt-2 text-sm text-muted-foreground", "Loading post..." }
             }
         }
     }
 }
+
 #[component]
 fn ZapNotification(
     event: NostrEvent,
@@ -476,14 +790,6 @@ fn ZapNotification(
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
-    let mut profile = use_signal(|| None::<profiles::Profile>);
-    let mut zapped_post = use_signal(|| None::<NostrEvent>);
-    let mut loading = use_signal(|| true);
-    // The receipt is remote input: it is verified before any amount or
-    // identity from it is shown (`utils::nips::nip57_verify`). A receipt that
-    // fails verification outright is a forgery and is hidden; one whose
-    // recipient is not resolved yet is shown once the key is known — this
-    // read re-renders the notification when a provider key resolves.
     let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
     let verification = nip57_verify::verify_zap_receipt(&event, &ZapExpectation::default());
     if let Err(ZapError::UnboundSigner) = &verification {
@@ -492,8 +798,10 @@ fn ZapNotification(
         }
     }
     let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
+    if forged {
+        return rsx! {};
+    }
     let verified = verification.ok();
-    let mut hidden = use_signal(|| forged);
     let private_zap_resolved = use_signal(|| None::<dip03::DecryptedPrivateZap>);
     let private_zap_failed = use_signal(|| false);
     let zap_request_event = dip03::parse_description_event(&event);
@@ -503,10 +811,7 @@ fn ZapNotification(
         .unwrap_or(dip03::AnonKind::None);
     let is_private_zap = matches!(anon_kind, dip03::AnonKind::Private(_));
     let is_anonymous_zap = matches!(anon_kind, dip03::AnonKind::Anonymous);
-    // For anon/private zaps the description pubkey is an ephemeral key — never
-    // treat it as the sender identity (empty string keeps downstream links inert).
-    // The identity only ever comes from a verified receipt; the receipt's own
-    // pubkey is the LNURL provider's and is never shown as the zapper.
+
     let zapper_pubkey = if is_private_zap || is_anonymous_zap {
         String::new()
     } else {
@@ -527,77 +832,17 @@ fn ZapNotification(
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
     let is_profile_zap = zapped_event_id.is_none();
-    let zapper_pubkey_for_effect = zapper_pubkey.clone();
-    let zapper_pubkey_for_display = zapper_pubkey.clone();
-    let zapper_pubkey_for_avatar = zapper_pubkey.clone();
-    let zapper_pubkey_for_link = zapper_pubkey.clone();
-    let zapped_eid_for_link = zapped_event_id.clone();
-    let validated_zapped_eid = zapped_eid_for_link
+    let validated_zapped_eid = zapped_event_id
         .as_ref()
         .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
         .cloned();
-    let my_pubkey_for_verify = auth_store::get_pubkey().unwrap_or_default();
-    // Anon/private zaps carry an ephemeral description pubkey — fetching its
-    // profile would pollute the indexer queue with a throwaway key.
-    let fetch_zapper_profile = !is_private_zap && !is_anonymous_zap;
-    use_effect(move || {
-        let pubkey = zapper_pubkey_for_effect.clone();
-        let event_id = zapped_event_id.clone();
-        let my_pk = my_pubkey_for_verify.clone();
-        spawn(async move {
-            let profile_fut = async {
-                if fetch_zapper_profile {
-                    if let Ok(p) = profiles::fetch_profile(pubkey).await {
-                        profile.set(Some(p));
-                    }
-                }
-            };
-            let post_fut = async {
-                if let Some(eid) = event_id {
-                    if let Some(cached) =
-                        crate::stores::notification_event_cache::get_cached_referenced_event(&eid)
-                    {
-                        if cached.pubkey.to_hex() != my_pk {
-                            hidden.set(true);
-                        } else {
-                            zapped_post.set(Some(cached));
-                        }
-                    } else if let Ok(event_id) = nostr::event::EventId::from_hex(&eid) {
-                        let filter = Filter::new().id(event_id).limit(1);
-                        match nostr_client::fetch_events_aggregated(
-                            filter,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            Ok(events) => {
-                                if let Some(original_event) = events.into_iter().next() {
-                                    if original_event.pubkey.to_hex() != my_pk {
-                                        hidden.set(true);
-                                    } else {
-                                        zapped_post.set(Some(original_event));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Failed to fetch referenced event: {}", e)
-                            }
-                        }
-                    }
-                }
-            };
-            join!(profile_fut, post_fut);
-            loading.set(false);
-        });
-    });
-    // DIP-03 private zap: decrypt the anon payload to recover the sender
-    // identity + private message. Runs once per notification; the dip03
-    // cache prevents repeated signer prompts across re-renders.
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    // DIP-03 private zap decryption (runs once per private zap card).
     {
         let zap_request_for_decrypt = zap_request_event.clone();
         let mut resolved_sig = private_zap_resolved;
         let mut failed_sig = private_zap_failed;
-        let mut profile_sig = profile;
         use_effect(move || {
             let Some(zap_request) = zap_request_for_decrypt.clone() else {
                 return;
@@ -611,10 +856,10 @@ fn ZapNotification(
             spawn(async move {
                 match dip03::decrypt_private_zap(&zap_request).await {
                     Ok(decrypted) => {
-                        let sender_pubkey = decrypted.sender_pubkey.to_string();
+                        let sender_pubkey = decrypted.sender_pubkey.to_hex();
                         resolved_sig.set(Some(decrypted));
-                        if let Ok(p) = profiles::fetch_profile(sender_pubkey).await {
-                            profile_sig.set(Some(p));
+                        if profiles::get_profile(&sender_pubkey).is_none() {
+                            profiles::queue_profile_request(sender_pubkey);
                         }
                     }
                     Err(e) => {
@@ -625,19 +870,40 @@ fn ZapNotification(
             });
         });
     }
-    if *hidden.read() {
-        return rsx! {};
-    }
+
     let private_resolved = private_zap_resolved.read().is_some();
-    // Named mode is only reached for private zaps once the decrypt resolved,
-    // so the profile links must target the *revealed* sender — the
-    // pre-decrypt `zapper_pubkey` placeholder is an empty string for
-    // anon/private zaps and would navigate to a broken route.
     let zapper_link_pubkey = private_zap_resolved
         .read()
         .as_ref()
         .map(|dec| dec.sender_pubkey.to_hex())
-        .unwrap_or_else(|| zapper_pubkey_for_link.clone());
+        .unwrap_or_else(|| zapper_pubkey.clone());
+
+    let pk_for_queue = zapper_link_pubkey.clone();
+    let fetch_zapper_profile = (!is_private_zap || private_resolved) && !is_anonymous_zap;
+    use_effect(use_reactive!(|pk_for_queue, fetch_zapper_profile| {
+        if fetch_zapper_profile
+            && !pk_for_queue.is_empty()
+            && profiles::get_profile(&pk_for_queue).is_none()
+        {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let zapped_post = validated_zapped_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    if let Some(ref post) = zapped_post {
+        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+            return rsx! {};
+        }
+    }
+
+    let meta = if zapper_link_pubkey.is_empty() {
+        None
+    } else {
+        profiles::get_profile_tracked(&zapper_link_pubkey)
+    };
+
     enum ZapperDisplay {
         Named,
         Anonymous,
@@ -650,22 +916,11 @@ fn ZapNotification(
     } else {
         ZapperDisplay::Named
     };
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&zapper_pubkey_for_display));
-    let avatar_url = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_avatar_url())
-        .unwrap_or_else(|| {
-            nostrblue_protocol::identicon::identicon_data_url(&zapper_pubkey_for_avatar)
-        });
-    let post_route = zapped_post
-        .read()
-        .as_ref()
-        .map(route_for_event);
+
+    let display_name = display_name_for_tracked(&zapper_link_pubkey, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let post_route = zapped_post.as_ref().map(route_for_event);
+
     rsx! {
         div { class: "p-4 hover:bg-accent/50 transition",
             div { class: "flex items-center gap-3 mb-2",
@@ -677,10 +932,12 @@ fn ZapNotification(
                                     address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
                                 },
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
-                                img {
-                                    src: "{avatar_url}",
-                                    alt: "{display_name}",
-                                    class: "w-10 h-10 rounded-full object-cover shrink-0",
+                                UserAvatar {
+                                    picture: avatar_picture,
+                                    name: display_name.clone(),
+                                    class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                                    alt: display_name.clone(),
+                                    author_pubkey: Some(zapper_link_pubkey.clone()),
                                 }
                             }
                         },
@@ -768,23 +1025,22 @@ fn ZapNotification(
                 }
             }
             if !is_profile_zap {
-                if let Some(post) = zapped_post.read().as_ref() {
+                if let Some(post) = zapped_post {
                     div { class: "ml-13 mt-2",
                         EventCard {
-                            event: post.clone(),
+                            event: post,
                             collapsible: true,
                             cached_muted_posts: cached_muted_posts.clone(),
                             cached_blocked_users: cached_blocked_users.clone(),
                             cached_muted_words: cached_muted_words.clone(),
                         }
                     }
-                } else if *loading.read() {
-                    div { class: "ml-13 mt-2 text-sm text-muted-foreground", "Loading post..." }
                 }
             }
         }
     }
 }
+
 #[component]
 fn QuoteNotification(
     event: NostrEvent,
@@ -792,11 +1048,7 @@ fn QuoteNotification(
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
-    let mut profile = use_signal(|| None::<profiles::Profile>);
-    let mut quoted_post = use_signal(|| None::<NostrEvent>);
-    let mut loading = use_signal(|| true);
-    let mut hidden = use_signal(|| false);
-    let quoter_pubkey = event.pubkey.to_string();
+    let quoter_pubkey = event.pubkey.to_hex();
     let quoted_event_id = event.tags.iter().find_map(|tag| {
         if let Ok(nostr::nips::nip18::Nip18Tag::Quote { id, .. }) =
             nostr::nips::nip18::Nip18Tag::try_from(tag)
@@ -806,101 +1058,54 @@ fn QuoteNotification(
             None
         }
     });
-    let quoter_pubkey_for_effect = quoter_pubkey.clone();
-    let quoter_pubkey_for_display = quoter_pubkey.clone();
-    let quoter_pubkey_for_avatar = quoter_pubkey.clone();
-    let quoter_pubkey_for_link = quoter_pubkey.clone();
     let validated_quoted_eid = quoted_event_id
         .as_ref()
         .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
         .cloned();
-    let my_pubkey_for_verify = auth_store::get_pubkey().unwrap_or_default();
-    use_effect(move || {
-        let pubkey = quoter_pubkey_for_effect.clone();
-        let event_id = quoted_event_id.clone();
-        let my_pk = my_pubkey_for_verify.clone();
-        spawn(async move {
-            let profile_fut = async {
-                if let Ok(p) = profiles::fetch_profile(pubkey).await {
-                    profile.set(Some(p));
-                }
-            };
-            let post_fut = async {
-                if let Some(eid) = event_id {
-                    if let Some(cached) =
-                        crate::stores::notification_event_cache::get_cached_referenced_event(&eid)
-                    {
-                        if cached.pubkey.to_hex() != my_pk {
-                            hidden.set(true);
-                        } else {
-                            quoted_post.set(Some(cached));
-                        }
-                    } else if let Ok(event_id) = nostr::event::EventId::from_hex(&eid) {
-                        let filter = Filter::new().id(event_id).limit(1);
-                        match nostr_client::fetch_events_aggregated(
-                            filter,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            Ok(events) => {
-                                if let Some(original_event) = events.into_iter().next() {
-                                    if original_event.pubkey.to_hex() != my_pk {
-                                        hidden.set(true);
-                                    } else {
-                                        quoted_post.set(Some(original_event));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Failed to fetch referenced event: {}", e)
-                            }
-                        }
-                    }
-                }
-            };
-            join!(profile_fut, post_fut);
-            loading.set(false);
-        });
-    });
-    if *hidden.read() {
-        return rsx! {};
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    let meta = profiles::get_profile_tracked(&quoter_pubkey);
+    let pk_for_queue = quoter_pubkey.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let quoted_post = validated_quoted_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    if let Some(ref post) = quoted_post {
+        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+            return rsx! {};
+        }
     }
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&quoter_pubkey_for_display));
-    let avatar_url = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_avatar_url())
-        .unwrap_or_else(|| {
-            nostrblue_protocol::identicon::identicon_data_url(&quoter_pubkey_for_avatar)
-        });
-    let post_route = quoted_post
-        .read()
-        .as_ref()
-        .map(route_for_event);
+
+    let display_name = display_name_for_tracked(&quoter_pubkey, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let post_route = quoted_post.as_ref().map(route_for_event);
+
     rsx! {
         div { class: "p-4 hover:bg-accent/50 transition",
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    img {
-                        src: "{avatar_url}",
-                        alt: "{display_name}",
-                        class: "w-10 h-10 rounded-full object-cover shrink-0",
+                    UserAvatar {
+                        picture: avatar_picture,
+                        name: display_name.clone(),
+                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                        alt: display_name.clone(),
+                        author_pubkey: Some(quoter_pubkey.clone()),
                     }
                 }
-                div { class: "flex items-center gap-2 text-sm",
+                div { class: "flex items-center gap-2 text-sm flex-wrap",
                     span { class: "text-blue-500 text-2xl", "📝" }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -935,18 +1140,16 @@ fn QuoteNotification(
                     cached_muted_words: cached_muted_words.clone(),
                 }
             }
-            if let Some(post) = quoted_post.read().as_ref() {
+            if let Some(post) = quoted_post {
                 div { class: "ml-13 mt-2",
                     EventCard {
-                        event: post.clone(),
+                        event: post,
                         collapsible: true,
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
                         cached_muted_words: cached_muted_words.clone(),
                     }
                 }
-            } else if *loading.read() {
-                div { class: "ml-13 mt-2 text-sm text-muted-foreground", "Loading post..." }
             }
         }
     }

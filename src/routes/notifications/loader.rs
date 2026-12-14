@@ -196,20 +196,32 @@ where
     Ok(page)
 }
 
-/// Batch prefetch author metadata for notification authors
+/// Batch prefetch author metadata for notification authors (including zap request senders).
 pub(super) async fn prefetch_notification_authors(notifications: &[NotificationType]) {
+    use crate::utils::nips::dip03;
     use crate::utils::profile_prefetch;
     if notifications.is_empty() {
         return;
     }
-    let pubkeys = profile_prefetch::extract_pubkeys(notifications, |notif| match notif {
-        NotificationType::Mention(e) => e.pubkey,
-        NotificationType::Reply(e) => e.pubkey,
-        NotificationType::Reaction(e) => e.pubkey,
-        NotificationType::Repost(e) => e.pubkey,
-        NotificationType::Quote(e) => e.pubkey,
-        NotificationType::Zap(e) => e.pubkey,
-    });
+    let mut seen = HashSet::new();
+    let mut pubkeys = Vec::new();
+    for notif in notifications {
+        let pk = match notif {
+            NotificationType::Mention(e)
+            | NotificationType::Reply(e)
+            | NotificationType::Reaction(e)
+            | NotificationType::Repost(e)
+            | NotificationType::Quote(e) => Some(e.pubkey),
+            NotificationType::Zap(e) => dip03::parse_description_event(e).and_then(|req| {
+                matches!(dip03::classify_anon(&req), dip03::AnonKind::None).then_some(req.pubkey)
+            }),
+        };
+        if let Some(pk) = pk {
+            if seen.insert(pk) {
+                pubkeys.push(pk);
+            }
+        }
+    }
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
 
@@ -246,20 +258,19 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
     if event_ids.is_empty() {
         return;
     }
-    event_ids.truncate(100);
-    let filter = Filter::new()
-        .ids(event_ids.clone())
-        .limit(event_ids.len());
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await {
-        Ok(events) => {
-            log::info!(
-                "Pre-fetched {} referenced posts for notifications",
-                events.len()
-            );
-            crate::stores::notification_event_cache::cache_referenced_events(events);
-        }
-        Err(e) => {
-            log::warn!("Failed to prefetch notification posts: {}", e);
+    for chunk in event_ids.chunks(100) {
+        let filter = Filter::new().ids(chunk.iter().copied()).limit(chunk.len());
+        match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await {
+            Ok(events) => {
+                log::info!(
+                    "Pre-fetched {} referenced posts for notifications",
+                    events.len()
+                );
+                crate::stores::notification_event_cache::cache_referenced_events(events);
+            }
+            Err(e) => {
+                log::warn!("Failed to prefetch notification posts: {}", e);
+            }
         }
     }
 }
