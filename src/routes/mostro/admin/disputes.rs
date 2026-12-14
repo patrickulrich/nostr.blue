@@ -158,6 +158,8 @@ pub fn MostroAdminDisputes() -> Element {
                                     "bg-green-500/10 text-green-500 border-green-500/20",
                                 dispute_store::DisputeStatus::Released =>
                                     "bg-green-500/10 text-green-500 border-green-500/20",
+                                dispute_store::DisputeStatus::CooperativelyCanceled =>
+                                    "bg-muted text-muted-foreground border-border",
                             };
                             let short_id = if d.dispute_id.len() > 12 {
                                 format!("{}…{}", &d.dispute_id[..8], &d.dispute_id[d.dispute_id.len()-4..])

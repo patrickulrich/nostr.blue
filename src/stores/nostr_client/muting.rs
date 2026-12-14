@@ -9,7 +9,16 @@ use crate::stores::replaceable_publish::{
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static BLOSSOM_SERVERS_PROVIDER: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+/// Register the callback that returns the active Blossom servers for BUD-09
+/// blob reports without coupling `nostr_client` upward to `blossom_store`.
+pub fn set_blossom_servers_provider(provider: fn() -> Vec<String>) {
+    let _ = BLOSSOM_SERVERS_PROVIDER.set(provider);
+}
 /// Fetch the mute list (kind 10000) from relays
 /// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
 ///
@@ -396,7 +405,10 @@ pub async fn report_post(
         // runs outside the Dioxus runtime — a GlobalSignal read there panics
         // ("Must be called from inside a Dioxus runtime"). The closure below
         // must only touch plain values.
-        let servers = crate::stores::media::blossom_store::get_servers();
+        let servers = BLOSSOM_SERVERS_PROVIDER
+            .get()
+            .map(|f| f())
+            .unwrap_or_default();
         crate::platform::spawn::spawn_detached(async move {
             for server in servers {
                 let Ok(url) = nostr::types::Url::parse(&server) else {

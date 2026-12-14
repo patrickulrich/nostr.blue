@@ -533,6 +533,10 @@ pub async fn ensure_radio_relay_connected(client: &Client) -> bool {
 /// Actual connection status is handled by `fetch_events_from` which will
 /// wait for connections as needed.
 pub async fn ensure_chess_relays_connected(client: &Client) {
+    if crate::stores::relay::e2e_override::active_e2e_relay().is_some() {
+        log::debug!("E2E mode: skipping external chess relays");
+        return;
+    }
     let urls = crate::stores::chess::chess_config::chess_relay_urls();
     for url in &urls {
         let Ok(relay_url) = nostr::types::url::RelayUrl::parse(url) else {

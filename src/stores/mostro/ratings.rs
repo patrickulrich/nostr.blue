@@ -213,6 +213,7 @@ mod tests {
             rating: 4.6,
             reviews: 21,
             operating_days: 90,
+            since: None,
         };
         let peer = mostro_core::prelude::Peer::new(pk.to_hex(), Some(info));
         let (hex, rating) = peer_reputation_snapshot(&peer).expect("snapshot");
@@ -227,6 +228,7 @@ mod tests {
                 rating: 3.0,
                 reviews: 1,
                 operating_days: 1,
+                since: None,
             },
         ));
         assert!(peer_reputation_snapshot(&junk).is_none());

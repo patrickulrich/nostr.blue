@@ -13,7 +13,7 @@ use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::{auth_store, dms, nostr_client, publish_queue, relay, signer};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, UnsignedEvent};
-use nostrblue_protocol::marmot::{
+use nostrblue_marmot::marmot::{
     validate_kind_445_tags, DecryptedMarmotMessage, MarmotEngine, MarmotGroupSummary,
     MarmotProcessedEvent, KIND_GROUP_MESSAGE, KIND_INNER_CHAT_RUMOR, KIND_KEY_PACKAGE,
     KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
@@ -830,7 +830,7 @@ pub async fn send_message(
     }
     send_app_event(
         mls_group_id_hex,
-        nostrblue_protocol::marmot::KIND_INNER_CHAT_RUMOR,
+        nostrblue_marmot::marmot::KIND_INNER_CHAT_RUMOR,
         trimmed,
         Vec::new(),
     )
@@ -849,8 +849,8 @@ pub async fn send_group_media(
     mime_type: String,
     caption: String,
 ) -> Result<DecryptedMarmotMessage, String> {
-    use nostrblue_protocol::marmot::GroupLifecycle;
-    use nostrblue_protocol::marmot_media::{
+    use nostrblue_marmot::marmot::GroupLifecycle;
+    use nostrblue_marmot::marmot_media::{
         encrypt_marmot_media_v2, MarmotMediaAttachment, BLOSSOM_LOCATOR_KIND_V1,
     };
 
@@ -922,7 +922,7 @@ pub async fn send_group_media(
 /// safe `data:<mime>;base64,...` URI.
 pub async fn fetch_and_decrypt_group_media(
     mls_group_id_hex: &str,
-    attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
+    attachment: &nostrblue_marmot::marmot_media::MarmotMediaAttachment,
 ) -> Result<String, String> {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
@@ -962,7 +962,7 @@ pub async fn fetch_and_decrypt_group_media(
         }
     }
     let ciphertext = ciphertext.ok_or(last_err)?;
-    let plaintext = nostrblue_protocol::marmot_media::decrypt_marmot_media(
+    let plaintext = nostrblue_marmot::marmot_media::decrypt_marmot_media(
         &candidates,
         &ciphertext,
         attachment,

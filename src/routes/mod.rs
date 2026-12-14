@@ -1344,7 +1344,7 @@ fn LayoutBackgroundWatchers() -> Element {
         Some(
             nostr::filter::Filter::new()
                 .kind(nostr::event::Kind::Custom(
-                    nostrblue_protocol::marmot::KIND_GROUP_MESSAGE,
+                    nostrblue_marmot::marmot::KIND_GROUP_MESSAGE,
                 ))
                 .custom_tags(
                     nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),

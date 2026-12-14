@@ -18,7 +18,7 @@ use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked
 
 const DM_ATTACHMENT_SPEC: FileSpec = FileSpec {
     accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
-    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+    max_bytes: nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
 };
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"

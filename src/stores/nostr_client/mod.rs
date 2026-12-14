@@ -39,7 +39,6 @@
 //! ```
 #![allow(unused_imports)]
 use crate::services::admission_policy::NostrBlueAdmissionPolicy;
-use crate::stores::pinned_notes;
 use crate::stores::relay;
 use crate::stores::signer::SignerType;
 use dioxus::prelude::*;
@@ -130,7 +129,8 @@ pub use media::{
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
     is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached,
-    mute_post, mute_word, report_post, unblock_user, unmute_post, unmute_word, MuteListData,
+    mute_post, mute_word, report_post, set_blossom_servers_provider, unblock_user, unmute_post,
+    unmute_word, MuteListData,
 };
 pub use notes::{publish_note, publish_note_tracked};
 pub use polls::{
@@ -1200,16 +1200,8 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     rebuild_client(Some(crate::stores::signer::BlueAuthenticator(nostr_signer))).await?;
     *HAS_SIGNER.write() = true;
     *CURRENT_SIGNER.write() = Some(signer.clone());
-    // Relay setup (connect, NIP-65 fetch, add user relays) is handled
-    // sequentially in `run_post_login_init` — NOT here. Previously this
-    // was a fire-and-forget spawn_forever that raced with run_post_login_init's
-    // wait_for_user_relays poll, causing NIP-78 loaders to proceed before
-    // user relays were connected.
-    spawn_forever(async move {
-        if let Err(e) = pinned_notes::init_pinned_notes().await {
-            log::warn!("Failed to load user pinned notes: {}", e);
-        }
-    });
+    // Relay setup (connect, NIP-65 fetch, add user relays) and pinned-notes
+    // loading are handled sequentially in `run_post_login_init` — NOT here.
     spawn_forever(async move {
         crate::stores::publish_queue::load_from_storage().await;
         crate::stores::publish_queue::start_processor();

@@ -323,10 +323,6 @@ async fn fetch_restore_reply_fallback(identity_pk: PublicKey) -> bool {
     }
     let transport = node.transport();
     let filter = match transport {
-        Transport::GiftWrap => Filter::new()
-            .kind(nostr::event::Kind::GiftWrap)
-            .pubkey(identity_pk)
-            .limit(RESTORE_FALLBACK_LIMIT),
         Transport::Nip44Direct => Filter::new()
             .kind(nostr::event::Kind::PrivateDirectMessage)
             .author(daemon_pk)
@@ -1143,10 +1139,6 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     // ephemeral key, never the daemon); authors=daemon only for v2 kind-14
     // (load-bearing — disambiguates from NIP-17 peer chat).
     let reply_filter = match transport {
-        Transport::GiftWrap => Filter::new()
-            .kind(nostr::event::Kind::GiftWrap)
-            .pubkey(identity_pk)
-            .limit(0),
         Transport::Nip44Direct => Filter::new()
             .kind(nostr::event::Kind::PrivateDirectMessage)
             .author(daemon_pk)
@@ -1593,14 +1585,14 @@ mod tests {
             identity: &nostr::key::Keys,
         ) -> Result<nostr::event::Event, mostro_core::error::MostroError> {
             mostro_core::transport::wrap_message_with(
-                Transport::GiftWrap,
+                Transport::Nip44Direct,
                 forged_reply,
                 sender,
                 sender,
                 identity.public_key(),
                 WrapOptions {
                     pow: 0,
-                    expiration: None,
+                    expiration: Some(Timestamp::now() + 86_400),
                     signed: true,
                 },
             )

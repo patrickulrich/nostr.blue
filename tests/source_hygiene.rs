@@ -904,7 +904,6 @@ const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
     "crates/platform/src/timestamp.rs",
     "src/stores/nostr_client/fetching.rs",
     "src/stores/audio/radio_cache.rs",
-    "src/stores/mostro/chat.rs",
 ];
 
 fn spells_std_clock(code: &str) -> Option<&'static str> {

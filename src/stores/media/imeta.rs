@@ -40,29 +40,6 @@ pub struct ImetaAttachment {
     pub nip94: Vec<(String, String)>,
 }
 
-impl From<crate::stores::media::blossom_store::UploadedMediaMeta> for ImetaAttachment {
-    fn from(meta: crate::stores::media::blossom_store::UploadedMediaMeta) -> Self {
-        Self {
-            url: meta.url,
-            mime_type: Some(meta.mime_type),
-            sha256: Some(meta.sha256),
-            original_sha256: meta.original_sha256,
-            size: Some(meta.size),
-            dim: meta.dim,
-            blurhash: meta.blurhash,
-            alt: None,
-            nip94: meta
-                .nip94
-                .into_iter()
-                .filter_map(|kv| match kv.as_slice() {
-                    [k, v, ..] => Some((k.clone(), v.clone())),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-}
-
 /// Pending attachments keyed by URL.
 static IMETA_ATTACHMENTS: GlobalSignal<HashMap<String, ImetaAttachment>> =
     Signal::global(HashMap::new);

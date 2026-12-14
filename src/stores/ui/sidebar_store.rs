@@ -123,17 +123,35 @@ impl SidebarItem {
             _ => false,
         }
     }
-    /// Items temporarily hidden from sidebar and customizer.
-    /// Routes remain accessible via direct navigation.
+    /// Whether this item's vertical is enabled at compile time via Cargo features.
+    pub fn is_feature_enabled(&self) -> bool {
+        match self {
+            SidebarItem::Wallet => cfg!(feature = "cashu"),
+            SidebarItem::Mostro => cfg!(feature = "mostro"),
+            SidebarItem::Code => cfg!(feature = "code_hosting"),
+            SidebarItem::Shop => cfg!(feature = "marketplace"),
+            SidebarItem::Bible | SidebarItem::Quran => cfg!(feature = "scripture"),
+            SidebarItem::AIChat => cfg!(feature = "ai_chat"),
+            SidebarItem::Games => cfg!(feature = "chess"),
+            SidebarItem::Weather => cfg!(feature = "weather"),
+            SidebarItem::Places | SidebarItem::Deflock => cfg!(feature = "places"),
+            SidebarItem::Podcasts => cfg!(feature = "podcasts"),
+            SidebarItem::Nests => cfg!(feature = "nests"),
+            _ => true,
+        }
+    }
+    /// Items temporarily hidden from sidebar and customizer (or disabled via
+    /// compile-time Cargo feature flags).
     pub fn is_hidden(&self) -> bool {
-        matches!(
-            self,
-            SidebarItem::Citations
-                | SidebarItem::WebBookmarks
-                | SidebarItem::Trending
-                | SidebarItem::Nips
-                | SidebarItem::Dvm
-        )
+        !self.is_feature_enabled()
+            || matches!(
+                self,
+                SidebarItem::Citations
+                    | SidebarItem::WebBookmarks
+                    | SidebarItem::Trending
+                    | SidebarItem::Nips
+                    | SidebarItem::Dvm
+            )
     }
     /// Localized display label (reactively tracks `ACTIVE_LOCALE`).
     pub fn label(&self) -> String {

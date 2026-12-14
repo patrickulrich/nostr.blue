@@ -247,6 +247,7 @@ fn App() -> Element {
         if INIT.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        stores::nostr_client::set_blossom_servers_provider(stores::blossom_store::get_servers);
         // Main-thread stall detector: tasks are polled on the event-loop
         // thread on native, so a slipped heartbeat means the UI was blocked
         // (frozen interactions) for that long. Gives future freezes a

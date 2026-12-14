@@ -24,26 +24,10 @@ use mostro_core::chat::{self, SharedKey};
 use nostr::prelude::*;
 use nostr::event::Event;
 
-/// Current timestamp for the kind-14 clock-skew check.
-///
-/// Gated on target arch (not the `web` feature) so `cargo test` on a native
-/// host with default features doesn't call `js_sys` — while the real wasm
-/// runtime avoids `SystemTime` (panics on wasm32-unknown-unknown).
-#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
+/// Current timestamp for the kind-14 clock-skew check (`Timestamp::now()`
+/// dispatches through `universal-time` on wasm32 and `SystemTime` on native).
 fn chat_now() -> Timestamp {
-    #[cfg(target_arch = "wasm32")]
-    {
-        Timestamp::from(crate::platform::timestamp::now_secs())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Timestamp::from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        )
-    }
+    Timestamp::now()
 }
 
 /// Decode a chat event from either envelope format.
@@ -76,9 +60,7 @@ pub async fn decode_chat_event(
         )
         .map_err(|e| e.to_string())
     } else if event.kind == Kind::GiftWrap {
-        let msg = chat::unwrap_giftwrap_chat_message(shared.keys(), event)
-            .await
-            .map_err(|e| e.to_string())?;
+        let msg = unwrap_legacy_giftwrap_chat_message(shared.keys(), event)?;
         if !allowed_signers.contains(&msg.sender) {
             return Err("legacy chat signer is not a party to this chat".to_string());
         }
@@ -86,6 +68,39 @@ pub async fn decode_chat_event(
     } else {
         Err(format!("not a chat event: kind {}", event.kind.as_u16()))
     }
+}
+
+/// Read-only legacy kind-1059 Mostro chat unwrapper (removed from
+/// `mostro-core 0.17.x`, retained here so pre-migration chat history still
+/// renders).
+fn unwrap_legacy_giftwrap_chat_message(
+    shared_keys: &Keys,
+    event: &Event,
+) -> Result<chat::ChatMessage, String> {
+    if event.kind != Kind::GiftWrap {
+        return Err("event is not a GiftWrap".to_string());
+    }
+    let decrypted = nostr::nips::nip44::decrypt(
+        shared_keys.secret_key(),
+        &event.pubkey,
+        &event.content,
+    )
+    .map_err(|e| format!("shared-key decrypt failed: {e}"))?;
+    let inner =
+        Event::from_json(&decrypted).map_err(|e| format!("malformed inner chat event: {e}"))?;
+    if inner.kind != Kind::TextNote {
+        return Err("inner chat event is not a TextNote".to_string());
+    }
+    inner
+        .verify()
+        .map_err(|e| format!("invalid inner chat signature: {e}"))?;
+    Ok(chat::ChatMessage {
+        content: inner.content,
+        sender: inner.pubkey,
+        created_at: inner.created_at,
+        inner_event_id: inner.id,
+        outer_event_id: event.id,
+    })
 }
 
 /// Wrap a chat message in the new kind-14 envelope (send-new-only policy).
@@ -115,7 +130,9 @@ pub fn chat_filter_new(shared: &SharedKey) -> Result<nostr::filter::Filter, Stri
 /// Legacy kind-1059 hydration filter for a chat channel (`#p` on the raw
 /// shared key pubkey — the pre-migration wire address).
 pub fn chat_filter_legacy(shared: &SharedKey) -> nostr::filter::Filter {
-    chat::giftwrap_chat_filter(shared.public_key())
+    Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(shared.public_key())
 }
 
 #[cfg(test)]
@@ -158,12 +175,32 @@ mod tests {
             .is_err());
     }
 
+    fn wrap_legacy_giftwrap_for_test(
+        sender: &Keys,
+        shared_pubkey: &PublicKey,
+        content: &str,
+    ) -> Event {
+        let inner = EventBuilder::new(Kind::TextNote, content)
+            .finalize(sender)
+            .expect("sign inner note");
+        let eph = Keys::generate();
+        let ct = nostr::nips::nip44::encrypt(
+            eph.secret_key(),
+            shared_pubkey,
+            inner.as_json(),
+            nostr::nips::nip44::Version::V2,
+        )
+        .expect("encrypt legacy giftwrap");
+        EventBuilder::new(Kind::GiftWrap, ct)
+            .tag(Tag::public_key(*shared_pubkey))
+            .finalize(&eph)
+            .expect("sign legacy giftwrap")
+    }
+
     #[tokio::test]
     async fn legacy_giftwrap_still_decodes() {
         let (alice, bob, shared) = pair();
-        let event = chat::wrap_giftwrap_chat_message(&alice, &shared.public_key(), "legacy msg")
-            .await
-            .unwrap();
+        let event = wrap_legacy_giftwrap_for_test(&alice, &shared.public_key(), "legacy msg");
         assert_eq!(event.kind, Kind::GiftWrap);
 
         let (_, sign) = shared.chat_keys().unwrap();
@@ -179,9 +216,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_giftwrap_rejects_non_party_signer() {
         let (alice, bob, shared) = pair();
-        let event = chat::wrap_giftwrap_chat_message(&alice, &shared.public_key(), "forged")
-            .await
-            .unwrap();
+        let event = wrap_legacy_giftwrap_for_test(&alice, &shared.public_key(), "forged");
         let (_, sign) = shared.chat_keys().unwrap();
         let sign_pk = sign.public_key();
         // Only bob is allowed; alice (the actual signer) is not in the list.
@@ -197,9 +232,7 @@ mod tests {
         // versa: the two formats use different wire addresses.
         let (alice, bob, shared) = pair();
         let k14 = encode_chat_event(&alice, &shared, "new").await.unwrap();
-        let k1059 = chat::wrap_giftwrap_chat_message(&alice, &shared.public_key(), "old")
-            .await
-            .unwrap();
+        let k1059 = wrap_legacy_giftwrap_for_test(&alice, &shared.public_key(), "old");
 
         let (_, sign) = shared.chat_keys().unwrap();
         let sign_pk = sign.public_key();

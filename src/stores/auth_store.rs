@@ -1445,6 +1445,11 @@ fn run_post_login_init() {
         crate::stores::relay::start_relay_list_subscription().await;
         superseded!();
         crate::stores::emoji_store::init_emoji_fetch();
+        dioxus_core::spawn_forever(async move {
+            if let Err(e) = crate::stores::pinned_notes::init_pinned_notes().await {
+                log::warn!("Failed to load user pinned notes: {}", e);
+            }
+        });
         crate::stores::mostro::client::start_background_trade_monitor().await;
         superseded!();
         // E6 invariant: `mostro::init_node_config_from_cache()` and

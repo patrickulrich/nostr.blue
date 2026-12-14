@@ -128,7 +128,7 @@ pub async fn get_blob(key: &str) -> Option<String> {
     if let Some(raw_enc) = blob_backend::read_raw(key).await {
         match get_existing_blob_master_key() {
             Ok(Some(master_key)) => {
-                match nostrblue_protocol::marmot::open_local_blob(&master_key, key, &raw_enc) {
+                match nostrblue_protocol::local_blob::open_local_blob(&master_key, key, &raw_enc) {
                     Ok(plain) => return Some(plain),
                     Err(e) => {
                         log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
@@ -158,7 +158,7 @@ pub async fn get_blob(key: &str) -> Option<String> {
 /// Encrypt and persist a large blob under `key`.
 pub async fn set_blob(key: &str, plaintext: &str) -> Result<(), String> {
     let master_key = get_or_create_blob_master_key()?;
-    let sealed = nostrblue_protocol::marmot::seal_local_blob(&master_key, key, plaintext)?;
+    let sealed = nostrblue_protocol::local_blob::seal_local_blob(&master_key, key, plaintext)?;
     blob_backend::write_raw(key, &sealed).await
 }
 

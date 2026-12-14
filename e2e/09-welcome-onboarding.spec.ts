@@ -9,7 +9,7 @@ test('guest deep-link access stays unblocked and /welcome Browse as Guest naviga
   await page.goto(e2ePath('/welcome'));
   await expect(page.getByText('Welcome to nostr.blue')).toBeVisible({ timeout: 20_000 });
   await page.getByRole('link', { name: /browse as guest/i }).click();
-  await expect(page).toHaveURL(/\/\?e2e_relay=|\/$/);
+  await expect(page).toHaveURL(/\/(\?(list=|e2e_relay=).*)?$/);
   expect(fatalErrors).toEqual([]);
 });
 
@@ -54,18 +54,24 @@ test('/welcome enforces unified terms, generates 12-word Funds Key, and complete
   await page.getByRole('button', { name: /continue setup/i }).click();
 
   // Step 3: 12-word Funds Recovery Phrase
-  await expect(page.getByText(/12-word funds recovery phrase/i)).toBeVisible({ timeout: 15_000 });
+  await expect(
+    page.getByRole('heading', { name: /12-word funds recovery phrase/i }),
+  ).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('welcome-funds-confirm-checkbox').check();
   await page.getByTestId('welcome-funds-continue-btn').click();
 
   // Step 4: Follow Packs (should display the seeded kind-39089 pack)
-  await expect(page.getByText(/find people with follow packs/i)).toBeVisible({ timeout: 15_000 });
+  await expect(
+    page.getByRole('heading', { name: /find people with follow packs/i }),
+  ).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('Nostr Builders Pack')).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: 'Select Pack', exact: true }).click();
   await page.getByTestId('welcome-follows-continue-btn').click();
 
   // Step 5: Feature Hubs -> Finish
-  await expect(page.getByText(/customize your feature hubs/i)).toBeVisible({ timeout: 15_000 });
+  await expect(
+    page.getByRole('heading', { name: /customize your feature hubs/i }),
+  ).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('welcome-finish-btn').click();
 
   await expect(page.locator('#main')).toBeVisible({ timeout: 20_000 });

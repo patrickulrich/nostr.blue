@@ -13,8 +13,7 @@ pub mod event;
 pub mod format;
 pub mod identicon;
 pub mod list_kinds;
-pub mod marmot;
-pub mod marmot_media;
+pub mod local_blob;
 pub mod media;
 pub mod media_placeholder;
 pub mod media_strip;
@@ -36,8 +35,10 @@ pub mod workout_merger;
 pub mod zap_splits;
 pub mod zeroize_string;
 
+#[cfg(feature = "chess")]
+pub use nips::chess;
 pub use nips::{
-    chess, nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private,
+    nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private,
     nip66, nip73, zap_poll,
 };
 pub use nkbips::{nkbip03, nkbip06, nkbip08};

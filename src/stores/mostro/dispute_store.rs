@@ -27,6 +27,7 @@ pub enum DisputeStatus {
     SellerRefunded,
     Settled,
     Released,
+    CooperativelyCanceled,
 }
 
 impl DisputeStatus {
@@ -37,6 +38,7 @@ impl DisputeStatus {
             "seller-refunded" => Some(Self::SellerRefunded),
             "settled" => Some(Self::Settled),
             "released" => Some(Self::Released),
+            "cooperatively-canceled" => Some(Self::CooperativelyCanceled),
             _ => None,
         }
     }
@@ -48,6 +50,7 @@ impl DisputeStatus {
             Self::SellerRefunded => "Seller Refunded",
             Self::Settled => "Settled",
             Self::Released => "Released",
+            Self::CooperativelyCanceled => "Cooperatively Canceled",
         }
     }
 }

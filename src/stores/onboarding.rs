@@ -553,14 +553,14 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
 
     // Bounded wait for user's NIP-65 relays to apply before querying their lists.
     crate::stores::relay::wait_for_user_relays(
-        Duration::from_secs(4),
+        Duration::from_secs(2),
         "onboarding::discover_returning_user_state",
     )
     .await;
 
     // Wait briefly for UserPrefsBlob if it's currently loading.
     let mut waited = 0u32;
-    while waited < 2500
+    while waited < 1500
         && crate::stores::user_prefs::USER_PREFS_STATE.peek().is_loading()
     {
         crate::platform::timer::sleep_ms(100).await;
@@ -586,25 +586,33 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             .is_empty();
     }
 
-    // Check kind 3 follows (cache + relay fetch).
-    if let Ok(contacts) = crate::stores::nostr_client::fetch_contacts(pk.to_hex()).await {
-        result.follow_count = contacts.len();
-    }
-
-    // Check kind 17375 (Cashu wallet) existence without overwriting anything.
+    // Single fast batched query for kind 3 (follows) + kind 17375 (Cashu wallet)
+    // without overwriting any remote state.
     if let Some(client) = nostr_client::get_client() {
-        let wallet_filter = nostr_sdk::prelude::Filter::new()
+        let combined_filter = nostr_sdk::prelude::Filter::new()
             .author(pk)
-            .kind(nostr::event::Kind::from(17375))
-            .limit(1);
+            .kinds([
+                nostr::event::Kind::ContactList,
+                nostr::event::Kind::from(17375),
+            ])
+            .limit(4);
         if let Ok(events) = nostr_client::fetch_with_client(
             &client,
-            nostr_client::FetchTarget::Auto(vec![wallet_filter]),
+            nostr_client::FetchTarget::Auto(vec![combined_filter]),
             nostr_client::FetchProfile::Fast,
         )
         .await
         {
-            result.has_cashu_wallet_event = !events.is_empty();
+            if let Some(latest_contacts) = events
+                .iter()
+                .filter(|e| e.kind == nostr::event::Kind::ContactList)
+                .max_by_key(|e| e.created_at)
+            {
+                result.follow_count = latest_contacts.tags.public_keys().count();
+            }
+            result.has_cashu_wallet_event = events
+                .iter()
+                .any(|e| e.kind == nostr::event::Kind::from(17375));
         }
     }
 

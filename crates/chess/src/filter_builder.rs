@@ -3,7 +3,7 @@ use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::{PublicKey};
 use nostr::types::time::{Timestamp};
 
-use crate::utils::nips::chess::{
+use nostrblue_protocol::chess::{
     KIND_JESTER, JESTER_START_POSITION_HASH, CHALLENGE_WINDOW_SECS,
 };
 
@@ -23,7 +23,7 @@ pub fn personal_filters(pubkey: &PublicKey) -> Vec<Filter> {
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), pubkey.to_hex())
         .since(since)
         .limit(100);
-    let private_ref = crate::utils::nips::chess::jester_private_start_ref(&pubkey.to_hex());
+    let private_ref = nostrblue_protocol::chess::jester_private_start_ref(&pubkey.to_hex());
     let private_e_tag_filter = Filter::new()
         .kind(Kind::Custom(KIND_JESTER))
         .custom_tag(SingleLetterTag::from_char('e').unwrap(), private_ref)

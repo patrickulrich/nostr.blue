@@ -220,10 +220,20 @@ pub fn Welcome() -> Element {
         }
         let is_signup = *was_new_signup.peek();
         spawn(async move {
+            if is_signup {
+                // Brand-new keypair cannot have prior remote backups or follows;
+                // sync terms in the background and proceed straight to Funds Key.
+                spawn(async move {
+                    let _ = onboarding::accept_app_terms_and_sync().await;
+                });
+                discovery.set(OnboardingDiscovery::default());
+                step.set(WelcomeStep::FundsKey);
+                return;
+            }
             let _ = onboarding::accept_app_terms_and_sync().await;
             let info = onboarding::discover_returning_user_state().await;
             discovery.set(info.clone());
-            if !is_signup && info.is_fully_set_up() {
+            if info.is_fully_set_up() {
                 step.set(WelcomeStep::WelcomeBack);
             } else if !info.has_funds_key && !info.has_cashu_wallet_event && !info.has_legacy_mostro_mnemonic {
                 step.set(WelcomeStep::FundsKey);
@@ -1049,7 +1059,9 @@ pub fn Welcome() -> Element {
                                                 match onboarding::store_funds_mnemonic(&phrase) {
                                                     Ok(()) => {
                                                         onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
-                                                        let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                                                        dioxus_core::spawn_forever(async move {
+                                                            let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                                                        });
                                                         funds_busy.set(false);
                                                         if discovery.peek().follow_count == 0 {
                                                             step.set(WelcomeStep::FollowPacks);
@@ -1338,8 +1350,10 @@ pub fn Welcome() -> Element {
                                                     .collect();
                                                 match nostr_client::follow_users_batch_with_hints(targets).await {
                                                     Ok(_) => {
-                                                        // Warm profiles + outbox relays immediately for first Home paint.
-                                                        let _ = profiles::fetch_profiles_batch_native(pubkeys).await;
+                                                        // Warm profiles + outbox relays in background for first Home paint.
+                                                        dioxus_core::spawn_forever(async move {
+                                                            let _ = profiles::fetch_profiles_batch_native(pubkeys).await;
+                                                        });
                                                         follow_busy.set(false);
                                                         step.set(WelcomeStep::FeatureHubs);
                                                     }
@@ -1466,34 +1480,26 @@ pub fn Welcome() -> Element {
                                                 let slot_count = *sidebar_store::SIDEBAR_SLOT_COUNT.peek();
                                                 let _ = sidebar_store::save_sidebar_preferences(ordered, slot_count).await;
 
-                                                // Publish missing default network lists (never overwrite existing remote lists).
-                                                if publish_defaults {
-                                                    if let Some(client) = nostr_client::get_client() {
-                                                        if !disc.has_nip65_relays {
-                                                            let defaults: Vec<relay::RelayConfig> = relay::DEFAULT_RELAYS
-                                                                .iter()
-                                                                .map(|url| relay::RelayConfig {
-                                                                    url: (*url).to_string(),
-                                                                    read: true,
-                                                                    write: true,
-                                                                })
-                                                                .collect();
-                                                            let _ = relay::publish_relay_list(defaults, client.clone()).await;
+                                                // Publish missing default network lists & unified prefs in background
+                                                // so navigating into Home is instant (never overwrites remote lists).
+                                                dioxus_core::spawn_forever(async move {
+                                                    if publish_defaults {
+                                                        if let Some(client) = nostr_client::get_client() {
+                                                            if !disc.has_nip65_relays {
+                                                                let defaults = relay::default_relays();
+                                                                let _ = relay::publish_relay_list(defaults, client.clone()).await;
+                                                            }
+                                                            if !disc.has_dm_relays {
+                                                                let dm_defaults = relay::default_dm_relays();
+                                                                let _ = relay::publish_dm_relay_list(dm_defaults, client).await;
+                                                            }
                                                         }
-                                                        if !disc.has_dm_relays {
-                                                            let dm_defaults: Vec<String> = relay::DEFAULT_DM_RELAYS
-                                                                .iter()
-                                                                .map(|u| (*u).to_string())
-                                                                .collect();
-                                                            let _ = relay::publish_dm_relay_list(dm_defaults, client).await;
+                                                        if !disc.has_blossom_servers {
+                                                            let _ = blossom_store::publish_user_servers().await;
                                                         }
                                                     }
-                                                    if !disc.has_blossom_servers {
-                                                        let _ = blossom_store::publish_user_servers().await;
-                                                    }
-                                                }
-
-                                                let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                                                    let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                                                });
                                                 finish_busy.set(false);
                                                 navigator.push(Route::Home { list: String::new() });
                                             });

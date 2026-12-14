@@ -311,6 +311,29 @@ pub struct UploadedMediaMeta {
     pub path: UploadPath,
 }
 
+impl From<UploadedMediaMeta> for crate::stores::media::imeta::ImetaAttachment {
+    fn from(meta: UploadedMediaMeta) -> Self {
+        Self {
+            url: meta.url,
+            mime_type: Some(meta.mime_type),
+            sha256: Some(meta.sha256),
+            original_sha256: meta.original_sha256,
+            size: Some(meta.size),
+            dim: meta.dim,
+            blurhash: meta.blurhash,
+            alt: None,
+            nip94: meta
+                .nip94
+                .into_iter()
+                .filter_map(|kv| match kv.as_slice() {
+                    [k, v, ..] => Some((k.clone(), v.clone())),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Header-only pixel-dimension sniff for the formats enabled on the `image`
 /// crate (PNG/JPEG). Non-images and undecodable formats return `None`.
 fn sniff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -1176,7 +1199,7 @@ pub async fn download_blob_checked(
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
-    let max_bytes = nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
+    let max_bytes = nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
     let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&bytes);

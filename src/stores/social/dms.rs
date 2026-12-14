@@ -983,7 +983,7 @@ pub async fn upsert_raw_event(
 
         // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
         // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
-        if unwrapped.rumor.kind.as_u16() == nostrblue_protocol::marmot::KIND_WELCOME_RUMOR {
+        if unwrapped.rumor.kind.as_u16() == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR {
             crate::stores::social::marmot_store::ingest_unwrapped_welcome(
                 event.id.to_hex(),
                 &unwrapped,
@@ -1310,7 +1310,7 @@ pub async fn init_dms() -> Result<(), String> {
                         return Ok(());
                     }
                     if unwrapped.rumor.kind.as_u16()
-                        == nostrblue_protocol::marmot::KIND_WELCOME_RUMOR
+                        == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR
                     {
                         crate::stores::social::marmot_store::ingest_unwrapped_welcome(
                             msg.id.to_hex(),
@@ -1900,7 +1900,7 @@ pub async fn send_dm_media(
     if bytes.is_empty() {
         return Err("Cannot send an empty attachment".to_string());
     }
-    if bytes.len() > nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES {
+    if bytes.len() > nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES {
         return Err("Attachment exceeds the 25 MiB limit".to_string());
     }
     let clean_mime = if mime_type.trim().is_empty() {
@@ -2066,7 +2066,7 @@ pub async fn fetch_and_decrypt_nip17_media(
     if !resp.status().is_success() {
         return Err(format!("Attachment server returned HTTP {}", resp.status()));
     }
-    let max_bytes = nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
+    let max_bytes = nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
     let ciphertext = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
     let plaintext = nostrblue_protocol::nip17_media::decrypt_nip17_file(&ciphertext, attachment)?;
     let safe_mime =

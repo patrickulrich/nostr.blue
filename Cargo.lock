@@ -827,8 +827,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes 0.14.101",
- "rand 0.7.3",
- "rand_core 0.5.1",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
 ]
@@ -6324,9 +6324,9 @@ dependencies = [
 
 [[package]]
 name = "mostro-core"
-version = "0.14.6"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad0df29fd70a740c32cfefdf975e5499925e24d820dc95c8c016dc2f94435d7a"
+checksum = "63cc0297f379e0f3a5a4f6593027be6f2e1106c5179328523e2b97a2a5872377"
 dependencies = [
  "bitcoin",
  "chrono",
@@ -6792,6 +6792,9 @@ dependencies = [
  "nostr-ndb",
  "nostr-sdk",
  "nostr-sqlite",
+ "nostrblue-chess",
+ "nostrblue-marmot",
+ "nostrblue-mostro",
  "nostrblue-platform",
  "nostrblue-protocol",
  "nostrblue-services-api",
@@ -6837,6 +6840,65 @@ dependencies = [
  "web-transport-quinn",
  "webbrowser",
  "zeroize",
+]
+
+[[package]]
+name = "nostrblue-chess"
+version = "0.8.24"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "log",
+ "nostr",
+ "nostrblue-protocol",
+ "rand 0.8.8",
+ "rschess",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nostrblue-marmot"
+version = "0.8.24"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.2.17",
+ "hex",
+ "log",
+ "nostr",
+ "nostrblue-protocol",
+ "openmls",
+ "openmls_basic_credential",
+ "openmls_memory_storage",
+ "openmls_rust_crypto",
+ "openmls_traits",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tls_codec",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "nostrblue-mostro"
+version = "0.8.24"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.2.17",
+ "hex",
+ "log",
+ "mostro-core",
+ "nostr",
+ "nostrblue-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -6899,20 +6961,13 @@ dependencies = [
  "nostr",
  "nostr-blossom",
  "once_cell",
- "openmls",
- "openmls_basic_credential",
- "openmls_memory_storage",
- "openmls_rust_crypto",
- "openmls_traits",
  "pulldown-cmark",
  "rand 0.8.8",
  "regex",
- "rschess",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tls_codec",
  "url",
  "urlencoding",
  "zeroize",
@@ -9970,7 +10025,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",

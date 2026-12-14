@@ -44,7 +44,7 @@ pub fn drain_background_toasts() -> Vec<(String, String)> {
 }
 
 pub mod admin_keys;
-pub mod chat;
+pub use nostrblue_mostro::chat;
 pub mod chat_log;
 pub mod chat_read_state;
 pub mod client;
@@ -55,9 +55,9 @@ pub mod dedup;
 pub mod deeplink;
 pub mod discovery;
 pub mod dispute_store;
-pub mod encrypted_attachment;
+pub use nostrblue_mostro::encrypted_attachment;
 pub mod flow;
-pub mod helpers;
+pub use nostrblue_mostro::helpers;
 pub mod i18n;
 pub mod keys;
 pub mod nip78;
@@ -67,7 +67,7 @@ pub mod notifications;
 pub mod ratings;
 pub mod reconciliation;
 pub mod restore;
-pub mod source_tag;
+pub use nostrblue_mostro::source_tag;
 pub mod take;
 pub mod toast;
 pub mod trade_store;

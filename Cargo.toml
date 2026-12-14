@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     ".",
     "crates/protocol",
+    "crates/marmot",
+    "crates/chess",
+    "crates/mostro",
     "crates/platform",
     "crates/services-api",
 ]
@@ -25,7 +28,32 @@ path = "examples/e2e_relay.rs"
 required-features = ["native"]
 
 [features]
-default = ["web"]
+default = ["web", "full"]
+# Full feature bundle — enables every secondary vertical (all enabled in
+# default, desktop, mobile, and playstore builds). Individual vertical flags
+# allow targeted builds or Play Store / lightweight feature subsets.
+full = [
+    "mostro",
+    "code_hosting",
+    "marketplace",
+    "scripture",
+    "ai_chat",
+    "chess",
+    "weather",
+    "places",
+    "podcasts",
+    "nests",
+]
+mostro = []
+code_hosting = []
+marketplace = []
+scripture = []
+ai_chat = []
+chess = ["nostrblue-protocol/chess"]
+weather = []
+places = []
+podcasts = []
+nests = []
 # Opt-in E2E test harness override: allows pointing the web client at a local
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
@@ -33,7 +61,7 @@ e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
 mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform"]
-playstore = ["dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore"]
+playstore = ["full", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore"]
 web = [
     "nostrblue-platform/web",
     "nostrblue-services-api/web",
@@ -51,8 +79,8 @@ web = [
     "cashu",
 ]
 native_audio = ["dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
-desktop = ["nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
-mobile = ["nostrblue-platform/mobile", "nostrblue-services-api/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
@@ -85,6 +113,9 @@ wasm-bindgen-test = "0.3"
 
 [dependencies]
 nostrblue-protocol = { path = "crates/protocol" }
+nostrblue-marmot = { path = "crates/marmot" }
+nostrblue-chess = { path = "crates/chess" }
+nostrblue-mostro = { path = "crates/mostro" }
 nostrblue-platform = { path = "crates/platform", default-features = false }
 nostrblue-services-api = { path = "crates/services-api", default-features = false }
 zeroize = "1.8"
@@ -123,11 +154,8 @@ nostr = { version = "0.45.5", default-features = false, features = ["std", "nip0
 # rustls-tls-webpki-roots, matching the repo-wide ring-only TLS policy (#381).
 nostr-sdk = "0.45.4"
 
-# Mostro P2P exchange protocol (matches mostro-core 0.14.6 / mostrod 0.19.x)
-# 0.14.3+ migrated to nostr-sdk 0.45; 0.14.5 fixes the rumor-id-inside-giftwrap
-# serialization (chat interop), 0.14.6 adds CantDoReason::MaintenanceMode +
-# Unknown catch-all.
-mostro-core = { version = "0.14.6", default-features = true }
+# Mostro P2P exchange protocol (matches mostro-core 0.17.5 / mostrod 0.20.4)
+mostro-core = { version = "0.17.5", default-features = true }
 nostr-database = { version = "0.45.2", default-features = false }
 # Web event store: nostr-sqlite over sqlite-wasm (OPFS SAHPool -> relaxed-IDB
 # VFS fallback, registered at runtime; symbols for libsqlite3-sys are provided

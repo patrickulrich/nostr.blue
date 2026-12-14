@@ -8,16 +8,16 @@ use crate::stores::social::marmot_store;
 use crate::stores::{auth_store, profiles};
 use crate::utils::{time, truncate_pubkey};
 use dioxus::prelude::*;
-use nostrblue_protocol::marmot::{
+use nostrblue_marmot::marmot::{
     DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary, KIND_INNER_CHAT_RUMOR,
     KIND_INNER_DELETE, KIND_INNER_EDIT, KIND_INNER_REACTION,
 };
-use nostrblue_protocol::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
+use nostrblue_marmot::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
 use std::collections::{HashMap, HashSet};
 
 const MARMOT_ATTACHMENT_SPEC: FileSpec = FileSpec {
     accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
-    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+    max_bytes: nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

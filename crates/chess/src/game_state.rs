@@ -3,7 +3,7 @@ use rschess::{Board, Move, Color, Piece, PieceType, GameResult};
 #[derive(Debug, Clone)]
 pub struct HistoryStep {
     pub board: Board,
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub san_move: Option<String>,
 }
 

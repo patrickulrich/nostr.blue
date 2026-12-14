@@ -69,7 +69,7 @@ pub async fn send_mostro_message(
             let action = &message.get_inner_message_kind().action;
             (cfg.transport(), cfg.effective_pow_for_action(action))
         }
-        _ => (Transport::GiftWrap, pow),
+        _ => (Transport::Nip44Direct, pow),
     };
     // The caller-resolved `pow` is the trusted baseline (it may have just
     // fetched a fresh value via resolve_effective_pow). Use the action-aware
@@ -279,7 +279,6 @@ pub async fn unwrap_mostro_response(
 /// Read reactively in component bodies so subscriptions rebuild when the
 /// daemon's `protocol_version` changes (transport flip). The background
 /// monitor reads it once at startup inside its spawned task.
-#[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
 fn current_transport_and_daemon() -> (Transport, Option<PublicKey>) {
     match super::node_config::try_get() {
         Some(cfg) => {
@@ -289,34 +288,23 @@ fn current_transport_and_daemon() -> (Transport, Option<PublicKey>) {
                 .ok();
             (transport, daemon_pk)
         }
-        None => (Transport::GiftWrap, None),
+        None => (Transport::Nip44Direct, None),
     }
 }
 
 /// Pure transport-aware builder for the live DM subscription filter.
 ///
-/// - v1 (GiftWrap): `kinds=[1059]`, `#p=trade_pubkeys`. No authors pin —
-///   the outer gift wrap is signed by a throwaway ephemeral key, so the
-///   daemon's pubkey is not a useful pre-filter.
 /// - v2 (NIP-44 direct): `kinds=[14]`, `authors=[daemon]`, `#p=trade_pubkeys`.
 ///   The authors pin is LOAD-BEARING: kind 14 is shared with NIP-17 peer chat,
 ///   so without it nostr.blue's own DM machinery would misparse Mostro replies
-///   as peer chat — the same author-pinned kind-14 shape every Mostro client
-///   subscribes with.
-///
-/// Uses `.limit(0)` for live-only semantics. No `.since()` — gift-wrap
-/// `created_at` is randomized (NIP-59), so a cursor would drop new events.
-#[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
+///   as peer chat. When no daemon pubkey is known yet, falls back to kind 1059
+///   rather than emitting an un-pinned kind-14 filter.
 fn dm_live_filter(
     transport: Transport,
     daemon_pubkey: Option<PublicKey>,
     trade_pubkeys: &[PublicKey],
 ) -> Filter {
     match transport {
-        Transport::GiftWrap => Filter::new()
-            .kind(NostrKind::GiftWrap)
-            .pubkeys(trade_pubkeys.iter().copied())
-            .limit(0),
         Transport::Nip44Direct => {
             // The authors pin requires the daemon's pubkey. If it's missing
             // (config not yet loaded), fall back to gift-wrap shape rather
@@ -1742,11 +1730,10 @@ mod tests {
     /// (the public `backfill_filter` wrapper reads the GlobalSignal, which
     /// isn't available in a plain `#[test]`).
     #[test]
-    #[allow(deprecated)]
     fn test_backfill_filter_has_since_cursor() {
         let pk = PublicKey::from_hex(TEST_PK_HEX).unwrap();
         let last_sync = 1_700_000_000_i64; // arbitrary non-zero timestamp
-        let f = dm_backfill_filter(Transport::GiftWrap, None, &[pk], last_sync);
+        let f = dm_backfill_filter(Transport::Nip44Direct, None, &[pk], last_sync);
         assert!(f.since.is_some(), "backfill_filter must set a since cursor");
         let since = f.since.unwrap().as_secs();
         let expected_min = (last_sync.saturating_sub(BACKFILL_SLACK_SECS)).max(0) as u64;
@@ -1757,18 +1744,14 @@ mod tests {
     }
 
     /// Phase 1.6 (M5): `active_trade_filter` must NOT include a `since`
-    /// cursor (would drop new events whose randomized `created_at` falls
-    /// before the cursor). It uses `.limit(0)` for live-only semantics.
-    ///
-    /// Phase 2d: exercises the pure `dm_live_filter` builder directly.
+    /// cursor. It uses `.limit(0)` for live-only semantics.
     #[test]
-    #[allow(deprecated)]
     fn test_active_trade_filter_omits_since() {
         let pk = PublicKey::from_hex(TEST_PK_HEX).unwrap();
-        let f = dm_live_filter(Transport::GiftWrap, None, &[pk]);
+        let f = dm_live_filter(Transport::Nip44Direct, None, &[pk]);
         assert!(
             f.since.is_none(),
-            "active_trade_filter must NOT set since (gift-wrap created_at is randomized)"
+            "active_trade_filter must NOT set since"
         );
     }
 
@@ -2487,20 +2470,17 @@ mod tests {
     }
 
     /// Gift-wrap (v1): a `PayInvoice` sealed by a non-daemon key is refused
-    /// by the standard unwrap; the identical message sealed by the daemon
-    /// is accepted. The forged envelope is shown to be structurally valid
-    /// so the refusal provably comes from the sender check.
+    /// Verify that forged kind-14 envelopes from a non-daemon sender are refused
+    /// while the identical message sealed by the daemon is accepted.
     #[tokio::test]
-    #[allow(deprecated)]
-    async fn test_forged_giftwrap_from_non_daemon_is_refused() {
+    async fn test_forged_envelope_from_non_daemon_is_refused() {
         let trade_keys = nostr::key::Keys::generate();
         let daemon = nostr::key::Keys::generate();
         let attacker = nostr::key::Keys::generate();
         let expected_daemon = daemon.public_key();
 
-        // The attacker signs every layer they control (seal + inner tuple).
         let forged = wrap_for(
-            Transport::GiftWrap,
+            Transport::Nip44Direct,
             &attacker,
             trade_keys.public_key(),
             &pay_invoice_message("lnbc1evil"),
@@ -2511,12 +2491,9 @@ mod tests {
             unwrap_mostro_response_from(&forged, &trade_keys, &expected_daemon)
                 .await
                 .is_err(),
-            "forged gift-wrap must be refused"
+            "forged envelope must be refused"
         );
 
-        // Positive control: without the sender check the same envelope
-        // unwraps fine — the refusal above is the daemon gate, not a
-        // malformed envelope.
         let unchecked = mostro_core::transport::unwrap_incoming(&forged, &trade_keys)
             .await
             .expect("forged envelope is structurally valid")
@@ -2524,9 +2501,8 @@ mod tests {
         assert_eq!(unchecked.identity, attacker.public_key());
         assert!(!is_daemon_message(&unchecked, &expected_daemon));
 
-        // The daemon's own shape (single keypair, unsigned inner tuple).
         let legit = wrap_for(
-            Transport::GiftWrap,
+            Transport::Nip44Direct,
             &daemon,
             trade_keys.public_key(),
             &pay_invoice_message("lnbc1real"),
@@ -2535,7 +2511,7 @@ mod tests {
         .await;
         let unwrapped = unwrap_mostro_response_from(&legit, &trade_keys, &expected_daemon)
             .await
-            .expect("daemon gift-wrap must be accepted")
+            .expect("daemon envelope must be accepted")
             .expect("addressed to this trade key");
         assert_eq!(unwrapped.message.inner_action(), Some(A::PayInvoice));
         assert_eq!(unwrapped.identity, expected_daemon);

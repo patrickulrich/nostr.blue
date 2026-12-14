@@ -8,17 +8,17 @@ use super::types::ViewerRole;
 
 #[derive(Debug, Clone)]
 pub struct ReconstructedGameState {
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub game_id: EventId,
     pub start_event_id: EventId,
     pub white_pubkey: PublicKey,
     pub black_pubkey: Option<PublicKey>,
     pub viewer_role: ViewerRole,
     pub game_state: GameState,
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub move_history: Vec<String>,
     pub result: Option<String>,
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub termination: Option<String>,
     pub is_game_over: bool,
 }

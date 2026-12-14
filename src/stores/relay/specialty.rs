@@ -30,6 +30,13 @@ pub mod urls {
     /// chat (kind 1311) flows through the events' `relays` tag.
     pub const LIVELIER: &str = "wss://livestream.livelier.live";
 }
+/// Returns `true` when E2E override mode is active and `relay_url` is NOT the
+/// active local E2E relay. Keeps E2E runs 100% isolated from external relays.
+fn is_blocked_by_e2e(relay_url: &str) -> bool {
+    crate::stores::relay::e2e_override::active_e2e_relay().is_some()
+        && !crate::stores::relay::e2e_override::is_active_e2e_relay_url(relay_url)
+}
+
 /// Add a specialty relay using granular `AddRelay` options (preserving the
 /// client's native SOCKS5/Tor proxy configuration).
 async fn add_specialty_relay(
@@ -37,6 +44,10 @@ async fn add_specialty_relay(
     url: RelayUrl,
     caps: Option<RelayCapabilities>,
 ) -> Result<bool, nostr_sdk::error::Error> {
+    if is_blocked_by_e2e(url.as_str()) {
+        log::debug!("E2E mode: skipping external specialty relay {}", url);
+        return Ok(false);
+    }
     let builder = client
         .add_relay(url)
         .max_avg_latency(Some(Duration::from_secs(5)))
@@ -56,6 +67,10 @@ async fn add_p2p_relay(
     client: &Client,
     url: RelayUrl,
 ) -> Result<bool, nostr_sdk::error::Error> {
+    if is_blocked_by_e2e(url.as_str()) {
+        log::debug!("E2E mode: skipping external P2P relay {}", url);
+        return Ok(false);
+    }
     client
         .add_relay(url)
         .max_avg_latency(Some(Duration::from_secs(5)))
@@ -74,6 +89,10 @@ async fn add_p2p_relay(
 pub async fn add_relays(client: &Client, relay_urls: &[RelayUrl]) -> Vec<RelayUrl> {
     let mut added = Vec::new();
     for relay_url in relay_urls {
+        if is_blocked_by_e2e(relay_url.as_str()) {
+            log::debug!("E2E mode: skipping temporary external relay {}", relay_url);
+            continue;
+        }
         match client.add_relay(relay_url.clone()).await {
             Ok(true) => {
                 log::debug!("Added temporary relay: {}", relay_url);
@@ -111,9 +130,7 @@ pub async fn ensure_connected_with_capabilities(
     relay_url: &str,
     caps: Option<RelayCapabilities>,
 ) -> bool {
-    if crate::stores::relay::e2e_override::active_e2e_relay().is_some()
-        && !crate::stores::relay::e2e_override::is_active_e2e_relay_url(relay_url)
-    {
+    if is_blocked_by_e2e(relay_url) {
         log::debug!("E2E mode: skipping external specialty relay {}", relay_url);
         return false;
     }
@@ -213,6 +230,10 @@ pub async fn ensure_radio_relay(client: &Client) -> bool {
 /// means this fetch runs on whatever is connected and later fetches pick
 /// the relays up.
 pub async fn ensure_radio_relays_connected_bounded(client: &Client, timeout: Duration) -> bool {
+    if crate::stores::relay::e2e_override::active_e2e_relay().is_some() {
+        log::debug!("E2E mode: skipping external radio specialty relays");
+        return true;
+    }
     let radio_urls: Vec<RelayUrl> = [urls::RADIO, urls::RADIO_FALLBACK]
         .iter()
         .filter_map(|u| match RelayUrl::parse(u) {
@@ -307,6 +328,10 @@ pub async fn ensure_music_relays(client: &Client) -> bool {
 /// when a bridged 30311 event's `relays` tag points at this relay
 /// (`can_write()` = WRITE|GOSSIP).
 pub async fn ensure_livestream_relays_connected(client: &Client) {
+    if is_blocked_by_e2e(urls::LIVELIER) {
+        log::debug!("E2E mode: skipping external Livelier relay");
+        return;
+    }
     let Ok(url) = RelayUrl::parse(urls::LIVELIER) else {
         log::warn!("Invalid Livelier relay URL: {}", urls::LIVELIER);
         return;
@@ -582,6 +607,10 @@ pub fn resolve_marketplace_relay_urls() -> Vec<String> {
 /// queues REQs until the socket opens; per-relay fetch timeouts bound the
 /// rest).
 pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing marketplace relay traffic to {}", e2e_url);
+        return vec![e2e_url];
+    }
     let relay_urls = resolve_marketplace_relay_urls();
     let mut all_urls = Vec::with_capacity(relay_urls.len());
     for relay_url in &relay_urls {
@@ -620,6 +649,10 @@ pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String>
 }
 
 pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing P2P relay traffic to {}", e2e_url);
+        return vec![e2e_url];
+    }
     let relay_urls = resolve_p2p_relay_urls();
     if relay_urls.is_empty() {
         log::warn!("No P2P relay URLs resolved");

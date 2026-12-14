@@ -56,7 +56,7 @@ pub fn cant_do_message(reason: &mostro_core::prelude::CantDoReason) -> String {
 }
 
 pub fn parse_node_pubkey(input: &str) -> Result<PublicKey, String> {
-    crate::utils::nips::nip19::parse_pubkey(input)
+    nostrblue_protocol::nip19::parse_pubkey(input)
         .ok_or_else(|| format!("invalid pubkey (hex or npub): {input}"))
 }
 

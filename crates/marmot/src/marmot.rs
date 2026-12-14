@@ -2367,64 +2367,7 @@ impl MarmotEngine {
     }
 }
 
-const LOCAL_BLOB_PREFIX: &str = "nb-enc-v1:";
-
-/// Encrypt an arbitrary UTF-8 local storage blob (MLS keystore snapshot or
-/// decrypted group message log) with ChaCha20-Poly1305 using a 32-byte master
-/// key and binding `storage_key` as AAD so blobs cannot be swapped across keys.
-pub fn seal_local_blob(
-    master_key: &[u8; 32],
-    storage_key: &str,
-    plaintext: &str,
-) -> Result<String, String> {
-    let mut nonce = [0u8; NONCE_LEN];
-    getrandom::getrandom(&mut nonce).map_err(|e| format!("generate local blob nonce: {e}"))?;
-    let cipher = ChaCha20Poly1305::new_from_slice(master_key)
-        .map_err(|e| format!("init local blob cipher: {e}"))?;
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext.as_bytes(),
-                aad: storage_key.as_bytes(),
-            },
-        )
-        .map_err(|_| "local blob encryption failed".to_string())?;
-    let mut framed = Vec::with_capacity(NONCE_LEN + ct.len());
-    framed.extend_from_slice(&nonce);
-    framed.extend_from_slice(&ct);
-    Ok(format!("{LOCAL_BLOB_PREFIX}{}", BASE64_STANDARD.encode(&framed)))
-}
-
-/// Decrypt a local storage blob produced by [`seal_local_blob`].
-pub fn open_local_blob(
-    master_key: &[u8; 32],
-    storage_key: &str,
-    encoded: &str,
-) -> Result<String, String> {
-    let payload = encoded
-        .strip_prefix(LOCAL_BLOB_PREFIX)
-        .ok_or_else(|| "missing nb-enc-v1 prefix on encrypted blob".to_string())?;
-    let decoded = BASE64_STANDARD
-        .decode(payload.trim())
-        .map_err(|e| format!("decode encrypted blob base64: {e}"))?;
-    if decoded.len() < MIN_SEALED_GROUP_BYTES {
-        return Err("encrypted local blob truncated".into());
-    }
-    let (nonce, ct) = decoded.split_at(NONCE_LEN);
-    let cipher = ChaCha20Poly1305::new_from_slice(master_key)
-        .map_err(|e| format!("init local blob cipher: {e}"))?;
-    let plain = cipher
-        .decrypt(
-            Nonce::from_slice(nonce),
-            Payload {
-                msg: ct,
-                aad: storage_key.as_bytes(),
-            },
-        )
-        .map_err(|_| "local blob decryption failed (wrong key, wrong AAD, or tampered)".to_string())?;
-    String::from_utf8(plain).map_err(|e| format!("decrypted local blob invalid utf8: {e}"))
-}
+pub use nostrblue_protocol::local_blob::{open_local_blob, seal_local_blob, LOCAL_BLOB_PREFIX};
 
 fn peel_kind_445_content(content: &str, exporter_key: &[u8; 32]) -> Result<Vec<u8>, String> {
     let decoded = BASE64_STANDARD
