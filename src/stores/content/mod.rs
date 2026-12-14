@@ -6,6 +6,7 @@ pub mod local_draft_store;
 pub mod note_draft_store;
 pub mod publication_store;
 pub mod recipe_store;
+pub mod scheduled_posts;
 pub mod topic_draft_store;
 pub mod wiki_store;
 pub mod zap_goals_store;

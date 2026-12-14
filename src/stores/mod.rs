@@ -50,6 +50,7 @@ pub use ui::theme_store;
 
 pub mod chess;
 pub mod account_reset;
+pub mod account_roster;
 pub mod auth_store;
 pub mod bible_store;
 pub mod quran_store;

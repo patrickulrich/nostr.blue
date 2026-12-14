@@ -50,7 +50,8 @@ web = [
     "dep:getrandom_04",
     "cashu",
 ]
-desktop = ["nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "native", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native", "dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
+native_audio = ["dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
+desktop = ["nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
 mobile = ["nostrblue-platform/mobile", "nostrblue-services-api/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
 native = [
     "nostrblue-platform/native",

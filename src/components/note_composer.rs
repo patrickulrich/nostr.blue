@@ -27,6 +27,9 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let mut publish_feedback = use_signal(|| Option::<(bool, String)>::None);
     let feedback_version = use_stale_guard();
     let mut show_discard = use_signal(|| false);
+    let mut show_post_options = use_signal(|| false);
+    let mut zapraiser_sats_input = use_signal(String::new);
+    let mut schedule_delay_mins = use_signal(|| 0u64);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
 
     let (draft_content, draft_mentions) = restore_draft_or_empty("root");
@@ -76,6 +79,60 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
             None
         };
         let is_protected = *editor.is_protected.read();
+        let mut extra_tags: Vec<Vec<String>> = Vec::new();
+        if let Ok(target_sats) = zapraiser_sats_input.read().trim().parse::<u64>() {
+            if target_sats > 0 {
+                extra_tags.push(vec![
+                    "zapraiser".to_string(),
+                    target_sats.saturating_mul(1000).to_string(),
+                ]);
+            }
+        }
+        let delay_mins = *schedule_delay_mins.read();
+
+        if delay_mins > 0 {
+            let mut content = editor.content;
+            let mut show_media_uploader = editor.show_media_uploader;
+            let nav = navigator;
+            let is_fullpage = matches!(mode_for_publish, NoteMode::FullPage { .. });
+            let toast_api = toast;
+            let publish_at = crate::platform::timestamp::now_secs() + delay_mins.saturating_mul(60);
+            spawn(async move {
+                match crate::stores::content::scheduled_posts::schedule_post(
+                    content_value,
+                    extra_tags,
+                    content_warning,
+                    is_protected,
+                    publish_at,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        toast_api.success(
+                            format!("Scheduled for +{delay_mins}m"),
+                            dioxus_primitives::toast::ToastOptions::new()
+                                .duration(std::time::Duration::from_secs(3)),
+                        );
+                        content.set(String::new());
+                        zapraiser_sats_input.set(String::new());
+                        schedule_delay_mins.set(0);
+                        show_post_options.set(false);
+                        editor.clear_draft();
+                        unsaved.reset();
+                        show_media_uploader.set(false);
+                        is_publishing.set(false);
+                        if is_fullpage {
+                            nav.push(crate::routes::Route::Home { list: String::new() });
+                        }
+                    }
+                    Err(e) => {
+                        publish_feedback.set(Some((false, e)));
+                        is_publishing.set(false);
+                    }
+                }
+            });
+            return;
+        }
 
         match mode_for_publish {
             NoteMode::Inline => {
@@ -84,7 +141,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 let toast_api = toast;
                 publish_feedback.set(None);
                 spawn(async move {
-                    match publish_note_tracked(content_value, Vec::new(), content_warning.clone(), is_protected).await {
+                    match publish_note_tracked(content_value, extra_tags, content_warning.clone(), is_protected).await {
                         Ok(result) => {
                             log::info!("Note published: {}", result.event_id);
                             if result.is_success() {
@@ -95,6 +152,8 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 }
                                 show_queued_toast(toast_api, "Note");
                                 content.set(String::new());
+                                zapraiser_sats_input.set(String::new());
+                                show_post_options.set(false);
                                 editor.clear_draft();
                                 unsaved.reset();
                                 show_media_uploader.set(false);
@@ -131,7 +190,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 let nav = navigator;
                 let toast_api = toast;
                 spawn(async move {
-                    match publish_note_tracked(content_value, Vec::new(), content_warning.clone(), is_protected).await {
+                    match publish_note_tracked(content_value, extra_tags, content_warning.clone(), is_protected).await {
                         Ok(result) => {
                             if let Some(event) = result.event {
                                 feed_cache::push_optimistic_feed_item(
@@ -140,6 +199,8 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                             }
                             show_queued_toast(toast_api, "Note");
                             editor.clear();
+                            zapraiser_sats_input.set(String::new());
+                            show_post_options.set(false);
                             editor.clear_draft();
                             unsaved.reset();
                             nav.push(crate::routes::Route::Home {
@@ -206,7 +267,11 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         editor,
                         placeholder: "What's happening?".to_string(),
                         textarea_rows,
-                        publish_label: "Post".to_string(),
+                        publish_label: if *schedule_delay_mins.read() > 0 {
+                            format!("Schedule (+{}m)", *schedule_delay_mins.read())
+                        } else {
+                            "Post".to_string()
+                        },
                         on_publish: handle_publish,
                         on_cancel: move |_| {
                             if !editor.content.read().is_empty() {
@@ -219,6 +284,49 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         },
                         on_focus: move |_| is_focused.set(true),
                         thread_participants: None,
+                    }
+                    div { class: "mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                        button {
+                            r#type: "button",
+                            class: "px-2 py-1 rounded hover:bg-accent hover:text-foreground transition",
+                            onclick: move |_| {
+                                let cur = *show_post_options.peek();
+                                show_post_options.set(!cur);
+                            },
+                            if *show_post_options.read() { "▾ Hide options" } else { "▸ Schedule / ZapRaiser" }
+                        }
+                        if *show_post_options.read() {
+                            div { class: "w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
+                                label { class: "flex items-center gap-2",
+                                    span { class: "shrink-0", "⚡ Goal (sats):" }
+                                    input {
+                                        r#type: "number",
+                                        min: "0",
+                                        placeholder: "Optional",
+                                        value: "{zapraiser_sats_input}",
+                                        oninput: move |e| zapraiser_sats_input.set(e.value()),
+                                        class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground",
+                                    }
+                                }
+                                label { class: "flex items-center gap-2",
+                                    span { class: "shrink-0", "🕒 Schedule:" }
+                                    select {
+                                        class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground",
+                                        value: "{*schedule_delay_mins.read()}",
+                                        onchange: move |e| {
+                                            if let Ok(m) = e.value().parse::<u64>() {
+                                                schedule_delay_mins.set(m);
+                                            }
+                                        },
+                                        option { value: "0", "Publish now" }
+                                        option { value: "15", "In 15 minutes" }
+                                        option { value: "60", "In 1 hour" }
+                                        option { value: "360", "In 6 hours" }
+                                        option { value: "1440", "In 24 hours" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

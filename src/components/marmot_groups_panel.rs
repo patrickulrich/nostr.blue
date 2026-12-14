@@ -1,0 +1,441 @@
+//! Marmot / MLS (RFC 9420) encrypted group chat UI components.
+
+use crate::stores::social::marmot_store;
+use crate::stores::{auth_store, profiles};
+use crate::utils::{time, truncate_pubkey};
+use dioxus::prelude::*;
+
+/// Sidebar panel showing KeyPackage status, pending Welcome invites, new MLS
+/// group creator, and active Marmot MLS groups.
+#[component]
+pub fn MarmotGroupsSidebar(
+    selected_group_id: Signal<Option<String>>,
+) -> Element {
+    let mut show_create = use_signal(|| false);
+    let mut new_name = use_signal(String::new);
+    let mut new_desc = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut status_msg = use_signal(|| None::<String>);
+
+    use_effect(move || {
+        let _ = marmot_store::ensure_initialized();
+    });
+
+    let groups = marmot_store::MARMOT_GROUPS.read().clone();
+    let welcomes = marmot_store::MARMOT_PENDING_WELCOMES.read().clone();
+    let kp_ref = marmot_store::MARMOT_KEY_PACKAGE_REF.read().clone();
+
+    rsx! {
+        div { class: "p-3 space-y-3 border-b border-border bg-muted/20",
+            div { class: "flex items-center justify-between gap-2",
+                span { class: "text-xs font-semibold text-foreground",
+                    "MLS Encrypted Groups"
+                }
+                div { class: "flex items-center gap-1.5",
+                    button {
+                        r#type: "button",
+                        class: "px-2 py-1 text-[11px] rounded-md border border-border hover:bg-accent transition disabled:opacity-50",
+                        disabled: *busy.read(),
+                        onclick: move |_| {
+                            spawn(async move {
+                                busy.set(true);
+                                status_msg.set(None);
+                                match marmot_store::sync_welcomes_and_messages().await {
+                                    Ok(n) => status_msg.set(Some(format!("Synced ({n} new)"))),
+                                    Err(e) => status_msg.set(Some(e)),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        "Sync"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-2 py-1 text-[11px] rounded-md bg-primary text-primary-foreground font-medium hover:opacity-90 transition",
+                        onclick: move |_| {
+                            let next = !*show_create.read();
+                            show_create.set(next);
+                        },
+                        "+ Group"
+                    }
+                }
+            }
+
+            div { class: "flex items-center justify-between gap-2 text-[11px] bg-background border border-border rounded-md px-2.5 py-1.5",
+                span { class: "text-muted-foreground truncate",
+                    if let Some(ref kp) = kp_ref {
+                        "KeyPackage ready ({&kp[..kp.len().min(8)]}…)"
+                    } else {
+                        "Publish KeyPackage to receive MLS invites"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "shrink-0 text-primary font-medium hover:underline disabled:opacity-50",
+                    disabled: *busy.read(),
+                    onclick: move |_| {
+                        spawn(async move {
+                            busy.set(true);
+                            status_msg.set(None);
+                            match marmot_store::publish_key_package().await {
+                                Ok(_) => status_msg.set(Some("KeyPackage published (kind 30443)".to_string())),
+                                Err(e) => status_msg.set(Some(e)),
+                            }
+                            busy.set(false);
+                        });
+                    },
+                    if kp_ref.is_some() { "Rotate KP" } else { "Publish KP" }
+                }
+            }
+
+            if *show_create.read() {
+                div { class: "space-y-2 p-2.5 rounded-md border border-border bg-background",
+                    input {
+                        r#type: "text",
+                        placeholder: "Group name",
+                        class: "w-full px-2.5 py-1.5 text-xs rounded border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                        value: "{new_name}",
+                        oninput: move |e| new_name.set(e.value()),
+                    }
+                    input {
+                        r#type: "text",
+                        placeholder: "Description (optional)",
+                        class: "w-full px-2.5 py-1.5 text-xs rounded border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                        value: "{new_desc}",
+                        oninput: move |e| new_desc.set(e.value()),
+                    }
+                    div { class: "flex justify-end gap-2",
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground",
+                            onclick: move |_| show_create.set(false),
+                            "Cancel"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 text-xs rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                            disabled: new_name.read().trim().is_empty(),
+                            onclick: move |_| {
+                                let name = new_name.read().clone();
+                                let desc = new_desc.read().clone();
+                                match marmot_store::create_group(name, desc) {
+                                    Ok(created) => {
+                                        selected_group_id.set(Some(created.mls_group_id_hex));
+                                        new_name.set(String::new());
+                                        new_desc.set(String::new());
+                                        show_create.set(false);
+                                        status_msg.set(Some("MLS group created".to_string()));
+                                    }
+                                    Err(e) => status_msg.set(Some(e)),
+                                }
+                            },
+                            "Create"
+                        }
+                    }
+                }
+            }
+
+            if let Some(msg) = status_msg.read().as_ref() {
+                p { class: "text-[11px] text-muted-foreground", "{msg}" }
+            }
+        }
+
+        if !welcomes.is_empty() {
+            div { class: "p-3 border-b border-border bg-primary/5 space-y-2",
+                p { class: "text-[11px] font-semibold text-primary",
+                    "Pending MLS Invites ({welcomes.len()})"
+                }
+                for w in welcomes {
+                    {
+                        let wid = w.wrap_event_id.clone();
+                        let sender_short = truncate_pubkey(&w.sender_pubkey_hex);
+                        rsx! {
+                            div {
+                                key: "{wid}",
+                                class: "flex items-center justify-between gap-2 text-xs bg-background border border-border rounded-md px-2.5 py-2",
+                                div { class: "min-w-0",
+                                    p { class: "font-medium truncate", "Invite from {sender_short}" }
+                                    p { class: "text-[11px] text-muted-foreground",
+                                        "{time::format_relative_time(nostr::types::Timestamp::from(w.created_at))}"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "shrink-0 px-2.5 py-1 text-[11px] rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                                    disabled: *busy.read(),
+                                    onclick: move |_| {
+                                        let id = wid.clone();
+                                        spawn(async move {
+                                            busy.set(true);
+                                            match marmot_store::accept_welcome(&id).await {
+                                                Ok(joined) => {
+                                                    selected_group_id.set(Some(joined.mls_group_id_hex));
+                                                    status_msg.set(Some(format!("Joined {}", joined.name)));
+                                                }
+                                                Err(e) => status_msg.set(Some(e)),
+                                            }
+                                            busy.set(false);
+                                        });
+                                    },
+                                    "Accept"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if groups.is_empty() {
+            div { class: "text-center py-10 px-4 text-muted-foreground",
+                p { class: "text-sm font-medium text-foreground mb-1", "No MLS groups yet" }
+                p { class: "text-xs",
+                    "Publish your KeyPackage so peers can invite you, or create a forward-secret MLS group."
+                }
+            }
+        } else {
+            div { class: "divide-y divide-border",
+                for group in groups {
+                    {
+                        let gid = group.mls_group_id_hex.clone();
+                        let is_selected = selected_group_id.read().as_ref() == Some(&gid);
+                        let row_class = if is_selected {
+                            "p-3.5 cursor-pointer bg-accent transition"
+                        } else {
+                            "p-3.5 cursor-pointer hover:bg-accent/50 transition"
+                        };
+                        rsx! {
+                            div {
+                                key: "{gid}",
+                                class: "{row_class}",
+                                onclick: move |_| selected_group_id.set(Some(gid.clone())),
+                                div { class: "flex items-center justify-between gap-2",
+                                    p { class: "font-semibold text-sm truncate", "{group.name}" }
+                                    span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
+                                        "Epoch {group.epoch}"
+                                    }
+                                }
+                                if !group.description.is_empty() {
+                                    p { class: "text-xs text-muted-foreground truncate mt-0.5", "{group.description}" }
+                                }
+                                p { class: "text-[11px] text-muted-foreground mt-1",
+                                    "{group.members.len()} member(s) · MLS E2EE"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Active Marmot MLS group chat pane with member invitation, PCS key rotation,
+/// and encrypted message composer.
+#[component]
+pub fn MarmotGroupChatView(mls_group_id_hex: String) -> Element {
+    let mut draft = use_signal(String::new);
+    let mut invite_input = use_signal(String::new);
+    let mut show_invite = use_signal(|| false);
+    let mut sending = use_signal(|| false);
+    let mut feedback = use_signal(|| None::<String>);
+
+    let group = marmot_store::MARMOT_GROUPS
+        .read()
+        .iter()
+        .find(|g| g.mls_group_id_hex == mls_group_id_hex)
+        .cloned();
+    let messages = marmot_store::MARMOT_MESSAGES
+        .read()
+        .get(&mls_group_id_hex)
+        .cloned()
+        .unwrap_or_default();
+    let our_pk = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let Some(group) = group else {
+        return rsx! {
+            div { class: "flex-1 flex items-center justify-center text-muted-foreground text-sm",
+                "Select an MLS group to start chatting"
+            }
+        };
+    };
+
+    let gid_for_invite = mls_group_id_hex.clone();
+    let gid_for_rotate = mls_group_id_hex.clone();
+    let gid_for_send = mls_group_id_hex.clone();
+
+    rsx! {
+        div { class: "flex-1 flex flex-col overflow-hidden",
+            div { class: "px-4 py-3 border-b border-border bg-background flex items-center justify-between gap-3",
+                div { class: "min-w-0",
+                    div { class: "flex items-center gap-2",
+                        h2 { class: "font-semibold text-base truncate", "{group.name}" }
+                        span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium shrink-0",
+                            "MLS · Epoch {group.epoch}"
+                        }
+                    }
+                    p { class: "text-xs text-muted-foreground truncate",
+                        "{group.members.len()} member(s)"
+                        if !group.description.is_empty() {
+                            " · {group.description}"
+                        }
+                    }
+                }
+                div { class: "flex items-center gap-2 shrink-0",
+                    button {
+                        r#type: "button",
+                        class: "px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition",
+                        onclick: move |_| {
+                            let next = !*show_invite.read();
+                            show_invite.set(next);
+                        },
+                        "+ Invite"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition disabled:opacity-50",
+                        disabled: *sending.read(),
+                        title: "Advance MLS epoch for post-compromise security",
+                        onclick: move |_| {
+                            let gid = gid_for_rotate.clone();
+                            spawn(async move {
+                                sending.set(true);
+                                feedback.set(None);
+                                match marmot_store::rotate_group_keys(&gid).await {
+                                    Ok(ep) => feedback.set(Some(format!("Rotated group keys to epoch {ep}"))),
+                                    Err(e) => feedback.set(Some(e)),
+                                }
+                                sending.set(false);
+                            });
+                        },
+                        "Rotate Keys"
+                    }
+                }
+            }
+
+            if *show_invite.read() {
+                div { class: "px-4 py-2.5 border-b border-border bg-muted/30 flex items-center gap-2",
+                    input {
+                        r#type: "text",
+                        placeholder: "Peer npub1… or 64-char hex pubkey",
+                        class: "flex-1 px-3 py-1.5 text-xs rounded-md border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                        value: "{invite_input}",
+                        oninput: move |e| invite_input.set(e.value()),
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 text-xs rounded-md bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                        disabled: *sending.read() || invite_input.read().trim().is_empty(),
+                        onclick: move |_| {
+                            let gid = gid_for_invite.clone();
+                            let peer = invite_input.read().clone();
+                            spawn(async move {
+                                sending.set(true);
+                                feedback.set(None);
+                                match marmot_store::invite_member(&gid, &peer).await {
+                                    Ok(pk) => {
+                                        invite_input.set(String::new());
+                                        show_invite.set(false);
+                                        feedback.set(Some(format!(
+                                            "Invited {} (Commit + NIP-59 Welcome sent)",
+                                            truncate_pubkey(&pk)
+                                        )));
+                                    }
+                                    Err(e) => feedback.set(Some(e)),
+                                }
+                                sending.set(false);
+                            });
+                        },
+                        "Send Invite"
+                    }
+                }
+            }
+
+            if let Some(msg) = feedback.read().as_ref() {
+                div { class: "px-4 py-1.5 text-xs bg-muted/40 border-b border-border text-muted-foreground",
+                    "{msg}"
+                }
+            }
+
+            div { class: "flex-1 overflow-y-auto p-4 space-y-3",
+                if messages.is_empty() {
+                    div { class: "text-center py-12 text-muted-foreground text-sm",
+                        "No messages yet. Messages here are forward-secret MLS encrypted inside ephemeral kind-445 events."
+                    }
+                } else {
+                    for msg in messages {
+                        {
+                            let is_mine = msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
+                            let sender_label = profiles::get_profile(&msg.sender_pubkey_hex)
+                                .and_then(|p| p.display_name.or(p.name))
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| truncate_pubkey(&msg.sender_pubkey_hex));
+                            let align = if is_mine { "items-end" } else { "items-start" };
+                            let bubble = if is_mine {
+                                "bg-primary text-primary-foreground"
+                            } else {
+                                "bg-muted text-foreground"
+                            };
+                            rsx! {
+                                div {
+                                    key: "{msg.event_id}",
+                                    class: "flex flex-col {align}",
+                                    div { class: "max-w-[78%] rounded-2xl px-3.5 py-2 {bubble}",
+                                        if !is_mine {
+                                            p { class: "text-[11px] font-semibold opacity-80 mb-0.5",
+                                                "{sender_label}"
+                                            }
+                                        }
+                                        p { class: "text-sm whitespace-pre-wrap break-words", "{msg.content}" }
+                                        p { class: "text-[10px] opacity-70 mt-1 text-end",
+                                            "{time::format_relative_time(nostr::types::Timestamp::from(msg.created_at))} · ep {msg.epoch}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            form {
+                class: "p-3 border-t border-border bg-background flex items-center gap-2",
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let gid = gid_for_send.clone();
+                    let text = draft.read().clone();
+                    if text.trim().is_empty() || *sending.read() {
+                        return;
+                    }
+                    spawn(async move {
+                        sending.set(true);
+                        feedback.set(None);
+                        match marmot_store::send_message(&gid, &text).await {
+                            Ok(_) => draft.set(String::new()),
+                            Err(err) => feedback.set(Some(err)),
+                        }
+                        sending.set(false);
+                    });
+                },
+                input {
+                    r#type: "text",
+                    placeholder: "Write an MLS-encrypted message…",
+                    class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                }
+                button {
+                    r#type: "submit",
+                    class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                    disabled: *sending.read() || draft.read().trim().is_empty(),
+                    "Send"
+                }
+            }
+        }
+    }
+}

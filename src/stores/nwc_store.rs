@@ -231,6 +231,44 @@ fn format_nwc_error(error: nwc::error::Error) -> String {
 pub fn is_connected() -> bool {
     NWC_CLIENT.read().is_some()
 }
+/// List recent NWC wallet transactions via NIP-47 `list_transactions`.
+pub async fn list_transactions(
+    limit: u64,
+    offset: u64,
+    unpaid: bool,
+) -> std::result::Result<Vec<LookupInvoiceResponse>, String> {
+    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+    let params = ListTransactionsRequest {
+        from: None,
+        until: None,
+        limit: Some(limit),
+        offset: Some(offset),
+        unpaid: Some(unpaid),
+        transaction_type: None,
+    };
+    client
+        .list_transactions(params)
+        .await
+        .map_err(format_nwc_error)
+}
+
+/// Look up a single Lightning invoice or payment hash via NIP-47 `lookup_invoice`.
+#[allow(dead_code)]
+pub async fn lookup_invoice(
+    invoice: Option<String>,
+    payment_hash: Option<String>,
+) -> std::result::Result<LookupInvoiceResponse, String> {
+    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+    let request = LookupInvoiceRequest {
+        payment_hash,
+        invoice,
+    };
+    client
+        .lookup_invoice(request)
+        .await
+        .map_err(format_nwc_error)
+}
+
 /// Generate a Lightning invoice via NWC
 pub async fn make_invoice(
     amount_msats: u64,

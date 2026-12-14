@@ -20,13 +20,11 @@ pub fn NewItemsNotice(
 
     let label = if count >= 99 {
         crate::stores::ui::i18n::tr_with_args("feed.show_new_99_plus", &[("items", plural)])
-    } else if count == 1 {
-        crate::stores::ui::i18n::tr_with_args("feed.show_new_one", &[("item", singular)])
     } else {
-        let count_str = count.to_string();
-        crate::stores::ui::i18n::tr_with_args(
-            "feed.show_new_many",
-            &[("count", count_str.as_str()), ("items", plural)],
+        crate::stores::ui::i18n::tr_plural(
+            "feed.show_new",
+            count as u64,
+            &[("item", singular), ("items", plural)],
         )
     };
 

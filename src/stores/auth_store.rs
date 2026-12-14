@@ -66,6 +66,33 @@ fn pubkey_mirror() -> &'static std::sync::RwLock<Option<String>> {
 /// drift (a drifted mirror would admit the wrong user's NIP-70 events).
 fn write_auth_state(state: AuthState) {
     *pubkey_mirror().write().expect("pubkey mirror poisoned") = state.pubkey.clone();
+    #[cfg(not(test))]
+    if let (Some(ref pk), Some(ref method)) = (&state.pubkey, &state.login_method) {
+        use crate::stores::account_roster::{self, RosterLoginMethod};
+        let roster_method = match method {
+            LoginMethod::PrivateKey => RosterLoginMethod::PrivateKey,
+            LoginMethod::BrowserExtension => RosterLoginMethod::BrowserExtension,
+            LoginMethod::RemoteSigner => RosterLoginMethod::RemoteSigner,
+            LoginMethod::ReadOnly => RosterLoginMethod::ReadOnly,
+            #[cfg(feature = "mobile_platform")]
+            LoginMethod::AndroidSigner => RosterLoginMethod::AndroidSigner,
+        };
+        let display_name = crate::stores::profiles::get_profile(pk)
+            .and_then(|m| m.display_name.or(m.name));
+        let bunker_uri = (roster_method == RosterLoginMethod::RemoteSigner)
+            .then(|| crate::platform::storage::get_string(STORAGE_KEY_BUNKER_URI))
+            .flatten();
+        let signer_package = (roster_method == RosterLoginMethod::AndroidSigner)
+            .then(|| crate::platform::storage::get_string(STORAGE_KEY_SIGNER_PACKAGE))
+            .flatten();
+        account_roster::record_active_account(
+            pk,
+            roster_method,
+            display_name,
+            bunker_uri,
+            signer_package,
+        );
+    }
     *AUTH_STATE.write() = state;
 }
 
@@ -2069,6 +2096,98 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
 #[cfg(not(feature = "mobile_platform"))]
 pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult, String> {
     Err("Android signer is only available on mobile".to_string())
+}
+
+/// Switch the active session to a previously saved account from [`account_roster`].
+///
+/// Runs full `logout()` state isolation first so zero secrets, relay lists, or
+/// caches leak across accounts, then restores the target account's login method
+/// (including per-account encrypted `ncryptsec` or NIP-46 bunker credentials).
+pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
+    use crate::stores::account_roster::{self, RosterLoginMethod};
+    use crate::stores::ui::notices::{self, UserNotice};
+
+    let target_hex = target_pubkey_hex.trim().to_ascii_lowercase();
+    let roster = account_roster::load_roster();
+    let account = roster
+        .into_iter()
+        .find(|a| a.pubkey_hex.eq_ignore_ascii_case(&target_hex))
+        .ok_or_else(|| "Account not found in roster".to_string())?;
+
+    if get_pubkey().as_deref() == Some(account.pubkey_hex.as_str()) {
+        return Ok(());
+    }
+
+    logout().await?;
+
+    let pk = PublicKey::from_hex(&account.pubkey_hex)
+        .map_err(|e| format!("Invalid roster pubkey: {e}"))?;
+    let npub = pk
+        .to_bech32()
+        .map_err(|e| format!("Failed to encode npub: {e}"))?;
+    let label = account
+        .display_name
+        .clone()
+        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&account.pubkey_hex));
+
+    match account.method {
+        RosterLoginMethod::ReadOnly => {
+            login_with_npub(&npub).await?;
+        }
+        RosterLoginMethod::BrowserExtension => {
+            #[cfg(target_family = "wasm")]
+            {
+                login_with_browser_extension().await?;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                return Err("NIP-07 browser extension is only available on web".to_string());
+            }
+        }
+        RosterLoginMethod::RemoteSigner => {
+            if let Some(app_keys) = crate::platform::secure_storage::get_secret(
+                &account_roster::account_app_keys_key(&account.pubkey_hex),
+            ) {
+                let _ = crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys);
+            }
+            let uri = account
+                .bunker_uri
+                .ok_or_else(|| "Saved bunker URI missing; please reconnect".to_string())?;
+            login_with_nostr_connect(&uri).await?;
+        }
+        RosterLoginMethod::PrivateKey => {
+            let ncryptsec = crate::platform::secure_storage::get_secret(
+                &account_roster::account_ncryptsec_key(&account.pubkey_hex),
+            )
+            .ok_or_else(|| {
+                "No encrypted key stored for this account; please sign in with your nsec".to_string()
+            })?;
+            let _ = crate::platform::storage::set_string(STORAGE_KEY_NCRYPTSEC, &ncryptsec);
+            let _ = crate::platform::storage::set_string(STORAGE_KEY_METHOD, "private_key");
+            *PASSWORD_PROMPT.write() = PasswordPromptState {
+                required: true,
+                ncryptsec: Some(ncryptsec),
+                error: None,
+                loading: false,
+            };
+        }
+        RosterLoginMethod::AndroidSigner => {
+            #[cfg(feature = "mobile_platform")]
+            {
+                if let Some(pkg) = account.signer_package {
+                    let _ = crate::platform::storage::set_string(STORAGE_KEY_SIGNER_PACKAGE, &pkg);
+                }
+                let _ = login_with_android_signer_auto().await?;
+            }
+            #[cfg(not(feature = "mobile_platform"))]
+            {
+                return Err("Android NIP-55 signer is only available on Android".to_string());
+            }
+        }
+    }
+
+    notices::push_notice(UserNotice::AccountSwitched { label });
+    Ok(())
 }
 
 #[cfg(test)]

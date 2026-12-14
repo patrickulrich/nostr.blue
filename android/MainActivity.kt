@@ -2137,5 +2137,65 @@ class MainActivity : WryActivity() {
                 """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
             }
         }
+
+        @JvmStatic
+        fun showLocalNotification(
+            context: Context,
+            title: String,
+            body: String,
+            tag: String,
+            path: String
+        ) {
+            try {
+                NotificationRelayService.ensureChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra("nostr_blue_route", path)
+                }
+                val pi = PendingIntent.getActivity(
+                    context,
+                    tag.hashCode(),
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = androidx.core.app.NotificationCompat.Builder(
+                    context,
+                    NotificationRelayService.ALERT_CHANNEL_ID
+                )
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                nm.notify(tag, (System.currentTimeMillis() and 0x7fffffff).toInt(), notif)
+            } catch (e: Exception) {
+                Log.w(TAG, "showLocalNotification failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun startNotificationRelayService(context: Context) {
+            try {
+                val intent = Intent(context, NotificationRelayService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "startNotificationRelayService failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun stopNotificationRelayService(context: Context) {
+            try {
+                context.stopService(Intent(context, NotificationRelayService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "stopNotificationRelayService failed", e)
+            }
+        }
     }
 }

@@ -5,6 +5,10 @@ use dioxus::prelude::*;
 #[component]
 pub(super) fn NwcSettingsSection() -> Element {
     let mut show_nwc_modal = use_signal(|| false);
+    let mut show_txs = use_signal(|| false);
+    let mut loading_txs = use_signal(|| false);
+    let mut txs_error = use_signal(|| None::<String>);
+    let mut transactions = use_signal(Vec::<nwc::prelude::LookupInvoiceResponse>::new);
     let nwc_status = nwc_store::NWC_STATUS.read().clone();
     let nwc_balance = *nwc_store::NWC_BALANCE.read();
     rsx! {
@@ -51,6 +55,25 @@ pub(super) fn NwcSettingsSection() -> Element {
                                         "Refresh Balance"
                                     }
                                     button {
+                                        class: "px-4 py-2 text-sm bg-muted text-foreground rounded-lg hover:bg-accent transition-colors",
+                                        onclick: move |_| {
+                                            let next = !*show_txs.peek();
+                                            show_txs.set(next);
+                                            if next {
+                                                loading_txs.set(true);
+                                                txs_error.set(None);
+                                                spawn(async move {
+                                                    match nwc_store::list_transactions(20, 0, false).await {
+                                                        Ok(list) => transactions.set(list),
+                                                        Err(e) => txs_error.set(Some(e)),
+                                                    }
+                                                    loading_txs.set(false);
+                                                });
+                                            }
+                                        },
+                                        if *show_txs.read() { "Hide History" } else { "Transactions" }
+                                    }
+                                    button {
                                         class: "px-4 py-2 text-sm bg-red-100 dark:bg-red-900/30
                                                                                                                                                                                                                                                                                                                                                                                                                                                         text-red-700 dark:text-red-300 rounded-lg
                                                                                                                                                                                                                                                                                                                                                                                                                                                         hover:bg-red-200 dark:hover:bg-red-900/50 transition-colors",
@@ -58,6 +81,50 @@ pub(super) fn NwcSettingsSection() -> Element {
                                             nwc_store::disconnect_nwc(false);
                                         },
                                         "Disconnect"
+                                    }
+                                }
+                                if *show_txs.read() {
+                                    div { class: "mt-3 rounded-lg border border-border p-3 space-y-2",
+                                        if *loading_txs.read() {
+                                            p { class: "text-xs text-muted-foreground", "Loading NWC transactions..." }
+                                        } else if let Some(ref err) = *txs_error.read() {
+                                            p { class: "text-xs text-destructive", "Could not load transactions: {err}" }
+                                        } else if transactions.read().is_empty() {
+                                            p { class: "text-xs text-muted-foreground", "No recent transactions." }
+                                        } else {
+                                            div { class: "max-h-60 overflow-y-auto divide-y divide-border",
+                                                for tx in transactions.read().iter() {
+                                                    {
+                                                        let is_in = matches!(
+                                                            tx.transaction_type,
+                                                            Some(nwc::prelude::TransactionType::Incoming)
+                                                        );
+                                                        let sats = tx.amount / 1000;
+                                                        let sign = if is_in { "+" } else { "-" };
+                                                        let color = if is_in {
+                                                            "text-green-600 dark:text-green-400"
+                                                        } else {
+                                                            "text-amber-600 dark:text-amber-400"
+                                                        };
+                                                        let desc = tx
+                                                            .description
+                                                            .as_deref()
+                                                            .filter(|d| !d.trim().is_empty())
+                                                            .unwrap_or(if is_in { "Incoming payment" } else { "Outgoing payment" });
+                                                        rsx! {
+                                                            div {
+                                                                key: "{tx.payment_hash}",
+                                                                class: "py-2 flex items-center justify-between gap-2 text-xs",
+                                                                span { class: "truncate text-foreground", "{desc}" }
+                                                                span { class: "font-mono font-semibold shrink-0 {color}",
+                                                                    "{sign}{sats} sats"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

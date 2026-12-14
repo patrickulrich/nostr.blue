@@ -114,6 +114,7 @@ fn reset_account_signals() {
     crate::stores::eose_tracker::EoseTracker::clear_all_scopes();
     crate::hooks::use_global_interaction::clear_global_interactions();
     crate::services::admission_policy::clear_dynamic_auth_relays();
+    crate::stores::social::wot_store::clear_wot_state();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
     // failed deltas.
@@ -204,6 +205,7 @@ fn reset_per_account_content() {
     crate::stores::webbookmarks::reset();
     crate::stores::audio::radio_favorites::reset();
     crate::stores::social::group_store::reset_account_state();
+    crate::stores::social::marmot_store::reset();
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
@@ -402,6 +404,10 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/dms.rs", "CONVERSATIONS", "stores/social/dms.rs"),
     ("stores/social/dms.rs", "DECRYPTED_BY_PARTNER", "stores/social/dms.rs"),
     ("stores/social/dms.rs", "LAST_DM_SYNC", "stores/social/dms.rs"),
+    ("stores/social/marmot_store.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
+    ("stores/social/marmot_store.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
+    ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
+    ("stores/social/marmot_store.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
     ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES", "stores/social/pinned_communities.rs"),
     ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES_SYNC_STATUS", "stores/social/pinned_communities.rs"),
     ("stores/social/pinned_notes.rs", "PINNED_EVENTS", "stores/social/pinned_notes.rs"),
@@ -562,6 +568,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ui/emoji_store.rs", "RECENT_EMOJIS"),
     ("stores/ui/i18n.rs", "ACTIVE_LOCALE"),
     ("stores/ui/i18n.rs", "LOCALE_OVERRIDE"),
+    ("stores/ui/notices.rs", "USER_NOTICES"),
     ("stores/ui/online_status.rs", "ONLINE_STATUS"),
     ("stores/ui/scroll_restore.rs", "HOME_SCROLL_ANCHOR"),
     ("stores/ui/scroll_restore.rs", "PENDING_SCROLL_TARGET"),

@@ -176,7 +176,9 @@ pub fn DMs() -> Element {
     let mut refreshing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut selected_conversation = use_signal(|| None::<String>);
+    let selected_mls_group = use_signal(|| None::<String>);
     let mut new_dm_mode = use_signal(|| false);
+    let mut active_tab = use_signal(|| "known");
     let mut previews = use_signal(HashMap::<String, String>::new);
     let mut decrypting = use_signal(|| false);
     // Single unified loading effect. Gates on three conditions:
@@ -208,6 +210,9 @@ pub fn DMs() -> Element {
             if !user_relays_applied {
                 return;
             }
+            spawn(async move {
+                crate::stores::social::wot_store::refresh_local_wot_from_db().await;
+            });
             loading.set(true);
             error.set(None);
             spawn(async move {
@@ -425,17 +430,100 @@ pub fn DMs() -> Element {
                     div { class: "flex-1 flex overflow-hidden h-full",
                         div { class: "w-full sm:w-80 border-r border-border overflow-y-auto shrink-0 scrollbar-hide",
                             {
-                                let conversations = dms::get_conversations_sorted();
-                                if conversations.is_empty() && !*new_dm_mode.read() {
-                                    rsx! {
-                                        div { class: "text-center py-12 px-4",
-                                            div { class: "text-6xl mb-4", "📭" }
-                                            h3 { class: "text-lg font-semibold mb-2", "No messages yet" }
-                                            p { class: "text-sm text-muted-foreground", "Start a conversation by clicking '+ New DM'" }
+                                let all_conversations = dms::get_conversations_sorted();
+                                let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default();
+                                let is_known_convo = |c: &dms::Conversation| -> bool {
+                                    // Known if we have ever sent a message in this thread OR any participant is in local 2-hop WoT / NIP-85.
+                                    if !my_pk_hex.is_empty()
+                                        && c.messages.iter().any(|m| m.sender().to_hex() == my_pk_hex)
+                                    {
+                                        return true;
+                                    }
+                                    let peers = if c.participants.is_empty() {
+                                        vec![c.pubkey.clone()]
+                                    } else {
+                                        c.participants.clone()
+                                    };
+                                    peers.iter().any(|pk| {
+                                        pk == my_pk_hex
+                                            || crate::stores::social::wot_store::is_known_or_trusted(pk)
+                                    })
+                                };
+                                let (known_convos, request_convos): (Vec<_>, Vec<_>) =
+                                    all_conversations.into_iter().partition(is_known_convo);
+                                let known_count = known_convos.len();
+                                let requests_count = request_convos.len();
+                                let mls_count =
+                                    crate::stores::social::marmot_store::MARMOT_GROUPS.read().len()
+                                        + crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+                                            .read()
+                                            .len();
+                                let current_tab = *active_tab.read();
+                                let showing_requests = current_tab == "requests";
+                                let showing_mls = current_tab == "mls";
+                                let conversations = if showing_requests {
+                                    request_convos
+                                } else {
+                                    known_convos
+                                };
+                                rsx! {
+                                    div { class: "flex border-b border-border bg-background/80 sticky top-0 z-10",
+                                        button {
+                                            r#type: "button",
+                                            class: if current_tab == "known" {
+                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                            } else {
+                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                            },
+                                            onclick: move |_| active_tab.set("known"),
+                                            "Known ({known_count})"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if showing_requests {
+                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                            } else {
+                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                            },
+                                            onclick: move |_| active_tab.set("requests"),
+                                            "Requests ({requests_count})"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if showing_mls {
+                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                            } else {
+                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                            },
+                                            onclick: move |_| {
+                                                active_tab.set("mls");
+                                                new_dm_mode.set(false);
+                                                spawn(async move {
+                                                    let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
+                                                });
+                                            },
+                                            "MLS ({mls_count})"
                                         }
                                     }
-                                } else {
-                                    rsx! {
+                                    if showing_mls {
+                                        crate::components::marmot_groups_panel::MarmotGroupsSidebar {
+                                            selected_group_id: selected_mls_group,
+                                        }
+                                    } else if conversations.is_empty() && !*new_dm_mode.read() {
+                                        div { class: "text-center py-12 px-4",
+                                            div { class: "text-6xl mb-4", "📭" }
+                                            h3 { class: "text-lg font-semibold mb-2",
+                                                if showing_requests { "No message requests" } else { "No messages yet" }
+                                            }
+                                            p { class: "text-sm text-muted-foreground",
+                                                if showing_requests {
+                                                    "Messages from accounts outside your Web of Trust appear here."
+                                                } else {
+                                                    "Start a conversation by clicking '+ New DM'"
+                                                }
+                                            }
+                                        }
+                                    } else {
                                         div { class: "divide-y divide-border",
                                             for conversation in conversations {
                                                 {
@@ -462,7 +550,26 @@ pub fn DMs() -> Element {
                             }
                         }
                         div { class: "flex-1 flex flex-col overflow-hidden",
-                            if *new_dm_mode.read() {
+                            if *active_tab.read() == "mls" {
+                                if let Some(gid) = selected_mls_group.read().as_ref() {
+                                    crate::components::marmot_groups_panel::MarmotGroupChatView {
+                                        key: "{gid}",
+                                        mls_group_id_hex: gid.clone(),
+                                    }
+                                } else {
+                                    div { class: "flex-1 flex items-center justify-center",
+                                        div { class: "text-center text-muted-foreground max-w-xs px-4",
+                                            div { class: "text-5xl mb-3", "🔐" }
+                                            p { class: "text-sm font-medium text-foreground mb-1",
+                                                "Marmot MLS Encrypted Groups"
+                                            }
+                                            p { class: "text-xs",
+                                                "Forward-secret, post-compromise secure group chat over Nostr (kinds 30443 / 444 / 445)."
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if *new_dm_mode.read() {
                                 NewDMComposer {
                                     on_cancel: move |_| new_dm_mode.set(false),
                                     on_send: move |recipient: String| {

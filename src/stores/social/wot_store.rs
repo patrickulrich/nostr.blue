@@ -1,0 +1,405 @@
+//! Local per-account 2-hop Web-of-Trust index, NIP-85 Trusted Assertion overlay,
+//! and follow-authored NIP-56 report index.
+//!
+//! Built strictly from locally cached kind-3 contact lists, kind-10040/30382
+//! NIP-85 assertions, and kind-1984 reports authored by direct follows — zero
+//! third-party tracking API calls required.
+
+use crate::stores::{auth_store, nostr_client};
+use nostr::event::{Event, Kind};
+use nostr::filter::Filter;
+use nostr::key::PublicKey;
+use nostrblue_protocol::nip85::{
+    self, KIND_TRUSTED_PROVIDERS, KIND_USER_ASSERTION, TrustedProvider,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
+
+/// A follow-authored NIP-56 report recorded against an event or pubkey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowReport {
+    pub reporter_pubkey: String,
+    pub report_type: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WotIndex {
+    self_pubkey: Option<String>,
+    /// Direct follows (hop 1).
+    follows: HashSet<String>,
+    /// Second-hop follows -> number of distinct direct follows who follow them.
+    second_hop_counts: HashMap<String, u32>,
+    /// NIP-85 trusted providers declared in user's kind-10040.
+    trusted_providers: Vec<TrustedProvider>,
+    /// NIP-85 user rank assertions (0..=100) from trusted providers: `target_pubkey -> rank`.
+    nip85_user_ranks: HashMap<String, u8>,
+    /// Follow-authored NIP-56 reports indexed by target event hex id.
+    event_reports: HashMap<String, Vec<FollowReport>>,
+    /// Follow-authored NIP-56 reports indexed by target pubkey hex.
+    pubkey_reports: HashMap<String, Vec<FollowReport>>,
+}
+
+impl WotIndex {
+    fn distance(&self, pubkey_hex: &str) -> Option<u8> {
+        if self.self_pubkey.as_deref() == Some(pubkey_hex) {
+            return Some(0);
+        }
+        if self.follows.contains(pubkey_hex) {
+            return Some(1);
+        }
+        if self.second_hop_counts.contains_key(pubkey_hex) {
+            return Some(2);
+        }
+        None
+    }
+
+    fn score(&self, pubkey_hex: &str) -> u8 {
+        let local = match self.distance(pubkey_hex) {
+            Some(0) => 100,
+            Some(1) => 85,
+            Some(2) => {
+                let mutuals = *self.second_hop_counts.get(pubkey_hex).unwrap_or(&1);
+                (25 + mutuals.min(10) * 5).min(75) as u8
+            }
+            _ => 0,
+        };
+        if let Some(&provider_rank) = self.nip85_user_ranks.get(pubkey_hex) {
+            if local == 0 {
+                provider_rank
+            } else {
+                // Blend local graph (70%) + trusted NIP-85 assertion (30%).
+                (((local as u16) * 7 + (provider_rank as u16) * 3) / 10).min(100) as u8
+            }
+        } else {
+            local
+        }
+    }
+
+    fn is_known(&self, pubkey_hex: &str) -> bool {
+        self.distance(pubkey_hex).is_some()
+            || self
+                .nip85_user_ranks
+                .get(pubkey_hex)
+                .is_some_and(|&rank| rank >= 25)
+    }
+
+    fn ingest_follow_contacts(&mut self, follow_contacts: &[Event]) {
+        self.second_hop_counts.clear();
+        for ev in follow_contacts {
+            let author = ev.pubkey.to_hex();
+            if !self.follows.contains(&author) {
+                continue;
+            }
+            let mut seen_in_list = HashSet::new();
+            for pk in ev.tags.public_keys() {
+                let hex = pk.to_hex();
+                if self.self_pubkey.as_deref() == Some(hex.as_str()) || self.follows.contains(&hex)
+                {
+                    continue;
+                }
+                if seen_in_list.insert(hex.clone()) {
+                    *self.second_hop_counts.entry(hex).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    fn ingest_follow_reports(&mut self, report_events: &[Event]) {
+        self.event_reports.clear();
+        self.pubkey_reports.clear();
+        for ev in report_events {
+            if ev.kind != Kind::Reporting {
+                continue;
+            }
+            let reporter = ev.pubkey.to_hex();
+            let is_trusted_reporter =
+                self.self_pubkey.as_deref() == Some(reporter.as_str()) || self.follows.contains(&reporter);
+            if !is_trusted_reporter {
+                continue;
+            }
+            for tag in ev.tags.iter() {
+                let slice = tag.as_slice();
+                let Some(kind) = slice.first().map(String::as_str) else {
+                    continue;
+                };
+                let Some(target) = slice.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
+                    continue;
+                };
+                let report_type = slice
+                    .get(2)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "other".to_string());
+                match kind {
+                    "e" if target.len() == 64 => {
+                        let list = self.event_reports.entry(target).or_default();
+                        if !list.iter().any(|r| r.reporter_pubkey == reporter) {
+                            list.push(FollowReport {
+                                reporter_pubkey: reporter.clone(),
+                                report_type,
+                            });
+                        }
+                    }
+                    "p" if target.len() == 64 => {
+                        let list = self.pubkey_reports.entry(target).or_default();
+                        if !list.iter().any(|r| r.reporter_pubkey == reporter) {
+                            list.push(FollowReport {
+                                reporter_pubkey: reporter.clone(),
+                                report_type,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn ingest_user_assertions(&mut self, assertions: &[Event]) {
+        let allowed_providers: HashSet<&str> = self
+            .trusted_providers
+            .iter()
+            .filter(|p| p.assertion_kind == KIND_USER_ASSERTION && p.metric_tag == "rank")
+            .map(|p| p.provider_pubkey.as_str())
+            .collect();
+        if allowed_providers.is_empty() {
+            return;
+        }
+        let mut newest: HashMap<String, (u64, u8)> = HashMap::new();
+        for ev in assertions {
+            let Some(parsed) = nip85::parse_user_assertion(ev) else {
+                continue;
+            };
+            if !allowed_providers.contains(parsed.provider_pubkey.as_str()) {
+                continue;
+            }
+            let Some(rank) = parsed.rank else {
+                continue;
+            };
+            let entry = newest
+                .entry(parsed.target_pubkey)
+                .or_insert((0, rank));
+            if parsed.created_at >= entry.0 {
+                *entry = (parsed.created_at, rank);
+            }
+        }
+        self.nip85_user_ranks = newest.into_iter().map(|(k, (_, r))| (k, r)).collect();
+    }
+}
+
+static WOT_INDEX: OnceLock<RwLock<WotIndex>> = OnceLock::new();
+
+fn index() -> &'static RwLock<WotIndex> {
+    WOT_INDEX.get_or_init(|| RwLock::new(WotIndex::default()))
+}
+
+/// Clear all per-account WoT, NIP-85, and follow-report state (called on logout).
+pub fn clear_wot_state() {
+    *index().write().unwrap_or_else(|e| e.into_inner()) = WotIndex::default();
+}
+
+/// Return local hop distance (`0` = self, `1` = follow, `2` = 2nd-hop, `None` = out-of-network).
+#[allow(dead_code)]
+pub fn wot_distance(pubkey_hex: &str) -> Option<u8> {
+    index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .distance(pubkey_hex)
+}
+
+/// Return blended local WoT + NIP-85 trust score in `0..=100`.
+#[allow(dead_code)]
+pub fn wot_score(pubkey_hex: &str) -> u8 {
+    index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .score(pubkey_hex)
+}
+
+/// True if `pubkey_hex` is self, a direct follow, a 2nd-hop follow, or carries
+/// a trusted NIP-85 user rank >= 25.
+pub fn is_known_or_trusted(pubkey_hex: &str) -> bool {
+    if nostr_client::is_following_cached(pubkey_hex) {
+        return true;
+    }
+    index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_known(pubkey_hex)
+}
+
+/// Return follow-authored NIP-56 reports targeting `event_id_hex`.
+pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
+    index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .event_reports
+        .get(event_id_hex)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Return follow-authored NIP-56 reports targeting `pubkey_hex`.
+#[allow(dead_code)]
+pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
+    index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .pubkey_reports
+        .get(pubkey_hex)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Rebuild the local 2-hop WoT graph, NIP-85 assertions, and follow-authored
+/// NIP-56 reports strictly from the local SDK database (zero relay spam).
+pub async fn refresh_local_wot_from_db() {
+    let Some(my_hex) = auth_store::get_pubkey() else {
+        clear_wot_state();
+        return;
+    };
+    let Ok(my_pk) = PublicKey::parse(&my_hex) else {
+        return;
+    };
+    let Some(client) = nostr_client::get_client() else {
+        return;
+    };
+    let db = client.database();
+
+    // 1. Load user's direct follows from cached kind-3 contact list.
+    let mut follows = HashSet::new();
+    let mut follow_pks = Vec::new();
+    let own_contacts_filter = Filter::new()
+        .author(my_pk)
+        .kind(Kind::ContactList)
+        .limit(1);
+    if let Ok(events) = db.query(own_contacts_filter).await {
+        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+            for pk in latest.tags.public_keys() {
+                let hex = pk.to_hex();
+                if hex != my_hex && follows.insert(hex) {
+                    follow_pks.push(pk);
+                }
+            }
+        }
+    }
+
+    // 2. Load 2nd-hop kind-3 lists & kind-1984 reports authored by direct follows (local DB only).
+    let mut second_hop_events = Vec::new();
+    let mut report_events = Vec::new();
+    if !follow_pks.is_empty() {
+        let capped: Vec<PublicKey> = follow_pks.iter().take(300).copied().collect();
+        let f_contacts = Filter::new()
+            .authors(capped.clone())
+            .kind(Kind::ContactList)
+            .limit(300);
+        if let Ok(events) = db.query(f_contacts).await {
+            second_hop_events.extend(events);
+        }
+        let mut report_authors = capped;
+        report_authors.push(my_pk);
+        let f_reports = Filter::new()
+            .authors(report_authors)
+            .kind(Kind::Reporting)
+            .limit(500);
+        if let Ok(events) = db.query(f_reports).await {
+            report_events.extend(events);
+        }
+    }
+
+    // 3. Load user's NIP-85 kind-10040 provider list & locally cached kind-30382 assertions.
+    let mut providers = Vec::new();
+    let f_providers = Filter::new()
+        .author(my_pk)
+        .kind(Kind::Custom(KIND_TRUSTED_PROVIDERS))
+        .limit(1);
+    if let Ok(events) = db.query(f_providers).await {
+        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+            providers = nip85::parse_trusted_providers(latest.tags.as_slice());
+        }
+    }
+    let mut user_assertions = Vec::new();
+    let provider_pks: Vec<PublicKey> = providers
+        .iter()
+        .filter(|p| p.assertion_kind == KIND_USER_ASSERTION)
+        .filter_map(|p| PublicKey::parse(&p.provider_pubkey).ok())
+        .collect();
+    if !provider_pks.is_empty() {
+        let f_assertions = Filter::new()
+            .authors(provider_pks)
+            .kind(Kind::Custom(KIND_USER_ASSERTION))
+            .limit(1000);
+        if let Ok(events) = db.query(f_assertions).await {
+            user_assertions.extend(events);
+        }
+    }
+
+    let mut next = WotIndex {
+        self_pubkey: Some(my_hex),
+        follows,
+        trusted_providers: providers,
+        ..Default::default()
+    };
+    next.ingest_follow_contacts(&second_hop_events);
+    next.ingest_follow_reports(&report_events);
+    next.ingest_user_assertions(&user_assertions);
+    *index().write().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    #[test]
+    fn computes_two_hop_wot_and_filters_reports_to_follows_only() {
+        let me = Keys::generate();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let stranger = Keys::generate();
+        let target_eid = "c".repeat(64);
+
+        let mut idx = WotIndex {
+            self_pubkey: Some(me.public_key().to_hex()),
+            follows: HashSet::from([alice.public_key().to_hex()]),
+            ..Default::default()
+        };
+
+        // Alice follows Bob -> Bob becomes hop 2.
+        let alice_contacts = EventBuilder::new(Kind::ContactList, "")
+            .tags(vec![Tag::public_key(bob.public_key())])
+            .finalize(&alice)
+            .unwrap();
+        idx.ingest_follow_contacts(&[alice_contacts]);
+
+        assert_eq!(idx.distance(&me.public_key().to_hex()), Some(0));
+        assert_eq!(idx.distance(&alice.public_key().to_hex()), Some(1));
+        assert_eq!(idx.distance(&bob.public_key().to_hex()), Some(2));
+        assert_eq!(idx.distance(&stranger.public_key().to_hex()), None);
+        assert!(idx.is_known(&bob.public_key().to_hex()));
+        assert!(!idx.is_known(&stranger.public_key().to_hex()));
+
+        // Alice (followed) reports target_eid -> recorded; stranger's report -> ignored.
+        let alice_report = EventBuilder::new(Kind::Reporting, "")
+            .tags(vec![Tag::custom(
+                "e",
+                vec![target_eid.clone(), "spam".to_string()],
+            )])
+            .finalize(&alice)
+            .unwrap();
+        let stranger_report = EventBuilder::new(Kind::Reporting, "")
+            .tags(vec![Tag::custom(
+                "e",
+                vec![target_eid.clone(), "impersonation".to_string()],
+            )])
+            .finalize(&stranger)
+            .unwrap();
+        idx.ingest_follow_reports(&[alice_report, stranger_report]);
+
+        let reports = idx.event_reports.get(&target_eid).expect("report recorded");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].reporter_pubkey, alice.public_key().to_hex());
+        assert_eq!(reports[0].report_type, "spam");
+    }
+}

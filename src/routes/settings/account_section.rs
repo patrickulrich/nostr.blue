@@ -12,6 +12,9 @@ pub(super) fn render_account_info() -> Element {
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut copy_status = use_signal(|| None::<String>);
     let mut logout_error = use_signal(|| None::<String>);
+    let mut roster = use_signal(crate::stores::account_roster::load_roster);
+    let mut switching = use_signal(|| false);
+    let mut pow_bits = use_signal(crate::stores::publish_queue::signing::default_pow_difficulty);
     let copy_to_clipboard = move |text: String, label: &str| {
         let label = label.to_string();
         spawn(async move {
@@ -173,6 +176,99 @@ pub(super) fn render_account_info() -> Element {
                         #[cfg(feature = "mobile_platform")]
                         Some(auth_store::LoginMethod::AndroidSigner) => "📱 Android Signer (NIP-55)",
                         None => "Unknown",
+                    }
+                }
+            }
+            div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg space-y-2",
+                div { class: "flex items-center justify-between",
+                    p { class: "text-sm font-medium text-gray-600 dark:text-gray-400",
+                        "⛏️ NIP-13 Proof-of-Work Difficulty"
+                    }
+                    span { class: "text-xs font-mono text-gray-700 dark:text-gray-300",
+                        if *pow_bits.read() == 0 {
+                            "Off"
+                        } else {
+                            "{*pow_bits.read()} bits"
+                        }
+                    }
+                }
+                input {
+                    r#type: "range",
+                    min: "0",
+                    max: "24",
+                    step: "4",
+                    value: "{*pow_bits.read()}",
+                    class: "w-full accent-primary",
+                    oninput: move |evt| {
+                        if let Ok(val) = evt.value().parse::<u8>() {
+                            pow_bits.set(val);
+                            crate::stores::publish_queue::signing::set_default_pow_difficulty(val);
+                        }
+                    },
+                }
+                p { class: "text-xs text-gray-500 dark:text-gray-400",
+                    "Mines leading zero bits on public notes to resist relay spam filters (auth, drafts, and list events are never mined)."
+                }
+            }
+            if roster.read().len() > 1 {
+                div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg space-y-2",
+                    p { class: "text-sm font-medium text-gray-600 dark:text-gray-400",
+                        "👥 Saved Accounts"
+                    }
+                    div { class: "space-y-2",
+                        for acct in roster.read().iter().cloned() {
+                            {
+                                let is_active = auth.pubkey.as_deref() == Some(acct.pubkey_hex.as_str());
+                                let pk_switch = acct.pubkey_hex.clone();
+                                let pk_remove = acct.pubkey_hex.clone();
+                                let label = acct
+                                    .display_name
+                                    .clone()
+                                    .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&acct.pubkey_hex));
+                                rsx! {
+                                    div {
+                                        key: "roster-{acct.pubkey_hex}",
+                                        class: "flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs",
+                                        div { class: "min-w-0",
+                                            p { class: "font-medium truncate", "{label}" }
+                                            p { class: "text-muted-foreground", "{acct.method.label()}" }
+                                        }
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            if is_active {
+                                                span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary font-medium", "Active" }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *switching.read(),
+                                                    class: "px-2.5 py-1 rounded bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let pk = pk_switch.clone();
+                                                        switching.set(true);
+                                                        spawn(async move {
+                                                            if let Err(e) = auth_store::switch_to_account(&pk).await {
+                                                                logout_error.set(Some(e));
+                                                            }
+                                                            roster.set(crate::stores::account_roster::load_roster());
+                                                            switching.set(false);
+                                                        });
+                                                    },
+                                                    "Switch"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2 py-1 rounded text-muted-foreground hover:text-destructive",
+                                                    onclick: move |_| {
+                                                        crate::stores::account_roster::remove_account(&pk_remove);
+                                                        roster.set(crate::stores::account_roster::load_roster());
+                                                    },
+                                                    "✕"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

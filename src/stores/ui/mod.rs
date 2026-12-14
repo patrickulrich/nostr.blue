@@ -6,6 +6,7 @@ pub mod back_navigation;
 pub mod emoji_store;
 pub mod i18n;
 pub mod mention_mru;
+pub mod notices;
 pub mod notifications;
 pub mod online_status;
 pub mod p2p_settings;

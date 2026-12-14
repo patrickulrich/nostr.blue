@@ -162,6 +162,15 @@ pub struct ZapModalProps {
     /// Optional subtitle shown beneath the modal title (e.g. chosen poll option).
     #[props(default)]
     pub subtitle: Option<String>,
+    /// Optional NIP-57 zap splits parsed from the target event's `zap` tags.
+    #[props(default)]
+    pub zap_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit>,
+    /// Optional ZapRaiser goal in satoshis parsed from the target event's `zapraiser` tag.
+    #[props(default)]
+    pub zapraiser_target_sats: Option<u64>,
+    /// Current satoshis raised toward the ZapRaiser goal.
+    #[props(default = 0)]
+    pub zapraiser_raised_sats: u64,
     /// Optional callback invoked after payment completes (before closing).
     #[props(default)]
     pub on_success: Option<EventHandler<()>>,
@@ -191,6 +200,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
+    let mut split_invoices = use_signal(Vec::<(String, u64, String)>::new);
     let webln_available = lightning::webln_available();
     let toast = consume_toast();
     #[cfg(feature = "cashu")]
@@ -252,6 +262,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         }
         props.on_close.call(());
     };
+    let zap_splits_for_view = props.zap_splits.clone();
     let handle_zap = move |_| {
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
@@ -282,10 +293,12 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         let visibility = *zap_visibility.read();
         let event_id_str = props.event_id.clone();
         let relay_hints = props.relay_hints.clone();
+        let zap_splits = props.zap_splits.clone();
         let toast_api = toast;
         loading.set(true);
         error_msg.set(None);
         invoice.set(None);
+        split_invoices.set(Vec::new());
         spawn(async move {
             let signer_type = match signer::get_signer() {
                 Some(s) => s,
@@ -293,14 +306,6 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     error_msg.set(Some(
                         "No signer available. Please connect a signer first.".to_string(),
                     ));
-                    loading.set(false);
-                    return;
-                }
-            };
-            let recipient_pubkey = match PublicKey::parse(&recipient_pubkey_str) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    error_msg.set(Some(format!("Invalid recipient pubkey: {}", e)));
                     loading.set(false);
                     return;
                 }
@@ -323,6 +328,172 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 loading.set(false);
                 return;
             }
+            // General NIP-57 multi-recipient zap split flow (largest-remainder exact sat allocation).
+            if zap_splits.len() >= 2 {
+                let allocations =
+                    nostrblue_protocol::zap_splits::compute_zap_split_allocations(&zap_splits, amount);
+                let msg_opt = (!message.is_empty()).then(|| message.clone());
+                let futs = allocations.into_iter().filter(|a| a.amount_sats > 0).map(|alloc| {
+                    let relays_base = relays.clone();
+                    let extra_tags = extra_tags.clone();
+                    let signer_clone = signer_type.clone();
+                    let msg_clone = msg_opt.clone();
+                    async move {
+                        let pk = PublicKey::parse(&alloc.split.pubkey_hex)
+                            .map_err(|e| format!("Invalid split pubkey: {e}"))?;
+                        let profile = crate::stores::profiles::fetch_profile(alloc.split.pubkey_hex.clone())
+                            .await
+                            .ok();
+                        let meta = profile
+                            .as_ref()
+                            .map(crate::stores::profiles::profile_to_metadata);
+                        let label = profile
+                            .as_ref()
+                            .map(|p| p.get_display_name())
+                            .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&alloc.split.pubkey_hex));
+                        let s_lud16 = meta.as_ref().and_then(|m| m.lud16.clone());
+                        let s_lud06 = meta.as_ref().and_then(|m| m.lud06.clone());
+                        if s_lud16.is_none() && s_lud06.is_none() {
+                            return Err(format!("{label}: no Lightning address"));
+                        }
+                        let mut target_relays = relays_base;
+                        if let Some(ref hint) = alloc.split.relay_hint {
+                            if let Ok(r) = RelayUrl::parse(hint) {
+                                if !target_relays.contains(&r) {
+                                    target_relays.insert(0, r);
+                                    target_relays.truncate(MAX_RELAYS);
+                                }
+                            }
+                        }
+                        let (pay_info, amount_msats) = lnurl::prepare_zap(
+                            s_lud16.as_deref(),
+                            s_lud06.as_deref(),
+                            alloc.amount_sats,
+                        )
+                        .await
+                        .map_err(|e| format!("{label}: {e}"))?;
+                        let zap_req = match visibility {
+                            ZapVisibility::Public => {
+                                let builder = lnurl::create_zap_request_unsigned(
+                                    pk,
+                                    target_relays,
+                                    amount_msats,
+                                    msg_clone,
+                                    event_id,
+                                    None,
+                                    &extra_tags,
+                                );
+                                sign_event_builder_with_signer(builder, signer_clone)
+                                    .await
+                                    .map_err(|e| format!("{label}: {e}"))?
+                            }
+                            ZapVisibility::Anonymous => dip03::build_anonymous_zap_request(
+                                pk,
+                                target_relays,
+                                amount_msats,
+                                msg_clone,
+                                event_id,
+                                None,
+                                &extra_tags,
+                            )
+                            .map_err(|e| format!("{label}: {e}"))?,
+                            ZapVisibility::Private => dip03::build_private_zap_request(
+                                pk,
+                                target_relays,
+                                amount_msats,
+                                msg_clone,
+                                event_id,
+                                None,
+                                &extra_tags,
+                            )
+                            .await
+                            .map_err(|e| format!("{label}: {e}"))?,
+                        };
+                        let lnurl_param = if s_lud16.is_some() { None } else { s_lud06.as_deref() };
+                        let inv_resp = lnurl::request_zap_invoice(
+                            &pay_info.callback,
+                            amount_msats,
+                            &zap_req,
+                            lnurl_param,
+                        )
+                        .await
+                        .map_err(|e| format!("{label}: {e}"))?;
+                        let req_json = zap_req.as_json();
+                        check_zap_invoice(&inv_resp.pr, amount_msats, &req_json)
+                            .map_err(|e| format!("{label}: {e}"))?;
+                        Ok::<(String, u64, String), String>((label, alloc.amount_sats, inv_resp.pr))
+                    }
+                });
+
+                let results = futures::future::join_all(futs).await;
+                let mut ready: Vec<(String, u64, String)> = Vec::new();
+                let mut failures: Vec<String> = Vec::new();
+                for res in results {
+                    match res {
+                        Ok(item) => ready.push(item),
+                        Err(e) => failures.push(e),
+                    }
+                }
+                if ready.is_empty() {
+                    error_msg.set(Some(format!(
+                        "Could not generate split invoices: {}",
+                        failures.join("; ")
+                    )));
+                    loading.set(false);
+                    return;
+                }
+                let nwc_available = nwc_store::is_connected();
+                if nwc_available || webln_available {
+                    let mut paid = 0usize;
+                    let mut unpaid_manual = Vec::new();
+                    for (label, share_sats, pr) in ready {
+                        let ok = if nwc_available {
+                            nwc_store::pay_invoice(pr.clone()).await.is_ok()
+                        } else {
+                            lightning::pay_webln(&pr).await.is_ok()
+                        };
+                        if ok {
+                            paid += 1;
+                        } else {
+                            unpaid_manual.push((label, share_sats, pr));
+                        }
+                    }
+                    if unpaid_manual.is_empty() && failures.is_empty() {
+                        loading.set(false);
+                        zap_sent(&toast_api, &format!("split zap ({paid} recipients)"));
+                        notify_success();
+                        return;
+                    }
+                    if paid > 0 {
+                        toast_api.info(
+                            format!("Paid {paid} split recipients"),
+                            ToastOptions::new()
+                                .description("Remaining invoices are shown below.")
+                                .duration(Duration::from_secs(3)),
+                        );
+                    }
+                    if !failures.is_empty() {
+                        error_msg.set(Some(failures.join("; ")));
+                    }
+                    split_invoices.set(unpaid_manual);
+                    loading.set(false);
+                    return;
+                }
+                if !failures.is_empty() {
+                    error_msg.set(Some(failures.join("; ")));
+                }
+                split_invoices.set(ready);
+                loading.set(false);
+                return;
+            }
+            let recipient_pubkey = match PublicKey::parse(&recipient_pubkey_str) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    error_msg.set(Some(format!("Invalid recipient pubkey: {}", e)));
+                    loading.set(false);
+                    return;
+                }
+            };
             let (pay_info, amount_msats) =
                 match lnurl::prepare_zap(lud16.as_deref(), lud06.as_deref(), amount).await {
                     Ok(info) => info,
@@ -640,12 +811,86 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
             }
             div { class: "p-4 space-y-4",
-                if let Some(inv) = invoice.read().clone() {
+                if let Some(target_sats) = props.zapraiser_target_sats {
+                    {
+                        let pct = ((props.zapraiser_raised_sats as f64 / target_sats.max(1) as f64) * 100.0).min(100.0);
+                        rsx! {
+                            div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-1.5",
+                                div { class: "flex items-center justify-between text-xs font-medium",
+                                    span { class: "text-amber-700 dark:text-amber-300", "⚡ ZapRaiser Goal" }
+                                    span { class: "font-mono", "{props.zapraiser_raised_sats} / {target_sats} sats ({pct:.0}%)" }
+                                }
+                                div { class: "w-full h-2 rounded-full bg-muted overflow-hidden",
+                                    div {
+                                        class: "h-full bg-amber-500 transition-all",
+                                        style: "width: {pct:.1}%;",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !split_invoices.read().is_empty() {
+                    div { class: "space-y-3",
+                        p { class: "text-sm font-medium", "Pay Split Invoices" }
+                        for (idx, (label, share_sats, pr)) in split_invoices.read().iter().cloned().enumerate() {
+                            div {
+                                key: "split-inv-{idx}",
+                                class: "rounded-lg border border-border p-3 space-y-2",
+                                div { class: "flex items-center justify-between text-xs font-medium",
+                                    span { "{label}" }
+                                    span { class: "text-amber-600 dark:text-amber-400 font-mono", "⚡ {share_sats} sats" }
+                                }
+                                div { class: "flex items-center gap-2",
+                                    input {
+                                        r#type: "text",
+                                        readonly: true,
+                                        value: "{pr}",
+                                        class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                                    }
+                                    crate::components::CopyButton { value: pr.clone() }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(inv) = invoice.read().clone() {
                     LightningInvoicePanel {
                         invoice: inv,
                         on_paid: move |_| notify_success(),
                     }
                 } else {
+                    if zap_splits_for_view.len() >= 2 {
+                        {
+                            let allocs = nostrblue_protocol::zap_splits::compute_zap_split_allocations(
+                                &zap_splits_for_view,
+                                *zap_amount.read(),
+                            );
+                            rsx! {
+                                div { class: "rounded-lg border border-border bg-muted/40 p-3 space-y-1.5",
+                                    div { class: "text-xs font-semibold text-foreground",
+                                        "Zap Split ({allocs.len()} recipients)"
+                                    }
+                                    for alloc in allocs {
+                                        {
+                                            let pk = alloc.split.pubkey_hex.clone();
+                                            let name = crate::stores::profiles::get_profile_tracked(&pk)
+                                                .and_then(|m| m.display_name.or(m.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&pk));
+                                            rsx! {
+                                                div {
+                                                    key: "split-{pk}",
+                                                    class: "flex items-center justify-between text-xs text-muted-foreground",
+                                                    span { class: "truncate", "{name} ({alloc.percentage:.0}%)" }
+                                                    span { class: "font-mono text-foreground shrink-0", "{alloc.amount_sats} sats" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if props.lightning_only {
                         div { class: "bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 text-xs text-amber-700 dark:text-amber-300",
                             "Zap poll votes use Lightning NIP-57 receipts."

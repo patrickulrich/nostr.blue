@@ -1,6 +1,7 @@
 //! Pure Nostr protocol, NIP/NKBIP parsers, content parsing, validation, and
 //! formatting utilities for nostr.blue (zero Dioxus, platform, or store dependencies).
 
+pub mod anti_spam;
 pub mod article_meta;
 pub mod audio;
 pub mod content_filter;
@@ -12,10 +13,13 @@ pub mod event;
 pub mod format;
 pub mod identicon;
 pub mod list_kinds;
+pub mod marmot;
 pub mod media;
 pub mod media_placeholder;
 pub mod media_strip;
 pub mod mention_ranges;
+pub mod nip13_policy;
+pub mod nip85;
 pub mod nips;
 pub mod nkbips;
 pub mod notification_nip78;
@@ -28,6 +32,7 @@ pub mod text;
 pub mod validation;
 pub mod video_kinds;
 pub mod workout_merger;
+pub mod zap_splits;
 pub mod zeroize_string;
 
 pub use nips::{

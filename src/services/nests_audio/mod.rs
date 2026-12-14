@@ -2,7 +2,7 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 mod native;
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
@@ -28,7 +28,7 @@ struct AuthResponse {
     jwt: String,
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 async fn ensure_nest_audio_js() -> Result<(), String> {
     #[cfg(feature = "web")]
     {
@@ -70,7 +70,7 @@ async fn ensure_nest_audio_js() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 async fn eval_nest_js(expr: &str, error_context: &str) -> Result<(), String> {
     ensure_nest_audio_js().await?;
     let result = document::eval(expr)
@@ -93,7 +93,7 @@ async fn eval_nest_js(expr: &str, error_context: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_init(publisher_id: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     eval_nest_js(
@@ -103,7 +103,7 @@ pub async fn js_init(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_connect(
     publisher_id: &str,
     auth_url: &str,
@@ -125,7 +125,7 @@ pub async fn js_connect(
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_publish_audio(publisher_id: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     eval_nest_js(
@@ -135,7 +135,7 @@ pub async fn js_publish_audio(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_subscribe_audio(publisher_id: &str, participant_pubkey: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     let ppk = serde_json::to_string(participant_pubkey).map_err(|e| e.to_string())?;
@@ -146,7 +146,7 @@ pub async fn js_subscribe_audio(publisher_id: &str, participant_pubkey: &str) ->
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_unsubscribe_audio(publisher_id: &str, participant_pubkey: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     let ppk = serde_json::to_string(participant_pubkey).map_err(|e| e.to_string())?;
@@ -157,7 +157,7 @@ pub async fn js_unsubscribe_audio(publisher_id: &str, participant_pubkey: &str) 
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_mute(publisher_id: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     eval_nest_js(
@@ -167,7 +167,7 @@ pub async fn js_mute(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_unmute(publisher_id: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     eval_nest_js(
@@ -177,7 +177,7 @@ pub async fn js_unmute(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     eval_nest_js(
@@ -187,7 +187,7 @@ pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
     let pid = match serde_json::to_string(publisher_id) {
         Ok(p) => p,
@@ -212,7 +212,7 @@ pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
     }
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
     let pid = match serde_json::to_string(publisher_id) {
         Ok(p) => p,
@@ -286,23 +286,23 @@ pub async fn authenticate_with_nest(
     Ok(auth_resp.jwt)
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 fn get_bridge(publisher_id: &str) -> native::NativeBridge {
     native::bridge_or_create(publisher_id)
 }
 
 /// Forget the bridge for `publisher_id` (after a disconnect).
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 fn remove_bridge(publisher_id: &str) {
     native::remove_bridge(publisher_id);
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_init(_publisher_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_connect(
     publisher_id: &str,
     _auth_url: &str,
@@ -315,13 +315,13 @@ pub async fn js_connect(
     bridge.connect(relay_url, namespace, jwt, my_pubkey).await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_publish_audio(publisher_id: &str) -> Result<(), String> {
     let bridge = get_bridge(publisher_id);
     bridge.start_publishing().await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_subscribe_audio(
     publisher_id: &str,
     participant_pubkey: &str,
@@ -330,7 +330,7 @@ pub async fn js_subscribe_audio(
     bridge.subscribe(participant_pubkey).await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_unsubscribe_audio(
     publisher_id: &str,
     participant_pubkey: &str,
@@ -339,19 +339,19 @@ pub async fn js_unsubscribe_audio(
     bridge.unsubscribe(participant_pubkey).await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_mute(publisher_id: &str) -> Result<(), String> {
     let bridge = get_bridge(publisher_id);
     bridge.set_muted(true).await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_unmute(publisher_id: &str) -> Result<(), String> {
     let bridge = get_bridge(publisher_id);
     bridge.set_muted(false).await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     let bridge = get_bridge(publisher_id);
     let result = bridge.disconnect().await;
@@ -359,7 +359,7 @@ pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     result
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
     // Read-only poll: never creates a bridge (creating one spawns an engine).
     native::bridge_or_none(publisher_id)
@@ -367,7 +367,7 @@ pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
         .unwrap_or(ConnectionState::Disconnected)
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
     native::bridge_or_none(publisher_id)
         .map(|bridge| bridge.participant_tracks())
@@ -377,14 +377,14 @@ pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
 /// Read the local microphone peak level (0.0–1.0) for Phase 1.5 speaking
 /// detection. On native (desktop), reads from the encoding thread's shared
 /// AtomicU32. On web/mobile, calls `moq-nest.js`'s `getMicLevel`.
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_get_mic_level(publisher_id: &str) -> f32 {
     native::bridge_or_none(publisher_id)
         .map(|bridge| bridge.get_mic_level())
         .unwrap_or(0.0)
 }
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_get_mic_level(publisher_id: &str) -> f32 {
     let pid = match serde_json::to_string(publisher_id) {
         Ok(p) => p,
@@ -404,7 +404,7 @@ pub async fn js_get_mic_level(publisher_id: &str) -> f32 {
 // Phase 4.1: MoQ ANNOUNCE-based participant discovery.
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_poll_announced_participants(publisher_id: &str) -> Vec<String> {
     let pid = match serde_json::to_string(publisher_id) {
         Ok(p) => p,
@@ -423,7 +423,7 @@ pub async fn js_poll_announced_participants(publisher_id: &str) -> Vec<String> {
     }
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_poll_announced_participants(_publisher_id: &str) -> Vec<String> {
     Vec::new()
 }
@@ -432,7 +432,7 @@ pub async fn js_poll_announced_participants(_publisher_id: &str) -> Vec<String> 
 // Phase 3.2: Per-speaker volume (local hush).
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_set_volume(
     publisher_id: &str,
     participant_pubkey: &str,
@@ -447,7 +447,7 @@ pub async fn js_set_volume(
     .await
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_set_volume(
     _publisher_id: &str,
     _participant_pubkey: &str,
@@ -460,7 +460,7 @@ pub async fn js_set_volume(
 // Phase 3.7: Remote speaking detection (batch per-participant levels).
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "web", feature = "mobile_platform"))]
+#[cfg(not(feature = "native_audio"))]
 pub async fn js_get_all_participant_levels(
     publisher_id: &str,
 ) -> std::collections::HashMap<String, f32> {
@@ -481,7 +481,7 @@ pub async fn js_get_all_participant_levels(
     }
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "native_audio")]
 pub async fn js_get_all_participant_levels(
     publisher_id: &str,
 ) -> std::collections::HashMap<String, f32> {

@@ -61,6 +61,7 @@ pub mod live;
 pub mod login_modal;
 pub mod login_section;
 pub mod markdown_editor;
+pub mod marmot_groups_panel;
 pub mod media;
 pub mod media_uploader;
 pub mod mention_autocomplete;

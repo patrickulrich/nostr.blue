@@ -451,6 +451,20 @@ pub fn NoteCard(
                                     }
                                 }
                                 {
+                                    if let Some(bits) = nostrblue_protocol::nip13_policy::verified_pow_difficulty(&event).filter(|&b| b >= 8) {
+                                        rsx! {
+                                            span { class: "text-muted-foreground text-sm", "·" }
+                                            span {
+                                                class: "inline-flex items-center px-1.5 py-0.5 rounded bg-muted text-[11px] font-mono text-muted-foreground",
+                                                title: "NIP-13 Proof of Work ({bits} leading zero bits)",
+                                                "⛏ {bits}"
+                                            }
+                                        }
+                                    } else {
+                                        rsx! {}
+                                    }
+                                }
+                                {
                                     let edit_info = edit_cache::get_latest_edit_tracked(&event_id);
                                     if let Some(info) = edit_info {
                                         rsx! { EditStatus { edit_info: info, event_id: event_id.clone() } }
@@ -528,6 +542,53 @@ pub fn NoteCard(
                                 rsx! {}
                             }
                         }
+                        {
+                            let follow_reports =
+                                crate::stores::social::wot_store::follow_reports_for_event(&event_id);
+                            if !follow_reports.is_empty() {
+                                let reason = follow_reports[0].report_type.clone();
+                                let count = follow_reports.len();
+                                rsx! {
+                                    div {
+                                        class: "mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive flex items-center gap-1.5",
+                                        span { "⚠" }
+                                        span {
+                                            if count == 1 {
+                                                "Reported by 1 account you follow ({reason})"
+                                            } else {
+                                                "Reported by {count} accounts you follow ({reason})"
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        {
+                            if let Some(target_sats) = nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()) {
+                                let raised = *zap_amount_sats.read();
+                                let pct = ((raised as f64 / target_sats.max(1) as f64) * 100.0).min(100.0);
+                                rsx! {
+                                    div {
+                                        class: "mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 space-y-1",
+                                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                                        div { class: "flex items-center justify-between text-xs",
+                                            span { class: "font-medium text-amber-700 dark:text-amber-300", "⚡ ZapRaiser" }
+                                            span { class: "font-mono text-foreground", "{raised} / {target_sats} sats ({pct:.0}%)" }
+                                        }
+                                        div { class: "w-full h-1.5 rounded-full bg-muted overflow-hidden",
+                                            div {
+                                                class: "h-full bg-amber-500 transition-all",
+                                                style: "width: {pct:.1}%;",
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
                         NoteActionBar {
                             event: (*event).clone(),
                             event_id: event_id.clone(),
@@ -572,6 +633,9 @@ pub fn NoteCard(
                 lud16: author_metadata.read().as_ref().and_then(|m| m.lud16.clone()),
                 lud06: author_metadata.read().as_ref().and_then(|m| m.lud06.clone()),
                 event_id: Some(event_id.clone()),
+                zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
+                zapraiser_raised_sats: *zap_amount_sats.read(),
                 on_close: move |_| {
                     active_modal.set(NoteModal::None);
                 },

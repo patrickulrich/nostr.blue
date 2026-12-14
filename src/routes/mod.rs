@@ -1066,6 +1066,16 @@ fn LayoutBackgroundWatchers() -> Element {
         ));
     }
 
+    // Publish due NIP-37 scheduled posts every 30s while authenticated & online.
+    let _scheduled_posts_loop = use_future(move || async move {
+        loop {
+            crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
+            if *crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+                crate::stores::content::scheduled_posts::publish_due_scheduled_posts().await;
+            }
+        }
+    });
+
     let _mostro_restore = use_future(move || async move {
         use crate::stores::mostro::restore::RestoreStage;
         let mut done = false;
@@ -1265,8 +1275,13 @@ fn Layout() -> Element {
             }
         }
     };
+    let active_locale = *crate::stores::ui::i18n::ACTIVE_LOCALE.read();
+    use_effect(use_reactive(&active_locale, move |loc| {
+        crate::stores::ui::i18n::apply_document_direction(loc);
+    }));
     rsx! {
         div {
+            dir: "{active_locale.text_dir()}",
             class: "min-h-dynamic-screen bg-background transition-colors",
             style: format!(
                 "--persistent-player-offset: {}; --mobile-shell-header-height: calc(var(--safe-area-top) + 57px);",
@@ -1282,7 +1297,7 @@ fn Layout() -> Element {
                 // Tier 1: Desktop permanent navigation drawer (>= 1024px)
                 aside {
                     aria_label: "Primary navigation",
-                    class: "w-[275px] shrink-0 border-r border-border sticky top-0 h-screen hidden lg:block bg-background",
+                    class: "w-[275px] shrink-0 border-e border-border sticky top-0 h-screen hidden lg:block bg-background",
                     div { class: "h-full flex flex-col p-4 overflow-y-auto scrollbar-hide",
                         SidebarNav { mobile: false }
                         if auth.is_authenticated {
@@ -1335,7 +1350,7 @@ fn Layout() -> Element {
                 // Tier 2: Tablet compact icon navigation rail (640px..1024px)
                 aside {
                     aria_label: "Compact navigation rail",
-                    class: "w-[72px] shrink-0 border-r border-border sticky top-0 h-screen hidden sm:flex lg:hidden flex-col items-center py-4 gap-3 bg-background",
+                    class: "w-[72px] shrink-0 border-e border-border sticky top-0 h-screen hidden sm:flex lg:hidden flex-col items-center py-4 gap-3 bg-background",
                     CompactNavRail {}
                 }
                 if *sidebar_open.read() {
@@ -1365,8 +1380,8 @@ fn Layout() -> Element {
                 }
                 main {
                     class: match is_wide_page {
-                        true => "w-full flex-1 min-w-0 overflow-x-hidden border-r border-border pb-20 sm:pb-safe-player",
-                        false => "w-full max-w-[600px] shrink grow border-r border-border pb-20 sm:pb-safe-player",
+                        true => "w-full flex-1 min-w-0 overflow-x-hidden border-e border-border pb-20 sm:pb-safe-player",
+                        false => "w-full max-w-[600px] shrink grow border-e border-border pb-20 sm:pb-safe-player",
                     },
                     div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border lg:hidden pt-safe-top",
                         div { class: "flex items-center justify-between p-4",

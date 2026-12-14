@@ -46,6 +46,20 @@ impl Locale {
         }
     }
 
+    /// Whether this locale uses right-to-left script direction.
+    pub fn is_rtl(self) -> bool {
+        is_rtl_language_code(self.code())
+    }
+
+    /// HTML `dir` attribute value (`"rtl"` or `"ltr"`).
+    pub fn text_dir(self) -> &'static str {
+        if self.is_rtl() {
+            "rtl"
+        } else {
+            "ltr"
+        }
+    }
+
     /// Native display name for the language picker.
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -1269,6 +1283,166 @@ pub fn tr_with_locale_args(key: &str, locale: Locale, args: &[(&str, &str)]) -> 
     out
 }
 
+/// Returns `true` when a BCP-47 language tag refers to a right-to-left script
+/// (Arabic, Hebrew, Persian, Urdu, Yiddish, Pashto, Divehi).
+pub fn is_rtl_language_code(tag: &str) -> bool {
+    let primary = tag
+        .trim()
+        .split(['.', '@', '-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        primary.as_str(),
+        "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "ps" | "dv"
+    )
+}
+
+/// Sync `<html dir="ltr|rtl" lang="...">` on Web/WASM whenever the active locale changes.
+pub fn apply_document_direction(locale: Locale) {
+    #[cfg(feature = "web")]
+    {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(root) = doc.document_element() {
+                let _ = root.set_attribute("dir", locale.text_dir());
+                let _ = root.set_attribute("lang", locale.code());
+            }
+        }
+    }
+    #[cfg(not(feature = "web"))]
+    let _ = locale;
+}
+
+/// CLDR cardinal plural categories (Unicode LDML).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PluralCategory {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+impl PluralCategory {
+    /// Key suffix convention (`<base>.zero`, `<base>.one`, ..., `<base>.other`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Few => "few",
+            Self::Many => "many",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Resolve the CLDR cardinal [`PluralCategory`] for a BCP-47 language tag and integer `n`.
+pub fn plural_category_for_code(lang_code: &str, n: u64) -> PluralCategory {
+    let primary = lang_code
+        .trim()
+        .split(['.', '@', '-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let mod10 = n % 10;
+    let mod100 = n % 100;
+    match primary.as_str() {
+        // French / Portuguese / Hindi / Armenian: 0 and 1 are singular ("one")
+        "fr" | "pt" | "hi" | "hy" => {
+            if n <= 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+        // East & South Slavic (Russian, Ukrainian, Serbian, Croatian, Bosnian)
+        "ru" | "uk" | "sr" | "hr" | "bs" => {
+            if mod10 == 1 && mod100 != 11 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        // Polish
+        "pl" => {
+            if n == 1 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        // Arabic (full 6-category CLDR rule)
+        "ar" => match n {
+            0 => PluralCategory::Zero,
+            1 => PluralCategory::One,
+            2 => PluralCategory::Two,
+            _ if (3..=10).contains(&mod100) => PluralCategory::Few,
+            _ if (11..=99).contains(&mod100) => PluralCategory::Many,
+            _ => PluralCategory::Other,
+        },
+        // CJK, Thai, Vietnamese, Indonesian, Malay, Turkish: no plural inflection
+        "ja" | "zh" | "ko" | "th" | "vi" | "id" | "ms" | "tr" => PluralCategory::Other,
+        // Germanic / Romance default (en, de, es, it, nl, sv, ...)
+        _ => {
+            if n == 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+    }
+}
+
+/// Resolve the CLDR cardinal [`PluralCategory`] for a supported [`Locale`].
+pub fn plural_category(locale: Locale, n: u64) -> PluralCategory {
+    plural_category_for_code(locale.code(), n)
+}
+
+/// Plural-aware translation lookup with automatic `{count}` interpolation.
+///
+/// Looks up `<base_key>.<category>`, then `<base_key>_<category>`, falling
+/// back to `<base_key>.other`, `<base_key>_many`, and finally `<base_key>`.
+pub fn tr_plural_with_locale(
+    base_key: &str,
+    locale: Locale,
+    count: u64,
+    extra_args: &[(&str, &str)],
+) -> String {
+    let cat = plural_category(locale, count);
+    let suffix = cat.suffix();
+    let candidates = [
+        format!("{base_key}.{suffix}"),
+        format!("{base_key}_{suffix}"),
+        format!("{base_key}.other"),
+        format!("{base_key}_many"),
+    ];
+    let raw = candidates
+        .iter()
+        .find_map(|candidate| {
+            let resolved = tr_with_locale(candidate, locale);
+            (resolved != *candidate).then_some(resolved)
+        })
+        .unwrap_or_else(|| tr_with_locale(base_key, locale));
+    let count_str = count.to_string();
+    let mut out = raw.replace("{count}", &count_str);
+    for (name, value) in extra_args {
+        let placeholder = format!("{{{name}}}");
+        out = out.replace(&placeholder, value);
+    }
+    out
+}
+
+/// Reactive plural-aware translation using `ACTIVE_LOCALE`.
+pub fn tr_plural(base_key: &str, count: u64, extra_args: &[(&str, &str)]) -> String {
+    tr_plural_with_locale(base_key, *ACTIVE_LOCALE.read(), count, extra_args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,6 +1523,48 @@ mod tests {
     fn test_resolve_locale_from_tags_priority() {
         assert_eq!(resolve_locale_from_tags(["ja-JP", "fr-CA", "en-US"]), Locale::Fr);
         assert_eq!(resolve_locale_from_tags(["C.UTF-8", "POSIX"]), Locale::En);
+    }
+
+    #[test]
+    fn test_cldr_plural_categories_and_rtl_detection() {
+        // English: 1 -> One, 0 & 2 -> Other
+        assert_eq!(plural_category(Locale::En, 0), PluralCategory::Other);
+        assert_eq!(plural_category(Locale::En, 1), PluralCategory::One);
+        assert_eq!(plural_category(Locale::En, 2), PluralCategory::Other);
+
+        // French: 0 and 1 -> One, 2 -> Other
+        assert_eq!(plural_category(Locale::Fr, 0), PluralCategory::One);
+        assert_eq!(plural_category(Locale::Fr, 1), PluralCategory::One);
+        assert_eq!(plural_category(Locale::Fr, 2), PluralCategory::Other);
+
+        // Russian: 1/21 -> One, 2/23 -> Few, 5/11/12 -> Many
+        assert_eq!(plural_category_for_code("ru", 1), PluralCategory::One);
+        assert_eq!(plural_category_for_code("ru", 21), PluralCategory::One);
+        assert_eq!(plural_category_for_code("ru", 2), PluralCategory::Few);
+        assert_eq!(plural_category_for_code("ru", 23), PluralCategory::Few);
+        assert_eq!(plural_category_for_code("ru", 11), PluralCategory::Many);
+        assert_eq!(plural_category_for_code("ru", 12), PluralCategory::Many);
+        assert_eq!(plural_category_for_code("ru", 5), PluralCategory::Many);
+
+        // Arabic: all 6 categories
+        assert_eq!(plural_category_for_code("ar", 0), PluralCategory::Zero);
+        assert_eq!(plural_category_for_code("ar", 1), PluralCategory::One);
+        assert_eq!(plural_category_for_code("ar", 2), PluralCategory::Two);
+        assert_eq!(plural_category_for_code("ar", 5), PluralCategory::Few);
+        assert_eq!(plural_category_for_code("ar", 15), PluralCategory::Many);
+        assert_eq!(plural_category_for_code("ar", 100), PluralCategory::Other);
+
+        // CJK: always Other
+        assert_eq!(plural_category_for_code("ja", 1), PluralCategory::Other);
+        assert_eq!(plural_category_for_code("zh-Hans", 1), PluralCategory::Other);
+
+        // RTL detection
+        assert!(is_rtl_language_code("ar"));
+        assert!(is_rtl_language_code("ar-SA"));
+        assert!(is_rtl_language_code("he-IL"));
+        assert!(is_rtl_language_code("fa"));
+        assert!(!is_rtl_language_code("en-US"));
+        assert_eq!(Locale::En.text_dir(), "ltr");
     }
 
     #[test]
