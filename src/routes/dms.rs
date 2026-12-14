@@ -1,3 +1,6 @@
+use crate::components::chat_message_text::{
+    aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
+};
 use crate::components::{ClientInitializing, LoginModal, SensitiveContent};
 use crate::routes::Route;
 use crate::stores::dms::{
@@ -329,6 +332,7 @@ pub fn DMs() -> Element {
                             div { class: "flex-1 flex overflow-hidden h-full",
                                 div { class: "{sidebar_visibility}",
                                     {
+                                        let _wot_version = *crate::stores::social::wot_store::WOT_VERSION.read();
                                         let all_conversations = dms::get_conversations_sorted();
                                         let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default();
                                         let is_known_convo = |c: &dms::Conversation| -> bool {
@@ -636,6 +640,11 @@ fn ConversationView(
     let mut sending = use_signal(|| false);
     let uploading_media = use_signal(|| false);
     let media_picker = use_file_picker();
+    let mut reply_to = use_signal(|| Option::<(nostr::event::EventId, String)>::None);
+    let mut expiration_secs = use_signal(|| Option::<u64>::None);
+    let mut editing_subject = use_signal(|| false);
+    let mut subject_draft = use_signal(String::new);
+    let mut delivery_modal_record = use_signal(|| Option::<dms::DmDeliveryRecord>::None);
     let mut decrypt_loading = use_signal(|| true);
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let mut missing_inbox_peers = use_signal(Vec::<String>::new);
@@ -772,8 +781,13 @@ fn ConversationView(
         let preview_cb = on_preview_update;
         let recipient_for_preview = recipient.clone();
         let content_for_preview = content.clone();
+        let active_reply = reply_to.read().as_ref().map(|(id, _)| *id);
+        let active_ttl = *expiration_secs.read();
+        let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
         spawn(async move {
-            match dms::send_dm(recipient, content).await {
+            match dms::send_dm_full(recipient, content, active_reply, current_subject, active_ttl)
+                .await
+            {
                 Ok(result) => {
                     sending.set(false);
                     let rate = result.success_rate();
@@ -787,6 +801,7 @@ fn ConversationView(
                         }
                     } else if result.has_failures() {
                         message_input.set(String::new());
+                        reply_to.set(None);
                         if let Some(cb) = preview_cb {
                             cb.call((recipient_for_preview, content_for_preview));
                         }
@@ -808,6 +823,7 @@ fn ConversationView(
                         }
                     } else {
                         message_input.set(String::new());
+                        reply_to.set(None);
                         if let Some(cb) = preview_cb {
                             cb.call((recipient_for_preview, content_for_preview));
                         }
@@ -883,7 +899,64 @@ fn ConversationView(
                     class: "w-10 h-10 rounded-full object-cover shrink-0",
                 }
                 div { class: "flex-1 min-w-0",
-                    h3 { class: "font-semibold truncate", "{display_name}" }
+                    if is_group && *editing_subject.read() {
+                        div { class: "flex items-center gap-1.5",
+                            input {
+                                r#type: "text",
+                                class: "px-2 py-1 text-sm rounded border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-blue-500 min-w-0 flex-1",
+                                placeholder: "Group name…",
+                                value: "{subject_draft}",
+                                oninput: move |e| subject_draft.set(e.value()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-2 py-1 text-xs rounded bg-blue-500 text-white font-medium disabled:opacity-50",
+                                disabled: subject_draft.read().trim().is_empty(),
+                                onclick: {
+                                    let ck = pubkey_for_display.clone();
+                                    move |_| {
+                                        let ck = ck.clone();
+                                        let next = subject_draft.read().clone();
+                                        editing_subject.set(false);
+                                        spawn(async move {
+                                            if let Err(e) = dms::update_group_subject(ck, next).await {
+                                                send_feedback.set(Some((false, e)));
+                                            }
+                                        });
+                                    }
+                                },
+                                "Save"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-2 py-1 text-xs rounded border border-border text-muted-foreground",
+                                onclick: move |_| editing_subject.set(false),
+                                "Cancel"
+                            }
+                        }
+                    } else {
+                        div { class: "flex items-center gap-1.5",
+                            h3 { class: "font-semibold truncate", "{display_name}" }
+                            if is_group {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-muted-foreground hover:text-foreground px-1 rounded",
+                                    title: "Edit group name (NIP-14 subject)",
+                                    onclick: {
+                                        let current = convo_snapshot
+                                            .as_ref()
+                                            .and_then(|c| c.subject.clone())
+                                            .unwrap_or_default();
+                                        move |_| {
+                                            subject_draft.set(current.clone());
+                                            editing_subject.set(true);
+                                        }
+                                    },
+                                    "✏️"
+                                }
+                            }
+                        }
+                    }
                     if let Some(nip05_id) = nip05 {
                         p { class: "text-xs text-muted-foreground truncate", "{nip05_id}" }
                     }
@@ -934,6 +1007,11 @@ fn ConversationView(
                 } else {
                     {
                         let all_msgs = partner_messages.read();
+                        let msg_lookup: HashMap<nostr::event::EventId, String> = all_msgs
+                            .iter()
+                            .map(|(m, c)| (m.id(), c.clone()))
+                            .collect();
+                        let delivery_map = dms::DM_DELIVERY_STATUS.read();
                         let (visible_range, hidden_earlier) =
                             crate::hooks::compute_chat_tail_window(all_msgs.len(), *visible_msg_limit.read());
                         let my_pubkey = auth_store::get_pubkey().unwrap_or_default();
@@ -954,29 +1032,66 @@ fn ConversationView(
                                     let enc_type = msg.encryption_type().to_string();
                                     let content_warning = nip36::get_content_warning(msg.tags());
                                     let attachment = msg.encrypted_file_attachment();
-                                    let reply_to_short = msg
-                                        .reply_to_id()
-                                        .map(|id| crate::utils::format::safe_slice(&id.to_hex(), 8).to_string());
+                                    let reply_to_preview = msg.reply_to_id().map(|id| {
+                                        if let Some(orig) = msg_lookup.get(&id) {
+                                            let snippet: String = orig.chars().take(60).collect();
+                                            if orig.chars().count() > 60 {
+                                                format!("{snippet}…")
+                                            } else {
+                                                snippet
+                                            }
+                                        } else {
+                                            format!("#{}", crate::utils::format::safe_slice(&id.to_hex(), 8))
+                                        }
+                                    });
                                     let msg_id = msg.id();
                                     let convo_key_for_react = pubkey_for_display.clone();
-                                    let reactions_for_msg: Vec<String> = convo_snapshot
+                                    let reactions_for_msg: Vec<(String, String)> = convo_snapshot
                                         .as_ref()
                                         .and_then(|c| c.reactions.get(&msg_id))
-                                        .map(|list| list.iter().map(|(_, e)| e.clone()).collect())
+                                        .map(|list| {
+                                            list.iter()
+                                                .map(|(pk, e)| (pk.to_hex(), e.clone()))
+                                                .collect()
+                                        })
                                         .unwrap_or_default();
+                                    let delivery_rec = if is_mine {
+                                        delivery_map.get(&msg_id).cloned()
+                                    } else {
+                                        None
+                                    };
+                                    let reply_snippet_src = content.clone();
                                     rsx! {
                                         div { key: "{msg_id}", class: "nb-virtual-item",
                                             crate::components::CardErrorBoundary {
                                                 MessageBubble {
                                                     content: content.clone(),
                                                     is_mine,
+                                                    our_pubkey: my_pubkey.clone(),
                                                     timestamp: msg.created_at(),
                                                     sender_pubkey,
                                                     encryption_type: enc_type,
                                                     content_warning,
                                                     encrypted_attachment: attachment,
-                                                    reply_to_short,
+                                                    reply_to_preview,
                                                     reactions: reactions_for_msg,
+                                                    delivery: delivery_rec.clone(),
+                                                    on_reply: move |_| {
+                                                        let snippet: String = reply_snippet_src.chars().take(80).collect();
+                                                        reply_to.set(Some((msg_id, snippet)));
+                                                    },
+                                                    on_inspect_delivery: move |_| {
+                                                        if let Some(ref rec) = delivery_rec {
+                                                            delivery_modal_record.set(Some(rec.clone()));
+                                                        }
+                                                    },
+                                                    on_retry_delivery: move |_| {
+                                                        spawn(async move {
+                                                            if let Err(e) = dms::retry_dm(msg_id).await {
+                                                                send_feedback.set(Some((false, format!("Retry failed: {e}"))));
+                                                            }
+                                                        });
+                                                    },
                                                     on_react: move |emoji: String| {
                                                         let ck = convo_key_for_react.clone();
                                                         spawn(async move {
@@ -1028,6 +1143,20 @@ fn ConversationView(
                     }
                 }
             }
+            if let Some((_, ref snippet)) = *reply_to.read() {
+                div { class: "mx-4 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-blue-500 text-xs flex items-center justify-between gap-2",
+                    span { class: "truncate text-muted-foreground",
+                        "↩ Replying to: \"{snippet}\""
+                    }
+                    button {
+                        r#type: "button",
+                        class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
+                        aria_label: "Cancel reply",
+                        onclick: move |_| reply_to.set(None),
+                        "×"
+                    }
+                }
+            }
             div { class: "shrink-0 p-4 border-t border-border",
                 {
                     let pubkey_for_media = pubkey_for_display.clone();
@@ -1039,6 +1168,7 @@ fn ConversationView(
                         move |answer: FilePicked| {
                             let mut uploading_media = uploading_media;
                             let mut send_feedback = send_feedback;
+                            let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
                             match answer {
                                 Ok(file) => {
                                     let ck = ck.clone();
@@ -1052,12 +1182,13 @@ fn ConversationView(
                                             file.bytes,
                                             file.name,
                                             file.mime_type,
-                                            None,
+                                            active_reply,
                                             subj,
                                         )
                                         .await
                                         {
                                             Ok(_) => {
+                                                reply_to.set(None);
                                                 if let Some(cb) = preview_cb {
                                                     cb.call((ck, preview));
                                                 }
@@ -1076,6 +1207,13 @@ fn ConversationView(
                         }
                     };
                     let on_media_picked_btn = on_media_picked.clone();
+                    let current_ttl = *expiration_secs.read();
+                    let ttl_label = match current_ttl {
+                        Some(3600) => "⏱ 1h",
+                        Some(86400) => "⏱ 24h",
+                        Some(604800) => "⏱ 7d",
+                        _ => "⏱",
+                    };
                     rsx! {
                         div { class: "flex gap-2 items-center",
                             input {
@@ -1097,6 +1235,25 @@ fn ConversationView(
                                 } else {
                                     crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
                                 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: if current_ttl.is_some() {
+                                    "px-2 py-2 border border-blue-500/50 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-lg text-xs font-medium transition shrink-0"
+                                } else {
+                                    "px-2 py-2 border border-border hover:bg-accent text-muted-foreground hover:text-foreground rounded-lg text-xs transition shrink-0"
+                                },
+                                title: "Disappearing message timer (NIP-40 expiration)",
+                                onclick: move |_| {
+                                    let next = match *expiration_secs.read() {
+                                        None => Some(3600),
+                                        Some(3600) => Some(86400),
+                                        Some(86400) => Some(604800),
+                                        _ => None,
+                                    };
+                                    expiration_secs.set(next);
+                                },
+                                "{ttl_label}"
                             }
                             input {
                                 r#type: "text",
@@ -1125,6 +1282,49 @@ fn ConversationView(
                     }
                 }
             }
+            if let Some(rec) = delivery_modal_record.read().clone() {
+                div {
+                    class: "fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4",
+                    onclick: move |_| delivery_modal_record.set(None),
+                    div {
+                        class: "bg-background border border-border rounded-xl max-w-md w-full p-4 space-y-3 shadow-lg",
+                        onclick: move |e| e.stop_propagation(),
+                        div { class: "flex items-center justify-between",
+                            h4 { class: "font-semibold text-sm", "Encrypted Delivery Details" }
+                            button {
+                                r#type: "button",
+                                class: "text-muted-foreground hover:text-foreground px-1",
+                                onclick: move |_| delivery_modal_record.set(None),
+                                "×"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            match &rec.status {
+                                dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps…".to_string(),
+                                dms::DmDeliveryStatus::Sent { relay_count } => {
+                                    format!("Status: Queued for delivery across {relay_count} inbox relay(s)")
+                                }
+                                dms::DmDeliveryStatus::Partial { ok, total } => {
+                                    format!("Status: Partial delivery ({ok}/{total} gift wraps queued)")
+                                }
+                                dms::DmDeliveryStatus::Failed(err) => format!("Status: Failed — {err}"),
+                            }
+                        }
+                        div { class: "space-y-1",
+                            p { class: "text-xs font-medium", "Target NIP-17 Inbox Relays (kind 10050)" }
+                            if rec.relays.is_empty() {
+                                p { class: "text-xs text-muted-foreground", "None" }
+                            } else {
+                                ul { class: "text-xs text-muted-foreground space-y-0.5 max-h-40 overflow-y-auto",
+                                    for r in rec.relays.iter() {
+                                        li { key: "{r}", class: "truncate", "• {r}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1132,19 +1332,25 @@ fn ConversationView(
 fn MessageBubble(
     content: String,
     is_mine: bool,
+    #[props(default = String::new())] our_pubkey: String,
     timestamp: nostr::types::time::Timestamp,
     sender_pubkey: String,
     #[props(default = "NIP-17".to_string())] encryption_type: String,
     #[props(default = None)] content_warning: Option<Option<String>>,
     #[props(default = None)] encrypted_attachment: Option<nostrblue_protocol::nip17_media::Nip17FileAttachment>,
-    #[props(default = None)] reply_to_short: Option<String>,
-    #[props(default = Vec::new())] reactions: Vec<String>,
+    #[props(default = None)] reply_to_preview: Option<String>,
+    #[props(default = Vec::new())] reactions: Vec<(String, String)>,
+    #[props(default = None)] delivery: Option<dms::DmDeliveryRecord>,
+    #[props(default = None)] on_reply: Option<EventHandler<()>>,
+    #[props(default = None)] on_inspect_delivery: Option<EventHandler<()>>,
+    #[props(default = None)] on_retry_delivery: Option<EventHandler<()>>,
     #[props(default = None)] on_react: Option<EventHandler<String>>,
 ) -> Element {
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let mut decrypted_media_url = use_signal(|| None::<String>);
     let mut media_decrypt_err = use_signal(|| None::<String>);
     let mut media_loading = use_signal(|| false);
+    let mut show_react_picker = use_signal(|| false);
     let sender_pk = sender_pubkey.clone();
     let sender_pk_for_avatar = sender_pubkey.clone();
     use_effect(move || {
@@ -1205,9 +1411,9 @@ fn MessageBubble(
                 {
                     let message_content = rsx! {
                         div { class: "{bg_color} rounded-2xl px-4 py-2 overflow-hidden",
-                            if let Some(ref reply_id) = reply_to_short {
-                                p { class: "text-[11px] opacity-75 mb-1 border-l-2 border-current/40 pl-2",
-                                    "Replying to #{reply_id}"
+                            if let Some(ref reply_preview) = reply_to_preview {
+                                p { class: "text-[11px] opacity-80 mb-1 border-l-2 border-current/40 pl-2 truncate",
+                                    "↩ {reply_preview}"
                                 }
                             }
                             if let Some(ref att) = encrypted_attachment {
@@ -1277,9 +1483,9 @@ fn MessageBubble(
                                     }
                                 }
                             } else {
-                                p { class: "text-sm whitespace-pre-wrap break-words",
-                                    style: "word-break: break-word; overflow-wrap: anywhere; hyphens: auto;",
-                                    "{content}"
+                                ChatMessageText {
+                                    content: content.clone(),
+                                    on_primary_bg: is_mine,
                                 }
                             }
                         }
@@ -1290,18 +1496,81 @@ fn MessageBubble(
                         message_content
                     }
                 }
-                if !reactions.is_empty() || (encryption_type == "NIP-17" && on_react.is_some()) {
-                    div { class: "flex flex-wrap items-center gap-1 px-2",
-                        for r in reactions.iter() {
-                            span { class: "text-xs px-1.5 py-0.5 rounded-full bg-muted border border-border", "{r}" }
-                        }
-                        if encryption_type == "NIP-17" {
-                            if let Some(handler) = on_react {
-                                button {
-                                    class: "text-xs px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
-                                    title: "React",
-                                    onclick: move |_| handler.call("❤️".to_string()),
-                                    "+❤️"
+                {
+                    let agg_reactions = aggregate_reaction_counts(&reactions, &our_pubkey);
+                    rsx! {
+                        if !agg_reactions.is_empty() || (encryption_type == "NIP-17" && (on_react.is_some() || on_reply.is_some())) {
+                            div { class: "flex flex-wrap items-center gap-1 px-2",
+                                for (emoji, count, mine) in agg_reactions {
+                                    {
+                                        let emoji_for_click = emoji.clone();
+                                        let pill_class = if mine {
+                                            "text-xs px-1.5 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/40 text-blue-600 dark:text-blue-400 transition"
+                                        } else {
+                                            "text-xs px-1.5 py-0.5 rounded-full bg-muted border border-border hover:bg-accent transition"
+                                        };
+                                        rsx! {
+                                            button {
+                                                key: "rx-{emoji}",
+                                                r#type: "button",
+                                                class: "{pill_class}",
+                                                onclick: move |_| {
+                                                    if let Some(handler) = on_react {
+                                                        handler.call(emoji_for_click.clone());
+                                                    }
+                                                },
+                                                if count > 1 {
+                                                    "{emoji} {count}"
+                                                } else {
+                                                    "{emoji}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if encryption_type == "NIP-17" {
+                                    if let Some(reply_handler) = on_reply {
+                                        button {
+                                            r#type: "button",
+                                            class: "text-xs px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
+                                            title: "Reply",
+                                            onclick: move |_| reply_handler.call(()),
+                                            "↩"
+                                        }
+                                    }
+                                    if let Some(react_handler) = on_react {
+                                        button {
+                                            r#type: "button",
+                                            class: "text-xs px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
+                                            title: "Add reaction",
+                                            onclick: move |_| {
+                                                let next = !*show_react_picker.read();
+                                                show_react_picker.set(next);
+                                            },
+                                            "☺+"
+                                        }
+                                        if *show_react_picker.read() {
+                                            div { class: "flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-background border border-border shadow-xs",
+                                                for q in QUICK_REACTIONS.iter() {
+                                                    {
+                                                        let emoji_str = (*q).to_string();
+                                                        rsx! {
+                                                            button {
+                                                                key: "qr-{q}",
+                                                                r#type: "button",
+                                                                class: "text-xs px-1 hover:scale-110 transition",
+                                                                onclick: move |_| {
+                                                                    show_react_picker.set(false);
+                                                                    react_handler.call(emoji_str.clone());
+                                                                },
+                                                                "{q}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1313,6 +1582,52 @@ fn MessageBubble(
                         class: "text-xs {badge_class}",
                         title: "{encryption_type}",
                         "{badge_icon}"
+                    }
+                    if let Some(ref rec) = delivery {
+                        match &rec.status {
+                            dms::DmDeliveryStatus::Sending => rsx! {
+                                span { class: "text-xs text-muted-foreground", title: "Sending…", "⏳" }
+                            },
+                            dms::DmDeliveryStatus::Sent { relay_count } => rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-blue-500 hover:underline",
+                                    title: "Queued to {relay_count} inbox relay(s) — click for details",
+                                    onclick: move |_| {
+                                        if let Some(h) = on_inspect_delivery {
+                                            h.call(());
+                                        }
+                                    },
+                                    "✓✓"
+                                }
+                            },
+                            dms::DmDeliveryStatus::Partial { ok, total } => rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-amber-500 hover:underline",
+                                    title: "Partial delivery ({ok}/{total}) — click for details",
+                                    onclick: move |_| {
+                                        if let Some(h) = on_inspect_delivery {
+                                            h.call(());
+                                        }
+                                    },
+                                    "✓ {ok}/{total}"
+                                }
+                            },
+                            dms::DmDeliveryStatus::Failed(err) => rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-red-500 hover:underline font-medium",
+                                    title: "{err}",
+                                    onclick: move |_| {
+                                        if let Some(h) = on_retry_delivery {
+                                            h.call(());
+                                        }
+                                    },
+                                    "⚠️ Retry"
+                                }
+                            },
+                        }
                     }
                 }
             }

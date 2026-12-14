@@ -20,10 +20,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
+use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
 use nostr::filter::Filter;
-use nostr::key::{Keys, SecretKey};
+use nostr::key::{Keys, PublicKey, SecretKey};
 use nostr::nips::nip19::ToBech32;
+use nostr::nips::nip44;
 use nostr::types::Timestamp;
 use nostr_sdk::client::Client;
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder};
@@ -282,6 +283,97 @@ fn build_base_scenario(accounts: &TestAccounts) -> Vec<Event> {
     events
 }
 
+fn build_gift_wrapped_dm(
+    sender: &Keys,
+    receiver: PublicKey,
+    content: &str,
+    rumor_ts: u64,
+    wrap_ts: u64,
+) -> Event {
+    let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, content)
+        .tag(Tag::public_key(receiver))
+        .custom_created_at(Timestamp::from(rumor_ts))
+        .finalize_unsigned(sender.public_key());
+    rumor.ensure_id();
+
+    let seal_content = nip44::encrypt(
+        sender.secret_key(),
+        &receiver,
+        serde_json::to_string(&rumor).expect("serialize rumor"),
+        nip44::Version::default(),
+    )
+    .expect("encrypt seal");
+    let seal = EventBuilder::new(Kind::Seal, seal_content)
+        .custom_created_at(Timestamp::from(wrap_ts))
+        .finalize(sender)
+        .expect("sign seal");
+
+    let ephemeral = Keys::generate();
+    let wrap_content = nip44::encrypt(
+        ephemeral.secret_key(),
+        &receiver,
+        serde_json::to_string(&seal).expect("serialize seal"),
+        nip44::Version::default(),
+    )
+    .expect("encrypt wrap");
+    EventBuilder::new(Kind::GiftWrap, wrap_content)
+        .tag(Tag::public_key(receiver))
+        .custom_created_at(Timestamp::from(wrap_ts))
+        .finalize(&ephemeral)
+        .expect("sign wrap")
+}
+
+fn build_dms_scenario(accounts: &TestAccounts, relay_url: &str) -> Vec<Event> {
+    let now = Timestamp::now().as_secs();
+    let mut events = build_base_scenario(accounts);
+    // Keep Charlie strictly outside Alice's 2-hop WoT so Bob lands in Known
+    // while Charlie lands in Requests deterministically.
+    events.retain(|e| !(e.kind == Kind::ContactList && e.pubkey == accounts.bob.public_key()));
+
+    // Kind 10002 (NIP-65) and Kind 10050 (NIP-17 DM inbox relays) for Alice, Bob, Charlie
+    for (idx, keys) in [&accounts.alice, &accounts.bob, &accounts.charlie]
+        .into_iter()
+        .enumerate()
+    {
+        let ts = now - 200 - (idx as u64);
+        let nip65 = EventBuilder::new(Kind::RelayList, "")
+            .tag(Tag::parse(["r", relay_url]).expect("r tag"))
+            .custom_created_at(Timestamp::from(ts))
+            .finalize(keys)
+            .expect("sign kind 10002");
+        events.push(nip65);
+
+        let dm_relays = EventBuilder::new(Kind::Custom(10050), "")
+            .tag(Tag::parse(["relay", relay_url]).expect("relay tag"))
+            .custom_created_at(Timestamp::from(ts))
+            .finalize(keys)
+            .expect("sign kind 10050");
+        events.push(dm_relays);
+    }
+
+    // Recent NIP-17 DM from Bob (followed -> Known tab) to Alice
+    events.push(build_gift_wrapped_dm(
+        &accounts.bob,
+        accounts.alice.public_key(),
+        "Hello Alice via NIP-17 E2E!",
+        now - 120,
+        now - 100,
+    ));
+
+    // Older (>48h) NIP-17 DM from Charlie (not followed -> Requests tab) to Alice
+    // so E2E verifies Refresh preserves older history instead of wiping it.
+    let five_days_ago = now.saturating_sub(5 * 24 * 60 * 60);
+    events.push(build_gift_wrapped_dm(
+        &accounts.charlie,
+        accounts.alice.public_key(),
+        "Older message from Charlie preserved across refresh",
+        five_days_ago,
+        five_days_ago,
+    ));
+
+    events
+}
+
 fn build_long_feed_scenario(accounts: &TestAccounts, count: usize) -> Vec<Event> {
     let now = Timestamp::now().as_secs();
     let mut events = vec![
@@ -457,6 +549,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<RelayState>>)
             if let Some(scenario) = req.scenario.as_deref() {
                 match scenario {
                     "base" => to_add.extend(build_base_scenario(&guard.accounts)),
+                    "dms" => {
+                        let url = guard.relay_url().await;
+                        to_add.extend(build_dms_scenario(&guard.accounts, &url));
+                    }
                     "long_feed" => {
                         to_add.extend(build_long_feed_scenario(
                             &guard.accounts,

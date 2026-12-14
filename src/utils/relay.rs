@@ -75,6 +75,9 @@ pub fn relay_http_url(relay_url: &str) -> Result<String, String> {
 }
 
 pub fn upgrade_to_secure_relay_url(url: &str) -> String {
+    if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return url.to_string();
+    }
     if let Some(stripped) = url.strip_prefix("ws://") {
         format!("wss://{}", stripped)
     } else {

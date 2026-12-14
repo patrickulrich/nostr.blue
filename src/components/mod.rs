@@ -29,6 +29,7 @@ pub mod code;
 pub mod composer_body;
 pub mod confirm_modal;
 pub mod copy_button;
+pub mod chat_message_text;
 pub mod encrypted_chat;
 pub mod qr_code;
 pub mod orders_view;

@@ -6,6 +6,7 @@
 //! third-party tracking API calls required.
 
 use crate::stores::{auth_store, nostr_client};
+use dioxus::prelude::*;
 use nostr::event::{Event, Kind};
 use nostr::filter::Filter;
 use nostr::key::PublicKey;
@@ -189,6 +190,10 @@ impl WotIndex {
 
 static WOT_INDEX: OnceLock<RwLock<WotIndex>> = OnceLock::new();
 
+/// Monotonic version counter bumped whenever the local WoT / follow-report
+/// index updates, so Dioxus views (e.g. `/dms` Known/Requests tabs) re-render.
+pub static WOT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+
 fn index() -> &'static RwLock<WotIndex> {
     WOT_INDEX.get_or_init(|| RwLock::new(WotIndex::default()))
 }
@@ -196,6 +201,7 @@ fn index() -> &'static RwLock<WotIndex> {
 /// Clear all per-account WoT, NIP-85, and follow-report state (called on logout).
 pub fn clear_wot_state() {
     *index().write().unwrap_or_else(|e| e.into_inner()) = WotIndex::default();
+    *WOT_VERSION.write() = 0;
 }
 
 /// Return local hop distance (`0` = self, `1` = follow, `2` = 2nd-hop, `None` = out-of-network).
@@ -264,7 +270,9 @@ pub async fn refresh_local_wot_from_db() {
     };
     let db = client.database();
 
-    // 1. Load user's direct follows from cached kind-3 contact list.
+    // 1. Load user's direct follows from cached kind-3 contact list, falling
+    //    back to a single `fetch_contacts` lookup when the user landed directly
+    //    on `/dms` or another deep-linked route before Home loaded contacts.
     let mut follows = HashSet::new();
     let mut follow_pks = Vec::new();
     let own_contacts_filter = Filter::new()
@@ -277,6 +285,17 @@ pub async fn refresh_local_wot_from_db() {
                 let hex = pk.to_hex();
                 if hex != my_hex && follows.insert(hex) {
                     follow_pks.push(pk);
+                }
+            }
+        }
+    }
+    if follows.is_empty() {
+        if let Ok(fetched) = nostr_client::fetch_contacts(my_hex.clone()).await {
+            for hex in fetched {
+                if hex != my_hex && follows.insert(hex.clone()) {
+                    if let Ok(pk) = PublicKey::parse(&hex) {
+                        follow_pks.push(pk);
+                    }
                 }
             }
         }
@@ -342,6 +361,8 @@ pub async fn refresh_local_wot_from_db() {
     next.ingest_follow_reports(&report_events);
     next.ingest_user_assertions(&user_assertions);
     *index().write().unwrap_or_else(|e| e.into_inner()) = next;
+    let next_ver = WOT_VERSION.peek().wrapping_add(1);
+    *WOT_VERSION.write() = next_ver;
 }
 
 #[cfg(test)]

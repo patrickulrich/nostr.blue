@@ -1008,7 +1008,6 @@ pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
 }
 
 /// Remove a member (all of their leaves + admin seat) via publish-before-apply Commit.
-#[allow(dead_code)]
 pub async fn remove_member(
     mls_group_id_hex: &str,
     target_pubkey_hex: &str,
@@ -1038,7 +1037,6 @@ pub async fn remove_member(
 
 /// Update group metadata (name, description, relays, admins, or irreversible
 /// disband) via publish-before-apply `AppDataUpdate` Commit.
-#[allow(dead_code)]
 pub async fn update_group_metadata(
     mls_group_id_hex: &str,
     name: Option<String>,
@@ -1079,7 +1077,6 @@ pub async fn update_group_metadata(
 
 /// Leave a Marmot MLS group via `SelfRemove` proposal (`kind 445`) and wipe
 /// local state for the group.
-#[allow(dead_code)]
 pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
     ensure_initialized_async().await?;
     let now = timestamp::now_secs();
@@ -1114,7 +1111,6 @@ pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
 
 /// Drop local MLS state & cached messages for a group (used when leaving or
 /// recovering from an unrecoverable epoch desync before requesting re-invite).
-#[allow(dead_code)]
 pub async fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), String> {
     ensure_initialized_async().await?;
     let state_pair = {

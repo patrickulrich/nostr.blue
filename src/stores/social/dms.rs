@@ -239,6 +239,32 @@ pub static DM_LAST_READ: GlobalSignal<HashMap<String, u64>> = Signal::global(Has
 /// instead of incrementing unread badges or firing OS notifications.
 pub static ACTIVE_DM_CONVERSATION: GlobalSignal<Option<String>> = Signal::global(|| None);
 
+/// Delivery state of an outgoing NIP-17 DM rumor sent during this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DmDeliveryStatus {
+    Sending,
+    Sent { relay_count: usize },
+    Partial { ok: usize, total: usize },
+    Failed(String),
+}
+
+/// Outgoing delivery metadata keyed by rumor `EventId` for delivery ticks,
+/// relay inspection modals, and 1-tap retry without losing message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmDeliveryRecord {
+    pub status: DmDeliveryStatus,
+    pub relays: Vec<String>,
+    pub conversation_key: String,
+    pub content: String,
+    pub reply_to: Option<EventId>,
+    pub subject: Option<String>,
+    pub expiration_secs: Option<u64>,
+}
+
+/// Session-local outgoing DM delivery tracking keyed by rumor `EventId`.
+pub static DM_DELIVERY_STATUS: GlobalSignal<HashMap<EventId, DmDeliveryRecord>> =
+    Signal::global(HashMap::new);
+
 fn read_state_storage_key(pubkey_hex: &str) -> String {
     format!("nb_dm_last_read_v1:{}", pubkey_hex.to_ascii_lowercase())
 }
@@ -486,6 +512,7 @@ pub fn clear_caches() {
     *LAST_DM_SYNC.read().data().write() = Timestamp::from(0);
     DM_LAST_READ.write().clear();
     *ACTIVE_DM_CONVERSATION.write() = None;
+    DM_DELIVERY_STATUS.write().clear();
     get_decrypt_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1322,13 +1349,26 @@ pub async fn init_dms() -> Result<(), String> {
 ///
 /// The SDK's gossip feature automatically routes gift wraps to the correct
 /// NIP-17 relays based on the p-tag, eliminating the need for manual relay fetching.
-/// Build a clean NIP-17 kind-14 rumor without NIP-89 client fingerprinting tags.
+/// Build a clean NIP-17 kind-14 rumor without NIP-89 client fingerprinting tags,
+/// optionally attaching NIP-17 reply (`e`), NIP-14 group `subject`, and NIP-40
+/// disappearing-message `expiration` (`now + expiration_secs`).
 pub(crate) fn build_nip17_rumor(
     sender_pk: PublicKey,
     recipients: &[PublicKey],
     content: String,
     reply_to: Option<EventId>,
     subject: Option<&str>,
+) -> UnsignedEvent {
+    build_nip17_rumor_with_expiration(sender_pk, recipients, content, reply_to, subject, None)
+}
+
+pub(crate) fn build_nip17_rumor_with_expiration(
+    sender_pk: PublicKey,
+    recipients: &[PublicKey],
+    content: String,
+    reply_to: Option<EventId>,
+    subject: Option<&str>,
+    expiration_secs: Option<u64>,
 ) -> UnsignedEvent {
     use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
     let mut tags: Vec<Tag> = recipients.iter().map(|pk| Tag::public_key(*pk)).collect();
@@ -1337,6 +1377,10 @@ pub(crate) fn build_nip17_rumor(
     }
     if let Some(subj) = subject.map(str::trim).filter(|s| !s.is_empty()) {
         tags.push(Tag::custom("subject", [subj.to_string()]));
+    }
+    if let Some(ttl) = expiration_secs.filter(|&s| s > 0) {
+        let expires_at = crate::platform::timestamp::now_secs().saturating_add(ttl);
+        tags.push(Tag::custom("expiration", [expires_at.to_string()]));
     }
     let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, content)
         .tags(tags)
@@ -1349,7 +1393,7 @@ pub(crate) fn build_nip17_rumor(
 /// conversation key, optionally with a reply target (`e` tag) and group `subject`.
 pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<PublishResult, String> {
     let subject = get_conversation(&recipient_pubkey).and_then(|c| c.subject);
-    send_dm_with_options(recipient_pubkey, content, None, subject).await
+    send_dm_full(recipient_pubkey, content, None, subject, None).await
 }
 
 struct ResolvedNip17Delivery {
@@ -1439,48 +1483,130 @@ async fn resolve_nip17_delivery(
 
 async fn deliver_nip17_rumor(
     delivery: ResolvedNip17Delivery,
+    conversation_key: String,
     rumor: UnsignedEvent,
     display_content: String,
+    reply_to: Option<EventId>,
     subject: Option<String>,
+    expiration_secs: Option<u64>,
 ) -> Result<PublishResult, String> {
-    let mut first_event_id = String::new();
-    for (r_pk, urls) in delivery.recipient_targets {
-        let wrap = crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone())
-            .await
-            .map_err(|e| format!("Failed to create receiver gift wrap: {}", e))?;
-        if first_event_id.is_empty() {
-            first_event_id = wrap.id.to_hex();
+    let rumor_id = rumor.id;
+    let mut unique_relays: Vec<String> = Vec::new();
+    for (_, urls) in &delivery.recipient_targets {
+        for u in urls {
+            if !unique_relays.contains(u) {
+                unique_relays.push(u.clone());
+            }
         }
-        crate::stores::publish_queue::enqueue_targeted(
-            wrap,
-            crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-            urls,
-            std::collections::HashMap::new(),
-        )
-        .await
-        .map_err(|e| format!("Could not queue the message for recipient {}: {e}", r_pk.to_hex()))?;
+    }
+    for u in &delivery.own_urls {
+        if !unique_relays.contains(u) {
+            unique_relays.push(u.clone());
+        }
+    }
+    if let Some(rid) = rumor_id {
+        DM_DELIVERY_STATUS.write().insert(
+            rid,
+            DmDeliveryRecord {
+                status: DmDeliveryStatus::Sending,
+                relays: unique_relays.clone(),
+                conversation_key: conversation_key.clone(),
+                content: display_content.clone(),
+                reply_to,
+                subject: subject.clone(),
+                expiration_secs,
+            },
+        );
+    }
+
+    let total_wraps = delivery.recipient_targets.len() + 1;
+    let mut ok_wraps = 0usize;
+    let mut last_err: Option<String> = None;
+    let mut first_event_id = String::new();
+
+    for (r_pk, urls) in delivery.recipient_targets {
+        match crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone()).await {
+            Ok(wrap) => {
+                if first_event_id.is_empty() {
+                    first_event_id = wrap.id.to_hex();
+                }
+                match crate::stores::publish_queue::enqueue_targeted(
+                    wrap,
+                    crate::stores::publish_queue::types::QueueEventType::DirectMessage,
+                    urls,
+                    std::collections::HashMap::new(),
+                )
+                .await
+                {
+                    Ok(_) => ok_wraps += 1,
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "Could not queue the message for recipient {}: {e}",
+                            r_pk.to_hex()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(format!("Failed to create receiver gift wrap: {e}"));
+            }
+        }
     }
 
     // Sender's own copy -> sender's kind-10050 inbox relays.
     let sender_gift_wrap =
-        crate::stores::signer::gift_wrap(&*delivery.signer_arc, delivery.sender_pk, rumor.clone())
-            .await
-            .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
-    let optimistic = build_sent_dm_multi(
-        &rumor,
-        sender_gift_wrap.clone(),
-        delivery.sender_pk,
-        &delivery.recipient_pks,
-    );
-    crate::stores::publish_queue::enqueue_targeted(
-        sender_gift_wrap,
-        crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        delivery.own_urls,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map_err(|e| format!("Could not queue your copy of the message: {e}"))?;
-    log::info!("NIP-17 DM enqueued to inbox relays: {}", first_event_id);
+        match crate::stores::signer::gift_wrap(&*delivery.signer_arc, delivery.sender_pk, rumor.clone()).await {
+            Ok(wrap) => Some(wrap),
+            Err(e) => {
+                last_err = Some(format!("Failed to create sender gift wrap: {e}"));
+                None
+            }
+        };
+    let optimistic = sender_gift_wrap.as_ref().and_then(|wrap| {
+        build_sent_dm_multi(
+            &rumor,
+            wrap.clone(),
+            delivery.sender_pk,
+            &delivery.recipient_pks,
+        )
+    });
+    if let Some(wrap) = sender_gift_wrap {
+        match crate::stores::publish_queue::enqueue_targeted(
+            wrap,
+            crate::stores::publish_queue::types::QueueEventType::DirectMessage,
+            delivery.own_urls,
+            std::collections::HashMap::new(),
+        )
+        .await
+        {
+            Ok(_) => ok_wraps += 1,
+            Err(e) => {
+                last_err = Some(format!("Could not queue your copy of the message: {e}"));
+            }
+        }
+    }
+
+    let final_status = if ok_wraps == total_wraps {
+        DmDeliveryStatus::Sent {
+            relay_count: unique_relays.len(),
+        }
+    } else if ok_wraps > 0 {
+        DmDeliveryStatus::Partial {
+            ok: ok_wraps,
+            total: total_wraps,
+        }
+    } else {
+        DmDeliveryStatus::Failed(
+            last_err
+                .clone()
+                .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
+        )
+    };
+    if let Some(rid) = rumor_id {
+        if let Some(rec) = DM_DELIVERY_STATUS.write().get_mut(&rid) {
+            rec.status = final_status.clone();
+        }
+    }
 
     match optimistic {
         Some((message, key)) => {
@@ -1492,7 +1618,7 @@ async fn deliver_nip17_rumor(
             upsert_message_with_meta(message.clone(), key.clone(), participants, subject);
             upsert_decrypted(key, message, display_content);
         }
-        None => {
+        None if ok_wraps > 0 => {
             if let Err(e) = init_dms().await {
                 log::error!(
                     "Failed to refresh DM conversations after sending message: {}",
@@ -1500,12 +1626,21 @@ async fn deliver_nip17_rumor(
                 );
             }
         }
+        None => {}
     }
+
+    if ok_wraps == 0 {
+        return Err(last_err.unwrap_or_else(|| "Failed to send DM".to_string()));
+    }
+    log::info!(
+        "NIP-17 DM enqueued ({ok_wraps}/{total_wraps} wraps): {}",
+        first_event_id
+    );
     Ok(PublishResult {
         event_id: first_event_id,
         queue_id: None,
         queued: true,
-        successful_relays: vec![],
+        successful_relays: unique_relays,
         failed_relays: vec![],
         event: None,
     })
@@ -1519,20 +1654,84 @@ pub async fn send_dm_with_options(
     reply_to: Option<EventId>,
     subject: Option<String>,
 ) -> Result<PublishResult, String> {
+    send_dm_full(conversation_key, content, reply_to, subject, None).await
+}
+
+/// Full-featured NIP-17 send with optional NIP-40 disappearing-message
+/// `expiration_secs` TTL.
+pub async fn send_dm_full(
+    conversation_key: String,
+    content: String,
+    reply_to: Option<EventId>,
+    subject: Option<String>,
+    expiration_secs: Option<u64>,
+) -> Result<PublishResult, String> {
     let delivery = resolve_nip17_delivery(&conversation_key).await?;
     log::info!(
         "Sending NIP-17 DM from {} to {} recipient(s)",
         delivery.sender_pk.to_hex(),
         delivery.recipient_pks.len()
     );
-    let rumor = build_nip17_rumor(
+    let rumor = build_nip17_rumor_with_expiration(
         delivery.sender_pk,
         &delivery.recipient_pks,
         content.clone(),
         reply_to,
         subject.as_deref(),
+        expiration_secs,
     );
-    deliver_nip17_rumor(delivery, rumor, content, subject).await
+    deliver_nip17_rumor(
+        delivery,
+        conversation_key,
+        rumor,
+        content,
+        reply_to,
+        subject,
+        expiration_secs,
+    )
+    .await
+}
+
+/// Retry sending a previously failed or partial outgoing DM rumor.
+pub async fn retry_dm(rumor_id: EventId) -> Result<PublishResult, String> {
+    let rec = DM_DELIVERY_STATUS
+        .peek()
+        .get(&rumor_id)
+        .cloned()
+        .ok_or_else(|| "Original message delivery record not found".to_string())?;
+    send_dm_full(
+        rec.conversation_key,
+        rec.content,
+        rec.reply_to,
+        rec.subject,
+        rec.expiration_secs,
+    )
+    .await
+}
+
+/// Update a NIP-17 group DM's NIP-14 `subject` locally and broadcast a short
+/// subject-change message carrying the updated `["subject", ...]` tag so all
+/// participants adopt the new group title.
+pub async fn update_group_subject(
+    conversation_key: String,
+    new_subject: String,
+) -> Result<(), String> {
+    let trimmed = new_subject.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Group subject cannot be empty".to_string());
+    }
+    if let Some(convo) = CONVERSATIONS.read().data().write().get_mut(&conversation_key) {
+        convo.subject = Some(trimmed.clone());
+    }
+    send_dm_full(
+        conversation_key,
+        format!("Updated group name to \"{trimmed}\""),
+        None,
+        Some(trimmed),
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Encrypt a file locally with AES-256-GCM (NIP-17 `kind 15`), upload ONLY the
@@ -1608,7 +1807,16 @@ pub async fn send_dm_media(
     } else {
         format!("[Encrypted {clean_mime}: {}]", filename.trim())
     };
-    deliver_nip17_rumor(delivery, rumor, preview, subject).await
+    deliver_nip17_rumor(
+        delivery,
+        conversation_key,
+        rumor,
+        preview,
+        reply_to,
+        subject,
+        None,
+    )
+    .await
 }
 
 /// Send a gift-wrapped private NIP-17 reaction (kind 7 rumor) to a DM message.
