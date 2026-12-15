@@ -40,6 +40,7 @@ fn is_large_list_kind(kind: Kind) -> bool {
             | 30_000..=30_015
             | 30_040
             | 30_042..=30_045
+            | 30_392..=30_395
             | 30_618
             | 39_001
             | 39_002
@@ -122,7 +123,11 @@ pub fn relay_limits() -> nostr_sdk::relay::RelayLimits {
             events = events.set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
         }
     }
-    for k in (10_000u16..=10_100).chain(30_000u16..=30_015).chain(30_042u16..=30_045) {
+    for k in (10_000u16..=10_100)
+        .chain(30_000u16..=30_015)
+        .chain(30_042u16..=30_045)
+        .chain(30_392u16..=30_395)
+    {
         let kind = Kind::from(k);
         events = events
             .set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32))
@@ -588,6 +593,10 @@ mod tests {
         assert_eq!(
             limits.events.get_max_size(&Kind::LongFormTextNote),
             Some(LARGE_SERIALIZED_BYTES as u32)
+        );
+        assert_eq!(
+            limits.events.get_max_num_tags(&Kind::from(30_392)),
+            Some(LARGE_LIST_MAX_TAGS as u16)
         );
     }
 

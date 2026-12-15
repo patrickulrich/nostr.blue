@@ -11,9 +11,10 @@ pub fn route_for_naddr(
     _identifier: String,
 ) -> Option<Route> {
     match kind {
-        30009 | 30023 | 30040 | 30054 | 30078 | 30311 | 30312 | 30313 | 30402
-        | 30405 | 30617 | 30818 | 31237 | 31922 | 31923 | 34139 | 34235 | 34236
-        | 36787 | 38383 | 39089 | 30067 | 34550 | 10154 | 30030 | 33401 | 39701 => {
+        30009 | 30023 | 30040 | 30054 | 30078 | 30311 | 30312 | 30313 | 30392..=30395 | 30402
+        | 30405 | 30617 | 30818 | 31237 | 31871 | 31872 | 31873 | 31874 | 11871 | 31922 | 31923
+        | 34139 | 34235 | 34236 | 36787 | 38383 | 39089 | 30067 | 34550 | 10154 | 30030 | 33401
+        | 39701 => {
             Some(Route::AddressViewer { address: naddr })
         }
         // NIP-51 named lists (30000–30004): bookmark sets may be
@@ -98,6 +99,12 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         30818 => "Wiki",
         30817 => "Custom NIP",
         31237 => "Radio Station",
+        31871 => "Attestation",
+        31872 => "Attestation Request",
+        31873 => "Attestor Recommendation",
+        31874 => "Trusted Attestors",
+        11871 => "Attestor Proficiency",
+        30392..=30395 => "Trusted List",
         31922 | 31923 => "Event",
         34139 => "Playlist",
         31337 | 32267 => "Music",

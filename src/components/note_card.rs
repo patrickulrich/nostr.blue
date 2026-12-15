@@ -443,6 +443,12 @@ pub fn NoteCard(
                                         rsx! {}
                                     }
                                 }
+                                crate::components::attestations::AttestationSummaryPill {
+                                    assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(event.as_ref()),
+                                    assertion_kind: event.kind.as_u16(),
+                                    fetch_on_mount: false,
+                                    compact: true,
+                                }
                             }
                             NoteMenu {
                                 author_pubkey: author_pubkey.clone(),

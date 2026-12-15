@@ -90,6 +90,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let mut pending_ai_chat_seed = use_signal(|| None::<AiChatSeedPayload>);
     let mut show_edit_modal = use_signal(|| false);
     let mut show_propose_modal = use_signal(|| false);
+    let mut show_attest_modal = use_signal(|| false);
+    let mut show_request_attestation_modal = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut is_deleting = use_signal(|| false);
     let toast = consume_toast();
@@ -137,6 +139,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_id_pin_board = event_id.clone();
     let event_broadcast = Rc::clone(&event);
     let event_edit = Rc::clone(&event);
+    let event_attest = Rc::clone(&event);
+    let event_request_attest = Rc::clone(&event);
     let event_kind_delete = event.kind.as_u16();
     let event_id_delete = event_id.clone();
     let is_own_note = auth_store::get_pubkey()
@@ -178,6 +182,26 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Pin to Board" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                show_attest_modal.set(true);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Attest…" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                show_request_attestation_modal.set(true);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Request Attestation…" }
                         }
                     }
                     button {
@@ -728,6 +752,22 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                 on_cancel: move |_| {
                     show_delete_confirm.set(false);
                 },
+            }
+        }
+        if *show_attest_modal.read() {
+            crate::components::attestations::AttestModal {
+                assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                    event_attest.as_ref(),
+                ),
+                on_close: move |_| show_attest_modal.set(false),
+            }
+        }
+        if *show_request_attestation_modal.read() {
+            crate::components::attestations::RequestAttestationModal {
+                assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                    event_request_attest.as_ref(),
+                ),
+                on_close: move |_| show_request_attestation_modal.set(false),
             }
         }
     }

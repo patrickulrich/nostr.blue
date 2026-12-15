@@ -2,6 +2,8 @@
 pub use nostrblue_mostro::nip69;
 #[cfg(feature = "chess")]
 pub use nostrblue_protocol::nips::chess;
+#[allow(unused_imports)]
+pub use nostrblue_protocol::attestations;
 pub use nostrblue_protocol::nips::{
     nip06, nip101e, nip19, nip36, nip48, nip49, nip52, nip53, nip54, nip57_private, nip66,
     nip73, zap_poll,

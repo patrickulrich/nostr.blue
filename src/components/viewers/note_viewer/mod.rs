@@ -781,7 +781,14 @@ pub fn NoteViewer(
                         }
                     }
                 }
-                div { class: "border-b border-border" }
+                div { class: "px-4 py-2 border-b border-border flex items-center gap-2 flex-wrap",
+                    crate::components::attestations::AttestationSummaryPill {
+                        assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(event),
+                        assertion_kind: event.kind.as_u16(),
+                        fetch_on_mount: true,
+                        show_empty_action: true,
+                    }
+                }
                 if *loading_replies.read() && parent_events.read().is_empty() && replies.read().is_empty() {
                     div { class: "flex items-center justify-center py-10",
                         div { class: "text-center",

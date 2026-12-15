@@ -1,4 +1,5 @@
 pub mod article_viewer;
+pub mod attestation_viewer;
 pub mod bookmark_set_viewer;
 pub mod comment_thread_section;
 pub mod community_viewer;
@@ -57,6 +58,7 @@ pub mod wiki_viewer;
 pub mod workout_viewer;
 
 pub use article_viewer::ArticleViewer;
+pub use attestation_viewer::AttestationViewer;
 pub use bookmark_set_viewer::BookmarkSetViewer;
 pub use comment_thread_section::CommentThreadSection;
 pub use community_viewer::CommunityViewer;

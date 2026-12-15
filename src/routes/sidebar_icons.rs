@@ -160,6 +160,11 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::AwardIcon { class: class.to_string() }
             }
         }
+        SidebarItem::Attestations => {
+            rsx! {
+                crate::components::icons::ShieldIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Citations => {
             rsx! {
                 crate::components::icons::QuoteIcon { class: class.to_string() }

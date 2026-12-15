@@ -110,6 +110,8 @@ pub enum Route {
     NipDetail { nip_id: String },
     #[route("/badges")]
     BadgesHome {},
+    #[route("/attestations?:author")]
+    Attestations { author: Option<String> },
     #[route("/badges/new")]
     BadgeNew {},
     #[route("/badges/:naddr")]
@@ -642,6 +644,7 @@ pub enum Section {
     Nests,
     Nips,
     Badges,
+    Attestations,
     Packs,
     Citations,
     #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
@@ -706,6 +709,7 @@ impl Section {
                 | Self::Radio
                 | Self::Nips
                 | Self::Badges
+                | Self::Attestations
                 | Self::Packs
                 | Self::Code
                 | Self::Mostro
@@ -763,6 +767,7 @@ impl Route {
             | Route::NestDetail { .. } => Section::Nests,
         Route::NipsHome { .. } | Route::NipNew { .. } | Route::NipDetail { .. } => Section::Nips,
         Route::BadgesHome { .. } | Route::BadgeNew { .. } | Route::BadgeDetail { .. } => Section::Badges,
+        Route::Attestations { .. } => Section::Attestations,
         Route::PacksHome { .. } | Route::PackNew { .. } | Route::PackDetail { .. } => Section::Packs,
         Route::CitationsHome { .. } | Route::CitationDetail { .. } => Section::Citations,
         #[cfg(feature = "code_hosting")]
@@ -912,6 +917,7 @@ impl Route {
             Section::Nests => return None,
             Section::Nips => Route::NipsHome {},
             Section::Badges => Route::BadgesHome {},
+            Section::Attestations => Route::Attestations { author: None },
             Section::Packs => Route::PacksHome {},
             Section::Citations => Route::CitationsHome {},
             #[cfg(feature = "code_hosting")]

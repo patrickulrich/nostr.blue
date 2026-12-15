@@ -408,6 +408,67 @@ pub(crate) fn ProfileHeader(
             }
         }
         ProfileBadgesSection { pubkey: pubkey.clone() }
+        ProfileAttestationsSection { pubkey: pubkey.clone(), is_own_profile }
         ExternalIdentitiesSection { pubkey }
+    }
+}
+
+#[component]
+fn ProfileAttestationsSection(pubkey: String, is_own_profile: bool) -> Element {
+    let mut proficiencies = use_signal(Vec::<u16>::new);
+    let mut show_recommend = use_signal(|| false);
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+
+    let pk_for_effect = pubkey.clone();
+    use_effect(use_reactive(&pk_for_effect, move |pk| {
+        spawn(async move {
+            if let Ok(kinds) =
+                crate::stores::social::attestation_store::fetch_proficiencies_for_pubkey(&pk).await
+            {
+                proficiencies.set(kinds);
+            }
+        });
+    }));
+
+    let kinds = proficiencies.read().clone();
+    let can_recommend = has_signer && !is_own_profile;
+    if kinds.is_empty() && !can_recommend {
+        return rsx! {};
+    }
+
+    rsx! {
+        div { class: "px-4 pb-3 flex flex-wrap items-center gap-2",
+            if !kinds.is_empty() {
+                span { class: "text-xs font-medium text-muted-foreground", "🛡 Attestor:" }
+                for k in kinds {
+                    span {
+                        key: "prof-{k}",
+                        class: "px-2 py-0.5 text-xs rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 font-medium",
+                        "Kind {k} ({crate::utils::route_for_kind::content_label_for_kind(k)})"
+                    }
+                }
+            }
+            if can_recommend {
+                button {
+                    r#type: "button",
+                    class: "px-2.5 py-0.5 text-xs rounded-full border border-border hover:bg-accent transition",
+                    onclick: move |_| show_recommend.set(true),
+                    "🛡 Recommend as Attestor"
+                }
+            }
+            Link {
+                to: crate::routes::Route::Attestations {
+                    author: Some(pubkey.clone()),
+                },
+                class: "text-xs text-primary hover:underline",
+                "Attestations issued →"
+            }
+            if *show_recommend.read() {
+                crate::components::attestations::RecommendAttestorModal {
+                    target_pubkey_hex: pubkey.clone(),
+                    on_close: move |_| show_recommend.set(false),
+                }
+            }
+        }
     }
 }

@@ -650,6 +650,13 @@ fn EventMentionLoader(
                         {render_webbookmark_minicard(&event)}
                     }
                 }
+                31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395 => {
+                    rsx! {
+                        crate::components::attestations::AttestationInlineCard {
+                            event: event.clone(),
+                        }
+                    }
+                }
                 _ => {
                     rsx! {
                         {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
@@ -821,21 +828,34 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
     let mut author_metadata = use_signal(|| None::<Metadata>);
     let mut loading = use_signal(|| true);
     let coord_data_for_effect = coord_data.clone();
+    let naddr_for_effect = identifier.to_string();
     use_effect(move || {
         if let Some((ref pubkey, ref ident, kind, ref relays)) = coord_data_for_effect {
             let pubkey = pubkey.clone();
             let ident = ident.clone();
             let relay_hints = relays.clone();
+            let naddr_fallback = naddr_for_effect.clone();
             spawn(async move {
                 loading.set(true);
-                match crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
+                let primary = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
                     kind,
                     pubkey.clone(),
                     ident,
                     relay_hints,
                 )
-                .await
-                {
+                .await;
+                let fetched: Result<Option<Event>, String> = match primary {
+                    Ok(Some(ev)) => Ok(Some(ev)),
+                    _ if matches!(kind, 31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395) => {
+                        crate::stores::social::attestation_store::fetch_attestation_event_by_naddr(
+                            &naddr_fallback,
+                        )
+                        .await
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                };
+                match fetched {
                     Ok(Some(event)) => {
                         let author_pubkey = event.pubkey;
                         article_event.set(Some(event));
@@ -1198,6 +1218,14 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 WEB_BOOKMARK => {
                     rsx! {
                         {render_webbookmark_minicard(&event)}
+                    }
+                }
+                31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395 => {
+                    rsx! {
+                        crate::components::attestations::AttestationInlineCard {
+                            event: event.clone(),
+                            naddr: Some(naddr_for_link.clone()),
+                        }
                     }
                 }
                 _ => {

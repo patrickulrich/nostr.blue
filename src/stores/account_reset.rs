@@ -133,6 +133,7 @@ fn reset_account_signals() {
     crate::services::admission_policy::clear_dynamic_auth_relays();
     relay::auth_coordinator::reset_for_logout();
     crate::stores::social::wot_store::clear_wot_state();
+    crate::stores::social::attestation_store::clear_attestation_state();
     crate::services::brainstorm::clear_caches();
     crate::services::search::brainstorm_observer::clear_observer_cache();
     #[cfg(feature = "ai_chat")]
@@ -534,6 +535,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/shop_store/mod.rs", "SHOP_INITIALIZED", "stores/shop_store/mod.rs"),
     ("stores/signer.rs", "CURRENT_SIGNER", "stores/signer.rs"),
     ("stores/signer.rs", "SIGNER_INFO", "stores/signer.rs"),
+    ("stores/social/attestation_store.rs", "ATTESTATIONS_BY_TARGET", "stores/social/attestation_store.rs"),
     ("stores/social/community_store/mod.rs", "COMMUNITY_INITIALIZED", "stores/social/community_store/mod.rs"),
     ("stores/social/community_store/mod.rs", "USER_PENDING_REQUESTS", "stores/social/community_store/mod.rs"),
     ("stores/social/dms/groups.rs", "DM_LAST_READ", "stores/social/dms/groups.rs"),

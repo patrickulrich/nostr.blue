@@ -270,6 +270,45 @@ pub fn nostr_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             tool_type: "function".to_string(),
             function: ToolFunction {
+                name: "get_attestations".to_string(),
+                description: "Fetch Nostr Attestations (kind 31871) for an event or addressable coordinate (note1, nevent1, naddr1, 64-hex event id, or kind:pubkey:d coordinate). Returns resolved lifecycle status, effective validity window, attestor npubs, and reasoning.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "Target assertion reference: hex event id, note1, nevent1, naddr1, or kind:pubkey:d coordinate"
+                        }
+                    },
+                    "required": ["target"]
+                }),
+            },
+        },
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
+                name: "get_trusted_attestors".to_string(),
+                description: "Resolve a Nostr user's trusted attestors for a given assertion event kind (combining direct kind 30392/31874/31873 lists and kind-10040 Trusted Lists service provider delegations).".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pubkey": {
+                            "type": "string",
+                            "description": "Subject user's public key (hex, npub, or nprofile)"
+                        },
+                        "assertion_kind": {
+                            "type": "integer",
+                            "description": "Nostr event kind being attested (e.g. 1 for notes, 30023 for articles, 30402 for marketplace products)",
+                            "default": 1
+                        }
+                    },
+                    "required": ["pubkey"]
+                }),
+            },
+        },
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
                 name: "get_received_zaps".to_string(),
                 description: "Fetch zap receipts (kind 9735) received by a Nostr user. Returns zaps sorted newest first with amounts where available.".to_string(),
                 parameters: json!({
@@ -709,6 +748,8 @@ pub async fn execute_nostr_tool_with_state(
         "get_contact_list" => tool_get_contact_list(arguments).await,
         "get_relay_list" => tool_get_relay_list(arguments).await,
         "get_interaction_counts" => tool_get_interaction_counts(arguments).await,
+        "get_attestations" => tool_get_attestations(arguments).await,
+        "get_trusted_attestors" => tool_get_trusted_attestors(arguments).await,
         "get_received_zaps" => tool_get_received_zaps(arguments).await,
         "query_events" => tool_query_events(arguments).await,
         "search_notes" => tool_search_notes(arguments).await,
@@ -1964,6 +2005,127 @@ async fn tool_execute_custom_mcp(
     Err(format!(
         "Custom MCP tool '{namespaced_name}' not found on any enabled server"
     ))
+}
+
+async fn tool_get_attestations(arguments: &str) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    struct Args {
+        target: String,
+    }
+    let args: Args =
+        serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments: {e}"))?;
+    let trimmed = args
+        .target
+        .trim()
+        .strip_prefix("nostr:")
+        .or_else(|| args.target.trim().strip_prefix("NOSTR:"))
+        .unwrap_or(args.target.trim());
+
+    let assertion_ref = if let Ok(nip19) = Nip19::from_bech32(trimmed) {
+        match nip19 {
+            Nip19::EventId(id) => {
+                nostrblue_protocol::attestations::AssertionRef::EventId(id.to_hex())
+            }
+            Nip19::Event(ne) => {
+                nostrblue_protocol::attestations::AssertionRef::EventId(ne.event_id.to_hex())
+            }
+            Nip19::Coordinate(c) => nostrblue_protocol::attestations::AssertionRef::Address(format!(
+                "{}:{}:{}",
+                c.coordinate.kind.as_u16(),
+                c.coordinate.public_key.to_hex(),
+                c.coordinate.identifier
+            )),
+            _ => {
+                return Err(
+                    "Target must be an event id (hex/note1/nevent1) or addressable coordinate (naddr1 or kind:pubkey:d)"
+                        .to_string(),
+                )
+            }
+        }
+    } else if let Ok(id) = EventId::from_hex(trimmed) {
+        nostrblue_protocol::attestations::AssertionRef::EventId(id.to_hex())
+    } else if trimmed.matches(':').count() >= 2 {
+        nostrblue_protocol::attestations::AssertionRef::Address(trimmed.to_string())
+    } else {
+        return Err(
+            "Invalid target reference (expected hex event id, note1, nevent1, naddr1, or kind:pubkey:d)"
+                .to_string(),
+        );
+    };
+
+    let records =
+        crate::stores::social::attestation_store::fetch_attestations_for_ref(&assertion_ref).await?;
+    let now = crate::platform::timestamp::now_secs();
+    let items: Vec<Value> = records
+        .into_iter()
+        .map(|rec| {
+            let att_npub = PublicKey::from_hex(&rec.parsed.attestor_pubkey)
+                .ok()
+                .and_then(|pk| pk.to_bech32().ok())
+                .unwrap_or_else(|| rec.parsed.attestor_pubkey.clone());
+            let validity = rec.parsed.effective_validity(now, None);
+            json!({
+                "event_id": rec.parsed.event_id,
+                "d_tag": rec.parsed.d_tag,
+                "attestor_npub": att_npub,
+                "attestor_pubkey": rec.parsed.attestor_pubkey,
+                "declared_status": rec.parsed.status.map(|s| s.as_str()),
+                "effective_validity": format!("{validity:?}"),
+                "valid_from": rec.parsed.valid_from,
+                "valid_to": rec.parsed.valid_to,
+                "expiration": rec.parsed.expiration,
+                "created_at": rec.parsed.created_at,
+                "reasoning": rec.parsed.content,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "target": assertion_ref.canonical_key(),
+        "count": items.len(),
+        "attestations": items,
+    }))
+}
+
+async fn tool_get_trusted_attestors(arguments: &str) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    struct Args {
+        pubkey: String,
+        #[serde(default = "default_assertion_kind")]
+        assertion_kind: u16,
+    }
+    fn default_assertion_kind() -> u16 {
+        1
+    }
+    let args: Args =
+        serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments: {e}"))?;
+    let pk = parse_pubkey(&args.pubkey)?;
+    let hex = pk.to_hex();
+    let reasons = crate::stores::social::attestation_store::resolve_trusted_attestors(
+        &hex,
+        args.assertion_kind,
+    )
+    .await?;
+    let entries: Vec<Value> = reasons
+        .into_iter()
+        .map(|r| {
+            let npub = PublicKey::from_hex(&r.attestor_pubkey)
+                .ok()
+                .and_then(|p| p.to_bech32().ok())
+                .unwrap_or_else(|| r.attestor_pubkey.clone());
+            json!({
+                "npub": npub,
+                "pubkey": r.attestor_pubkey,
+                "via_direct_list": r.via_direct_list,
+                "provider_pubkeys": r.provider_pubkeys,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "subject_npub": pk.to_bech32().unwrap_or(hex),
+        "assertion_kind": args.assertion_kind,
+        "count": entries.len(),
+        "trusted_attestors": entries,
+    }))
 }
 
 #[cfg(test)]

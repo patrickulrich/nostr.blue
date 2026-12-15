@@ -109,7 +109,7 @@ pub use signals::{
     RELAY_POOL, USER_RELAYS_APPLIED,
 };
 pub use specialty::{
-    add_relays, ensure_connected, ensure_dm_relays_connected,
+    add_relays, ensure_attestation_relay_connected, ensure_connected, ensure_dm_relays_connected,
     ensure_gif_relay,
     ensure_radio_relay, ensure_radio_relays_connected_bounded, ensure_search_relays_connected,
     ensure_video_relay, ensure_video_relay_connected_bounded, p2p_urls,

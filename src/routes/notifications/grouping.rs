@@ -142,7 +142,8 @@ pub fn group_notifications(items: &[NotificationType]) -> Vec<NotificationDispla
         match item {
             NotificationType::Mention(_)
             | NotificationType::Reply(_)
-            | NotificationType::Quote(_) => {
+            | NotificationType::Quote(_)
+            | NotificationType::AttestationRequest(_) => {
                 output.push(NotificationDisplayItem::Single(item.clone()));
             }
             NotificationType::Reaction(ev) => {

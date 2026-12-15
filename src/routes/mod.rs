@@ -11,6 +11,7 @@ pub mod address_viewer;
 #[cfg(feature = "ai_chat")]
 pub mod ai_chat;
 pub mod articles;
+pub mod attestations;
 pub mod badges;
 #[cfg(feature = "scripture")]
 pub mod bible;
@@ -89,6 +90,7 @@ use address_viewer::AddressViewer;
 #[cfg(feature = "ai_chat")]
 use ai_chat::AIChat;
 use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, PublicationsHome};
+use attestations::Attestations;
 use badges::{BadgeNew, BadgesHome};
 #[cfg(feature = "scripture")]
 use bible::{BibleChapter, BibleHome, BibleSearch};

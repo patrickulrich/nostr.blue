@@ -19,7 +19,8 @@ pub(super) fn get_timestamp(notification: &NotificationType) -> u64 {
         | NotificationType::Reaction(e)
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
-        | NotificationType::Zap(e) => e.created_at.as_secs(),
+        | NotificationType::Zap(e)
+        | NotificationType::AttestationRequest(e) => e.created_at.as_secs(),
     }
 }
 
@@ -31,7 +32,8 @@ pub(super) fn get_event_id(notification: &NotificationType) -> nostr::event::Eve
         | NotificationType::Reaction(e)
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
-        | NotificationType::Zap(e) => e.id,
+        | NotificationType::Zap(e)
+        | NotificationType::AttestationRequest(e) => e.id,
     }
 }
 
@@ -63,6 +65,9 @@ fn classify_notification(event: &NostrEvent, my_pubkey: &str) -> Option<Notifica
         Kind::Reaction => Some(NotificationType::Reaction(event.clone())),
         Kind::Repost => Some(NotificationType::Repost(event.clone())),
         Kind::ZapReceipt => Some(NotificationType::Zap(event.clone())),
+        Kind::Custom(k) if k == nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST => {
+            Some(NotificationType::AttestationRequest(event.clone()))
+        }
         _ => None,
     }
 }
@@ -96,6 +101,7 @@ fn build_notifications_filter(pubkey: nostr::key::PublicKey, until: Option<u64>)
             Kind::Repost,
             Kind::Reaction,
             Kind::ZapReceipt,
+            Kind::Custom(nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST),
         ])
         .pubkey(pubkey)
         .limit(NOTIFICATIONS_PAGE_LIMIT);
@@ -211,7 +217,8 @@ pub(super) async fn prefetch_notification_authors(notifications: &[NotificationT
             | NotificationType::Reply(e)
             | NotificationType::Reaction(e)
             | NotificationType::Repost(e)
-            | NotificationType::Quote(e) => Some(e.pubkey),
+            | NotificationType::Quote(e)
+            | NotificationType::AttestationRequest(e) => Some(e.pubkey),
             NotificationType::Zap(e) => dip03::parse_description_event(e).and_then(|req| {
                 matches!(dip03::classify_anon(&req), dip03::AnonKind::None).then_some(req.pubkey)
             }),

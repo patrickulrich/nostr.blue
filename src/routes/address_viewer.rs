@@ -281,6 +281,9 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::CustomNip { naddr } => {
             rsx! { crate::routes::nips::NipDetail { nip_id: naddr } }
         }
+        AddressState::Attestation { naddr } => {
+            rsx! { AttestationViewer { naddr } }
+        }
         AddressState::FetchingEvent => rsx! {
             div { class: "min-h-screen flex items-center justify-center p-4",
                 div { class: "text-center",
@@ -427,6 +430,7 @@ enum AddressState {
     #[cfg(feature = "places")]
     Place { naddr: String },
     CustomNip { naddr: String },
+    Attestation { naddr: String },
 }
 
 async fn resolve_address(address: &str) -> std::result::Result<AddressState, String> {
@@ -566,6 +570,9 @@ async fn dispatch_naddr(kind: u16, naddr: String, coord: &Nip19Coordinate) -> st
         // coordinate (DB-first) itself.
         39701 => Ok(AddressState::WebBookmark { naddr }),
         30817 => Ok(AddressState::CustomNip { naddr }),
+        31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395 => {
+            Ok(AddressState::Attestation { naddr })
+        }
         #[cfg(feature = "mostro")]
         38383 => Ok(AddressState::P2POrder { naddr }),
         39089 => Ok(AddressState::Pack { naddr }),
@@ -745,6 +752,14 @@ fn dispatch_by_event_kind(
         54 => Ok(AddressState::PodcastEpisode {
             naddr: id_str.to_string(),
         }),
+        31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395 => {
+            let naddr = event
+                .as_ref()
+                .and_then(|ev| ev.coordinate())
+                .and_then(|c| c.to_bech32().ok())
+                .unwrap_or_else(|| id_str.to_string());
+            Ok(AddressState::Attestation { naddr })
+        }
         // NIP-B0 web bookmark (addressable, referenced via nevent). Rebuild
         // the naddr from the event's coordinate so the viewer fetches by
         // address (replaceable-aware) instead of freezing this event

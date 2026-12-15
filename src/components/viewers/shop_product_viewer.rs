@@ -146,6 +146,12 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                 if let Some(ref cond) = prod.condition {
                                     ConditionBadge { condition: cond.clone() }
                                 }
+                                crate::components::attestations::AttestationSummaryPill {
+                                    assertion_ref: nostrblue_protocol::attestations::AssertionRef::Address(prod.coordinate.clone()),
+                                    assertion_kind: 30402,
+                                    fetch_on_mount: true,
+                                    show_empty_action: true,
+                                }
                             }
                             if prod.stock != Some(0) {
                                 div { class: "space-y-4 pt-4 border-t border-border",

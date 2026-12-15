@@ -3,6 +3,7 @@
 
 pub mod anti_spam;
 pub mod article_meta;
+pub mod attestations;
 pub mod audio;
 pub mod content_filter;
 pub mod data_state;

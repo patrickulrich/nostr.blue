@@ -361,6 +361,19 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         ),
         event: None,
     },
+    // Attestations & Trusted Lists custom NIP (kinds 31871, 31872, 31873, 11871, 30392-30395).
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "AT",
+        title: "Attestations",
+        kinds: Some("31871, 31872, 31873, 11871, 30392"),
+        upstream_url: "https://attestr.xyz/developers",
+        notes_file: None,
+        naddr: Some(
+            "naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h",
+        ),
+        event: None,
+    },
     // nostr.blue music specs (community NIPs defining the music kinds below).
     SupportedSpec {
         spec_type: SpecType::Nip,
@@ -698,6 +711,10 @@ mod tests {
         assert_eq!(pin.title, "Pinboards");
         let back = find(&id).expect("listed naddr should round-trip through find");
         assert_eq!(back.title, "Pinboards");
+
+        let att = find("naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h")
+            .expect("Attestations custom NIP should be registered");
+        assert_eq!(att.title, "Attestations");
     }
 
     #[test]

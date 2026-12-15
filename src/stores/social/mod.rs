@@ -1,3 +1,4 @@
+pub mod attestation_store;
 pub mod channel_store;
 pub mod community_store;
 pub mod dms;

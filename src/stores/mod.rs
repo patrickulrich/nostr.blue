@@ -21,6 +21,8 @@ pub use audio::voice_messages_store;
 pub mod mostro;
 pub mod social;
 #[allow(unused_imports)]
+pub use social::attestation_store;
+#[allow(unused_imports)]
 pub use social::channel_store;
 pub use social::community_store;
 pub use social::dms;

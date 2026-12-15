@@ -258,6 +258,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.trending", Locale::En), "Trending");
     m.insert(("nav.nips", Locale::En), "NIPs");
     m.insert(("nav.badges", Locale::En), "Badges");
+    m.insert(("nav.attestations", Locale::En), "Attestations");
     m.insert(("nav.citations", Locale::En), "Citations");
     m.insert(("nav.code", Locale::En), "Code");
     m.insert(("nav.lists", Locale::En), "Lists");
@@ -466,6 +467,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.trending", Locale::Es), "Tendencias");
     m.insert(("nav.nips", Locale::Es), "NIPs");
     m.insert(("nav.badges", Locale::Es), "Insignias");
+    m.insert(("nav.attestations", Locale::Es), "Atestaciones");
     m.insert(("nav.citations", Locale::Es), "Citas");
     m.insert(("nav.code", Locale::Es), "Código");
     m.insert(("nav.lists", Locale::Es), "Listas");
@@ -668,6 +670,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.trending", Locale::It), "Di tendenza");
     m.insert(("nav.nips", Locale::It), "NIPs");
     m.insert(("nav.badges", Locale::It), "Badge");
+    m.insert(("nav.attestations", Locale::It), "Attestazioni");
     m.insert(("nav.citations", Locale::It), "Citazioni");
     m.insert(("nav.code", Locale::It), "Codice");
     m.insert(("nav.lists", Locale::It), "Elenchi");
@@ -870,6 +873,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.trending", Locale::De), "Trends");
     m.insert(("nav.nips", Locale::De), "NIPs");
     m.insert(("nav.badges", Locale::De), "Abzeichen");
+    m.insert(("nav.attestations", Locale::De), "Attestierungen");
     m.insert(("nav.citations", Locale::De), "Zitate");
     m.insert(("nav.code", Locale::De), "Code");
     m.insert(("nav.lists", Locale::De), "Listen");
@@ -1072,6 +1076,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.trending", Locale::Fr), "Tendances");
     m.insert(("nav.nips", Locale::Fr), "NIPs");
     m.insert(("nav.badges", Locale::Fr), "Badges");
+    m.insert(("nav.attestations", Locale::Fr), "Attestations");
     m.insert(("nav.citations", Locale::Fr), "Citations");
     m.insert(("nav.code", Locale::Fr), "Code");
     m.insert(("nav.lists", Locale::Fr), "Listes");

@@ -453,6 +453,12 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                             ShareIcon { class: "w-5 h-5" }
                                             span { "Share" }
                                         }
+                                        crate::components::attestations::AttestationSummaryPill {
+                                            assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(&event),
+                                            assertion_kind: event.kind.as_u16(),
+                                            fetch_on_mount: true,
+                                            show_empty_action: true,
+                                        }
                                     }
                                 }
                                 div { class: "pt-8 mt-8 border-t border-border",

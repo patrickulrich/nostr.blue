@@ -430,6 +430,7 @@ pub async fn start_realtime_subscription() {
             Kind::Repost,
             Kind::Reaction,
             Kind::ZapReceipt,
+            Kind::Custom(nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST),
         ];
         // Live signal: static, wide (7-day clamped) window.
         let signal_filter = Filter::new()
@@ -660,6 +661,7 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
                 Kind::Repost,
                 Kind::Reaction,
                 Kind::ZapReceipt,
+                Kind::Custom(nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST),
             ])
             .pubkey(my_pubkey)
             .since(nostr::types::time::Timestamp::from(since_secs))

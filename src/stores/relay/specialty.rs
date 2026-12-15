@@ -29,6 +29,9 @@ pub mod urls {
     /// Livelier bridge — Owncast → Nostr NIP-53 live streams (kind 30311);
     /// chat (kind 1311) flows through the events' `relays` tag.
     pub const LIVELIER: &str = "wss://livestream.livelier.live";
+    /// Dedicated Attestations & Trusted Lists relay (kinds 31871–31874, 11871, 30392–30395).
+    /// Strict kind-allowlist write policy & 20-sub limit: MUST stay GOSSIP-only.
+    pub const ATTESTATION: &str = "wss://relay.attestr.xyz";
 }
 /// Returns `true` when E2E override mode is active and `relay_url` is NOT the
 /// active local E2E relay. Keeps E2E runs 100% isolated from external relays.
@@ -751,6 +754,62 @@ pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String>
         all_urls.push(relay_url.clone());
     }
     all_urls
+}
+
+/// Ensure the dedicated Attestations & Trusted Lists relay (`wss://relay.attestr.xyz`)
+/// is in the pool with **`RelayCapabilities::GOSSIP`** only (never `READ | WRITE`)
+/// and connecting.
+///
+/// Honors active E2E override (routing to the local E2E relay) and the user's
+/// NIP-51 `BLOCKED_RELAYS` list (returning `None` if blocked). Bounded ~3s
+/// connection poll avoids stalling callers on cold starts while still allowing
+/// the SDK to queue REQs on a connecting socket.
+pub async fn ensure_attestation_relay_connected(client: &Client) -> Option<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing attestation relay traffic to {}", e2e_url);
+        return Some(e2e_url);
+    }
+    if super::is_relay_blocked(urls::ATTESTATION) {
+        log::debug!("Attestation relay {} is blocked by user; skipping", urls::ATTESTATION);
+        return None;
+    }
+    let Ok(url) = RelayUrl::parse(urls::ATTESTATION) else {
+        log::warn!("Invalid attestation relay URL: {}", urls::ATTESTATION);
+        return None;
+    };
+    let already_in_pool = client.relays().all().await.contains_key(&url);
+    if !already_in_pool {
+        match add_specialty_relay(client, url.clone(), Some(RelayCapabilities::GOSSIP)).await {
+            Ok(true) => log::info!("Added GOSSIP-only attestation relay: {}", urls::ATTESTATION),
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("Failed to add attestation relay {}: {}", urls::ATTESTATION, e);
+                return None;
+            }
+        }
+    }
+    if let Err(e) = client.connect_relay(url.clone()).await {
+        log::debug!("Attestation relay connect initiated (may be in-flight): {}", e);
+    }
+    let start = instant::Instant::now();
+    let timeout = Duration::from_secs(3);
+    loop {
+        if client
+            .relays()
+            .all()
+            .await
+            .get(&url)
+            .is_some_and(|r| r.status().is_connected())
+        {
+            break;
+        }
+        if start.elapsed() >= timeout {
+            log::debug!("Attestation relay connection wait exceeded 3s; proceeding with queued REQ");
+            break;
+        }
+        crate::platform::timer::sleep_ms(100).await;
+    }
+    Some(urls::ATTESTATION.to_string())
 }
 
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]

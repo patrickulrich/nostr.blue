@@ -1,13 +1,15 @@
-//! NIP-85 Trusted Assertions (`10040`, `30382`, `30383`, `30384`, `30385`).
+//! NIP-85 Trusted Assertions (`10040`, `30382`, `30383`, `30384`, `30385`)
+//! and Trusted Lists Service Provider delegations (`30392..=30395`).
 //!
-//! Pure parsers and builders for user-declared trusted assertion providers
-//! (`kind 10040`) and signed assertion events for users (`30382`), events
-//! (`30383`), addresses (`30384`), and external identifiers (`30385`).
+//! Pure parsers and builders for user-declared trusted assertion/list providers
+//! (`kind 10040`), lossless kind-`10040` tag merging, and signed assertion
+//! events for users (`30382`), events (`30383`), addresses (`30384`), and
+//! external identifiers (`30385`).
 
 use nostr::event::{Event, Tag};
 use nostr::key::PublicKey;
 
-/// NIP-85 user-declared trusted assertion service provider list (replaceable).
+/// NIP-85 user-declared trusted assertion/list service provider list (replaceable).
 pub const KIND_TRUSTED_PROVIDERS: u16 = 10040;
 /// NIP-85 User Assertion (addressable, `d` = target hex pubkey).
 pub const KIND_USER_ASSERTION: u16 = 30382;
@@ -17,12 +19,27 @@ pub const KIND_EVENT_ASSERTION: u16 = 30383;
 pub const KIND_ADDRESS_ASSERTION: u16 = 30384;
 /// NIP-85 External Identifier Assertion (addressable, `d` = NIP-73 `i` tag value).
 pub const KIND_EXTERNAL_ASSERTION: u16 = 30385;
+/// Trusted Lists addressable range (`30392..=30395`).
+pub const KIND_TRUSTED_LIST_MIN: u16 = 30392;
+pub const KIND_TRUSTED_LIST_MAX: u16 = 30395;
 
-/// A single `<kind>:<tag>` service provider declaration from kind `10040`.
+/// A single `<kind>:<tag>` (or bare `<kind>`) service provider declaration from kind `10040`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustedProvider {
     pub assertion_kind: u16,
+    /// Metric/selector after `<kind>:` (e.g. `"rank"`, `"k:1"`), or empty string for bare `<kind>`.
     pub metric_tag: String,
+    pub provider_pubkey: String,
+    pub relay_hint: Option<String>,
+}
+
+/// Typed Trusted Lists service provider delegation parsed from kind `10040`
+/// (`30392:k:<assertion_kind>` or bare `30392` wildcard).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedListDelegation {
+    pub list_kind: u16,
+    /// Target assertion kind when scoped via `:k:<kind>`, or `None` for bare `<list_kind>`.
+    pub assertion_kind: Option<u16>,
     pub provider_pubkey: String,
     pub relay_hint: Option<String>,
 }
@@ -58,28 +75,64 @@ pub struct EventAssertion {
     pub reaction_cnt: Option<u64>,
     pub zap_cnt: Option<u64>,
     pub zap_amount: Option<u64>,
+    pub attestation_score: Option<u8>,
+    pub confidence: Option<u8>,
+    pub target_kind: Option<u16>,
     pub created_at: u64,
 }
 
-/// Parse a kind `10040` Trusted Assertion Provider list.
+/// Parsed kind `30384` Address Trusted Assertion (`d` = `kind:pubkey:d`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddressAssertion {
+    pub target_address: String,
+    pub provider_pubkey: String,
+    pub rank: Option<u8>,
+    pub comment_cnt: Option<u64>,
+    pub quote_cnt: Option<u64>,
+    pub repost_cnt: Option<u64>,
+    pub reaction_cnt: Option<u64>,
+    pub zap_cnt: Option<u64>,
+    pub zap_amount: Option<u64>,
+    pub attestation_score: Option<u8>,
+    pub confidence: Option<u8>,
+    pub target_kind: Option<u16>,
+    pub created_at: u64,
+}
+
+fn is_supported_provider_kind(kind: u16) -> bool {
+    (KIND_USER_ASSERTION..=KIND_EXTERNAL_ASSERTION).contains(&kind)
+        || (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&kind)
+}
+
+/// Parse a kind `10040` Trusted Assertion / Trusted Lists Provider list.
+///
+/// Accepts both `<kind>:<metric>` (e.g. `30382:rank`, `30392:k:1`) and bare
+/// `<kind>` rows for Trusted Lists (`["30392", "<provider_hex>", "<relay>"]`).
 pub fn parse_trusted_providers(tags: &[Tag]) -> Vec<TrustedProvider> {
     let mut providers = Vec::new();
     for tag in tags {
         let slice = tag.as_slice();
-        let Some(kind_and_tag) = slice.first() else {
+        let Some(first) = slice.first().map(|s| s.trim()) else {
             continue;
         };
-        let Some((kind_str, metric_tag)) = kind_and_tag.split_once(':') else {
+        let (assertion_kind, metric_tag) = if let Some((kind_str, metric)) = first.split_once(':') {
+            let Ok(k) = kind_str.parse::<u16>() else {
+                continue;
+            };
+            let m = metric.trim();
+            if m.is_empty() {
+                continue;
+            }
+            (k, m.to_string())
+        } else if let Ok(k) = first.parse::<u16>() {
+            if !(KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&k) {
+                continue;
+            }
+            (k, String::new())
+        } else {
             continue;
         };
-        let Ok(assertion_kind) = kind_str.parse::<u16>() else {
-            continue;
-        };
-        if !(KIND_USER_ASSERTION..=KIND_EXTERNAL_ASSERTION).contains(&assertion_kind) {
-            continue;
-        }
-        let metric_tag = metric_tag.trim();
-        if metric_tag.is_empty() {
+        if !is_supported_provider_kind(assertion_kind) {
             continue;
         }
         let Some(pk_raw) = slice.get(1) else {
@@ -94,7 +147,7 @@ pub fn parse_trusted_providers(tags: &[Tag]) -> Vec<TrustedProvider> {
             .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"));
         providers.push(TrustedProvider {
             assertion_kind,
-            metric_tag: metric_tag.to_string(),
+            metric_tag,
             provider_pubkey: pk.to_hex(),
             relay_hint,
         });
@@ -102,20 +155,120 @@ pub fn parse_trusted_providers(tags: &[Tag]) -> Vec<TrustedProvider> {
     providers
 }
 
+/// Parse kind-`10040` rows specifically targeting Trusted Lists (`30392..=30395`),
+/// supporting both `30392:k:<assertion_kind>` and bare `30392` wildcard rows.
+pub fn parse_trusted_list_delegations(tags: &[Tag]) -> Vec<TrustedListDelegation> {
+    parse_trusted_providers(tags)
+        .into_iter()
+        .filter(|p| (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&p.assertion_kind))
+        .filter_map(|p| {
+            let assertion_kind = if p.metric_tag.is_empty() {
+                None
+            } else {
+                let rest = p.metric_tag.strip_prefix("k:")?;
+                Some(rest.parse::<u16>().ok()?)
+            };
+            Some(TrustedListDelegation {
+                list_kind: p.assertion_kind,
+                assertion_kind,
+                provider_pubkey: p.provider_pubkey,
+                relay_hint: p.relay_hint,
+            })
+        })
+        .collect()
+}
+
+/// Parse NIP-44 decrypted kind-`10040` private `content` JSON (`Vec<Vec<String>>`)
+/// into `Vec<Tag>` so callers can reuse [`parse_trusted_providers`] and
+/// [`parse_trusted_list_delegations`] on private rows.
+pub fn parse_private_kind_10040_tags(decrypted_content: &str) -> Vec<Tag> {
+    let Ok(rows) = serde_json::from_str::<Vec<Vec<String>>>(decrypted_content.trim()) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter(|row| !row.is_empty())
+        .filter_map(|row| Tag::parse(row).ok())
+        .collect()
+}
+
+/// Losslessly merge Trusted Lists provider delegations into an existing kind-`10040`
+/// tag list without clobbering unrelated rows (`30382:rank`, `30382:followers`,
+/// other providers, `client` tags, etc.).
+pub fn merge_kind_10040_tags(
+    existing_tags: &[Tag],
+    upsert: &[TrustedListDelegation],
+    remove: &[TrustedListDelegation],
+) -> Vec<Tag> {
+    let matches_delegation = |tag: &Tag, d: &TrustedListDelegation| -> bool {
+        let slice = tag.as_slice();
+        let Some(first) = slice.first().map(|s| s.trim()) else {
+            return false;
+        };
+        let expected_selector = match d.assertion_kind {
+            Some(k) => format!("{}:k:{k}", d.list_kind),
+            None => d.list_kind.to_string(),
+        };
+        if first != expected_selector {
+            return false;
+        }
+        slice
+            .get(1)
+            .and_then(|raw| PublicKey::parse(raw.trim()).ok())
+            .is_some_and(|pk| pk.to_hex() == d.provider_pubkey.to_ascii_lowercase())
+    };
+
+    let mut out: Vec<Tag> = existing_tags
+        .iter()
+        .filter(|tag| {
+            !remove.iter().any(|r| matches_delegation(tag, r))
+                && !upsert.iter().any(|u| matches_delegation(tag, u))
+        })
+        .cloned()
+        .collect();
+
+    for d in upsert {
+        if !(KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&d.list_kind) {
+            continue;
+        }
+        let Ok(pk) = PublicKey::parse(d.provider_pubkey.trim()) else {
+            continue;
+        };
+        let selector = match d.assertion_kind {
+            Some(k) => format!("{}:k:{k}", d.list_kind),
+            None => d.list_kind.to_string(),
+        };
+        let mut vals = vec![pk.to_hex()];
+        if let Some(ref relay) = d.relay_hint {
+            let trimmed = relay.trim();
+            if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+                vals.push(trimmed.to_string());
+            }
+        }
+        out.push(Tag::custom(selector, vals));
+    }
+    out
+}
+
 /// Build kind `10040` tags from [`TrustedProvider`] entries.
 pub fn build_trusted_provider_tags(providers: &[TrustedProvider]) -> Vec<Tag> {
     providers
         .iter()
-        .filter(|p| PublicKey::parse(&p.provider_pubkey).is_ok() && !p.metric_tag.is_empty())
+        .filter(|p| PublicKey::parse(&p.provider_pubkey).is_ok())
+        .filter(|p| {
+            !p.metric_tag.is_empty()
+                || (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&p.assertion_kind)
+        })
         .map(|p| {
             let mut vals = vec![p.provider_pubkey.clone()];
             if let Some(ref relay) = p.relay_hint {
                 vals.push(relay.clone());
             }
-            Tag::custom(
-                format!("{}:{}", p.assertion_kind, p.metric_tag),
-                vals,
-            )
+            let selector = if p.metric_tag.is_empty() {
+                p.assertion_kind.to_string()
+            } else {
+                format!("{}:{}", p.assertion_kind, p.metric_tag)
+            };
+            Tag::custom(selector, vals)
         })
         .collect()
 }
@@ -191,10 +344,55 @@ pub fn parse_event_assertion(event: &Event) -> Option<EventAssertion> {
             "reaction_cnt" => out.reaction_cnt = v.parse::<u64>().ok(),
             "zap_cnt" => out.zap_cnt = v.parse::<u64>().ok(),
             "zap_amount" => out.zap_amount = v.parse::<u64>().ok(),
+            "attestation_score" => {
+                out.attestation_score = v.parse::<u64>().ok().map(|r| r.min(100) as u8);
+            }
+            "confidence" => out.confidence = v.parse::<u64>().ok().map(|r| r.min(100) as u8),
+            "k" => out.target_kind = v.parse::<u16>().ok(),
             _ => {}
         }
     }
     (!out.target_event_id.is_empty()).then_some(out)
+}
+
+/// Parse a kind `30384` Address Trusted Assertion event (`d` = `kind:pubkey:d`).
+pub fn parse_address_assertion(event: &Event) -> Option<AddressAssertion> {
+    if event.kind.as_u16() != KIND_ADDRESS_ASSERTION {
+        return None;
+    }
+    let mut out = AddressAssertion {
+        provider_pubkey: event.pubkey.to_hex(),
+        created_at: event.created_at.as_secs(),
+        ..Default::default()
+    };
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        let Some(k) = slice.first().map(String::as_str) else {
+            continue;
+        };
+        let Some(v) = slice.get(1).map(|s| s.trim()) else {
+            continue;
+        };
+        match k {
+            "d" if v.split(':').count() >= 3 => {
+                out.target_address = v.to_string();
+            }
+            "rank" => out.rank = v.parse::<u64>().ok().map(|r| r.min(100) as u8),
+            "comment_cnt" => out.comment_cnt = v.parse::<u64>().ok(),
+            "quote_cnt" => out.quote_cnt = v.parse::<u64>().ok(),
+            "repost_cnt" => out.repost_cnt = v.parse::<u64>().ok(),
+            "reaction_cnt" => out.reaction_cnt = v.parse::<u64>().ok(),
+            "zap_cnt" => out.zap_cnt = v.parse::<u64>().ok(),
+            "zap_amount" => out.zap_amount = v.parse::<u64>().ok(),
+            "attestation_score" => {
+                out.attestation_score = v.parse::<u64>().ok().map(|r| r.min(100) as u8);
+            }
+            "confidence" => out.confidence = v.parse::<u64>().ok().map(|r| r.min(100) as u8),
+            "k" => out.target_kind = v.parse::<u16>().ok(),
+            _ => {}
+        }
+    }
+    (!out.target_address.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -249,5 +447,54 @@ mod tests {
         assert_eq!(parsed_e.target_event_id, target_eid);
         assert_eq!(parsed_e.rank, Some(64));
         assert_eq!(parsed_e.zap_cnt, Some(12));
+    }
+
+    #[test]
+    fn kind_10040_supports_trusted_lists_bare_and_scoped_and_lossless_merge() {
+        let p_brainstorm = Keys::generate().public_key().to_hex();
+        let p_attestr = Keys::generate().public_key().to_hex();
+        let existing = vec![
+            Tag::custom("30382:rank", vec![p_brainstorm.clone(), "wss://scores.brainstorm.world".into()]),
+            Tag::custom("30392", vec![p_attestr.clone(), "wss://relay.attestr.xyz".into()]),
+            Tag::parse(["client", "nostr.blue"]).unwrap(),
+        ];
+        let delegations = parse_trusted_list_delegations(&existing);
+        assert_eq!(delegations.len(), 1);
+        assert_eq!(delegations[0].list_kind, 30392);
+        assert_eq!(delegations[0].assertion_kind, None);
+        assert_eq!(delegations[0].provider_pubkey, p_attestr);
+
+        let scoped = TrustedListDelegation {
+            list_kind: 30392,
+            assertion_kind: Some(1),
+            provider_pubkey: p_attestr.clone(),
+            relay_hint: Some("wss://relay.attestr.xyz".to_string()),
+        };
+        let merged = merge_kind_10040_tags(&existing, &[scoped], &[]);
+        // Preserves Brainstorm 30382:rank, client tag, bare 30392, AND adds 30392:k:1.
+        assert_eq!(merged.len(), 4);
+        assert!(merged.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("30382:rank")));
+        assert!(merged.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("client")));
+        assert!(merged.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("30392:k:1")));
+    }
+
+    #[test]
+    fn parses_address_assertion_with_attestation_fields() {
+        let provider = Keys::generate();
+        let addr = format!("30402:{}:item-1", Keys::generate().public_key().to_hex());
+        let ev = EventBuilder::new(Kind::Custom(KIND_ADDRESS_ASSERTION), "")
+            .tags(vec![
+                Tag::identifier(&addr),
+                Tag::custom("attestation_score", vec!["92"]),
+                Tag::custom("confidence", vec!["80"]),
+                Tag::custom("k", vec!["30402"]),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        let parsed = parse_address_assertion(&ev).expect("valid 30384");
+        assert_eq!(parsed.target_address, addr);
+        assert_eq!(parsed.attestation_score, Some(92));
+        assert_eq!(parsed.confidence, Some(80));
+        assert_eq!(parsed.target_kind, Some(30402));
     }
 }

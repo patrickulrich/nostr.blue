@@ -28,6 +28,7 @@ pub(super) enum NotificationType {
     Repost(NostrEvent),
     Quote(NostrEvent),
     Zap(NostrEvent),
+    AttestationRequest(NostrEvent),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum NotificationFilter {
@@ -37,6 +38,7 @@ enum NotificationFilter {
     Reactions,
     Reposts,
     Zaps,
+    Attestations,
 }
 impl NotificationFilter {
     fn label(&self) -> &'static str {
@@ -47,6 +49,7 @@ impl NotificationFilter {
             Self::Reactions => "Reactions",
             Self::Reposts => "Reposts",
             Self::Zaps => "Zaps",
+            Self::Attestations => "Attestations",
         }
     }
     fn matches(&self, notification: &NotificationType) -> bool {
@@ -60,6 +63,7 @@ impl NotificationFilter {
                 NotificationType::Repost(_) | NotificationType::Quote(_)
             ),
             Self::Zaps => matches!(notification, NotificationType::Zap(_)),
+            Self::Attestations => matches!(notification, NotificationType::AttestationRequest(_)),
         }
     }
 }
@@ -578,6 +582,7 @@ pub fn Notifications() -> Element {
                                 NotificationFilter::Reactions,
                                 NotificationFilter::Reposts,
                                 NotificationFilter::Zaps,
+                                NotificationFilter::Attestations,
                             ]
                             {
                                 {

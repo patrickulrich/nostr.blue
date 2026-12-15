@@ -178,6 +178,20 @@ fn render_notification(
                 }
             }
         }
+        NotificationType::AttestationRequest(event) => {
+            rsx! {
+                div {
+                    key: "{event.id}",
+                    class: "p-4 hover:bg-accent/50 transition",
+                    div { class: "flex items-center gap-2 mb-2 text-sm text-muted-foreground",
+                        span { "🛡 requested your attestation" }
+                    }
+                    crate::components::attestations::AttestationInlineCard {
+                        event: event.clone(),
+                    }
+                }
+            }
+        }
     }
 }
 

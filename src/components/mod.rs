@@ -20,6 +20,7 @@ pub mod ai_settings_panel;
 pub mod animated_qr;
 pub mod article_card;
 pub mod article_content;
+pub mod attestations;
 pub mod badge_detail_modal;
 pub mod blossom_payment_modal;
 pub use blossom_payment_modal::BlossomPaymentModal;
