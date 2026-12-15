@@ -56,7 +56,10 @@ pub use use_long_press::{use_long_press, DEFAULT_LONG_PRESS_MS};
 pub use use_mute_block_cache::use_mute_block_cache;
 pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState, UseReaction};
 #[allow(unused_imports)]
-pub use use_relay_subscription::{use_relay_subscription, use_relay_subscription_opts, use_relay_subscription_to};
+pub use use_relay_subscription::{
+    use_relay_subscription, use_relay_subscription_opts, use_relay_subscription_to,
+    use_relay_subscription_to_holder,
+};
 #[allow(unused_imports)]
 pub use use_unsaved_changes::{
     calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges,
@@ -75,7 +78,9 @@ pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 pub use use_passage_actions::{use_passage_actions, PassageActions};
 pub use use_stale_guard::use_stale_guard;
+#[allow(unused_imports)]
 pub use use_windowed_list::{
-    compute_chat_tail_window, use_windowed_list, use_windowed_list_anchored, WindowConfig,
+    compute_chat_tail_window, use_windowed_list, use_windowed_list_anchored,
+    use_windowed_list_scoped, WindowConfig,
 };
 

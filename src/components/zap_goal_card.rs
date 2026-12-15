@@ -15,7 +15,7 @@ pub struct ZapGoalCardProps {
 
 #[component]
 pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
-    let profile = profiles::get_cached_profile(&props.progress.goal.author_pubkey);
+    let profile = profiles::get_cached_profile_tracked(&props.progress.goal.author_pubkey);
     let display_name = profile
         .as_ref()
         .map(|profile| profile.get_display_name())
@@ -162,7 +162,7 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
                         div { class: "space-y-2",
                             for contributor in props.progress.recent_contributors.iter() {
                                 {
-                                    let contributor_profile = profiles::get_cached_profile(&contributor.pubkey);
+                                    let contributor_profile = profiles::get_cached_profile_tracked(&contributor.pubkey);
                                     let contributor_name = contributor_profile
                                         .as_ref()
                                         .map(|profile| profile.get_display_name())

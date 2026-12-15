@@ -7,7 +7,6 @@ use crate::services::git_hosting::milestones::{
     generate_milestone_id, milestones_to_tags, Milestone,
 };
 use crate::services::git_hosting::{fetch_repository, publish_repository_with_extras};
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::Repository;
 use crate::utils::truncate_pubkey;
@@ -534,11 +533,10 @@ ApiAuthRequiredState {
                             div { class: "space-y-2",
                                 for (index, pubkey) in maintainer_list.read().iter().enumerate() {
                                     {
-                                        let display_name = {
-                                            let cache = PROFILE_CACHE.read();
-                                            cache.peek(pubkey).map(|p| p.get_display_name())
-                                                .unwrap_or_else(|| truncate_pubkey(pubkey))
-                                        };
+                                        let display_name =
+                                            crate::stores::profiles::get_cached_profile_tracked(pubkey)
+                                                .map(|p| p.get_display_name())
+                                                .unwrap_or_else(|| truncate_pubkey(pubkey));
                                         rsx! {
                                             div {
                                                 key: "{pubkey}",
@@ -705,11 +703,10 @@ ApiAuthRequiredState {
                             div { class: "space-y-2",
                                 for (idx, (pubkey, _relay, weight)) in zap_splits.read().iter().enumerate() {
                                     {
-                                        let display_name = {
-                                            let cache = PROFILE_CACHE.read();
-                                            cache.peek(pubkey).map(|p| p.get_display_name())
-                                                .unwrap_or_else(|| truncate_pubkey(pubkey))
-                                        };
+                                        let display_name =
+                                            crate::stores::profiles::get_cached_profile_tracked(pubkey)
+                                                .map(|p| p.get_display_name())
+                                                .unwrap_or_else(|| truncate_pubkey(pubkey));
                                         let pk_short = truncate_pubkey(pubkey);
                                         let w = *weight;
                                         let can_remove = zap_splits.read().len() > 1;

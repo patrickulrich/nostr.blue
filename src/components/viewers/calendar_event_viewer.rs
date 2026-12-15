@@ -1002,7 +1002,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
 /// Comment card component
 #[component]
 fn CommentCard(pubkey: String, content: String, created_at: u64) -> Element {
-    let profile = profiles::get_cached_profile(&pubkey);
+    let profile = profiles::get_cached_profile_tracked(&pubkey);
     let display_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -1053,7 +1053,7 @@ fn CommentCard(pubkey: String, content: String, created_at: u64) -> Element {
 /// Organizer card component
 #[component]
 fn OrganizerCard(pubkey: String) -> Element {
-    let profile = profiles::get_cached_profile(&pubkey);
+    let profile = profiles::get_cached_profile_tracked(&pubkey);
     let display_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -1237,7 +1237,7 @@ fn format_event_datetime(event: &UnifiedEvent) -> String {
 /// Presence avatar component for room presence display
 #[component]
 fn PresenceAvatar(pubkey: String, hand_raised: bool) -> Element {
-    let profile = profiles::get_cached_profile(&pubkey);
+    let profile = profiles::get_cached_profile_tracked(&pubkey);
     let display_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

@@ -32,8 +32,17 @@ pub fn use_sync_service() {
         let _ = *relay::RELAY_CONNECTED.read();
         let _ = *nostr_client::HAS_SIGNER.read();
         let _ = *relay::USER_RELAYS_APPLIED.read();
-        let _ = settings_store::SETTINGS.read().enable_negentropy_sync;
-        let _ = settings_store::SETTINGS.read().negentropy_sync_interval_minutes;
+        {
+            use crate::stores::settings_store::AppSettingsStoreExt;
+            let _ = *settings_store::SETTINGS
+                .resolve()
+                .enable_negentropy_sync()
+                .read();
+            let _ = *settings_store::SETTINGS
+                .resolve()
+                .negentropy_sync_interval_minutes()
+                .read();
+        }
         SYNC_NOTIFY.notify_one();
     });
 

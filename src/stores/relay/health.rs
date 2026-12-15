@@ -83,8 +83,10 @@ const REMOVE_THRESHOLD: u32 = 20;
 /// stays `Connecting` this long.
 const CONNECTING_STRIKE_POLLS: u32 = 4;
 
-/// Minimum time (ms) between health polls
-const POLL_INTERVAL_MS: u64 = 30_000;
+/// Minimum time (ms) between background quarantine/maintenance ticks.
+/// UI relay status (`RELAY_POOL` / `RELAY_CONNECTED`) is pushed reactively by
+/// [`start_monitor_sync`] on every `nostr_sdk::monitor::Monitor` transition.
+const POLL_INTERVAL_MS: u64 = 60_000;
 
 fn now_millis() -> u64 {
     crate::platform::timestamp::now_millis()
@@ -374,7 +376,10 @@ pub async fn sync_ui_signals(client: &Client) {
         ));
     }
 
-    let connected_urls: std::collections::HashSet<nostr::types::url::RelayUrl> = relays
+    // Check `.all()` pool members (not just READ|WRITE) so GOSSIP, specialty,
+    // DM, and indexer relays do not have their holder cursors falsely pruned.
+    let all_relays = client.relays().all().await;
+    let connected_urls: std::collections::HashSet<nostr::types::url::RelayUrl> = all_relays
         .iter()
         .filter(|(_, relay)| relay.status().is_connected())
         .map(|(url, _)| url.clone())
@@ -397,7 +402,32 @@ pub async fn sync_ui_signals(client: &Client) {
     }
 }
 
-/// Start the background health polling loop.
+/// Subscribe to `nostr_sdk::monitor::Monitor` so `RELAY_CONNECTED`,
+/// `RELAY_POOL`, and `RelayCursors` update reactively on every relay status
+/// transition (coalesced over a 100ms burst window) instead of waiting for the
+/// periodic background maintenance timer.
+pub fn start_monitor_sync() {
+    let Some(mut rx) = crate::stores::nostr_client::subscribe_monitor() else {
+        log::warn!("start_monitor_sync: Monitor not initialized yet");
+        return;
+    };
+    crate::platform::spawn::spawn_forever_catch_unwind("relay_monitor_sync", async move {
+        while let Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) = rx.recv().await
+        {
+            // Coalesce burst transitions (e.g., 8 relays connecting at boot).
+            crate::platform::timer::sleep_ms(100).await;
+            while rx.try_recv().is_ok() {}
+            if let Some(client) = crate::stores::nostr_client::get_client() {
+                sync_ui_signals(&client).await;
+            }
+        }
+    });
+    log::info!("Event-driven relay Monitor sync started");
+}
+
+/// Start the background health maintenance loop (quarantine, unconnectable
+/// pruning, and dormant gossip sweep). UI state is driven reactively by
+/// [`start_monitor_sync`].
 /// Call once after client initialization.
 ///
 /// The poll loop re-reads `get_client()` every tick instead of holding the

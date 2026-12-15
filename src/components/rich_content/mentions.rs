@@ -383,17 +383,26 @@ fn EventMentionLoader(
     let mut author_metadata = use_signal(|| None::<Metadata>);
     let mut loading = use_signal(|| event_id_result.is_some());
     let mut loaded_identifier = use_signal(|| identifier.clone());
+    let mut acquired_ref = use_signal(|| None::<EventId>);
     let stale = crate::hooks::use_stale_guard();
-    // Event fetch: the facade's store-first id ladder (SDK DB → feed cache →
-    // broadcast → author outbox via the nevent's author TLV → relay hints
-    // with ephemeral connect → gossip). The old hand-rolled fetch checked
-    // the DB last, targeted hint relays without connecting them, and had no
-    // author routing — cached embeds waited seconds on the network and
-    // off-pool events never resolved.
-    //
-    // The reactive gate reads follow the AGENTS.md readiness pattern: for
-    // signed-in users the fetch waits for the NIP-65 pool to land (and the
-    // effect re-runs once it does) instead of firing at an incomplete pool.
+
+    // O(1) reactive lookup in `event_cache::NOTES` populated by the single
+    // batched `EVENT_REF_FINDER` coalescer (local DB -> batched `ids` REQ).
+    let cached_entity = event_id_result.and_then(|id| crate::stores::event_cache::get_note(&id));
+
+    use_drop(move || {
+        if let Some(prev_id) = acquired_ref.try_write().ok().and_then(|mut w| w.take()) {
+            crate::stores::subscription_coordinator::release_event_ref(&prev_id);
+        }
+    });
+
+    // Coalesced quote resolution:
+    // 1. Register `event_id` with `EVENT_REF_FINDER` so a whole page of quoted
+    //    notes collapses into ONE local DB query + ONE batched `ids` REQ into
+    //    `event_cache::NOTES`.
+    // 2. If `event_cache::NOTES` is still missing after the batched pass (e.g.
+    //    an off-pool `nevent1` carrying author/relay TLV hints), fall back to
+    //    `fetch_event_by_id` and ingest the result into `event_cache::NOTES`.
     let id_prop = identifier.clone();
     use_effect(use_reactive!(|id_prop, event_id_result| {
         if *loaded_identifier.peek() != id_prop {
@@ -402,21 +411,48 @@ fn EventMentionLoader(
             author_metadata.set(None);
             loading.set(event_id_result.is_some());
         }
+        let prev_acq = *acquired_ref.peek();
+        if prev_acq != event_id_result {
+            if let Some(prev_id) = prev_acq {
+                crate::stores::subscription_coordinator::release_event_ref(&prev_id);
+            }
+            if let Some(eid) = event_id_result {
+                crate::stores::subscription_coordinator::acquire_event_ref(eid);
+            }
+            acquired_ref.set(event_id_result);
+        }
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         if has_signer && !user_relays_applied {
             return;
         }
-        if event_id_result.is_none() || embedded_event.peek().is_some() {
+        let Some(eid) = event_id_result else {
+            return;
+        };
+        if crate::stores::event_cache::peek_note(&eid).is_some()
+            || embedded_event.peek().is_some()
+        {
+            loading.set(false);
             return;
         }
         loading.set(true);
         let id_input = id_prop.clone();
         let req = stale.bump();
         spawn(async move {
+            // Give the shared 150ms `EVENT_REF_FINDER` batch a head start so
+            // simultaneous quotes on a feed page do not fire N redundant REQs.
+            crate::platform::timer::sleep_ms(500).await;
+            if stale.is_stale(req) {
+                return;
+            }
+            if crate::stores::event_cache::peek_note(&eid).is_some() {
+                loading.set(false);
+                return;
+            }
             match nostr_client::fetch_event_by_id(&id_input, nostr_client::FetchProfile::Ui).await
             {
                 Ok(Some(located)) => {
+                    crate::stores::event_cache::ingest_event(&located.event);
                     if !stale.is_stale(req) {
                         embedded_event.set(Some(located.event));
                     }
@@ -433,17 +469,20 @@ fn EventMentionLoader(
             }
         });
     }));
+    let resolved_event: Option<Event> = cached_entity
+        .as_ref()
+        .map(|entity| (*entity.event).clone())
+        .or_else(|| embedded_event.read().clone());
     // O(1) per-pubkey reactive author lookup for embedded event mentions.
-    use_effect(use_reactive!(|author_hint| {
+    let resolved_author_hex = resolved_event
+        .as_ref()
+        .map(|ev| ev.pubkey.to_hex())
+        .or_else(|| author_hint.map(|pk| pk.to_hex()));
+    use_effect(use_reactive!(|resolved_author_hex| {
         if author_metadata.read().is_some() {
             return;
         }
-        let pk_hex = embedded_event
-            .read()
-            .as_ref()
-            .map(|ev| ev.pubkey.to_hex())
-            .or_else(|| author_hint.map(|pk| pk.to_hex()));
-        let Some(pk_hex) = pk_hex else {
+        let Some(pk_hex) = resolved_author_hex else {
             return;
         };
         if let Some(meta) = profiles::get_profile_tracked(&pk_hex) {
@@ -453,7 +492,7 @@ fn EventMentionLoader(
         profiles::queue_profile_request(pk_hex);
     }));
     if let Some(event_id) = event_id_result {
-        let event_clone = embedded_event.read().clone();
+        let event_clone = resolved_event;
         let metadata_clone = author_metadata.read().clone();
         if let Some(event) = event_clone {
             let event_kind = event.kind.as_u16();

@@ -4,7 +4,7 @@
 use crate::components::viewers::ViewerHeader;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_snippet_by_id;
-use crate::stores::{nostr_client, profiles::PROFILE_CACHE};
+use crate::stores::nostr_client;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::DisplaySnippet;
 use dioxus::prelude::*;
@@ -59,7 +59,7 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
 }
 #[component]
 fn SnippetContent(snippet: DisplaySnippet) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&snippet.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&snippet.pubkey);
     let display_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

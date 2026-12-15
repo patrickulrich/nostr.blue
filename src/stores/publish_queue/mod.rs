@@ -166,6 +166,9 @@ async fn enqueue_inner(
                     let stale = stale_ids.clone();
                     guard.retain(|e| !stale.contains(&e.id));
                     guard.push(queued);
+                    if !stale.is_empty() {
+                        processor::notify_queue_state_changed();
+                    }
                     Plan::Enqueued { stale_ids }
                 }
             }
@@ -338,6 +341,7 @@ pub async fn retry(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue_state_changed();
         processor::notify_queue();
     }
 }
@@ -378,6 +382,7 @@ pub async fn abort(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue_state_changed();
         processor::notify_queue();
     }
 }
@@ -442,19 +447,42 @@ pub fn pending_count() -> usize {
 /// race; whatever remains queued stays persisted for that account and is
 /// surfaced to the user. Returns the number of events still pending.
 pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
+    use futures::FutureExt;
     processor::stop_processor();
     let started = instant::Instant::now();
+    let notify = processor::queue_state_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let pending = pending_count();
         if pending == 0 || processor::due_pending_count() == 0 || started.elapsed() >= deadline {
+            persistence::flush_pending_writes().await;
             return pending;
         }
-        // No-ops while another processing pass holds the guard; that pass is
-        // making progress, so just keep polling until the deadline.
+        // No-ops while another processing pass holds the guard; that pass
+        // signals `QUEUE_STATE_NOTIFY` on drop, waking us immediately.
         if let Err(e) = processor::process_once_guarded().await {
             log::warn!("Drain pass failed: {e}");
         }
-        crate::platform::timer::sleep_ms(150).await;
+        let elapsed = started.elapsed();
+        if elapsed >= deadline || pending_count() == 0 || processor::due_pending_count() == 0 {
+            persistence::flush_pending_writes().await;
+            return pending_count();
+        }
+        let step_ms = deadline
+            .saturating_sub(elapsed)
+            .min(std::time::Duration::from_millis(500))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 
@@ -588,8 +616,14 @@ pub async fn enqueue_and_await(
         return Err(format!("Publish queue processing failed: {}", e));
     }
 
-    let mut attempts = 0u32;
+    use futures::FutureExt;
+    let deadline = std::time::Duration::from_secs(20);
+    let started = instant::Instant::now();
+    let notify = processor::queue_state_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let status = get_status(&queue_id);
         match status {
             Some(QueueEventStatus::Success | QueueEventStatus::PartialFailure) => {
@@ -608,17 +642,30 @@ pub async fn enqueue_and_await(
                     );
                     queue_id = newer_queue_id;
                     published_event_id = newer_event_id;
+                    continue;
                 }
                 None => {
                     return Err("Event left the publish queue before delivery".to_string());
                 }
             },
         }
-        attempts += 1;
-        if attempts >= 100 {
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
             return Err("Timed out waiting for event to be published to relays".to_string());
         }
-        crate::platform::timer::sleep_ms(200).await;
+        let remaining_ms = deadline
+            .saturating_sub(elapsed)
+            .min(std::time::Duration::from_secs(1))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(remaining_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 

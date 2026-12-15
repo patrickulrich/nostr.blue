@@ -4,7 +4,6 @@
 use crate::stores::code_store::{cache_bounty_events, get_cached_bounties};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::stores::nwc_store;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::nip34::{Bounty, BountyStatus};
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;
@@ -246,10 +245,8 @@ pub async fn release_bounty(
     .await?;
 
     // Look up claimer's lightning address
-    let lud16 = {
-        let cache = PROFILE_CACHE.read();
-        cache.peek(claimer_pubkey).and_then(|p| p.lud16.clone())
-    };
+    let lud16 = crate::stores::profiles::get_cached_profile(claimer_pubkey)
+        .and_then(|p| p.lud16);
     let lud16 = lud16.ok_or_else(|| {
         "Could not find claimer's Lightning address. Their profile may not be loaded yet, or they may not have a lud16 set.".to_string()
     })?;

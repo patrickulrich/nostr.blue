@@ -6,7 +6,6 @@ use crate::hooks::use_profile_typeahead::{
     use_profile_typeahead, TypeaheadOptions, UseProfileTypeahead,
 };
 use crate::services::search::profile_search::ProfileSearchResult;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_core::Task;
@@ -138,7 +137,7 @@ pub fn NostrUserPicker(
         if let Ok(pk) = PublicKey::parse(val.trim()) {
             let hex = pk.to_hex();
             if !selected.read().contains(&hex) {
-                let profile = PROFILE_CACHE.read().peek(&hex).cloned();
+                let profile = crate::stores::profiles::get_cached_profile_tracked(&hex);
                 manual_result.set(Some(ProfileSearchResult {
                     pubkey: pk,
                     name: profile.as_ref().and_then(|p| p.name.clone()),
@@ -360,7 +359,7 @@ fn SelectedUserChip(
     disabled: bool,
     on_remove: EventHandler<MouseEvent>,
 ) -> Element {
-    let profile = PROFILE_CACHE.read().peek(&pubkey).cloned();
+    let profile = crate::stores::profiles::get_cached_profile_tracked(&pubkey);
     let display = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

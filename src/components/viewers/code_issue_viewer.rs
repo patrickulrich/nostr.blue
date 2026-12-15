@@ -13,7 +13,6 @@ use crate::services::git_hosting::{
     fetch_comments_by_id, fetch_issue, fetch_repository, publish_comment_by_id,
     update_issue_status_by_id,
 };
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Bounty, GitComment, Issue, IssueStatus, Repository};
@@ -89,7 +88,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     use_effect(use_reactive(&issue.status, move |status| {
         display_status.set(status);
     }));
-    let author_profile = PROFILE_CACHE.read().peek(&issue.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&issue.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -620,7 +619,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 }
 #[component]
 fn CommentCard(comment: GitComment) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&comment.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&comment.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

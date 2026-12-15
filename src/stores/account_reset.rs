@@ -72,8 +72,12 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
     // The device-local broadcast list and SOCKS5/Tor proxy survive logout;
     // re-seed both signals from their device-local copies.
     *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
-    crate::stores::settings_store::SETTINGS.write().proxy_url =
-        crate::stores::settings_store::load_device_proxy_url();
+    use crate::stores::settings_store::AppSettingsStoreExt;
+    use dioxus::signals::WritableExt;
+    crate::stores::settings_store::SETTINGS
+        .resolve()
+        .proxy_url()
+        .set(crate::stores::settings_store::load_device_proxy_url());
     mostro::admin_keys::clear();
     // Storage-backed resets (see the module docs for why these are not in
     // `reset_account_signals`). The Mostro reset drops the monitor-owned
@@ -165,7 +169,9 @@ fn reset_account_signals() {
 /// their values and load state. Left in place, the next login briefly rendered
 /// the previous user's settings, sidebar, reactions and notification pointer.
 fn reset_nip78_preference_signals() {
-    *crate::stores::settings_store::SETTINGS.write() = crate::stores::settings_store::AppSettings::default();
+    crate::stores::settings_store::apply_settings_granular(
+        &crate::stores::settings_store::AppSettings::default(),
+    );
     *crate::stores::settings_store::SETTINGS_STATE.write() = Nip78LoadState::default();
     *crate::stores::sidebar_store::SIDEBAR_ITEMS.write() = crate::stores::sidebar_store::default_sidebar_items();
     *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = crate::stores::sidebar_store::DEFAULT_MAIN_SIDEBAR_SLOTS;
@@ -383,7 +389,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/mostro/ratings.rs", "RATINGS", "stores/mostro/ratings.rs"),
     ("stores/mostro/restore.rs", "RESTORE_STATE", "stores/mostro/restore.rs"),
     ("stores/mostro/trade_store.rs", "TRADES", "stores/mostro/trade_store.rs"),
-    ("stores/nostr_client/signals.rs", "CURRENT_SIGNER", "stores/nostr_client/mod.rs"),
     ("stores/nostr_client/signals.rs", "HAS_SIGNER", "stores/nostr_client/mod.rs"),
     ("stores/nostr_client/signals.rs", "MUTE_BLOCK_INVALIDATE", "stores/nostr_client/signals.rs"),
     ("stores/nostr_client/signals.rs", "MUTE_LIST_CACHE", "stores/nostr_client/signals.rs"),
@@ -445,7 +450,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS", "stores/account_reset.rs"),
     ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "stores/account_reset.rs"),
     ("stores/ui/search_results_cache.rs", "SEARCH_RESULTS_CACHE", "stores/ui/search_results_cache.rs"),
-    ("stores/ui/settings_store.rs", "SETTINGS", "stores/account_reset.rs"),
     ("stores/ui/settings_store.rs", "SETTINGS_STATE", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "SIDEBAR_ITEMS", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "SIDEBAR_SLOT_COUNT", "stores/account_reset.rs"),

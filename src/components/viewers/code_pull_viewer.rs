@@ -18,7 +18,6 @@ use crate::services::git_hosting::{
     fetch_pr_comments_by_id, fetch_pull_request, fetch_repository, publish_pr_comment_by_id,
     publish_pr_update_by_id, update_pr_status_by_id,
 };
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::{truncate_commit, truncate_pubkey};
 use crate::utils::format_relative_time_or;
@@ -153,7 +152,7 @@ fn PRContent(
     use_effect(use_reactive(&pr.status, move |status| {
         display_status.set(status);
     }));
-    let author_profile = PROFILE_CACHE.read().peek(&pr.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&pr.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -968,7 +967,7 @@ fn PRContent(
 
 #[component]
 fn CommentCard(comment: GitComment) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&comment.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&comment.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

@@ -3,11 +3,12 @@ use crate::stores::ndb::get_ndb;
 use nostrdb::{NoteKey, Transaction};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 static CMD_CHANNEL: OnceLock<Sender<NdbRequest>> = OnceLock::new();
-static WAKE_RX: OnceLock<Mutex<Option<Receiver<()>>>> = OnceLock::new();
+static WAKE_RX_SLOT: LazyLock<(Mutex<(Option<Receiver<()>>, bool)>, Condvar)> =
+    LazyLock::new(|| (Mutex::new((None, false)), Condvar::new()));
 
 /// The worker's own wake channel. Everything that needs the worker's
 /// attention lands here — [`send_request`] pokes it after enqueueing, and
@@ -32,10 +33,13 @@ enum Flow {
 }
 
 /// Timeout of the worker's blocking wait once the database is open. Only a
-/// safety net: requests and ingests arrive as pokes and wake it at once.
-const WORKER_HEARTBEAT: Duration = Duration::from_millis(50);
-/// Cadence of the pre-init wait for the database to be opened.
-const INIT_POLL: Duration = Duration::from_millis(100);
+/// long safety net (60s): requests and ingests arrive as immediate pokes on
+/// `WORKER_WAKE_TX` so an idle native client sleeps with near-zero wakeups
+/// instead of waking 20×/s.
+const WORKER_HEARTBEAT: Duration = Duration::from_secs(60);
+/// Cadence of the pre-init wait for the database to be opened (also woken
+/// immediately via `WORKER_WAKE_TX` when `set_wake_receiver` runs).
+const INIT_POLL: Duration = Duration::from_millis(500);
 
 static NDB_EVENT_CHANNELS: OnceLock<(
     tokio::sync::mpsc::UnboundedSender<NdbEvent>,
@@ -43,7 +47,18 @@ static NDB_EVENT_CHANNELS: OnceLock<(
 )> = OnceLock::new();
 
 pub fn set_wake_receiver(rx: Receiver<()>) {
-    let _ = WAKE_RX.set(Mutex::new(Some(rx)));
+    let (lock, cvar) = &*WAKE_RX_SLOT;
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.1 {
+            guard.0 = Some(rx);
+            guard.1 = true;
+        }
+    }
+    cvar.notify_all();
+    if let Some(tx) = WORKER_WAKE_TX.get() {
+        let _ = tx.send(WorkerWake::Request);
+    }
 }
 
 pub fn ndb_event_sender() -> Option<&'static tokio::sync::mpsc::UnboundedSender<NdbEvent>> {
@@ -92,17 +107,17 @@ pub fn start_ndb_worker() -> Result<(), String> {
 /// ingest interrupts the worker's blocking wait instead of being polled
 /// for. Blocks on `recv` — no polling — for the life of the database.
 fn bridge_ingestion_wakes() {
-    // The database open registers the receiver just before the worker is
-    // started; wait for it in case that order ever changes.
-    let rx = loop {
-        let taken = WAKE_RX
-            .get()
-            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
-        match taken {
-            Some(rx) => break rx,
-            // Registered but already taken by another bridge: nothing to do.
-            None if WAKE_RX.get().is_some() => return,
-            None => std::thread::sleep(INIT_POLL),
+    // Wait on Condvar (zero polling) until `set_wake_receiver` installs the
+    // channel from `open_shared_database`.
+    let (lock, cvar) = &*WAKE_RX_SLOT;
+    let rx = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.1 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match guard.0.take() {
+            Some(rx) => rx,
+            None => return,
         }
     };
     while rx.recv().is_ok() {

@@ -24,7 +24,11 @@ mod native_batching {
 
     /// Outcome of one notification-stream receive, for the select! loop.
     pub enum ControlFlow {
-        Event(nostr::message::SubscriptionId, Box<nostr::event::Event>),
+        Event(
+            nostr::message::SubscriptionId,
+            nostr::types::url::RelayUrl,
+            Box<nostr::event::Event>,
+        ),
         Shutdown,
         Closed,
         Continue,
@@ -202,13 +206,24 @@ impl NotificationDispatcher {
                                         event,
                                         ..
                                     }) => {
+                                        crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                            &relay_url,
+                                        );
                                         crate::stores::relay::hint_index::ingest_event(
                                             &event,
                                             Some(&relay_url),
                                         );
-                                        ControlFlow::Event(subscription_id, event)
+                                        ControlFlow::Event(subscription_id, relay_url, event)
                                     }
                                     Some(ClientNotification::Message { relay_url, message }) => {
+                                        if let RelayMessage::EndOfStoredEvents(sub_id) =
+                                            message.as_ref()
+                                        {
+                                            crate::stores::eose_tracker::EoseTracker::record_eose(
+                                                &relay_url,
+                                                sub_id,
+                                            );
+                                        }
                                         // F1: refusal skip-list & per-relay rate gate.
                                         if let RelayMessage::Closed { message, .. } =
                                             message.as_ref()
@@ -282,12 +297,16 @@ impl NotificationDispatcher {
                                         if let RelayMessage::Event { subscription_id, event } =
                                             message.as_ref()
                                         {
+                                            crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                                &relay_url,
+                                            );
                                             crate::stores::relay::hint_index::ingest_event(
                                                 event,
                                                 Some(&relay_url),
                                             );
                                             ControlFlow::Event(
                                                 (**subscription_id).clone(),
+                                                relay_url,
                                                 Box::new((**event).clone()),
                                             )
                                         } else {
@@ -302,13 +321,14 @@ impl NotificationDispatcher {
                             tokio::select! {
                                 flow = recv => {
                                     match flow {
-                                        ControlFlow::Event(subscription_id, event) => {
+                                        ControlFlow::Event(subscription_id, relay_url, event) => {
                                             if !recent.insert((subscription_id.clone(), event.id)) {
                                                 continue;
                                             }
                                             events_seen += 1;
-                                            crate::stores::event_cache::enqueue_ingested_event(
+                                            crate::stores::event_cache::enqueue_ingested_event_from_relay(
                                                 (*event).clone(),
+                                                Some(relay_url.to_string()),
                                             );
                                             #[cfg(feature = "native")]
                                             batch.push((*event).clone());
@@ -425,6 +445,9 @@ impl NotificationDispatcher {
                             event,
                             ..
                         }) => {
+                            crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                &relay_url,
+                            );
                             crate::stores::relay::hint_index::ingest_event(
                                 &event,
                                 Some(&relay_url),
@@ -432,7 +455,10 @@ impl NotificationDispatcher {
                             if !recent.insert((subscription_id.clone(), event.id)) {
                                 continue;
                             }
-                            crate::stores::event_cache::enqueue_ingested_event((*event).clone());
+                            crate::stores::event_cache::enqueue_ingested_event_from_relay(
+                                (*event).clone(),
+                                Some(relay_url.to_string()),
+                            );
                             let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(senders) = inner.subscribers.get(&subscription_id) {
                                 let event = Arc::new(*event);
@@ -448,6 +474,12 @@ impl NotificationDispatcher {
                         // Route them through the same fan-out (deduped) or
                         // subscribers miss them.
                         Some(ClientNotification::Message { relay_url, message }) => {
+                            if let RelayMessage::EndOfStoredEvents(sub_id) = message.as_ref() {
+                                crate::stores::eose_tracker::EoseTracker::record_eose(
+                                    &relay_url,
+                                    sub_id,
+                                );
+                            }
                             // F1: refusal skip-list & per-relay rate gate.
                             if let RelayMessage::Closed { message, .. } = message.as_ref() {
                                 if message
@@ -505,6 +537,9 @@ impl NotificationDispatcher {
                             if let RelayMessage::Event { subscription_id, event } =
                                 message.as_ref()
                             {
+                                crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                    &relay_url,
+                                );
                                 crate::stores::relay::hint_index::ingest_event(
                                     event,
                                     Some(&relay_url),
@@ -513,7 +548,10 @@ impl NotificationDispatcher {
                                 if !recent.insert(key) {
                                     continue;
                                 }
-                                crate::stores::event_cache::enqueue_ingested_event((**event).clone());
+                                crate::stores::event_cache::enqueue_ingested_event_from_relay(
+                                    (**event).clone(),
+                                    Some(relay_url.to_string()),
+                                );
                                 let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(senders) = inner.subscribers.get(&**subscription_id) {
                                     let event = Arc::new((**event).clone());

@@ -8,6 +8,7 @@ use crate::stores::{auth_store, blossom_store, nostr_client, theme_store};
 /// Stores user settings on Nostr relays using kind 30078 events
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
+use dioxus_stores::{GlobalStore, Store};
 use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -28,7 +29,7 @@ pub enum LinkPreviewPolicy {
 
 /// App settings stored on Nostr via encrypted NIP-78 user preferences.
 /// Note: Relay configuration is now stored via NIP-65 (kind 10002) and NIP-17 (kind 10050)
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Store)]
 pub struct AppSettings {
     pub theme: String,
     #[serde(default)]
@@ -133,14 +134,79 @@ fn save_device_proxy_url(proxy_url: Option<&str>) {
         }
     }
 }
-/// Global settings state
-pub static SETTINGS: GlobalSignal<AppSettings> = Signal::global(AppSettings::default);
+/// Global settings state with per-field reactive lenses (`AppSettingsStoreExt`).
+pub static SETTINGS: GlobalStore<AppSettings> = Global::new(AppSettings::default);
 pub static SETTINGS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static SETTINGS_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
 /// NIP-78 load-state machine for retry gating (mirrors sidebar/reactions pattern).
 pub static SETTINGS_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
 pub static PUBLISH_CLIENT_TAG_SAVE_PENDING: GlobalSignal<Option<bool>> = Signal::global(|| None);
+
+/// Apply a full [`AppSettings`] snapshot granularly through per-field store lenses
+/// so only fields whose values actually changed dirty their subscribers.
+pub fn apply_settings_granular(next: &AppSettings) {
+    let store = SETTINGS.resolve();
+    let cur = store.peek().clone();
+    if cur.theme != next.theme {
+        store.theme().set(next.theme.clone());
+    }
+    if cur.blossom_servers != next.blossom_servers {
+        store.blossom_servers().set(next.blossom_servers.clone());
+    }
+    if cur.sync_notifications != next.sync_notifications {
+        store.sync_notifications().set(next.sync_notifications);
+    }
+    if cur.payment_method_preference != next.payment_method_preference {
+        store
+            .payment_method_preference()
+            .set(next.payment_method_preference.clone());
+    }
+    if cur.mempool_endpoint != next.mempool_endpoint {
+        store.mempool_endpoint().set(next.mempool_endpoint.clone());
+    }
+    if cur.publish_client_tag != next.publish_client_tag {
+        store.publish_client_tag().set(next.publish_client_tag);
+    }
+    if cur.enable_negentropy_sync != next.enable_negentropy_sync {
+        store
+            .enable_negentropy_sync()
+            .set(next.enable_negentropy_sync);
+    }
+    if cur.negentropy_sync_interval_minutes != next.negentropy_sync_interval_minutes {
+        store
+            .negentropy_sync_interval_minutes()
+            .set(next.negentropy_sync_interval_minutes);
+    }
+    if cur.cashu_wallet_auto_load != next.cashu_wallet_auto_load {
+        store
+            .cashu_wallet_auto_load()
+            .set(next.cashu_wallet_auto_load);
+    }
+    if cur.show_sensitive_content != next.show_sensitive_content {
+        store
+            .show_sensitive_content()
+            .set(next.show_sensitive_content);
+    }
+    if cur.link_preview_policy != next.link_preview_policy {
+        store.link_preview_policy().set(next.link_preview_policy);
+    }
+    if cur.proxy_url != next.proxy_url {
+        store.proxy_url().set(next.proxy_url.clone());
+    }
+    if cur.story_view_receipts != next.story_view_receipts {
+        store.story_view_receipts().set(next.story_view_receipts);
+    }
+    if cur.workout_units != next.workout_units {
+        store.workout_units().set(next.workout_units.clone());
+    }
+    if cur.locale != next.locale {
+        store.locale().set(next.locale.clone());
+    }
+    if cur.version != next.version {
+        store.version().set(next.version);
+    }
+}
 /// Load cached settings from localStorage (synchronous)
 fn load_cached_settings() -> Option<AppSettings> {
     storage::get::<AppSettings>(SETTINGS_LOCAL_STORAGE_KEY).ok()
@@ -167,9 +233,8 @@ async fn drain_publish_client_tag_queue() {
             break;
         };
         let settings_to_save = {
-            let mut w = SETTINGS.write();
-            w.publish_client_tag = next_enabled;
-            w.clone()
+            SETTINGS.resolve().publish_client_tag().set(next_enabled);
+            SETTINGS.peek().clone()
         };
         cache_settings(&settings_to_save);
 
@@ -210,7 +275,7 @@ pub fn init_settings_from_cache() {
             cached.proxy_url = device_proxy.clone();
             let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
             crate::stores::nostr_client::set_proxy_mirror(device_proxy);
-            *SETTINGS.write() = cached;
+            apply_settings_granular(&cached);
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         }
         None => {
@@ -218,7 +283,7 @@ pub fn init_settings_from_cache() {
             if device_proxy.is_some() {
                 let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
                 crate::stores::nostr_client::set_proxy_mirror(device_proxy.clone());
-                SETTINGS.write().proxy_url = device_proxy;
+                SETTINGS.resolve().proxy_url().set(device_proxy);
             }
             *SETTINGS_STATE.write() = Nip78LoadState::Pending;
         }
@@ -301,7 +366,7 @@ pub async fn load_settings() -> Result<(), String> {
                             settings.blossom_servers.clone();
                     }
                     cache_settings(&settings);
-                    SETTINGS.write().clone_from(&settings);
+                    apply_settings_granular(&settings);
                     SETTINGS_LOADING.write().clone_from(&false);
                     *SETTINGS_STATE.write() = Nip78LoadState::Loaded;
                     drain_publish_client_tag_queue().await;
@@ -354,23 +419,20 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
     let mut settings_to_save = settings.clone();
     settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.resolve().data().read().clone();
     cache_settings(&settings_to_save);
-    // Write the signal FIRST, then enqueue the encrypted unified-blob sidecar
-    // so `UserPrefsBlob::snapshot` reads the updated `SETTINGS`.
-    SETTINGS.write().clone_from(&settings_to_save);
+    // Write the store granularly FIRST, then enqueue the encrypted unified-blob
+    // sidecar so `UserPrefsBlob::snapshot` reads the updated `SETTINGS`.
+    apply_settings_granular(&settings_to_save);
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
 }
 /// Apply one change to the settings and save them.
 ///
-/// The signal is written before `save_settings`, which hands the new value
-/// to both stores (the legacy event and the unified blob's snapshot).
-/// `label` names the change in the error log.
+/// Only the fields mutated by `change` dirty their subscribers via
+/// [`apply_settings_granular`]. `label` names the change in the error log.
 pub async fn update_and_publish(label: &str, change: impl FnOnce(&mut AppSettings)) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        change(&mut w);
-        w.clone()
-    };
+    let mut settings = SETTINGS.peek().clone();
+    change(&mut settings);
+    apply_settings_granular(&settings);
     if let Err(e) = save_settings(&settings).await {
         log::error!("Failed to save {label}: {e}");
     }
@@ -408,11 +470,8 @@ pub async fn update_payment_method_preference(preference: String) {
 
 /// Update client tag publishing setting and save to Nostr
 pub async fn update_publish_client_tag(enabled: bool) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.publish_client_tag = enabled;
-        w.clone()
-    };
+    SETTINGS.resolve().publish_client_tag().set(enabled);
+    let settings = SETTINGS.peek().clone();
     cache_settings(&settings);
     PUBLISH_CLIENT_TAG_SAVE_PENDING.write().replace(enabled);
     if !auth_store::is_authenticated() {
@@ -452,11 +511,8 @@ pub async fn update_workout_units(units: String) {
 
 /// Update display locale preference (`"auto"` or ISO-639-1 code) and save.
 pub async fn update_locale(locale: Option<String>) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.locale = locale;
-        w.clone()
-    };
+    SETTINGS.resolve().locale().set(locale);
+    let settings = SETTINGS.peek().clone();
     cache_settings(&settings);
     if let Err(e) = save_settings(&settings).await {
         log::error!("Failed to save the locale setting: {e}");
@@ -465,11 +521,11 @@ pub async fn update_locale(locale: Option<String>) {
 
 /// Get current mempool endpoint (returns default if empty)
 pub fn get_mempool_endpoint() -> String {
-    let settings = SETTINGS.read();
-    if settings.mempool_endpoint.is_empty() {
+    let endpoint = SETTINGS.resolve().mempool_endpoint().read().clone();
+    if endpoint.is_empty() {
         default_mempool_endpoint()
     } else {
-        settings.mempool_endpoint.clone()
+        endpoint
     }
 }
 
@@ -505,11 +561,8 @@ pub async fn reset_mempool_endpoint() {
 /// Update Cashu wallet auto-load setting and save to Nostr
 #[cfg(feature = "cashu")]
 pub async fn update_cashu_wallet_auto_load(enabled: bool) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.cashu_wallet_auto_load = enabled;
-        w.clone()
-    };
+    SETTINGS.resolve().cashu_wallet_auto_load().set(enabled);
+    let settings = SETTINGS.peek().clone();
     if let Err(e) = save_settings(&settings).await {
         log::warn!(
             "Failed to persist Cashu wallet auto-load setting to Nostr: {}",
@@ -572,7 +625,7 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     crate::platform::http::set_http_proxy(cleaned.as_deref())?;
     crate::stores::nostr_client::set_proxy_mirror(cleaned.clone());
     save_device_proxy_url(cleaned.as_deref());
-    SETTINGS.write().proxy_url = cleaned;
+    SETTINGS.resolve().proxy_url().set(cleaned);
     crate::stores::nostr_client::apply_proxy_change().await?;
     if let Err(e) = crate::stores::nwc_store::reapply_proxy().await {
         log::warn!("Failed to reapply proxy to NWC wallet transport: {e}");

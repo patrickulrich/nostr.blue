@@ -99,6 +99,82 @@ pub async fn ensure_relays_ready(client: &Client) {
     handle_connect_output(&output, "");
 }
 
+/// Wait until at least one READ|WRITE relay in `client` is connected, driven
+/// reactively by `nostr_sdk::monitor::Monitor` (zero 200ms polling).
+pub async fn wait_for_any_relay_connected(client: &Client, timeout: Duration) -> bool {
+    use futures::FutureExt;
+    use nostr_sdk::monitor::MonitorNotification;
+
+    // Subscribe to Monitor BEFORE checking current state so no transition
+    // between the snapshot and the await can be missed.
+    let mut monitor_rx = crate::stores::nostr_client::subscribe_monitor();
+
+    let relays = client.relays().await;
+    if relays.values().any(|r| r.status().is_connected()) {
+        if !*RELAY_CONNECTED.peek() {
+            *RELAY_CONNECTED.write() = true;
+        }
+        return true;
+    }
+
+    let start = instant::Instant::now();
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        let remaining_ms = timeout
+            .saturating_sub(elapsed)
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+
+        if monitor_rx.is_some() {
+            let event = {
+                let rx = monitor_rx.as_mut().expect("checked is_some");
+                let recv_fut = rx.recv().fuse();
+                let timer_fut = crate::platform::timer::sleep_ms(remaining_ms).fuse();
+                futures::pin_mut!(recv_fut, timer_fut);
+                futures::select! {
+                    ev = recv_fut => Some(ev),
+                    _ = timer_fut => None,
+                }
+            };
+            match event {
+                Some(Ok(MonitorNotification::StatusChanged {
+                    status: PoolRelayStatus::Connected,
+                    ..
+                }))
+                | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if client
+                        .relays()
+                        .await
+                        .values()
+                        .any(|r| r.status().is_connected())
+                    {
+                        if !*RELAY_CONNECTED.peek() {
+                            *RELAY_CONNECTED.write() = true;
+                        }
+                        return true;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    monitor_rx = None;
+                }
+                None => return false,
+            }
+        } else {
+            // Fallback when Monitor is unavailable (e.g. unit tests with a standalone client).
+            let output = client
+                .try_connect()
+                .timeout(timeout.saturating_sub(elapsed))
+                .await;
+            return handle_connect_output(&output, "[wait_for_any_relay_connected] ");
+        }
+    }
+}
+
 /// Silence window after which a relay the client still considers
 /// `Connected` is treated as a zombie socket (see [`revive_stale_pool`]).
 pub const ZOMBIE_RELAY_SILENCE_SECS: u64 = 600;
@@ -171,8 +247,9 @@ pub async fn revive_stale_pool(client: &Client) {
     }
 }
 
-/// Poll interval of the user-relays readiness gate.
-const USER_RELAYS_POLL_MS: u64 = 50;
+/// Safety-net fallback cadence (ms) for [`wait_for_user_relays`]. Production
+/// state transitions wake immediately via `nostr_client::notify_readiness_gates()`.
+const USER_RELAYS_FALLBACK_MS: u64 = 1_000;
 
 /// One poll's view of the readiness signals — the pure input of
 /// [`gate_decision`].
@@ -232,20 +309,14 @@ pub(crate) fn gate_decision(entry_had_signer: bool, signals: GateSignals) -> Gat
     }
 }
 
-/// Wait for `USER_RELAYS_APPLIED`, re-evaluating the gate every 50ms (R7).
-/// Returns `true` when the gate is satisfied (or did not apply), `false` when
-/// it timed out or the signer detached mid-wait (logout).
-///
-/// The gate (see [`gate_decision`]) is a no-op for logged-out users outside
-/// the boot-time session restore. Inside the loop both `HAS_SIGNER` and
-/// `USER_RELAYS_APPLIED` are re-read: a logout during the wait aborts it
-/// instead of polling until the timeout, and a signer that attaches after
-/// entry is held for its relays instead of being waved through.
-///
-/// Delegates the decision to a pure function so the loop itself is a thin
-/// shell; the shared `nostr_client::wait_for_gate` helper is deliberately not
-/// used because it cannot express the abort.
+/// Wait for `USER_RELAYS_APPLIED`, woken immediately by
+/// `nostr_client::notify_readiness_gates()` (with a bounded safety-net fallback
+/// timer for any direct signal mutation). Returns `true` when the gate is
+/// satisfied (or did not apply), `false` when it timed out or the signer
+/// detached mid-wait (logout).
 pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
+    use futures::FutureExt;
+
     let read_signals = || {
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.peek();
         GateSignals {
@@ -258,9 +329,13 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
         }
     };
     let entry_had_signer = read_signals().has_signer;
-    let max_polls = (timeout.as_millis() as u64 / USER_RELAYS_POLL_MS).max(1);
-    let mut polls: u64 = 0;
+    let start = instant::Instant::now();
+    let notify = crate::stores::nostr_client::readiness_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Arm before evaluating `gate_decision` so no transition is missed.
+        notified.as_mut().enable();
         match gate_decision(entry_had_signer, read_signals()) {
             GateOutcome::Proceed => return true,
             GateOutcome::Aborted => {
@@ -271,12 +346,24 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
             }
             GateOutcome::Wait => {}
         }
-        if polls >= max_polls {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             log::warn!("{context}: proceeding without user relay lists after timeout");
             return false;
         }
-        polls += 1;
-        crate::platform::timer::sleep_ms(USER_RELAYS_POLL_MS as u32).await;
+        let remaining = timeout.saturating_sub(elapsed);
+        let step_ms = remaining
+            .min(Duration::from_millis(USER_RELAYS_FALLBACK_MS))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 

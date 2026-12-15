@@ -18,7 +18,7 @@ const POLL_INTERVAL_SECS: u64 = 15;
 
 fn resolve_display_name(pubkey: &PublicKey) -> String {
     let pk_hex = pubkey.to_hex();
-    if let Some(profile) = crate::stores::profiles::get_cached_profile(&pk_hex) {
+    if let Some(profile) = crate::stores::profiles::get_cached_profile_tracked(&pk_hex) {
         return profile.get_display_name();
     }
     crate::utils::format::truncate_pubkey(&pk_hex)

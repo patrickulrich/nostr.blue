@@ -185,7 +185,7 @@ fn send_web(kind: NotifyKind, title: &str, body: &str, target_path: Option<&str>
     let _ = js_sys::Reflect::set(
         &opts,
         &"icon".into(),
-        &wasm_bindgen::JsValue::from_str("/icons/192.png"),
+        &wasm_bindgen::JsValue::from_str("/icons/icon-192.png"),
     );
     if let Some(path) = target_path {
         let data = js_sys::Object::new();

@@ -133,7 +133,7 @@ pub fn search_cached_profiles(
     let contacts: HashSet<String> = contact_pubkeys.iter().map(|p| p.to_hex()).collect();
     let thread: HashSet<String> = thread_pubkeys.iter().map(|p| p.to_hex()).collect();
     let mut results: Vec<ProfileSearchResult> = Vec::new();
-    let cache = PROFILE_CACHE.read();
+    let cache = PROFILE_CACHE.peek();
     for (pubkey_str, profile) in cache.iter() {
         let base = score_profile(
             &query_lower,

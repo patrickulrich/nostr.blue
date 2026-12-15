@@ -7,7 +7,6 @@ use crate::platform::storage;
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nwc_store::{self, ConnectionStatus};
-use crate::stores::profiles::PROFILE_CACHE;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
@@ -367,8 +366,8 @@ fn WalletSection() -> Element {
     let lightning_address = {
         let auth = auth_store::AUTH_STATE.read();
         if let Some(ref pk) = auth.pubkey {
-            let cache = PROFILE_CACHE.read();
-            cache.peek(pk).and_then(|p| p.lud16.clone())
+            crate::stores::profiles::get_cached_profile_tracked(pk)
+                .and_then(|p| p.lud16)
         } else {
             None
         }

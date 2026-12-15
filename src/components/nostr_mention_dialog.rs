@@ -9,7 +9,6 @@ use crate::hooks::use_profile_typeahead::{
 };
 use crate::services::content_search::{search_articles, search_text_notes, ContentSearchResult};
 use crate::services::profile_search::ProfileSearchResult;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
 use dioxus_core::Task;
@@ -489,9 +488,7 @@ struct NoteResultRowProps {
 fn NoteResultRow(props: NoteResultRowProps) -> Element {
     let author_name = {
         let pubkey_hex = props.result.event.pubkey.to_hex();
-        let cache = PROFILE_CACHE.read();
-        cache
-            .peek(&pubkey_hex)
+        crate::stores::profiles::get_cached_profile_tracked(&pubkey_hex)
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| format!("{}...", &pubkey_hex[..8]))
     };
@@ -547,9 +544,7 @@ fn ArticleResultRow(props: ArticleResultRowProps) -> Element {
         .map(String::from);
     let author_name = {
         let pubkey_hex = props.result.event.pubkey.to_hex();
-        let cache = PROFILE_CACHE.read();
-        cache
-            .peek(&pubkey_hex)
+        crate::stores::profiles::get_cached_profile_tracked(&pubkey_hex)
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| format!("{}...", &pubkey_hex[..8]))
     };

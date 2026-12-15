@@ -11,7 +11,7 @@ use crate::routes::home::progressive_paint::{
     enqueue_count_anchors, rendered_feed_snapshot, set_loaded_with_probe,
 };
 use crate::routes::home::types::FeedType;
-use crate::services::aggregation::{InteractionCounts, InteractionStreamHandle};
+use crate::services::aggregation::InteractionStreamHandle;
 use crate::stores::feed_cache::{self, FeedCacheKey};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::debounced_collector::DebouncedCollector;
@@ -19,7 +19,7 @@ use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{EventId, PublicKey};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Delay before the one-shot **settle pass** re-runs the feed fetch.
@@ -36,7 +36,6 @@ pub(super) struct FeedPhaseCtx {
     pub(super) pending_posts: Signal<Vec<FeedItem>>,
     pub(super) feed_reset_generation: StaleGuard,
     pub(super) oldest_timestamp: Signal<Option<u64>>,
-    pub(super) interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     pub(super) interactions_loaded: Signal<bool>,
     pub(super) interaction_stream_handle: Signal<Option<InteractionStreamHandle>>,
     pub(super) stale: StaleGuard,
@@ -98,6 +97,14 @@ pub(super) fn buffer_new_item(
     );
 }
 
+/// Session-wide duplicate-spam window for untrusted broadcast live arrivals
+/// (Global / Relay short-note feeds).
+static LIVE_BROADCAST_SPAM_WINDOW: std::sync::LazyLock<
+    std::sync::Mutex<nostrblue_protocol::anti_spam::DuplicateSpamWindow>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(nostrblue_protocol::anti_spam::DuplicateSpamWindow::default())
+});
+
 /// What a live event means for the feed on screen, under the feed's rules:
 /// a feed item goes to the banner ([`buffer_new_item`]); a NIP-18 repost
 /// that names only its original is hydrated to get there
@@ -110,6 +117,20 @@ pub(super) fn buffer_live_event(
     stale: StaleGuard,
     token: u64,
 ) {
+    if rules == crate::feeds::classify::FeedRules::BROADCAST {
+        let pk = event.pubkey.to_hex();
+        let trusted = nostr_client::is_following_cached(&pk)
+            || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+        let is_spam = {
+            let mut window = LIVE_BROADCAST_SPAM_WINDOW
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nostrblue_protocol::anti_spam::classify_spam(event, trusted, &mut window).is_spam()
+        };
+        if is_spam {
+            return;
+        }
+    }
     if let Some(feed_item) = classify_event(event, rules) {
         buffer_new_item(feed_item, pending_posts, feed_state);
     } else if let Some(original_ref) = crate::utils::repost::repost_original_ref(event)
@@ -600,11 +621,10 @@ async fn finalize_feed_network_phase(
     if !is_stale() {
         if ctx.interaction_stream_handle.peek().is_none() {
             let items_for_counts = rendered_final.clone();
-            let ic = ctx.interaction_counts;
             let il = ctx.interactions_loaded;
             let ish = ctx.interaction_stream_handle;
             spawn(async move {
-                fetch_and_stream_interactions(&items_for_counts, ic, stale, token, il, ish).await
+                fetch_and_stream_interactions(&items_for_counts, stale, token, il, ish).await
             });
         } else if !ctx.is_first_load {
             let mut flush_queue = ctx.pending_count_flush;

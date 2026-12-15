@@ -16,7 +16,6 @@ use crate::services::git_hosting::{
     fetch_recent_repositories, fetch_recent_snippets, fetch_user_repositories,
 };
 use crate::stores::nostr_client;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format::format_relative_time_or;
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip34::{DisplaySnippet, Repository};
@@ -766,12 +765,12 @@ fn StatCard(label: &'static str, value: usize, icon_type: StatIcon) -> Element {
 fn DeveloperCard(rank: usize, developer: TopDeveloper) -> Element {
     let pubkey = developer.pubkey.clone();
     let (display_name, avatar_url) = {
-        let cache = PROFILE_CACHE.read();
-        let profile = cache.peek(&pubkey);
+        let profile = crate::stores::profiles::get_cached_profile_tracked(&pubkey);
         let name = profile
+            .as_ref()
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| truncate_pubkey(&pubkey));
-        let avatar = profile.and_then(|p| p.picture.clone()).unwrap_or_else(|| {
+        let avatar = profile.and_then(|p| p.picture).unwrap_or_else(|| {
             nostrblue_protocol::identicon::identicon_data_url(&pubkey)
         });
         (name, avatar)
@@ -807,13 +806,9 @@ fn DeveloperCard(rank: usize, developer: TopDeveloper) -> Element {
 #[component]
 fn ActivityRow(activity: Activity) -> Element {
     let time_str = format_relative_time_or(activity.created_at, "Unknown");
-    let author_name = {
-        let cache = PROFILE_CACHE.read();
-        cache
-            .peek(&activity.author)
-            .and_then(|p| p.resolved_name())
-            .unwrap_or_else(|| truncate_pubkey(&activity.author))
-    };
+    let author_name = crate::stores::profiles::get_cached_profile_tracked(&activity.author)
+        .and_then(|p| p.resolved_name())
+        .unwrap_or_else(|| truncate_pubkey(&activity.author));
 
     rsx! {
         div { class: "p-2 rounded-lg hover:bg-accent/30 transition flex items-center gap-3",

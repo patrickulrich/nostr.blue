@@ -1,7 +1,7 @@
 use crate::components::TopicBadge;
 use crate::hooks::use_stale_guard;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
-use crate::stores::profiles::get_cached_profile;
+use crate::stores::profiles::get_cached_profile_tracked;
 use crate::stores::topic_store::{
     discover_unsubscribed_topics, subscribe_to_topic, DiscoverTopic,
 };
@@ -87,7 +87,7 @@ fn DiscoverTopicCard(topic: DiscoverTopic) -> Element {
     let author_pk = topic.preview_author.clone();
 
     let author_name = author_pk.as_ref().and_then(|pk| {
-        get_cached_profile(pk)
+        get_cached_profile_tracked(pk)
             .and_then(|p| p.resolved_name())
     });
 

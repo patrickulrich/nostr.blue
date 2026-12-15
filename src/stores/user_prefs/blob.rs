@@ -281,7 +281,7 @@ impl PrefsBlob for UserPrefsBlob {
                 .write() = settings.blossom_servers.clone();
         }
         let _ = crate::platform::storage::set("nostr_blue_settings", &settings);
-        *crate::stores::settings_store::SETTINGS.write() = settings;
+        crate::stores::settings_store::apply_settings_granular(&settings);
 
         // Sidebar.
         let sidebar = self.sidebar.clone();

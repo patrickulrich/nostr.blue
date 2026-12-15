@@ -480,34 +480,18 @@ pub async fn upload_image_with_meta(
     if nostr_client::get_signer().is_none() {
         return Err("Not authenticated. Please sign in to upload media.".to_string());
     }
-    // Compute `ox` (original file SHA-256) before stripping/compression.
-    let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
-    // Only compress formats we can actually decode/re-encode (png/jpeg).
-    // Even at quality == 100, always scrub EXIF/XMP/IPTC/COM metadata — and if
-    // the image has a non-identity EXIF orientation, bake the rotation into
-    // pixels before stripping EXIF so portrait mobile photos stay upright.
-    let final_data = if is_image_compressible(&content_type)
-        && (quality < 100 || has_non_identity_orientation(&data))
-    {
-        let effective_quality = if quality >= 100 { 95 } else { quality };
-        log::info!(
-            "Orienting & encoding image at {}% quality (stripping EXIF)",
-            effective_quality
-        );
-        set_progress_if_gen_matches(generation, Some(25.0));
-        compress_image(data, content_type.clone(), effective_quality).await?
-    } else {
-        log::info!(
-            "Losslessly stripping metadata for {} at quality {}",
-            content_type,
-            quality
-        );
-        set_progress_if_gen_matches(generation, Some(25.0));
-        nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type)
-    };
-    // Dimensions & BlurHash describe the bytes as uploaded (post-orientation/compression).
-    let dim = sniff_dimensions(&final_data);
-    let blurhash = compute_blurhash(&final_data);
+    // Compute `ox` (original file SHA-256) and run EXIF orientation /
+    // compression / lossless metadata stripping + dimension & BlurHash
+    // extraction. On native targets this CPU-heavy work runs on Tokio's
+    // blocking pool so the UI and async relay tasks never stall.
+    set_progress_if_gen_matches(generation, Some(25.0));
+    let prepared = prepare_image_for_upload(data, content_type.clone(), quality).await?;
+    let PreparedImageUpload {
+        final_data,
+        original_sha256,
+        dim,
+        blurhash,
+    } = prepared;
     log::info!("Final image size: {} bytes", final_data.len());
     set_progress_if_gen_matches(generation, Some(50.0));
     let mut result = upload_blob_with_auth(
@@ -533,22 +517,86 @@ pub async fn upload_image_with_meta(
     }
     result
 }
-/// Orient (EXIF) and compress an image to the specified quality level,
-/// automatically stripping all EXIF/GPS/XMP metadata on re-encode.
-async fn compress_image(
+
+struct PreparedImageUpload {
+    final_data: Vec<u8>,
+    original_sha256: Option<String>,
+    dim: Option<(u32, u32)>,
+    blurhash: Option<String>,
+}
+
+fn prepare_image_for_upload_sync(
     data: Vec<u8>,
     content_type: String,
     quality: u8,
+) -> Result<PreparedImageUpload, String> {
+    let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
+    // Only compress formats we can actually decode/re-encode (png/jpeg).
+    // Even at quality == 100, always scrub EXIF/XMP/IPTC/COM metadata — and if
+    // the image has a non-identity EXIF orientation, bake the rotation into
+    // pixels before stripping EXIF so portrait mobile photos stay upright.
+    let final_data = if is_image_compressible(&content_type)
+        && (quality < 100 || has_non_identity_orientation(&data))
+    {
+        let effective_quality = if quality >= 100 { 95 } else { quality };
+        log::info!(
+            "Orienting & encoding image at {}% quality (stripping EXIF)",
+            effective_quality
+        );
+        compress_image_sync(&data, &content_type, effective_quality)?
+    } else {
+        log::info!(
+            "Losslessly stripping metadata for {} at quality {}",
+            content_type,
+            quality
+        );
+        nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type)
+    };
+    let dim = sniff_dimensions(&final_data);
+    let blurhash = compute_blurhash(&final_data);
+    Ok(PreparedImageUpload {
+        final_data,
+        original_sha256,
+        dim,
+        blurhash,
+    })
+}
+
+async fn prepare_image_for_upload(
+    data: Vec<u8>,
+    content_type: String,
+    quality: u8,
+) -> Result<PreparedImageUpload, String> {
+    #[cfg(feature = "native")]
+    {
+        tokio::task::spawn_blocking(move || {
+            prepare_image_for_upload_sync(data, content_type, quality)
+        })
+        .await
+        .map_err(|e| format!("Image preparation task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        prepare_image_for_upload_sync(data, content_type, quality)
+    }
+}
+
+/// Orient (EXIF) and compress an image to the specified quality level,
+/// automatically stripping all EXIF/GPS/XMP metadata on re-encode.
+fn compress_image_sync(
+    data: &[u8],
+    content_type: &str,
+    quality: u8,
 ) -> Result<Vec<u8>, String> {
     use image::ImageDecoder;
-    let orientation = image::ImageReader::new(Cursor::new(&data))
+    let orientation = image::ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_decoder().ok())
         .and_then(|mut dec| dec.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img =
-        image::load_from_memory(&data).map_err(|e| format!("Failed to load image: {}", e))?;
+        image::load_from_memory(data).map_err(|e| format!("Failed to load image: {}", e))?;
     if orientation != image::metadata::Orientation::NoTransforms {
         img.apply_orientation(orientation);
     }

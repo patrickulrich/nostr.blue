@@ -1,4 +1,5 @@
 use crate::error::NostrBlueError;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::PublishResult;
 use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
@@ -571,7 +572,9 @@ pub fn has_synced() -> bool {
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
     CONVERSATIONS.resolve().data().write().clear();
-    DECRYPTED_BY_PARTNER.resolve().data().write().clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        DECRYPTED_BY_PARTNER.resolve().clear_entries();
+    }
     *LAST_DM_SYNC.resolve().data().write() = Timestamp::from(0);
     DM_LAST_READ.write().clear();
     *ACTIVE_DM_CONVERSATION.write() = None;
@@ -748,17 +751,42 @@ pub struct ConversationsStore {
 pub static CONVERSATIONS: dioxus_stores::GlobalStore<ConversationsStore> =
     Global::new(ConversationsStore::default);
 
-/// Store of decrypted messages per conversation partner pubkey.
-/// Used by `ConversationView` to read its visible messages and updated
-/// by the streaming subscription callback when new messages arrive.
-#[derive(Clone, Debug, PartialEq, Default, Store)]
-pub struct DecryptedByPartnerStore {
-    pub data: HashMap<String, Vec<(ConversationMessage, String)>>,
+/// O(1) per-partner reactive store of decrypted messages indexed by partner pubkey.
+///
+/// Using [`GlobalEntityStore`] ensures that decrypting or receiving a message in
+/// one conversation dirties ONLY that partner's subscribers instead of waking
+/// every mounted conversation view.
+pub static DECRYPTED_BY_PARTNER: GlobalEntityStore<String, Vec<(ConversationMessage, String)>> =
+    Global::new(|| EntityMap::new(512));
+
+/// Read a single partner's decrypted messages with O(1) per-partner reactivity.
+pub fn get_decrypted_for_partner_tracked(partner: &str) -> Vec<(ConversationMessage, String)> {
+    DECRYPTED_BY_PARTNER
+        .resolve()
+        .get_tracked(partner)
+        .unwrap_or_default()
 }
 
-/// Global store of decrypted messages indexed by partner pubkey.
-pub static DECRYPTED_BY_PARTNER: dioxus_stores::GlobalStore<DecryptedByPartnerStore> =
-    Global::new(DecryptedByPartnerStore::default);
+/// Merge a batch of decrypted messages into `DECRYPTED_BY_PARTNER[partner]`.
+///
+/// Preserves any live-streamed messages that arrived while async decryption was
+/// in flight, deduplicating by message ID and sorting chronologically.
+pub fn merge_decrypted_for_partner(
+    partner: String,
+    decrypted: Vec<(ConversationMessage, String)>,
+) {
+    let store = DECRYPTED_BY_PARTNER.resolve();
+    let mut merged = store.peek_entry(&partner).unwrap_or_default();
+    let mut seen: std::collections::HashSet<EventId> =
+        merged.iter().map(|(m, _)| m.id()).collect();
+    for (msg, content) in decrypted {
+        if seen.insert(msg.id()) {
+            merged.push((msg, content));
+        }
+    }
+    merged.sort_by_key(|(m, _)| m.created_at());
+    store.insert_entry(partner, merged);
+}
 
 /// Store tracking the timestamp of the last DM sync, used as the
 /// `.since()` bound for live subscriptions and the local DB queries
@@ -1179,7 +1207,19 @@ pub async fn handle_live_dm_event(
         );
     }
 
-    let since = dm_fetch_since(*LAST_DM_SYNC.resolve().data().peek());
+    let mut last_sync = *LAST_DM_SYNC.resolve().data().peek();
+    if let Some(cursor_secs) = crate::stores::subscription_coordinator::holder_since_for_client(
+        "dms:live",
+        &client,
+    )
+    .await
+    {
+        let cursor_ts = Timestamp::from(cursor_secs);
+        if cursor_ts > last_sync {
+            last_sync = cursor_ts;
+        }
+    }
+    let since = dm_fetch_since(last_sync);
     if let Ok(events) = fetch_self_sent_dms(&client, our_pk, since).await {
         for e in events {
             if !auth_store::session_current(session_gen) {
@@ -1196,16 +1236,16 @@ pub async fn handle_live_dm_event(
 }
 
 /// Append a decrypted message to `DECRYPTED_BY_PARTNER[partner]`.
-/// Dedups by event id and keeps the list sorted by timestamp.
+/// Dedups by event id and keeps the list sorted by timestamp, dirtying only `partner`.
 pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: String) {
-    let mut decrypted = DECRYPTED_BY_PARTNER.resolve().data();
-    let mut store = decrypted.write();
-    let list = store.entry(partner).or_default();
+    let store = DECRYPTED_BY_PARTNER.resolve();
+    let mut list = store.peek_entry(&partner).unwrap_or_default();
     if list.iter().any(|(m, _)| m.id() == msg.id()) {
         return;
     }
     list.push((msg, content));
     list.sort_by_key(|(m, _)| m.created_at());
+    store.insert_entry(partner, list);
 }
 
 /// Pull self-sent DM events from the local database. The SDK's live
@@ -1285,7 +1325,19 @@ pub async fn init_dms() -> Result<(), String> {
     // so a fetch since the exact last sync misses every wrap randomized
     // before it. Incremental fetches MERGE into existing conversations so
     // threads older than 48 hours are never dropped on refresh.
-    let since = dm_fetch_since(*LAST_DM_SYNC.resolve().data().peek());
+    let mut last_sync = *LAST_DM_SYNC.resolve().data().peek();
+    if let Some(cursor_secs) = crate::stores::subscription_coordinator::holder_since_for_client(
+        "dms:live",
+        &client,
+    )
+    .await
+    {
+        let cursor_ts = Timestamp::from(cursor_secs);
+        if cursor_ts > last_sync {
+            last_sync = cursor_ts;
+        }
+    }
+    let since = dm_fetch_since(last_sync);
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)

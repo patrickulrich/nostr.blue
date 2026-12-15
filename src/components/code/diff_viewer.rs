@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 
 use crate::services::git_hosting::pull_requests::LineComment;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format::truncate_pubkey;
 use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
@@ -747,7 +746,7 @@ pub fn DiffViewer(
 /// Inline display of a single line comment within the diff
 #[component]
 fn InlineLineComment(comment: LineComment) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&comment.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&comment.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

@@ -219,6 +219,7 @@ pub fn GlobalInteractionProcessor() -> Element {
             if INTERACTION_QUEUE.peek().is_empty() {
                 INTERACTION_NOTIFY.notified().await;
             }
+            crate::stores::subscription_coordinator::wait_until_coalescers_active().await;
             crate::platform::timer::sleep_ms(250).await;
             process_interaction_queue().await;
         }

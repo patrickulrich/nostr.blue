@@ -52,7 +52,12 @@ pub fn locale_prefers_imperial() -> bool {
 /// Resolve the viewer's effective workout units from the settings +
 /// locale.
 pub fn effective_units() -> WorkoutUnits {
-    let pref = settings_store::SETTINGS.read().workout_units.clone();
+    use crate::stores::ui::settings_store::AppSettingsStoreExt;
+    let pref = settings_store::SETTINGS
+        .resolve()
+        .workout_units()
+        .read()
+        .clone();
     match pref.as_str() {
         "metric" => WorkoutUnits::Metric,
         "imperial" => WorkoutUnits::Imperial,

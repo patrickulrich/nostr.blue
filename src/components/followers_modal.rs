@@ -497,15 +497,14 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
     let mut uncached = Vec::new();
 
     for pk in &pubkeys {
-        let cache = profiles::PROFILE_CACHE.read();
-        if let Some(profile) = cache.peek(pk) {
+        if let Some(profile) = profiles::get_cached_profile(pk) {
             let npub = PublicKey::parse(pk)
                 .ok()
                 .and_then(|p| p.to_bech32().ok())
                 .unwrap_or_else(|| pk.clone());
             entries.push(UserEntry {
                 pubkey: pk.clone(),
-                display_name: get_display_name_from_profile(profile),
+                display_name: get_display_name_from_profile(&profile),
                 picture: profile.picture.clone(),
                 npub,
             });

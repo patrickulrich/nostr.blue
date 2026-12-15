@@ -21,6 +21,20 @@ pub(super) fn realtime_since_floor() -> Timestamp {
     Timestamp::from(floor)
 }
 
+/// Holder-scoped cursor key for a Home feed surface so re-entering a feed
+/// resumes from its own per-relay EOSE watermark without cross-feed poisoning.
+fn home_cursor_holder(feed_type: &FeedType) -> String {
+    match feed_type {
+        FeedType::Following => "home:following".to_string(),
+        FeedType::FollowingWithReplies => "home:following_replies".to_string(),
+        FeedType::Global => "home:global".to_string(),
+        FeedType::PeopleList(list) => format!("home:list:{}", list.identifier),
+        FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
+            format!("home:relay:{}", feed_type.relay_urls().join(","))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_home_realtime_session(
     current_feed_type: FeedType,
@@ -35,12 +49,20 @@ pub(super) fn spawn_home_realtime_session(
     mut relay_feed_ephemeral_urls: Signal<Vec<String>>,
 ) {
     crate::platform::spawn::spawn_catch_unwind("home_feed", async move {
+        let holder_id = home_cursor_holder(&current_feed_type);
         if current_feed_type.is_relay_feed() {
             let urls = current_feed_type.relay_urls();
             let client = match nostr_client::get_client() {
                 Some(c) => c,
                 None => return,
             };
+            let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+                &holder_id, &client,
+            )
+            .await
+            .map(|ts| ts.saturating_sub(120))
+            .unwrap_or(0);
+            let effective_since = Timestamp::from(since_timestamp.as_secs().max(holder_since));
             let members: std::collections::HashSet<nostr::types::url::RelayUrl> =
                 client.relays().all().await.into_keys().collect();
             let diff = crate::stores::relay::room_relays::diff_pool_membership(&urls, &members);
@@ -68,7 +90,7 @@ pub(super) fn spawn_home_realtime_session(
                 return;
             }
             let parsed_urls = diff.targets;
-            let filter = Filter::new().kinds(feed_kinds()).since(since_timestamp);
+            let filter = Filter::new().kinds(feed_kinds()).since(effective_since);
             let sub_targets: Vec<_> = parsed_urls
                 .into_iter()
                 .map(|u| (u, vec![filter.clone()]))
@@ -117,6 +139,10 @@ pub(super) fn spawn_home_realtime_session(
                         "Relay feed real-time subscription: {:?}",
                         sub.sub_id()
                     );
+                    crate::stores::subscription_coordinator::register_subscription_holder(
+                        sub.sub_id(),
+                        holder_id.clone(),
+                    );
                     relay_feed_sub_id.set(Some(sub.sub_id().clone()));
                     relay_feed_ephemeral_urls
                         .write()
@@ -140,8 +166,15 @@ pub(super) fn spawn_home_realtime_session(
                 None => return,
             };
             let now_secs = Timestamp::now().as_secs();
+            let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+                &holder_id, &client,
+            )
+            .await
+            .map(|ts| ts.saturating_sub(120))
+            .unwrap_or(0);
             let since_secs = since_timestamp
                 .as_secs()
+                .max(holder_since)
                 .max(now_secs.saturating_sub(GLOBAL_LIVE_SINCE_CLAMP_SECS));
             let filter = Filter::new()
                 .kinds(feed_kinds())
@@ -187,6 +220,10 @@ pub(super) fn spawn_home_realtime_session(
                     log::info!(
                         "Global feed real-time subscription: {:?}",
                         sub.sub_id()
+                    );
+                    crate::stores::subscription_coordinator::register_subscription_holder(
+                        sub.sub_id(),
+                        holder_id.clone(),
                     );
                     subscription_ids.write().push(sub.sub_id().clone());
                     realtime_guards.write().push(sub);
@@ -251,6 +288,13 @@ pub(super) fn spawn_home_realtime_session(
             Some(c) => c,
             None => return,
         };
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+            &holder_id, &client,
+        )
+        .await
+        .map(|ts| ts.saturating_sub(120))
+        .unwrap_or(0);
+        let effective_since = Timestamp::from(since_timestamp.as_secs().max(holder_since));
         const BATCH_SIZE: usize = 50;
         const BATCH_DELAY_MS: u32 = 100;
         let total_authors = authors.len();
@@ -321,7 +365,7 @@ pub(super) fn spawn_home_realtime_session(
             let filter = Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
                 .authors(batch_authors.clone())
-                .since(since_timestamp)
+                .since(effective_since)
                 .limit(0);
             log::info!(
                 "Subscribing to batch {}/{} ({} authors){}",
@@ -425,6 +469,10 @@ pub(super) fn spawn_home_realtime_session(
                         batch_num,
                         num_batches,
                         subscription_id
+                    );
+                    crate::stores::subscription_coordinator::register_subscription_holder(
+                        &subscription_id,
+                        holder_id.clone(),
                     );
                     subscription_ids.write().push(subscription_id);
                 }

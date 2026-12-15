@@ -81,21 +81,27 @@ impl GitWorkerManager {
     }
     /// Check if git worker is initialized and ready
     pub fn is_initialized() -> bool {
-        let script = "window.gitWorkerManager && window.gitWorkerManager.ready === true";
-        js_sys::eval(script)
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        let Ok(mgr) = Reflect::get(&window, &JsValue::from_str("gitWorkerManager")) else {
+            return false;
+        };
+        if mgr.is_undefined() || mgr.is_null() {
+            return false;
+        }
+        Reflect::get(&mgr, &JsValue::from_str("ready"))
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
     /// Clone a repository (shallow by default)
     pub async fn clone_repo(url: &str, dir: &str, depth: u32) -> Result<(), String> {
-        let url_escaped = url.replace('\\', "\\\\").replace('\'', "\\'");
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('clone', {{ url: '{}', dir: '{}', depth: {} }})",
-            url_escaped, dir_escaped, depth,
-        );
-        Self::call_worker(&script).await?;
+        Self::call_method(
+            "clone",
+            &serde_json::json!({ "url": url, "dir": dir, "depth": depth }),
+        )
+        .await?;
         Ok(())
     }
     /// List files in a directory at a given ref
@@ -104,14 +110,11 @@ impl GitWorkerManager {
         path: &str,
         git_ref: &str,
     ) -> Result<Vec<FileEntry>, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let path_escaped = path.replace('\\', "\\\\").replace('\'', "\\'");
-        let ref_escaped = git_ref.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('listFiles', {{ dir: '{}', path: '{}', ref: '{}' }})",
-            dir_escaped, path_escaped, ref_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "listFiles",
+            &serde_json::json!({ "dir": dir, "path": path, "ref": git_ref }),
+        )
+        .await?;
         serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
     }
     /// Read file content as raw bytes at a given ref (binary-safe)
@@ -120,14 +123,11 @@ impl GitWorkerManager {
         filepath: &str,
         git_ref: &str,
     ) -> Result<Vec<u8>, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let filepath_escaped = filepath.replace('\\', "\\\\").replace('\'', "\\'");
-        let ref_escaped = git_ref.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('readFileBytes', {{ dir: '{}', filepath: '{}', ref: '{}' }})",
-            dir_escaped, filepath_escaped, ref_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "readFileBytes",
+            &serde_json::json!({ "dir": dir, "filepath": filepath, "ref": git_ref }),
+        )
+        .await?;
         let nums: Vec<u8> = serde_wasm_bindgen::from_value(result)
             .map_err(|e| format!("Parse error: {:?}", e))?;
         Ok(nums)
@@ -135,36 +135,23 @@ impl GitWorkerManager {
 
     /// Read file content at a given ref
     pub async fn read_file(dir: &str, filepath: &str, git_ref: &str) -> Result<String, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let filepath_escaped = filepath.replace('\\', "\\\\").replace('\'', "\\'");
-        let ref_escaped = git_ref.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('readFile', {{ dir: '{}', filepath: '{}', ref: '{}' }})",
-            dir_escaped, filepath_escaped, ref_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "readFile",
+            &serde_json::json!({ "dir": dir, "filepath": filepath, "ref": git_ref }),
+        )
+        .await?;
         result
             .as_string()
             .ok_or_else(|| "Expected string result".to_string())
     }
     /// List branches
     pub async fn get_branches(dir: &str) -> Result<Vec<String>, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('branches', {{ dir: '{}' }})",
-            dir_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method("branches", &serde_json::json!({ "dir": dir })).await?;
         serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
     }
     /// Check if repo exists in cache
     pub async fn repo_exists(dir: &str) -> bool {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('status', {{ dir: '{}' }})",
-            dir_escaped,
-        );
-        if let Ok(result) = Self::call_worker(&script).await {
+        if let Ok(result) = Self::call_method("status", &serde_json::json!({ "dir": dir })).await {
             Reflect::get(&result, &JsValue::from_str("exists"))
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -175,43 +162,52 @@ impl GitWorkerManager {
     }
     /// Get commit log
     pub async fn get_log(dir: &str, git_ref: &str, depth: u32) -> Result<Vec<CommitEntry>, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let ref_escaped = git_ref.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('log', {{ dir: '{}', ref: '{}', depth: {} }})",
-            dir_escaped, ref_escaped, depth,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "log",
+            &serde_json::json!({ "dir": dir, "ref": git_ref, "depth": depth }),
+        )
+        .await?;
         serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
     }
     /// List all file paths recursively (flat list for fuzzy finder)
     pub async fn list_all_paths(dir: &str, git_ref: &str) -> Result<Vec<String>, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let ref_escaped = git_ref.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('listAllPaths', {{ dir: '{}', ref: '{}' }})",
-            dir_escaped, ref_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "listAllPaths",
+            &serde_json::json!({ "dir": dir, "ref": git_ref }),
+        )
+        .await?;
         serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
     }
     /// Compare two refs and generate unified diff
     pub async fn diff_refs(dir: &str, base: &str, head: &str) -> Result<String, String> {
-        let dir_escaped = dir.replace('\\', "\\\\").replace('\'', "\\'");
-        let base_escaped = base.replace('\\', "\\\\").replace('\'', "\\'");
-        let head_escaped = head.replace('\\', "\\\\").replace('\'', "\\'");
-        let script = format!(
-            "window.gitWorkerManager.call('diff', {{ dir: '{}', base: '{}', head: '{}' }})",
-            dir_escaped, base_escaped, head_escaped,
-        );
-        let result = Self::call_worker(&script).await?;
+        let result = Self::call_method(
+            "diff",
+            &serde_json::json!({ "dir": dir, "base": base, "head": head }),
+        )
+        .await?;
         result
             .as_string()
             .ok_or_else(|| "Expected string result".to_string())
     }
-    /// Internal: call worker and await result
-    async fn call_worker(script: &str) -> Result<JsValue, String> {
-        let promise = js_sys::eval(script).map_err(|e| format!("Eval failed: {:?}", e))?;
+    /// Internal: invoke `window.gitWorkerManager.call(method, params)` directly
+    /// via JS reflection (structured `serde_wasm_bindgen` objects, zero `eval`
+    /// string interpolation).
+    async fn call_method(method: &str, params: &serde_json::Value) -> Result<JsValue, String> {
+        let window = web_sys::window().ok_or_else(|| "No window object".to_string())?;
+        let mgr = Reflect::get(&window, &JsValue::from_str("gitWorkerManager"))
+            .map_err(|e| format!("Missing gitWorkerManager: {:?}", e))?;
+        if mgr.is_undefined() || mgr.is_null() {
+            return Err("Git worker is not initialized".to_string());
+        }
+        let call_fn = Reflect::get(&mgr, &JsValue::from_str("call"))
+            .map_err(|e| format!("Missing gitWorkerManager.call: {:?}", e))?
+            .dyn_into::<js_sys::Function>()
+            .map_err(|_| "gitWorkerManager.call is not a function".to_string())?;
+        let params_js = serde_wasm_bindgen::to_value(params)
+            .map_err(|e| format!("Failed to serialize worker params: {:?}", e))?;
+        let promise = call_fn
+            .call2(&mgr, &JsValue::from_str(method), &params_js)
+            .map_err(|e| format!("Worker call failed: {:?}", e))?;
         let promise = js_sys::Promise::from(promise);
         wasm_bindgen_futures::JsFuture::from(promise)
             .await
@@ -238,12 +234,28 @@ impl GitWorkerManager {
             return;
         }
         let servers = grasp_servers::get_grasp_servers();
-        let servers_json = serde_json::to_string(&servers).unwrap_or_else(|_| "[]".to_string());
-        let script = format!(
-            "window.gitWorkerManager.worker.postMessage({{ type: 'updateGraspServers', servers: {} }})",
-            servers_json,
-        );
-        if let Err(e) = js_sys::eval(&script) {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Ok(mgr) = Reflect::get(&window, &JsValue::from_str("gitWorkerManager")) else {
+            return;
+        };
+        let Ok(worker) = Reflect::get(&mgr, &JsValue::from_str("worker")) else {
+            return;
+        };
+        let Ok(post_msg) = Reflect::get(&worker, &JsValue::from_str("postMessage"))
+            .and_then(|f| f.dyn_into::<js_sys::Function>())
+        else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "type": "updateGraspServers",
+            "servers": servers,
+        });
+        let Ok(payload_js) = serde_wasm_bindgen::to_value(&payload) else {
+            return;
+        };
+        if let Err(e) = post_msg.call1(&worker, &payload_js) {
             log::warn!("Failed to send GRASP servers to worker: {:?}", e);
         } else {
             log::debug!("Sent {} GRASP servers to git worker", servers.len());

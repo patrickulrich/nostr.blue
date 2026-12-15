@@ -1,5 +1,5 @@
 use crate::components::icons::{EyeIcon, EyeOffIcon};
-use crate::stores::ui::settings_store;
+use crate::stores::ui::settings_store::{self, AppSettingsStoreExt};
 use dioxus::prelude::*;
 
 #[derive(Props, Clone, PartialEq)]
@@ -20,7 +20,10 @@ pub struct SensitiveContentProps {
 #[component]
 pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
     let internal = use_signal(|| false);
-    let show_all = settings_store::SETTINGS.read().show_sensitive_content;
+    let show_all = *settings_store::SETTINGS
+        .resolve()
+        .show_sensitive_content()
+        .read();
 
     if show_all {
         return rsx! { {props.children} };

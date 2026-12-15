@@ -90,7 +90,7 @@ No third-party client names anywhere in the repository — not in code, comments
 
 **nostr.blue** is a comprehensive Nostr social client built with Rust + Dioxus, compiled to WebAssembly for browsers, Android via WebView, and Linux Desktop. It is a full-featured social platform with **150+ routes** and **440+ component files**.
 
-**Stack**: Dioxus 0.7 (reactive UI), dioxus-stores (global state), rust-nostr SDK 0.45, CDK 0.18.3 (Cashu ecash; `cdk-redb` on native, IndexedDB on web), TailwindCSS 4
+**Stack**: Rust Edition 2024, Dioxus 0.7.10 (reactive UI), dioxus-stores 0.7.10 (fine-grained global stores), rust-nostr SDK 0.45.4, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB), CDK 0.18.8 (Cashu ecash; `cdk-redb` on native, IndexedDB on web), TailwindCSS 4
 
 **Platforms**: Web (WASM), Android (WebView), Linux Desktop (AppImage)
 
@@ -150,8 +150,11 @@ No third-party client names anywhere in the repository — not in code, comments
 
 ```
 crates/                   # Workspace library crates (lower layers, fast isolated compile/test)
-├── protocol/             # nostrblue-protocol: pure Rust NIPs, NKBIPs, parsing, recipes, stories, validation (0 Dioxus)
-├── platform/             # nostrblue-platform: platform abstraction (clipboard, download, storage, timer, spawn, http, timestamp, dom, indexeddb, mpris, android_*)
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/85/etc.), NKBIPs, parsing, recipes, stories, media_strip, validation (0 Dioxus)
+├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2
+├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
+├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers
+├── platform/             # nostrblue-platform: platform abstraction (clipboard, download, storage, secure_storage, timer, spawn, http/proxy, timestamp, dom, indexeddb, mpris, android_*)
 └── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (weather, bible/quran/offline sqlite, wavlake, podcast RSS, ppq, routstr, geocoding, openlibrary, social_graph, profile_stats, mempool, cloud_backup, git_types/git_native/github_import, query_parser)
 
 src/
@@ -295,13 +298,13 @@ Defined in `Cargo.toml` with a feature hierarchy:
 
 | Feature | Enables | Description |
 |---------|---------|-------------|
-| `web` (default) | `dioxus/web`, WASM crates, `cashu` | Browser WASM build |
-| `desktop` | `dioxus/desktop`, `native`, `cashu_native`, moq-lite/cpal/opus | Linux desktop |
-| `mobile` | `dioxus/mobile`, `native`, `jni`, `mobile_platform` | Android WebView |
-| `playstore` | Same as `mobile` but uses `dioxus/mobile` flag | Play Store AAB |
-| `native` | `nostr-ndb`, `git2`, `rusqlite`, tokio MT | Shared native deps |
-| `cashu` | `cdk`, `cdk-common` | Cashu wallet core |
-| `cashu_native` | `cashu` + `cdk-redb` | Cashu with the pure-Rust Redb backend (`cdk-sqlite` is not used: its `rusqlite` pin conflicts with nostr-sqlite's via the `links = "sqlite3"` rule) |
+| `web` (default, with `full`) | `dioxus/web`, `nostr-sqlite`, WASM crates, `cashu` | Browser WASM build |
+| `desktop` | `full`, `dioxus/desktop`, `native`, `native_audio`, `cashu_native` | Linux desktop |
+| `mobile` | `full`, `dioxus/mobile`, `native`, `jni`, `ndk-context`, `mobile_platform`, `cashu`, `cashu_native` | Android direct APK (with Cashu wallet) |
+| `playstore` | `full`, `dioxus/mobile`, `native`, `jni`, `ndk-context`, `mobile_platform` | Android Play Store AAB (omits `cashu`/`cashu_native` for Play Store compliance) |
+| `native` | `nostr-ndb`, `git2`, `rusqlite`, `nostr-gossip-sqlite`, tokio MT | Shared native deps |
+| `cashu` | `cdk` 0.18.8, `cdk-common` 0.18.8 | Cashu wallet core |
+| `cashu_native` | `cashu` + `cdk-redb` 0.18.8 | Cashu with the pure-Rust Redb backend (`cdk-sqlite` is not used: its `rusqlite` pin conflicts with nostr-sqlite's via the `links = "sqlite3"` rule) |
 
 Gate code with: `#[cfg(feature = "cashu")]`, `#[cfg(feature = "native")]`, `#[cfg(feature = "mobile_platform")]`
 
@@ -553,7 +556,7 @@ The relay pool has several relay *categories* (by purpose) and each is added to 
 
 **Connection lifecycle:** indexer relays must be both in the pool AND connected before targeted fetches work. `client.connect()` connects **every** pool member regardless of capabilities. `run_post_login_init` therefore adds indexers (`add_indexer_relays_to_client` → `client.add_relay(url).capabilities(RelayCapabilities::DISCOVERY)`) **before** the post-login `client.connect()` so they're connected DISCOVERY members. For ad-hoc targeted fetches to relays not yet in the pool, use `relay::coverage::connect_ephemeral_relays` (temporarily adds + connects, idles out).
 
-**Signer & client rebuild (0.45)**: there is no `client.set_signer()` — signers attach at build time via `ClientBuilder::authenticator(...)`. nostr.blue wraps every backend behind `stores::signer::BlueSigner` (composite of upstream's decomposed `AsyncGetPublicKey + AsyncSignEvent + AsyncNip44 + AsyncNip04` traits) and rebuilds the whole client on login/logout (`rebuild_client`, private to `stores/nostr_client`, run by the login and the logout init) while sharing the database + gossip store across rebuilds. App-lifetime listeners (dispatcher, EOSE tracker, health poll, provenance recorder) use outer re-read loops: when the old client's `notifications()` stream ends on Shutdown, they re-read `NOSTR_CLIENT` and continue.
+**Signer & client rebuild (0.45)**: there is no `client.set_signer()` — signers attach at build time via `ClientBuilder::authenticator(...)`. nostr.blue wraps every backend behind `stores::signer::BlueSigner` (composite of upstream's decomposed `AsyncGetPublicKey + AsyncSignEvent + AsyncNip44 + AsyncNip04` traits) and rebuilds the whole client on login/logout (`rebuild_client`, private to `stores/nostr_client`, run by the login and the logout init) while sharing the database + gossip store across rebuilds. `NotificationDispatcher` is the single app-lifetime `notifications()` funnel (feeding `EoseTracker`, `event_cache`, and `relay::coverage` provenance directly), and `Monitor` (`relay::health::start_monitor_sync()`) drives relay status signals event-driven across client rebuilds.
 
 **Outbox model** (per-author NIP-65 routing): `relay::coverage` resolves each pubkey's write/read relays into `RELAY_COVERAGE`. For author-scoped fetches (a user's posts), prefer `nostr_client::fetch_events_aggregated_outbox` (waits for `USER_RELAYS_APPLIED`, then gossip-routes to each author's write relays). For metadata, use the indexer helper instead (indexers aggregate everyone's kind 0).
 
@@ -561,7 +564,7 @@ The relay pool has several relay *categories* (by purpose) and each is added to 
 
 Profile metadata (kind 0) is loaded through a batched, debounced pipeline backed by the **indexer relays** (not the general pool):
 
-- `PROFILE_CACHE` (`stores/profiles.rs`) — LRU 5000, 24h TTL. `PROFILE_CACHE_VERSION` is bumped on every insert; consumers (`NoteCard`) re-evaluate via `use_memo` keyed on the version.
+- `PROFILE_CACHE` / `PROFILE_REGISTRY` (`stores/profiles.rs`) — LRU 5000, 24h TTL. `get_cached_profile()` is an untracked `.peek()` for non-UI code; UI components read `get_cached_profile_tracked(&pk)` / `get_profile_tracked(&pk)` which subscribe O(1) to that pubkey's hashed child slot in `PROFILE_REGISTRY` (`GlobalEntityStore`), eliminating whole-feed re-renders when unrelated profiles arrive. Similarly, `SETTINGS` (`stores/ui/settings_store.rs`) is a `GlobalStore<AppSettings>` exposing per-field lenses (`AppSettingsStoreExt`).
 - `PROFILE_REQUEST_QUEUE` — NoteCards enqueue missing pubkeys via `queue_profile_request(pubkey)`; the app-shell `use_effect` (`routes/mod.rs`) drains it after a 200ms debounce, collapsing N per-card REQs into one batched `fetch_profiles_batch_native` call.
 - `fetch_profiles_batch_native` — cache check → SDK database → **indexer relays** (`fetch_events_from_indexers`) for the still-missing authors, fetching kinds `[0, 10002, 10050]` in one chunked REQ (chunk size 200). Kind 10002 results feed `record_relay_list_from_event` to build the outbox coverage map.
 - `PROFILE_EXHAUSTED` — pubkeys whose indexer fetch returned nothing are tracked (2 attempts, 5-min cooldown) so we don't hammer the indexers for pubkeys that genuinely have no kind 0, while still retrying later.
@@ -595,7 +598,7 @@ User preferences are consolidated into two encrypted blobs (kind 30078):
 ## Protocol documentation
 
 **Supported specs** are tracked in the hardcoded registry at
-`src/routes/nips/registry.rs` (`SUPPORTED_SPECS`), surfaced on the in-app
+`src/utils/nips_registry/registry.rs` (`SUPPORTED_SPECS`), surfaced on the in-app
 `/nips` page. That registry is the source of truth for which NIPs/NUTs/BUDs/
 NKBIPs/Market specs nostr.blue implements. To look up the *canonical* spec text
 itself (not nostr.blue's support status), use the MCP tools or the upstream
@@ -638,7 +641,7 @@ omission.
 
 ### NIP/Kind Pre-flight Checklist
 
-Before implementing any Nostr feature, check the full list of existing NIPs/kinds (use the in-app `/nips` registry at `src/routes/nips/registry.rs`, the `mcp__nostrbook__*` tools, or the upstream repos linked above) to see what's already in use. Read the relevant NIPs thoroughly — several may apply. **Prefer extending an existing kind over creating a new one**, even if it requires minor compromises: custom kinds aren't interoperable with other clients. Only generate a new kind number if no existing kind fits after comprehensive research. NKBIP numbers belong to an external proposal series; never assign one to a nostr.blue feature. Build nostr.blue conventions on existing NIPs (labels, expiration, tags) and document them in `public/docs/`.
+Before implementing any Nostr feature, check the full list of existing NIPs/kinds (use the in-app `/nips` registry at `src/utils/nips_registry/registry.rs`, the `mcp__nostrbook__*` tools, or the upstream repos linked above) to see what's already in use. Read the relevant NIPs thoroughly — several may apply. **Prefer extending an existing kind over creating a new one**, even if it requires minor compromises: custom kinds aren't interoperable with other clients. Only generate a new kind number if no existing kind fits after comprehensive research. NKBIP numbers belong to an external proposal series; never assign one to a nostr.blue feature. Build nostr.blue conventions on existing NIPs (labels, expiration, tags) and document them in `public/docs/`.
 
 ### Kind Ranges
 

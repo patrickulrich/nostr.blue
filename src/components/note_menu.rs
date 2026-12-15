@@ -46,6 +46,16 @@ fn format_note_context_for_ai(event: &nostr::event::Event) -> String {
     )
 }
 
+/// Mounted lazily ONLY when [`NoteMenu`] is opened so closed cards never run
+/// `use_follow_action` effects or subscribe to contact-list updates.
+#[component]
+fn LazyFollowMenuItem(author_pubkey: String, is_open: Signal<bool>) -> Element {
+    let follow = use_follow_action(author_pubkey);
+    rsx! {
+        FollowMenuItem { follow, who: "user", is_open }
+    }
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct NoteMenuProps {
     /// Public key of the note author
@@ -64,7 +74,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let mut show_share_modal = use_signal(|| false);
     let mut show_add_to_list_modal = use_signal(|| false);
     let mut show_pin_to_board_modal = use_signal(|| false);
-    let mut is_pinned = use_signal(|| false);
     let mut is_updating_pin = use_signal(|| false);
     let mut is_broadcasting = use_signal(|| false);
     let mut show_ai_chat_confirm = use_signal(|| false);
@@ -77,12 +86,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let author_pubkey = props.author_pubkey.clone();
     let event_id = props.event_id.clone();
     let event = Rc::clone(&props.event);
-    let follow = use_follow_action(author_pubkey.clone());
-    let event_id_pin_check = event_id.clone();
-    use_effect(use_reactive(&event_id_pin_check, move |eid| {
-        let pinned = pinned_notes::is_pinned(&eid);
-        is_pinned.set(pinned);
-    }));
     let parsed_author = PublicKey::parse(&props.author_pubkey).ok();
     let parsed_event_id = crate::utils::nips::nip19::parse_event_id(&props.event_id)
         .map(|parsed| parsed.event_id);
@@ -137,10 +140,13 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                 is_open,
             }
             if *is_open.read() {
+                {
+                    let currently_pinned = pinned_notes::is_pinned_tracked(&event_id_pin);
+                    rsx! {
                 ActionMenuPanel {
                     label: "Note actions".to_string(),
                     is_open,
-                    FollowMenuItem { follow, who: "user", is_open }
+                    LazyFollowMenuItem { author_pubkey: author_pubkey.clone(), is_open }
                     button {
                         class: crate::components::action_menu::MENU_ITEM_CLASS,
                         "role": "menuitem",
@@ -175,7 +181,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 return;
                             }
                             let eid = event_id_pin.clone();
-                            let currently_pinned = *is_pinned.read();
                             let toast_api = toast;
                             is_updating_pin.set(true);
                             is_open.set(false);
@@ -189,9 +194,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     };
                                     match result {
                                         Ok(_) => {
-                                            if let Ok(mut s) = is_pinned.try_write() {
-                                                *s = !currently_pinned;
-                                            }
                                             log::info!(
                                                 "{} note: {}",
                                                 if currently_pinned { "Unpinned" } else { "Pinned" },
@@ -219,8 +221,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         span { class: "text-sm",
                             {
                                 if *is_updating_pin.read() {
-                                    if *is_pinned.read() { "Unpinning..." } else { "Pinning..." }
-                                } else if *is_pinned.read() {
+                                    if currently_pinned { "Unpinning..." } else { "Pinning..." }
+                                } else if currently_pinned {
                                     "Unpin note"
                                 } else {
                                     "Pin to profile"
@@ -536,6 +538,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             is_open.set(false);
                         },
                         span { class: "text-sm", "Report post" }
+                    }
+                }
                     }
                 }
             }

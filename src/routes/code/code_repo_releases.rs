@@ -9,7 +9,6 @@ use crate::services::git_hosting::fetch_repository;
 use crate::services::git_hosting::releases::{
     delete_release, fetch_repo_releases, publish_release,
 };
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{decode_naddr, Release, Repository};
@@ -205,7 +204,7 @@ fn ReleaseCard(
     let mut show_delete_confirm = use_signal(|| false);
     let mut delete_error = use_signal(|| None::<String>);
     let mut is_deleting = use_signal(|| false);
-    let author_profile = PROFILE_CACHE.read().peek(&release.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&release.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

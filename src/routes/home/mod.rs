@@ -38,7 +38,7 @@ use crate::routes::home::realtime_sub::{realtime_since_floor, spawn_home_realtim
 use crate::routes::home::wake_policy::{
     attempt_wake_reload, document_is_hidden, poll_drift_indicates_freeze, WAKE_POLL_INTERVAL_MS,
 };
-use crate::services::aggregation::{InteractionCounts, InteractionStreamHandle};
+use crate::services::aggregation::InteractionStreamHandle;
 use crate::stores::feed_cache;
 use crate::stores::relay;
 use crate::stores::ui::scroll_restore;
@@ -51,7 +51,6 @@ use dioxus::prelude::*;
 use gloo_events::EventListener;
 use nostr_sdk::prelude::{EventId, Kind};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use types::FeedType;
@@ -217,11 +216,9 @@ pub fn Home(list: String) -> Element {
     let mut count_flush_failures = use_signal(|| 0u32);
     let count_flush_nonce = use_stale_guard();
     let mut pagination_loading = use_signal(|| false);
-    let interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interactions_loaded = use_signal(|| false);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let mut pending_posts = use_signal(Vec::<FeedItem>::new);
-    let pending_count = use_memo(move || pending_posts.read().len());
     let wake_trigger = use_signal(|| 0u32);
     #[cfg(feature = "web")]
     let wake_unproductive_streak = use_signal(|| 0u32);
@@ -519,7 +516,6 @@ pub fn Home(list: String) -> Element {
                 pending_posts,
                 feed_reset_generation,
                 oldest_timestamp,
-                interaction_counts,
                 interactions_loaded,
                 interaction_stream_handle,
                 stale,
@@ -826,7 +822,6 @@ pub fn Home(list: String) -> Element {
         spawn_count_flush_round(
             nonce,
             count_flush_nonce,
-            interaction_counts,
             pending_count_flush,
             count_flush_failures,
         );
@@ -971,11 +966,8 @@ pub fn Home(list: String) -> Element {
                             }
                         }
                     } else {
-                        NewItemsNotice {
-                            count: *pending_count.read(),
-                            singular: "post",
-                            plural: "posts",
-                            sticky_top_class: Some("top-[57px]"),
+                        PendingPostsBanner {
+                            pending_posts,
                             on_show: move |_| accept_pending_posts(),
                         }
                         FeedListBody {
@@ -1003,6 +995,25 @@ pub fn Home(list: String) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Isolated sticky banner for buffered live posts so `pending_posts` arrivals
+/// never re-render the parent `Home` component or diff `FeedListBodyProps`.
+#[component]
+fn PendingPostsBanner(
+    pending_posts: Signal<Vec<FeedItem>>,
+    on_show: EventHandler<()>,
+) -> Element {
+    let count = pending_posts.read().len();
+    rsx! {
+        NewItemsNotice {
+            count,
+            singular: "post",
+            plural: "posts",
+            sticky_top_class: Some("top-[57px]"),
+            on_show,
         }
     }
 }

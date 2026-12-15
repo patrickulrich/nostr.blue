@@ -62,7 +62,7 @@ fn selected_pubkeys_with_lightning(
         })
     }
 
-    let profiles = PROFILE_CACHE.read();
+    let profiles = PROFILE_CACHE.peek();
     pubkeys
         .iter()
         .filter_map(|pubkey| {
@@ -719,8 +719,7 @@ pub fn ZapDistribution(
                                     PaymentStatus::Failed(_) => "",
                                     PaymentStatus::Timeout(_) => "",
                                 };
-                                // Resolve profile in RSX path (appropriate place for PROFILE_CACHE.read())
-                                let profile = PROFILE_CACHE.read().peek(&recip.pubkey).cloned();
+                                let profile = crate::stores::profiles::get_cached_profile_tracked(&recip.pubkey);
                                 let display_name = profile
                                     .as_ref()
                                     .and_then(|p| p.resolved_name())

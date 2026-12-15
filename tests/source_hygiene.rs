@@ -490,7 +490,6 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/viewers/calendar_event_viewer.rs",
     "routes/ai_chat/mod.rs",
     "routes/podcast/podcast_rss_detail.rs",
-    "routes/shop/shop_checkout.rs",
 ];
 
 fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {

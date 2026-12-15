@@ -7,6 +7,7 @@
 //! name is carried over, so relay hints and another device's changes survive
 //! an edit. The local signal is updated optimistically and reverted exactly
 //! for the change whose publish failed.
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
     ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
@@ -26,9 +27,26 @@ pub struct PinnedEventsStore {
 /// Global store to track pinned event IDs (current user's pins)
 pub static PINNED_EVENTS: dioxus_stores::GlobalStore<PinnedEventsStore> =
     Global::new(PinnedEventsStore::default);
+/// O(1) per-event-ID reactive mirror of [`PINNED_EVENTS`] so open menus / cards
+/// subscribe only to their own event ID instead of re-rendering all cards when
+/// any note is pinned or unpinned.
+pub static PINNED_REGISTRY: GlobalEntityStore<String, bool> =
+    Global::new(|| EntityMap::new(1_024));
 /// Global signal to track pinned notes sync status
 pub static PINNED_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
     Signal::global(|| ListSyncStatus::Idle);
+
+fn sync_pinned_registry(pins: &[String]) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let reg = PINNED_REGISTRY.resolve();
+    let keep: std::collections::HashSet<&str> = pins.iter().map(String::as_str).collect();
+    reg.retain_entries(|k, _| keep.contains(k.as_str()));
+    for id in pins {
+        reg.insert_entry(id.clone(), true);
+    }
+}
 
 /// An event ID as kept in [`PINNED_EVENTS`]; anything else is refused, so a
 /// malformed reference never reaches the wire.
@@ -67,6 +85,7 @@ impl OptimisticList for PinList {
         PINNED_EVENTS.resolve().data().peek().clone()
     }
     fn write(pins: Vec<String>) {
+        sync_pinned_registry(&pins);
         *PINNED_EVENTS.resolve().data().write() = pins;
     }
     fn set_status(status: ListSyncStatus) {
@@ -119,6 +138,7 @@ pub async fn init_pinned_notes() -> Result<(), String> {
                 .map(|event| event.tags.event_ids().map(|id| id.to_hex()).collect())
                 .unwrap_or_default();
             log::info!("Loaded {} pinned notes", pinned.len());
+            sync_pinned_registry(&pinned);
             *PINNED_EVENTS.resolve().data().write() = pinned;
             Ok(())
         }
@@ -172,13 +192,22 @@ pub async fn fetch_pinned_notes_for_user(
     }
 }
 
-/// Check if an event is pinned by the current user
+/// Check if an event is pinned by the current user (untracked snapshot).
 pub fn is_pinned(event_id: &str) -> bool {
     PINNED_EVENTS
         .resolve()
         .data()
-        .read()
+        .peek()
         .contains(&event_id.to_string())
+}
+
+/// Check if an event is pinned with O(1) per-event reactivity via [`PINNED_REGISTRY`].
+pub fn is_pinned_tracked(event_id: &str) -> bool {
+    let key = event_id.to_string();
+    PINNED_REGISTRY
+        .resolve()
+        .get_tracked(&key)
+        .unwrap_or_else(|| is_pinned(event_id))
 }
 
 /// Add event to pinned notes
@@ -210,6 +239,9 @@ pub async fn unpin_event(event_id: String) -> Result<(), String> {
 /// be retried, and so published, under the next account's key. The
 /// kind-10001 event on the relays is untouched; the next login reloads it.
 pub fn reset_pinned_notes() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        PINNED_REGISTRY.resolve().clear_entries();
+    }
     *PINNED_EVENTS.resolve().data().write() = Vec::new();
     ListSync::dismiss()
 }

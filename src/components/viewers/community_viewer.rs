@@ -17,7 +17,7 @@ use crate::stores::community_store::{
 use crate::utils::format::safe_slice;
 use crate::utils::pagination::{is_likely_future_secs, safe_cursor_from_timestamps};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
-use crate::stores::profiles::{fetch_profiles_batch, get_cached_profile};
+use crate::stores::profiles::{fetch_profiles_batch, get_cached_profile_tracked};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -535,7 +535,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                     div { class: "space-y-2",
                                         for mod_pubkey in comm.moderators.iter() {
                                             {
-                                                let profile = get_cached_profile(mod_pubkey);
+                                                let profile = get_cached_profile_tracked(mod_pubkey);
                                                 let display_name = profile
                                                     .as_ref()
                                                     .and_then(|p| p.resolved_name())
@@ -567,7 +567,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                 }
                             }
                             {
-                                let owner_profile = get_cached_profile(&comm.pubkey);
+                                let owner_profile = get_cached_profile_tracked(&comm.pubkey);
                                 let owner_name = owner_profile
                                     .as_ref()
                                     .and_then(|p| p.resolved_name())

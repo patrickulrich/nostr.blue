@@ -257,7 +257,10 @@ const INDEXER_CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// pubkeys stay retryable (exhaustion marking is skipped — un-run chunks
 /// were not confirmed misses), and the next drain re-fetches only what is
 /// still missing.
-const PROFILE_BATCH_NETWORK_BUDGET_MS: u32 = 5_000;
+/// Total network-tier budget for a single profile drain batch.
+/// Must exceed `INDEXER_CONNECT_WAIT` (8s) + chunk EOSE wait so cold starts
+/// waiting on indexer TLS handshakes are not aborted before the first chunk runs.
+const PROFILE_BATCH_NETWORK_BUDGET_MS: u32 = 15_000;
 /// Increment the cache version. Callers should invoke this after any insert
 /// into `PROFILE_CACHE` so memoized readers re-evaluate. Uses `with_mut` to
 /// avoid the RHS-then-LHS borrow-aliasing panic on
@@ -466,17 +469,17 @@ pub fn get_profile_tracked(pubkey: &str) -> Option<nostr::nips::nip01::Metadata>
 /// Returns cached profile immediately if available (even if stale),
 /// and spawns a background refresh if stale
 pub async fn fetch_profile(pubkey: String) -> Result<Profile, String> {
-    if let Some(cached_profile) = PROFILE_CACHE.read().peek(&pubkey) {
+    if let Some(cached_profile) = PROFILE_CACHE.peek().peek(&pubkey).cloned() {
         // `needs_revalidation` (not raw insertion age): a DB-warmed entry
         // whose source event is older than the TTL must refresh in the
         // background even though it was just inserted.
         if !cached_profile.needs_revalidation() {
             log::debug!("Using cached profile for {}", pubkey);
-            return Ok(cached_profile.clone());
+            return Ok(cached_profile);
         }
         log::debug!("Profile {} is stale, refreshing in background", pubkey);
         let pk = pubkey.clone();
-        let cached = cached_profile.clone();
+        let cached = cached_profile;
         spawn(async move {
             let _ = fetch_profile_from_relays(&pk).await;
         });
@@ -965,10 +968,7 @@ fn incoming_replaces(incoming: Option<u64>, incumbent: Option<u64>) -> bool {
 fn upsert_profile_newest_wins(profile: &Profile) -> Profile {
     // Scoped read: the guard must drop before `put` (`bump_cache_version`
     // documents the `AlreadyBorrowed` hazard of overlapping the two).
-    let incumbent = {
-        let cache = PROFILE_CACHE.read();
-        cache.peek(&profile.pubkey).cloned()
-    };
+    let incumbent = PROFILE_CACHE.peek().peek(&profile.pubkey).cloned();
     match incumbent {
         Some(existing)
             if !incoming_replaces(profile.event_created_at, existing.event_created_at) =>
@@ -997,10 +997,7 @@ pub fn cache_profile_search_result(
     // The comparison holds a read guard — scope it so it is dropped before
     // the write (`bump_cache_version` documents the `AlreadyBorrowed`
     // hazard of overlapping the two).
-    let existing = {
-        let cache = PROFILE_CACHE.read();
-        cache.peek(pubkey).cloned()
-    };
+    let existing = PROFILE_CACHE.peek().peek(pubkey).cloned();
     if !should_cache_search_result(metadata, event_created_at, existing.as_ref()) {
         return false;
     }
@@ -1020,24 +1017,18 @@ pub fn mark_profile_revalidated(pubkey: &str) {
     mark_profiles_revalidated(std::iter::once(pubkey.to_string()));
 }
 
-/// Batch variant of [`mark_profile_revalidated`] for drain-sized sets: one
-/// lock acquisition and one cache-version bump instead of one per pubkey.
-/// Called by the batch fetcher after a completed network check so entries
-/// that stopped settling (identity-bearing but stale) don't re-query the
-/// indexers on every drain.
+/// Batch variant of [`mark_profile_revalidated`] for drain-sized sets: stamps
+/// `last_revalidated_at` silently without bumping `PROFILE_CACHE_VERSION` or
+/// dirtying reactive subscribers (no rendered profile fields changed).
 pub fn mark_profiles_revalidated(pubkeys: impl IntoIterator<Item = String>) {
-    let mut stamped = false;
-    {
-        let mut cache = PROFILE_CACHE.write();
-        for pubkey in pubkeys {
-            if let Some(profile) = cache.get_mut(&pubkey) {
-                profile.last_revalidated_at = Some(Utc::now());
-                stamped = true;
-            }
+    // No UI component reads `PROFILE_CACHE` reactively (all UI readers use
+    // O(1) `PROFILE_REGISTRY` via `get_*_tracked`), and we deliberately do not
+    // bump `PROFILE_CACHE_VERSION` since no rendered profile fields changed.
+    let mut cache = PROFILE_CACHE.write();
+    for pubkey in pubkeys {
+        if let Some(profile) = cache.get_mut(&pubkey) {
+            profile.last_revalidated_at = Some(Utc::now());
         }
-    }
-    if stamped {
-        bump_cache_version();
     }
 }
 
@@ -1129,9 +1120,23 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
         raw_metadata_json: None,
     }
 }
-/// Get a profile from cache (if available)
+/// Get a profile from cache synchronously WITHOUT subscribing to `PROFILE_CACHE`.
+/// For reactive UI rendering, use [`get_cached_profile_tracked`] (O(1) per-pubkey
+/// subscription via `PROFILE_REGISTRY`) instead.
 pub fn get_cached_profile(pubkey: &str) -> Option<Profile> {
-    PROFILE_CACHE.read().peek(pubkey).cloned()
+    PROFILE_CACHE.peek().peek(pubkey).cloned()
+}
+
+/// Get a full `Profile` reactively with O(1) per-pubkey tracking via
+/// [`PROFILE_REGISTRY`]. Re-renders ONLY when this specific pubkey's profile
+/// changes (eliminating O(N×M) wakeups on `PROFILE_CACHE`).
+pub fn get_cached_profile_tracked(pubkey: &str) -> Option<Profile> {
+    use crate::stores::entity_store::EntityStoreExt;
+    let key = pubkey.to_string();
+    PROFILE_REGISTRY
+        .resolve()
+        .get_tracked(&key)
+        .or_else(|| get_cached_profile(pubkey))
 }
 /// Fetch multiple profiles in a single query, delegating to the optimized
 /// DB-first + indexer + outbox-rescue pipeline (`fetch_profiles_batch_native`).
@@ -1192,7 +1197,7 @@ pub async fn fetch_profiles_batch_native(
     let mut settled: HashSet<PublicKey> = HashSet::new();
     let mut missing = Vec::new();
     {
-        let cache = PROFILE_CACHE.read();
+        let cache = PROFILE_CACHE.peek();
         for &pk in &pubkeys {
             let pk_str = pk.to_string();
             if let Some(cached) = cache.peek(&pk_str) {
@@ -1547,12 +1552,11 @@ static PROFILE_SWEEP_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
 /// A second call while the sweep is running is a no-op (the guard travels
 /// into the task, so the latch is released if that task is ever dropped).
 pub fn start_profile_sweep() {
-    use dioxus::prelude::spawn;
     let Some(flight) = PROFILE_SWEEP_FLIGHT.acquire() else {
         log::debug!("profile sweep already running; not starting another");
         return;
     };
-    spawn(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("profile_sweep", async move {
         let _flight = flight;
         // Eager phase: catch profiles missed during the initial load.
         for delay in [5u64, 10, 15] {

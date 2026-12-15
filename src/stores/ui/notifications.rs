@@ -415,7 +415,15 @@ pub async fn start_realtime_subscription() {
             None => return,
         };
         nostr_client::ensure_relays_ready(&client).await;
-        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+            "notifications:live",
+            &client,
+        )
+        .await
+        .map(|ts| ts.saturating_sub(120))
+        .unwrap_or(0);
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at())
+            .max(holder_since);
         let my_pk = my_pubkey;
         let kinds = vec![
             Kind::TextNote,
@@ -637,7 +645,15 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         if !realtime_generation_is_live(generation) {
             return;
         }
-        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+            "notifications:live",
+            &client,
+        )
+        .await
+        .map(|ts| ts.saturating_sub(120))
+        .unwrap_or(0);
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at())
+            .max(holder_since);
         let filter = Filter::new()
             .kinds(vec![
                 Kind::TextNote,
@@ -694,7 +710,13 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         )
         .await;
         let sub = match armed {
-            Ok(sub) => sub,
+            Ok(sub) => {
+                crate::stores::subscription_coordinator::register_subscription_holder(
+                    sub.sub_id(),
+                    "notifications:live",
+                );
+                sub
+            }
             Err(e) => {
                 log::error!(
                     "Failed to start notification subscription: {e}; retrying in {:?}",

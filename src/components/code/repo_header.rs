@@ -3,7 +3,6 @@
 //! Displays the repository header with icon, owner/repo breadcrumb, and visibility badge.
 //! Styled to match gittr's layout-client.tsx header pattern.
 use crate::routes::Route;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 /// Repository header with icon, breadcrumb, and badge
@@ -12,7 +11,7 @@ pub fn RepoHeader(
     repo: Repository,
     #[props(default = None)] owner_picture: Option<String>,
 ) -> Element {
-    let owner_profile = PROFILE_CACHE.read().peek(&repo.pubkey).cloned();
+    let owner_profile = crate::stores::profiles::get_cached_profile_tracked(&repo.pubkey);
     let owner_name = owner_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -73,7 +72,7 @@ pub fn RepoHeaderCompact(
     repo: Repository,
     #[props(default = None)] current_path: Option<String>,
 ) -> Element {
-    let owner_profile = PROFILE_CACHE.read().peek(&repo.pubkey).cloned();
+    let owner_profile = crate::stores::profiles::get_cached_profile_tracked(&repo.pubkey);
     let owner_name = owner_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

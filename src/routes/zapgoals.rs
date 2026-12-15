@@ -198,7 +198,7 @@ pub fn ZapGoalsHome() -> Element {
                     return;
                 }
 
-                if let Some(profile) = profiles::get_cached_profile(&goal_clone.goal.author_pubkey)
+                if let Some(profile) = profiles::get_cached_profile_tracked(&goal_clone.goal.author_pubkey)
                     && (profile.lud16.is_some() || profile.lud06.is_some()) {
                         if *open_goal_request.peek() != request_token {
                             return;
@@ -367,7 +367,7 @@ pub fn ZapGoalsHome() -> Element {
 
                 if let Some(goal) = selected_goal.read().clone() {
                     {
-                        let project_profile = profiles::get_cached_profile(&goal.goal.author_pubkey);
+                        let project_profile = profiles::get_cached_profile_tracked(&goal.goal.author_pubkey);
                         let recipient_name = if goal.goal.is_project_goal {
                             "nostr.blue".to_string()
                         } else {

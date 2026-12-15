@@ -1,4 +1,4 @@
-use crate::stores::ui::settings_store::{self, LinkPreviewPolicy};
+use crate::stores::ui::settings_store::{self, AppSettingsStoreExt, LinkPreviewPolicy};
 use crate::utils::url_metadata;
 use dioxus::prelude::*;
 
@@ -19,7 +19,10 @@ pub fn LinkPreview(props: LinkPreviewProps) -> Element {
     let mut fetching = use_signal(|| false);
     let mut manually_allowed = use_signal(|| false);
 
-    let policy = settings_store::SETTINGS.read().link_preview_policy;
+    let policy = *settings_store::SETTINGS
+        .resolve()
+        .link_preview_policy()
+        .read();
     let auto_allowed = match policy {
         LinkPreviewPolicy::Always => true,
         LinkPreviewPolicy::Never => false,

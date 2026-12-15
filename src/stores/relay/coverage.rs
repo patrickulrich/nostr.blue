@@ -1271,55 +1271,21 @@ pub async fn cleanup_gossip_relays(client: &Client) -> usize {
     removed
 }
 
-/// Start a provenance recorder that listens to all relay notifications.
-///
-/// Records:
-/// - Event provenance (which relay delivered events for each author)
-/// - p-tag relay hints
-/// - Eager kind 10002 recording
-///
-/// Must be called from within a Dioxus component (uses `spawn_forever`).
-pub fn start_provenance_recorder(_client: Arc<Client>) {
-    crate::platform::spawn::spawn_forever_catch_unwind("provenance", async move {
-        // Outer re-read loop: the client is rebuilt on login/logout. When the
-        // old client shuts down its notification stream ends; re-read
-        // `get_client()` and continue with the new client instead of exiting.
-        loop {
-            let generation = nostr_client::client_generation();
-            let Some(client) = nostr_client::get_client() else {
-                crate::platform::timer::sleep_ms(1000).await;
-                continue;
-            };
-            let mut notifications = client.notifications();
-            loop {
-                match notifications.next().await {
-                    Some(ClientNotification::Event {
-                        relay_url,
-                        event,
-                        ..
-                    }) => {
-                        let pubkey_hex = event.pubkey.to_hex();
-                        let relay_str = relay_url.to_string();
-
-                        record_provenance(&pubkey_hex, &relay_str);
-                        extract_and_record_hints(&event);
-
-                        if event.kind == Kind::RelayList {
-                            record_relay_list_from_event(&event);
-                        }
-                    }
-                    Some(ClientNotification::Shutdown) => break,
-                    // Stream ended (client shut down / dropped).
-                    None => {
-                        log::info!("coverage provenance: notification stream ended, re-reading client");
-                        break;
-                    }
-                    Some(_) => {}
-                }
-            }
-            nostr_client::wait_for_client_rebuild(generation).await;
-        }
-    });
+/// Record event provenance, p-tag relay hints, and eager kind-10002 relay
+/// lists for an event delivered by `relay_url`. Called on the Dioxus runtime
+/// thread from `event_cache::drain_ingested_events` (fed by the single
+/// `NotificationDispatcher` funnel, replacing the old separate notification
+/// listener task).
+pub fn ingest_event_provenance(event: &nostr::event::Event, relay_url: &str) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let pubkey_hex = event.pubkey.to_hex();
+    record_provenance(&pubkey_hex, relay_url);
+    extract_and_record_hints(event);
+    if event.kind == Kind::RelayList {
+        record_relay_list_from_event(event);
+    }
 }
 
 /// Bulk prefetch relay lists for followed users at startup.

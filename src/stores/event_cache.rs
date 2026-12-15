@@ -62,7 +62,9 @@ pub static NOTES: GlobalEntityStore<EventId, Rc<NoteEntity>> =
 pub static ADDRESSABLES: GlobalEntityStore<String, Rc<NoteEntity>> =
     Global::new(|| EntityMap::new(ADDRESSABLES_CAP));
 
-static INGEST_QUEUE: LazyLock<Mutex<VecDeque<Event>>> =
+type IngestQueue = Mutex<VecDeque<(Event, Option<String>)>>;
+
+static INGEST_QUEUE: LazyLock<IngestQueue> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(256)));
 
 /// Wakes the single Dioxus-runtime drainer task whenever off-runtime events
@@ -107,25 +109,37 @@ pub fn is_newer_replaceable(candidate: &Event, existing: &Event) -> bool {
 /// as the Dioxus runtime. Bounded to [`INGEST_QUEUE_CAP`] (drops oldest on
 /// overflow) so memory stays flat during backfill floods.
 pub fn enqueue_ingested_event(event: Event) {
+    enqueue_ingested_event_from_relay(event, None);
+}
+
+/// Same as [`enqueue_ingested_event`], carrying the originating relay URL so
+/// [`drain_ingested_events`] also records event provenance, p-tag relay hints,
+/// and eager kind-10002 coverage on the Dioxus runtime without running a
+/// separate `client.notifications()` subscriber.
+pub fn enqueue_ingested_event_from_relay(event: Event, relay_url: Option<String>) {
     {
         let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= INGEST_QUEUE_CAP {
             q.pop_front();
         }
-        q.push_back(event);
+        q.push_back((event, relay_url));
     }
     INGEST_NOTIFY.notify_one();
 }
 
-/// Drain all queued events into the reactive entity stores. Must be called on
-/// the Dioxus runtime thread (driven by `LayoutBackgroundWatchers`).
+/// Drain all queued events into the reactive entity stores and coverage
+/// provenance map. Must be called on the Dioxus runtime thread (driven by
+/// `LayoutBackgroundWatchers`).
 pub fn drain_ingested_events() -> usize {
-    let drained: Vec<Event> = {
+    let drained: Vec<(Event, Option<String>)> = {
         let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         q.drain(..).collect()
     };
     let count = drained.len();
-    for event in &drained {
+    for (event, relay_url) in &drained {
+        if let Some(url) = relay_url {
+            crate::stores::relay::coverage::ingest_event_provenance(event, url);
+        }
         ingest_event(event);
     }
     count

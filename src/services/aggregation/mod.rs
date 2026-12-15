@@ -176,6 +176,7 @@ pub fn merge_counts_batch_into(
 /// decrease, so relay-side deletions stay high until a real remount.
 /// User-state fields still propagate — `merge_max` prefers an explicit
 /// `Some`, so un-like/un-repost toggles work.
+#[cfg(test)]
 pub fn merge_counts_monotonic(
     map: &mut HashMap<String, InteractionCounts>,
     incoming: HashMap<String, InteractionCounts>,

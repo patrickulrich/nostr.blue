@@ -19,24 +19,52 @@
 
 use dioxus::prelude::*;
 use dioxus_stores::{GlobalStore, Store};
+use lru::LruCache;
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 
-/// Bounded entity storage backed by a `HashMap` plus FIFO eviction order.
-#[derive(Clone, Debug)]
-pub struct EntityMap<K, V> {
-    entries: HashMap<K, V>,
-    order: VecDeque<K>,
+/// Bounded O(1) LRU entity storage.
+///
+/// Uses `RefCell<LruCache<K, V>>` inside the single-threaded Dioxus `Store` so
+/// tracked reads (`get_tracked`) promote hot keys to MRU in O(1) without
+/// triggering reactive writes, and `remove_entry` / eviction run in O(1).
+pub struct EntityMap<K: Hash + Eq, V> {
+    entries: RefCell<LruCache<K, V>>,
     cap: usize,
 }
 
-impl<K, V> EntityMap<K, V> {
+impl<K: Hash + Eq + Clone, V: Clone> Clone for EntityMap<K, V> {
+    fn clone(&self) -> Self {
+        let cap = self.cap.max(1);
+        let mut cloned = LruCache::new(NonZeroUsize::new(cap).expect("cap >= 1"));
+        let guard = self.entries.borrow();
+        // Iterate oldest -> newest (`iter().rev()`) so recency order is preserved.
+        for (k, v) in guard.iter().rev() {
+            cloned.put(k.clone(), v.clone());
+        }
+        Self {
+            entries: RefCell::new(cloned),
+            cap,
+        }
+    }
+}
+
+impl<K: Hash + Eq + std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for EntityMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntityMap")
+            .field("len", &self.entries.borrow().len())
+            .field("cap", &self.cap)
+            .finish()
+    }
+}
+
+impl<K: Hash + Eq, V> EntityMap<K, V> {
     pub fn new(cap: usize) -> Self {
         let cap = cap.max(1);
         Self {
-            entries: HashMap::with_capacity(cap.min(256)),
-            order: VecDeque::with_capacity(cap.min(256)),
+            entries: RefCell::new(LruCache::new(NonZeroUsize::new(cap).expect("cap >= 1"))),
             cap,
         }
     }
@@ -94,7 +122,12 @@ where
         Q: ?Sized + Hash + Eq,
     {
         (*self.selector()).hash_child_unmapped(&key).track();
-        self.selector().peek().entries.get(key).cloned()
+        self.selector()
+            .peek()
+            .entries
+            .borrow_mut()
+            .get(key)
+            .cloned()
     }
 
     fn peek_entry<Q>(&self, key: &Q) -> Option<V>
@@ -102,34 +135,26 @@ where
         K: Borrow<Q>,
         Q: ?Sized + Hash + Eq,
     {
-        self.selector().peek().entries.get(key).cloned()
+        self.selector().peek().entries.borrow().peek(key).cloned()
     }
 
     fn insert_entry(&self, key: K, value: V) -> bool {
         {
             let map = self.selector().peek();
-            if map.entries.get(&key) == Some(&value) {
+            let mut lru = map.entries.borrow_mut();
+            if lru.peek(&key) == Some(&value) {
+                // Promote hot key on unchanged touch without dirtying subscribers.
+                let _ = lru.get(&key);
                 return false;
             }
         }
         let evicted = {
-            let mut map = self.selector().write_untracked();
-            let existed = map.entries.insert(key.clone(), value).is_some();
-            if !existed {
-                map.order.push_back(key.clone());
+            let map = self.selector().write_untracked();
+            let mut lru = map.entries.borrow_mut();
+            match lru.push(key.clone(), value) {
+                Some((evicted_key, _)) if evicted_key != key => Some(evicted_key),
+                _ => None,
             }
-            let mut evicted_key = None;
-            while map.entries.len() > map.cap {
-                if let Some(oldest) = map.order.pop_front() {
-                    if oldest != key && map.entries.remove(&oldest).is_some() {
-                        evicted_key = Some(oldest);
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            evicted_key
         };
         (*self.selector()).hash_child_unmapped(&key).mark_dirty();
         if let Some(evicted) = evicted {
@@ -146,12 +171,8 @@ where
         Q: ?Sized + Hash + Eq,
     {
         let removed = {
-            let mut map = self.selector().write_untracked();
-            let val = map.entries.remove(key);
-            if val.is_some() {
-                map.order.retain(|k| k.borrow() != key);
-            }
-            val
+            let map = self.selector().write_untracked();
+            map.entries.borrow_mut().pop(key)
         };
         if removed.is_some() {
             (*self.selector()).hash_child_unmapped(&key).mark_dirty();
@@ -164,19 +185,16 @@ where
         F: FnMut(&K, &V) -> bool,
     {
         let removed_keys: Vec<K> = {
-            let mut map = self.selector().write_untracked();
+            let map = self.selector().write_untracked();
+            let mut lru = map.entries.borrow_mut();
             let mut to_remove = Vec::new();
-            for (k, v) in &map.entries {
+            for (k, v) in lru.iter() {
                 if !keep(k, v) {
                     to_remove.push(k.clone());
                 }
             }
-            if !to_remove.is_empty() {
-                for k in &to_remove {
-                    map.entries.remove(k);
-                }
-                let remove_set: std::collections::HashSet<&K> = to_remove.iter().collect();
-                map.order.retain(|k| !remove_set.contains(k));
+            for k in &to_remove {
+                lru.pop(k);
             }
             to_remove
         };
@@ -188,10 +206,10 @@ where
 
     fn clear_entries(&self) {
         let had_any = {
-            let mut map = self.selector().write_untracked();
-            let had = !map.entries.is_empty();
-            map.entries.clear();
-            map.order.clear();
+            let map = self.selector().write_untracked();
+            let mut lru = map.entries.borrow_mut();
+            let had = !lru.is_empty();
+            lru.clear();
             had
         };
         if had_any {
@@ -320,5 +338,24 @@ mod tests {
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(renders_a.load(Ordering::SeqCst), 3);
         assert_eq!(renders_b.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn lru_eviction_keeps_recently_read_entries_alive() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let store = Store::new(EntityMap::<String, String>::new(2));
+            store.insert_entry("a".to_string(), "1".to_string());
+            store.insert_entry("b".to_string(), "2".to_string());
+            // Touch "a" via tracked read so "b" becomes LRU.
+            assert_eq!(store.get_tracked("a"), Some("1".to_string()));
+            // Inserting "c" must evict "b", NOT "a".
+            store.insert_entry("c".to_string(), "3".to_string());
+            assert_eq!(store.peek_entry("a"), Some("1".to_string()));
+            assert_eq!(store.peek_entry("b"), None);
+            assert_eq!(store.peek_entry("c"), Some("3".to_string()));
+        });
     }
 }

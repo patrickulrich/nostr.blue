@@ -63,6 +63,7 @@ impl NotificationFilter {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DailySummary {
     replies: usize,
     reactions: usize,
@@ -487,15 +488,18 @@ pub fn Notifications() -> Element {
     let sentinel_id =
         use_infinite_scroll_with_generation(load_more, has_more, loading, feed_reset_generation);
     let auth = auth_store::AUTH_STATE.read();
-    let filtered_notifications: Vec<NotificationType> = notifications
-        .read()
-        .iter()
-        .filter(|n| active_filter.read().matches(n))
-        .cloned()
-        .collect();
-    let grouped_notifications = group_notifications(&filtered_notifications);
+    let grouped_notifications = use_memo(move || {
+        let filter = *active_filter.read();
+        let filtered: Vec<NotificationType> = notifications
+            .read()
+            .iter()
+            .filter(|n| filter.matches(n))
+            .cloned()
+            .collect();
+        group_notifications(&filtered)
+    });
     let previous_checked_at = notif_store::get_previous_checked_at();
-    let summary = {
+    let summary_memo = use_memo(move || {
         let all = notifications.read();
         let now_secs = crate::platform::timestamp::now_secs();
         let today_start = now_secs - (now_secs % 86400);
@@ -531,10 +535,21 @@ pub fn Notifications() -> Element {
                 _ => None,
             })
             .sum();
-        DailySummary { replies, reactions, reposts, mentions, zap_sats }
-    };
-    let notif_window = crate::hooks::use_windowed_list(
-        grouped_notifications.len(),
+        DailySummary {
+            replies,
+            reactions,
+            reposts,
+            mentions,
+            zap_sats,
+        }
+    });
+    let summary = *summary_memo.read();
+    let grouped = grouped_notifications.read();
+    let notif_list_id = use_hook(|| format!("nb-notif-list-{}", uuid::Uuid::new_v4()));
+    let notif_window = crate::hooks::use_windowed_list_scoped(
+        grouped.len(),
+        None,
+        Some(notif_list_id.clone()),
         crate::hooks::WindowConfig::COMPACT,
     );
     rsx! {
@@ -659,7 +674,7 @@ pub fn Notifications() -> Element {
                     ClientInitializing {}
                 }
                 if !*loading.read() || !notifications.read().is_empty() {
-                    if filtered_notifications.is_empty() {
+                    if grouped.is_empty() {
                         div { class: "text-center py-12",
                             div { class: "text-6xl mb-4", "🔕" }
                             h3 { class: "text-xl font-semibold mb-2",
@@ -678,21 +693,23 @@ pub fn Notifications() -> Element {
                             }
                         }
                     } else {
-                        div { class: "divide-y divide-border",
+                        div { id: "{notif_list_id}", class: "divide-y divide-border",
                             if notif_window.top_spacer_px > 0.0 {
                                 div {
                                     aria_hidden: "true",
                                     style: "height: {notif_window.top_spacer_px:.0}px;",
                                 }
                             }
-                            for item in grouped_notifications[notif_window.range()].iter() {
+                            for (offset, item) in grouped[notif_window.range()].iter().enumerate() {
                                 {
+                                    let idx = notif_window.start + offset;
                                     let is_unread = previous_checked_at > 0
                                         && (item.latest_timestamp() as i64) > previous_checked_at;
                                     rsx! {
                                         div {
                                             key: "{item.key()}",
                                             class: "nb-virtual-item",
+                                            "data-virtual-index": "{idx}",
                                             crate::components::CardErrorBoundary {
                                                 {
                                                     render_notification_item(
@@ -722,7 +739,7 @@ pub fn Notifications() -> Element {
                                         div { class: "animate-spin text-2xl", "🔄" }
                                     }
                                 }
-                            } else if !filtered_notifications.is_empty() {
+                            } else if !grouped.is_empty() {
                                 div { class: "py-8 text-center text-sm text-muted-foreground",
                                     "You've reached the end"
                                 }

@@ -63,6 +63,45 @@ fn delete_nwc_uri_secure() {
         let _ = std::fs::remove_file(legacy_path);
     }
 }
+
+async fn save_nwc_uri_secure_async(uri: &str) -> std::result::Result<(), String> {
+    #[cfg(feature = "native")]
+    {
+        let uri = uri.to_string();
+        tokio::task::spawn_blocking(move || save_nwc_uri_secure(&uri))
+            .await
+            .map_err(|e| format!("Failed to save NWC URI: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        save_nwc_uri_secure(uri)
+    }
+}
+
+async fn load_nwc_uri_secure_async() -> Option<String> {
+    #[cfg(feature = "native")]
+    {
+        tokio::task::spawn_blocking(load_nwc_uri_secure)
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        load_nwc_uri_secure()
+    }
+}
+
+async fn delete_nwc_uri_secure_async() {
+    #[cfg(feature = "native")]
+    {
+        let _ = tokio::task::spawn_blocking(delete_nwc_uri_secure).await;
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        delete_nwc_uri_secure();
+    }
+}
 /// Load NWC URI from persistent storage (legacy - for backward compatibility)
 fn load_nwc_uri() -> Option<String> {
     crate::platform::storage::get_string(STORAGE_KEY_NWC_URI)
@@ -106,9 +145,9 @@ pub async fn connect_nwc(
                 info.alias.as_deref().unwrap_or("Unknown")
             );
             if remember_wallet {
-                save_nwc_uri_secure(uri_string.trim())?;
+                save_nwc_uri_secure_async(uri_string.trim()).await?;
             } else {
-                delete_nwc_uri_secure();
+                delete_nwc_uri_secure_async().await;
                 delete_nwc_uri();
             }
             let prev = NWC_CLIENT.write().replace(Arc::new(nwc));
@@ -137,7 +176,7 @@ pub async fn reapply_proxy() -> std::result::Result<(), String> {
     if NWC_CLIENT.peek().is_none() {
         return Ok(());
     }
-    let Some(uri) = current_nwc_uri() else {
+    let Some(uri) = load_nwc_uri_secure_async().await.or_else(load_nwc_uri) else {
         return Ok(());
     };
     connect_nwc(&uri, true).await
@@ -155,14 +194,23 @@ pub fn disconnect_nwc(preserve_storage: bool) {
     *NWC_STATUS.write() = ConnectionStatus::Disconnected;
     *NWC_BALANCE.write() = None;
     if !preserve_storage {
-        delete_nwc_uri_secure();
         delete_nwc_uri();
+        #[cfg(feature = "native")]
+        {
+            crate::platform::spawn::spawn_forever_catch_unwind("nwc_delete_secret", async move {
+                delete_nwc_uri_secure_async().await;
+            });
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            delete_nwc_uri_secure();
+        }
     }
     log::info!("Disconnected from NWC wallet");
 }
 /// Restore NWC connection from persistent storage
 pub async fn restore_connection() {
-    let secure_uri = load_nwc_uri_secure();
+    let secure_uri = load_nwc_uri_secure_async().await;
     let legacy_uri = if secure_uri.is_none() {
         load_nwc_uri()
     } else {

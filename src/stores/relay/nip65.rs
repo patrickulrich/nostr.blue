@@ -1185,6 +1185,34 @@ pub async fn fetch_events_from_indexers(
         log::warn!("Indexer fetch subscribe failed: {e}");
         return Err(format!("Indexer fetch failed: {e}"));
     }
+
+    // RAII cancellation guard: if an outer `select!` budget cancels this future
+    // mid-flight, send `CLOSE` on the root scope so indexers never leak zombie REQs.
+    struct UnsubscribeOnDrop {
+        client: Client,
+        sub_id: SubscriptionId,
+        armed: bool,
+    }
+    impl Drop for UnsubscribeOnDrop {
+        fn drop(&mut self) {
+            if !self.armed || std::thread::panicking() {
+                return;
+            }
+            let client = self.client.clone();
+            let sub_id = self.sub_id.clone();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "indexer_unsub_drop",
+                async move {
+                    let _ = client.unsubscribe(&sub_id).await;
+                },
+            );
+        }
+    }
+    let mut unsub_guard = UnsubscribeOnDrop {
+        client: client.clone(),
+        sub_id: sub_id.clone(),
+        armed: true,
+    };
     let quorum = crate::stores::nostr_client::eose::fetch_quorum_threshold(reached).max(1);
     const INDEXER_GRACE: Duration = Duration::from_millis(400);
     let mut events_by_id: HashMap<nostr::event::EventId, nostr::event::Event> = HashMap::new();
@@ -1253,48 +1281,98 @@ pub async fn fetch_events_from_indexers(
             }
         }
     }
+    unsub_guard.armed = false;
     let _ = client.unsubscribe(&sub_id).await;
     Ok(events_by_id.into_values().collect())
 }
 
 /// Wait until at least one indexer relay is connected, or `timeout` elapses.
 ///
-/// Indexers connect via `pool.connect()` (called at boot and in
-/// `run_post_login_init`). On a cold WASM start the TLS handshakes can take
-/// 3-5s each, so callers that need to fetch metadata right after login should
-/// await this before issuing the fetch — otherwise the fetch races the
-/// handshake and returns nothing. Returns `true` if an indexer connected within
-/// the timeout, `false` otherwise.
+/// Event-driven via `nostr_sdk::monitor::Monitor` (zero 500ms polling).
+/// Returns `true` if an indexer connected within the timeout, `false` otherwise.
 pub async fn wait_for_indexer_connected(client: &Client, timeout: Duration) -> bool {
-    let indexer_urls: Vec<RelayUrl> = get_indexer_relay_urls()
+    use futures::FutureExt;
+    use nostr_sdk::monitor::MonitorNotification;
+    use nostr_sdk::relay::RelayStatus;
+
+    let indexer_urls: std::collections::HashSet<RelayUrl> = get_indexer_relay_urls()
         .iter()
         .filter_map(|s| RelayUrl::parse(s).ok())
         .collect();
     if indexer_urls.is_empty() {
         return false;
     }
+
+    // Subscribe BEFORE checking current state so no transition is missed.
+    let mut monitor_rx = crate::stores::nostr_client::subscribe_monitor();
+
+    let is_any_indexer_connected =
+        |all_relays: &std::collections::HashMap<RelayUrl, nostr_sdk::relay::Relay>| {
+        indexer_urls
+            .iter()
+            .any(|url| all_relays.get(url).is_some_and(|r| r.status().is_connected()))
+    };
+
+    if is_any_indexer_connected(&client.relays().all().await) {
+        return true;
+    }
+
     let start = instant::Instant::now();
     loop {
-        let all_relays = client.relays().all().await;
-        let any_connected = indexer_urls
-            .iter()
-            .any(|url| {
-                all_relays
-                    .get(url)
-                    .map(|r| r.status().is_connected())
-                    .unwrap_or(false)
-            });
-        if any_connected {
-            return true;
-        }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             log::warn!(
                 "wait_for_indexer_connected: no indexer connected after {:?}",
                 timeout
             );
             return false;
         }
-        crate::platform::timer::sleep_ms(500).await;
+        let remaining_ms = timeout
+            .saturating_sub(elapsed)
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+
+        if monitor_rx.is_some() {
+            let event = {
+                let rx = monitor_rx.as_mut().expect("checked is_some");
+                let recv_fut = rx.recv().fuse();
+                let timer_fut = crate::platform::timer::sleep_ms(remaining_ms).fuse();
+                futures::pin_mut!(recv_fut, timer_fut);
+                futures::select! {
+                    ev = recv_fut => Some(ev),
+                    _ = timer_fut => None,
+                }
+            };
+            match event {
+                Some(Ok(MonitorNotification::StatusChanged {
+                    relay_url,
+                    status: RelayStatus::Connected,
+                })) if indexer_urls.contains(&relay_url) => return true,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if is_any_indexer_connected(&client.relays().all().await) {
+                        return true;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    monitor_rx = None;
+                }
+                None => {
+                    log::warn!(
+                        "wait_for_indexer_connected: no indexer connected after {:?}",
+                        timeout
+                    );
+                    return false;
+                }
+            }
+        } else {
+            let step_ms = remaining_ms.min(500);
+            crate::platform::timer::sleep_ms(step_ms).await;
+            if is_any_indexer_connected(&client.relays().all().await) {
+                return true;
+            }
+        }
     }
 }
 

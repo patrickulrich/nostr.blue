@@ -745,7 +745,7 @@ pub fn Welcome() -> Element {
                                                                         let pk = member.pubkey.clone();
                                                                         let hint = member.relay_hint.clone();
                                                                         let checked = selected_follows.read().contains_key(&pk);
-                                                                        let display = profiles::get_cached_profile(&pk)
+                                                                        let display = profiles::get_cached_profile_tracked(&pk)
                                                                             .map(|p| p.get_display_name())
                                                                             .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&pk));
                                                                         rsx! {

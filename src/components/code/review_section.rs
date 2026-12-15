@@ -5,7 +5,6 @@
 //! Reviews are cached in-memory per PR event ID.
 use crate::services::git_hosting::reviews::fetch_pr_reviews;
 use crate::stores::nostr_client::{get_client, CLIENT_INITIALIZED, HAS_SIGNER};
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::PersistedReview;
 use crate::utils::truncate_pubkey;
@@ -486,7 +485,7 @@ pub fn PRReviewSection(
                         for review in review_list.iter() {
                             {
                                 let local_state = LocalReviewState::from_persisted(&review.state);
-                                let profile = PROFILE_CACHE.read().peek(&review.pubkey).cloned();
+                                let profile = crate::stores::profiles::get_cached_profile_tracked(&review.pubkey);
                                 let name = profile
                                     .as_ref()
                                     .and_then(|p| p.resolved_name())

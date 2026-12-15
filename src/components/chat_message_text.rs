@@ -195,7 +195,7 @@ pub fn ChatMessageText(
                         }
                     },
                     ChatSegment::ProfileMention { bech32, pubkey_hex } => {
-                        let label = profiles::get_cached_profile(&pubkey_hex)
+                        let label = profiles::get_cached_profile_tracked(&pubkey_hex)
                             .map(|p| p.get_display_name())
                             .unwrap_or_else(|| truncate_pubkey(&pubkey_hex));
                         rsx! {

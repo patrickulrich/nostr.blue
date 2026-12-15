@@ -1005,17 +1005,20 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
 #[component]
 fn LayoutBackgroundWatchers() -> Element {
     // Drain PROFILE_REQUEST_QUEUE via a single Notify-driven coalescing task
-    // (zero component re-renders, zero stacked timers).
+    // gated directly on `wait_until_coalescers_active()` (no double-debouncing,
+    // zero component re-renders, zero stacked timers).
     let _profile_drain_task = use_future(|| async move {
         loop {
             crate::stores::profiles::PROFILE_QUEUE_NOTIFY.notified().await;
+            crate::stores::subscription_coordinator::wait_until_coalescers_active().await;
             crate::platform::timer::sleep_ms(150).await;
             crate::stores::profiles::drain_profile_queue().await;
         }
     });
 
     // Drain off-runtime ingested events from NotificationDispatcher / publish_queue
-    // into the central GlobalEntityStore graph (`NOTES`, `ADDRESSABLES`, `PROFILES`, `WOT`).
+    // into the central GlobalEntityStore graph (`NOTES`, `ADDRESSABLES`, `PROFILES`, `WOT`)
+    // and relay coverage provenance.
     let _event_ingest_task = use_future(|| async move {
         loop {
             crate::stores::event_cache::INGEST_NOTIFY.notified().await;
@@ -1025,10 +1028,9 @@ fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
-    // Screen-scoped SubscriptionCoordinator coalescers (profile, engagement, event refs)
-    // plus lifecycle-aware visibility watcher (pauses coalescers after 30s in background).
-    let _coord_profiles = use_future(crate::stores::subscription_coordinator::run_profile_finder_loop);
-    let _coord_engagement = use_future(crate::stores::subscription_coordinator::run_engagement_finder_loop);
+    // Screen-scoped SubscriptionCoordinator coalescer for quoted/referenced
+    // events plus lifecycle-aware visibility watcher (pauses coalescers after
+    // 30s in background).
     let _coord_event_refs = use_future(crate::stores::subscription_coordinator::run_event_ref_finder_loop);
     let _visibility_watcher = use_future(|| async move {
         let mut eval = document::eval(
@@ -1293,7 +1295,8 @@ fn LayoutBackgroundWatchers() -> Element {
         None => (None, None),
     };
     let bg_dm_urls = bg_dm_relays.read().clone();
-    crate::hooks::use_relay_subscription_to(
+    crate::hooks::use_relay_subscription_to_holder(
+        "dms:live",
         bg_dm_filter_a,
         None,
         bg_dm_urls.clone(),
@@ -1310,7 +1313,8 @@ fn LayoutBackgroundWatchers() -> Element {
             });
         },
     );
-    crate::hooks::use_relay_subscription_to(
+    crate::hooks::use_relay_subscription_to_holder(
+        "dms:live",
         bg_dm_filter_b,
         None,
         bg_dm_urls,

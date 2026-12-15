@@ -247,46 +247,55 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
         let pubkey_hex = auth_store::get_pubkey()
             .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok());
         let path = account_redb_path(&data_dir, pubkey_hex.as_deref(), seed_tag.as_deref());
-        if seed_tag.is_none() {
-            migrate_legacy_redb(&data_dir, &path);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Failed to create wallet data dir {}: {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-        }
-        // cdk-redb 0.18 migrates the database 5 -> 6 on open (rekeying saga
-        // transactions). One-time safety copy of the v5 file: a 0.17 binary
-        // cannot open a v6 database, so keep `wallet.redb.v5.bak` around for
-        // a manual downgrade (delete `wallet.redb` and rename the .bak back).
-        if path.exists() {
-            let bak = path.with_extension("redb.v5.bak");
-            if !bak.exists() {
-                match std::fs::copy(&path, &bak) {
-                    Ok(_) => log::info!(
-                        "Created pre-migration backup of wallet database at {}",
-                        bak.display()
-                    ),
-                    Err(e) => log::warn!(
-                        "Failed to back up wallet database {} to {}: {} (continuing — \
-                         NIP-60 nostr events remain the source of truth for recovery)",
-                        path.display(),
-                        bak.display(),
+        let should_migrate_legacy = seed_tag.is_none();
+        // Run filesystem migration, v5 backup copy, and Redb database open/migration
+        // off the async Tokio executor so wallet startup never blocks UI or relays.
+        let store = tokio::task::spawn_blocking(move || -> Result<cdk_redb::WalletRedbDatabase, String> {
+            if should_migrate_legacy {
+                migrate_legacy_redb(&data_dir, &path);
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create wallet data dir {}: {}",
+                        parent.display(),
                         e
-                    ),
+                    )
+                })?;
+            }
+            // cdk-redb 0.18 migrates the database 5 -> 6 on open (rekeying saga
+            // transactions). One-time safety copy of the v5 file: a 0.17 binary
+            // cannot open a v6 database, so keep `wallet.redb.v5.bak` around for
+            // a manual downgrade (delete `wallet.redb` and rename the .bak back).
+            if path.exists() {
+                let bak = path.with_extension("redb.v5.bak");
+                if !bak.exists() {
+                    match std::fs::copy(&path, &bak) {
+                        Ok(_) => log::info!(
+                            "Created pre-migration backup of wallet database at {}",
+                            bak.display()
+                        ),
+                        Err(e) => log::warn!(
+                            "Failed to back up wallet database {} to {}: {} (continuing — \
+                             NIP-60 nostr events remain the source of truth for recovery)",
+                            path.display(),
+                            bak.display(),
+                            e
+                        ),
+                    }
                 }
             }
-        }
-        let store = cdk_redb::WalletRedbDatabase::new(&path)
-            .map_err(|e| format!("Failed to create wallet database at {}: {}", path.display(), e))?;
-        log::info!(
-            "Created cdk-redb wallet localstore at {}",
-            path.display()
-        );
+            let store = cdk_redb::WalletRedbDatabase::new(&path).map_err(|e| {
+                format!("Failed to create wallet database at {}: {}", path.display(), e)
+            })?;
+            log::info!(
+                "Created cdk-redb wallet localstore at {}",
+                path.display()
+            );
+            Ok(store)
+        })
+        .await
+        .map_err(|e| format!("Wallet localstore open task failed: {e}"))??;
         Ok(crate::stores::wallet_database::SharedLocalstore::from_redb(
             std::sync::Arc::new(store),
         ))

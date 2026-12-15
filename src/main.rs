@@ -323,15 +323,13 @@ fn App() -> Element {
             match nostr_client::initialize_client().await {
                 Ok(_) => {
                     log::info!("Nostr client initialized");
-                    if let Some(client) = nostr_client::get_client() {
-                        relay::coverage::start_provenance_recorder(client);
-                    }
                     auth_store::restore_session_async().await;
                     // The boot-time restore has returned on every path
                     // (signer attached, password prompt raised, or restore
                     // failed): pre-signer waits may now conclude "no
                     // signer" without racing the restore.
                     *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                    nostr_client::notify_readiness_gates();
                     spawn_unified_prefs_load_retry();
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit

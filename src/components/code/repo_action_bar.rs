@@ -10,7 +10,6 @@ use crate::services::git_hosting::repository::publish_fork;
 use crate::services::git_hosting::stars::{check_user_star, publish_star, remove_star};
 use crate::stores::code_store::is_repo_starred;
 use crate::stores::nostr_client::HAS_SIGNER;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::nip34::Repository;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
@@ -507,7 +506,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     }
                 } else {
                     {
-                        let profile = PROFILE_CACHE.read().peek(&repo.pubkey).cloned();
+                        let profile = crate::stores::profiles::get_cached_profile_tracked(&repo.pubkey);
                         let recipient_name = profile
                             .as_ref()
                             .and_then(|p| p.resolved_name())

@@ -6,7 +6,7 @@ A multi-platform Nostr client built using **Rust + Dioxus + Nostr Dev Kit** with
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Rust](https://img.shields.io/badge/rust-1.95+-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Web%20%7C%20Android%20%7C%20Desktop-blue)
-![CDK](https://img.shields.io/badge/CDK-0.18.3-purple)
+![CDK](https://img.shields.io/badge/CDK-0.18.8-purple)
 
 ## 🌟 Overview
 
@@ -15,7 +15,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 ## ⚡ Nostr Features
 
 - **Real-time Social Feeds** - Smart relay routing using the outbox model (NIP-65) for reliable content discovery
-- **Encrypted Messaging** - Full DM support with NIP-04 (legacy), NIP-17 (private), and NIP-44 (versioned encryption)
+- **Encrypted Messaging** - Full DM support with NIP-17 (private), NIP-44 (versioned encryption), NIP-EE / Marmot (RFC 9420 MLS encrypted group chats), and NIP-04 (legacy)
 - **Lightning Zaps** - Send and receive Bitcoin micropayments (NIP-57) with NWC integration (NIP-47)
 - **Payment Targets** - Alternative payment addresses on profiles (NIP-A3 `payto`: Bitcoin, Monero, Ethereum, Cash App, PayPal, …) with QR, copy, and wallet handoff
 - **AI Chat** - Provider-aware AI chat with authenticated and custom-provider flows
@@ -50,24 +50,26 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 ## 🛠 Technology Stack
 
 ### Core Framework
-- **[Dioxus 0.7.9](https://dioxuslabs.com/)** - Multi-platform reactive UI framework for Rust
-- **dioxus-stores** - Advanced state management library for reactive global state
+- **[Dioxus 0.7.10](https://dioxuslabs.com/)** - Multi-platform reactive UI framework for Rust (Edition 2024)
+- **dioxus-stores** - Fine-grained reactive state management for global stores
 - **[Dioxus CLI](https://dioxuslabs.com/learn/0.7/CLI)** - Development server, WASM bundler, and native build tooling
 
 ### Platform Targets
 | Platform | Backend | Database | Feature Flag |
 |----------|---------|----------|-------------|
-| Web (default) | WebAssembly | IndexedDB | `web` |
-| Android | WebView via Dioxus mobile | nostrdb (LMDB) + SQLite | `mobile` |
-| Linux Desktop | WebView via Dioxus desktop | nostrdb (LMDB) + SQLite | `desktop` |
+| Web (default) | WebAssembly | SQLite WASM (`nostr-sqlite`, OPFS SAHPool / IDB VFS) | `web` |
+| Android (Direct APK) | WebView via Dioxus mobile | nostrdb (LMDB) + SQLite + `cdk-redb` | `mobile` |
+| Android (Play Store AAB) | WebView via Dioxus mobile | nostrdb (LMDB) + SQLite (no Cashu) | `playstore` |
+| Linux Desktop | WebView via Dioxus desktop | nostrdb (LMDB) + SQLite + `cdk-redb` | `desktop` |
 
 ### Nostr Protocol
-- **[Nostr Dev Kit](https://nostrdevkit.org/)** (formerly rust-nostr) - Comprehensive Nostr implementation
-  - `nostr-sdk` - High-level client with relay pool management
+- **[Nostr Dev Kit](https://nostrdevkit.org/)** (formerly rust-nostr, `0.45.x`) - Comprehensive Nostr implementation
+  - `nostr-sdk` - High-level client with relay pool management and interactive NIP-42 AUTH
   - `nostr` - Core protocol types and event handling
   - `nostr-database` - Database abstraction layer
-  - `nostr-indexeddb` - IndexedDB persistent storage (web)
-  - `nostr-ndb` - nostrdb/LMDB persistent storage (native)
+  - `nostr-sqlite` - SQLite WASM persistent storage with NIP-40 expiration filtering (web)
+  - `nostr-ndb` - nostrdb/LMDB persistent storage with NIP-09/40/62 policy wrapper (native)
+  - `nostr-gossip-sqlite` - Persistent NIP-65 outbox gossip store
   - `nostr-browser-signer` - NIP-07 browser extension integration (web)
   - `nostr-connect` - NIP-46 remote signer protocol (Amber, nsecBunker)
   - `nwc` - NIP-47 Nostr Wallet Connect for remote Lightning wallet integration
@@ -97,9 +99,15 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ## 📦 Architecture
 
+- `crates/` - Workspace library crates:
+  - `crates/protocol/` (`nostrblue-protocol`) - Pure Rust NIP/NKBIP codecs, parsing, validation, PoW policy, NIP-85, media stripping (zero Dioxus)
+  - `crates/marmot/` (`nostrblue-marmot`) - NIP-EE / Marmot RFC 9420 MLS group messaging engine and encrypted media
+  - `crates/chess/` (`nostrblue-chess`) - NIP-64 PGN chess logic
+  - `crates/mostro/` (`nostrblue-mostro`) - Mostro P2P exchange protocol types and codecs
+  - `crates/platform/` (`nostrblue-platform`) - Cross-platform abstraction layer (storage, secure storage, clipboard, downloads, timers, spawning, HTTP/SOCKS5 proxy, timestamps, IndexedDB, MPRIS, Android JNI bridge; re-exported as `crate::platform`)
+  - `crates/services-api/` (`nostrblue-services-api`) - Stateless external HTTP/API clients (weather, scripture, podcasts, Wavlake, mempool, geocoding, git import)
 - `android/` - Android shell, JNI bridge, resources, and mobile-specific integration
 - `scripts/` - Developer and release tooling, including Android packaging
-- `src/platform/` - Cross-platform abstraction layer for storage, clipboard, downloads, timers, spawning, timestamps, Android signer, and mobile helpers
 - `src/components/` - Reusable UI building blocks for feeds, chat, code, media, emoji, wallet, and commerce flows
 - `src/routes/` - Page-level route modules; larger product areas are grouped in submodules such as `code/`, `music/`, `wiki/`, `shop/`, and `settings/`
 - `src/stores/` - Global reactive state for auth, Nostr client access, wallet state, media, relays, social features, and UI settings
@@ -254,8 +262,8 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event Deletion | ✅ |
 | [NIP-10](https://github.com/nostr-protocol/nips/blob/master/10.md) | Text Notes and Threads | ✅ |
 | [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay Information Document | ✅ |
-| [NIP-13](https://github.com/nostr-protocol/nips/blob/master/13.md) | Proof of Work | ❌ |
-| [NIP-14](https://github.com/nostr-protocol/nips/blob/master/14.md) | Subject tag | ❌ |
+| [NIP-13](https://github.com/nostr-protocol/nips/blob/master/13.md) | Proof of Work | ✅ |
+| [NIP-14](https://github.com/nostr-protocol/nips/blob/master/14.md) | Subject tag | ✅ |
 | [NIP-15](https://github.com/nostr-protocol/nips/blob/master/15.md) | Nostr Marketplace | ❌ |
 | [NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md) | Private Direct Messages | ✅ |
 | [NIP-18](https://github.com/nostr-protocol/nips/blob/master/18.md) | Reposts | ✅ |
@@ -270,7 +278,7 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-29](https://github.com/nostr-protocol/nips/blob/master/29.md) | Relay-based Groups | ✅ |
 | [NIP-30](https://github.com/nostr-protocol/nips/blob/master/30.md) | Custom Emoji | ✅ |
 | [NIP-31](https://github.com/nostr-protocol/nips/blob/master/31.md) | Unknown Events | ❌ |
-| [NIP-32](https://github.com/nostr-protocol/nips/blob/master/32.md) | Labeling | ❌ |
+| [NIP-32](https://github.com/nostr-protocol/nips/blob/master/32.md) | Labeling | ✅ |
 | [NIP-34](https://github.com/nostr-protocol/nips/blob/master/34.md) | Git stuff | ✅ |
 | [NIP-35](https://github.com/nostr-protocol/nips/blob/master/35.md) | Torrents | ❌ |
 | [NIP-36](https://github.com/nostr-protocol/nips/blob/master/36.md) | Sensitive Content | ✅ |
@@ -315,6 +323,7 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-78](https://github.com/nostr-protocol/nips/blob/master/78.md) | App-specific data | ✅ |
 | [NIP-7D](https://github.com/nostr-protocol/nips/blob/master/7D.md) | Threads | ❌ |
 | [NIP-84](https://github.com/nostr-protocol/nips/blob/master/84.md) | Highlights | ✅ |
+| [NIP-85](https://github.com/nostr-protocol/nips/blob/master/85.md) | Trusted Assertions | ✅ |
 | [NIP-86](https://github.com/nostr-protocol/nips/blob/master/86.md) | Relay Management API | ❌ |
 | [NIP-87](https://github.com/nostr-protocol/nips/blob/master/87.md) | Mint Discoverability | ✅ |
 | [NIP-88](https://github.com/nostr-protocol/nips/blob/master/88.md) | Polls | ✅ |
@@ -333,7 +342,7 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-BE](https://github.com/nostr-protocol/nips/blob/master/BE.md) | BLE Communications | ❌ |
 | [NIP-C0](https://github.com/nostr-protocol/nips/blob/master/C0.md) | Code Snippets | ✅ |
 | [NIP-C7](https://github.com/nostr-protocol/nips/blob/master/C7.md) | Chats | ❌ |
-| [NIP-EE](https://github.com/nostr-protocol/nips/blob/master/EE.md) | E2EE MLS Protocol | ❌ |
+| [NIP-EE](https://github.com/nostr-protocol/nips/blob/master/EE.md) | E2EE MLS Protocol | ✅ |
 | [NIP-F4](https://github.com/nostr-protocol/nips/blob/master/F4.md) | Podcasts | ✅ |
 
 ### Blossom
@@ -434,14 +443,15 @@ Run these checks before submitting PRs:
 
 ```bash
 dx check --platform web
-cargo check
 cargo check --target wasm32-unknown-unknown
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
 cargo check --no-default-features --features desktop
-cargo clippy --no-default-features --features desktop -- -D warnings
+cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 cargo check --no-default-features --features mobile
 cargo clippy --no-default-features --features mobile -- -D warnings
-cargo test
+cargo check --no-default-features --features playstore
+cargo clippy --no-default-features --features playstore -- -D warnings
+cargo test --workspace
 ```
 
 ### Pull Request Process

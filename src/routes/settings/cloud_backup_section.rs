@@ -13,7 +13,6 @@ use crate::services::cloud_backup::{
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 use crate::stores::auth_store;
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-use crate::stores::profiles::PROFILE_CACHE;
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 use crate::stores::nwc_store;
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
@@ -523,10 +522,8 @@ async fn current_account_backup_secrets() -> Result<AccountBackupSecrets, String
         .pubkey
         .as_ref()
         .and_then(|p| {
-            let cache = PROFILE_CACHE.read();
-            cache
-                .peek(p)
-                .and_then(|prof| prof.display_name.clone().or(prof.name.clone()))
+            crate::stores::profiles::get_cached_profile_tracked(p)
+                .and_then(|prof| prof.display_name.or(prof.name))
         });
     Ok(AccountBackupSecrets {
         nsec_hex,

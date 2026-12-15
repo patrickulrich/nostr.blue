@@ -1,24 +1,18 @@
 //! Screen-scoped coalesced subscription coordinator, holder-scoped per-relay
 //! EOSE cursors, and lifecycle-aware backgrounding.
 //!
-//! Replaces overlapping ad-hoc fetch bursts across screens with three shared
-//! `Notify`-driven coalescers:
-//!
-//! - [`ProfileFinder`]: refcounted visible pubkeys → 150ms coalesce →
-//!   `profiles::queue_profile_request` + `drain_profile_queue`.
-//! - [`EventEngagementFinder`]: refcounted visible event IDs → 200ms coalesce →
-//!   `enqueue_interaction_fetch` (into `INTERACTION_REGISTRY`).
+//! Provides:
 //! - [`EventRefFinder`]: refcounted quoted/referenced `EventId`s → 150ms
 //!   coalesce → local DB check → single batched relay REQ →
 //!   `event_cache::ingest_event`.
-//!
-//! Holder-scoped [`RelayCursors`] track monotonic per-(holder, relay) EOSE
-//! watermarks and prune disconnected relays so re-entering a screen requests
-//! `since = cursor(holder, relay)` instead of re-fetching from scratch.
-//!
-//! Lifecycle-aware backgrounding pauses non-essential screen coalescers after a
-//! 30-second background grace period (`APP_IN_BACKGROUND`), while keeping
-//! real-time DMs, MLS, Mostro, and notifications running.
+//! - Holder-scoped [`RelayCursors`]: monotonic per-(holder, relay) EOSE
+//!   watermarks fed by `NotificationDispatcher` and pruned against `.all()`
+//!   connected relays so re-entering a screen requests `since = cursor(holder, relay)`.
+//! - Lifecycle-aware backgrounding (`wait_until_coalescers_active`) that pauses
+//!   non-essential screen coalescers (`PROFILE_REQUEST_QUEUE`, `INTERACTION_QUEUE`,
+//!   `EVENT_REF_FINDER`) after a 30-second background grace period without
+//!   double-debouncing, while keeping real-time DMs, MLS, Mostro, and
+//!   notifications running.
 
 use dioxus::prelude::*;
 use nostr::event::EventId;
@@ -48,10 +42,17 @@ pub fn screen_coalescers_paused() -> bool {
 }
 
 /// Wait until screen coalescers are active (returns immediately if foregrounded
-/// or still within the 30-second grace period).
+/// or still within the 30-second grace period). Arms `notified()` BEFORE
+/// checking `SCREEN_COALESCERS_PAUSED` to eliminate lost-wakeup races.
 pub async fn wait_until_coalescers_active() {
-    while SCREEN_COALESCERS_PAUSED.load(Ordering::Acquire) {
-        COALESCER_RESUME_NOTIFY.notified().await;
+    loop {
+        let notified = COALESCER_RESUME_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !SCREEN_COALESCERS_PAUSED.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -186,89 +187,23 @@ impl<K: Eq + Hash + Clone> RefCountedCoalescer<K> {
     }
 }
 
-/// Shared refcounted coalescer for visible profile pubkeys.
-pub static PROFILE_FINDER: LazyLock<RefCountedCoalescer<String>> =
-    LazyLock::new(|| RefCountedCoalescer::new(100));
-
-/// Shared refcounted coalescer for visible event engagement lookups.
-pub static EVENT_ENGAGEMENT_FINDER: LazyLock<RefCountedCoalescer<String>> =
-    LazyLock::new(|| RefCountedCoalescer::new(50));
-
 /// Shared refcounted coalescer for quoted/referenced events (`EventId`).
 pub static EVENT_REF_FINDER: LazyLock<RefCountedCoalescer<EventId>> =
     LazyLock::new(|| RefCountedCoalescer::new(50));
 
-/// Acquire a profile key for coalesced fetching.
-#[allow(dead_code)]
-pub fn acquire_profile(pubkey_hex: String) {
-    PROFILE_FINDER.acquire(pubkey_hex);
-}
-
-/// Release a profile key when its subscriber unmounts.
-#[allow(dead_code)]
-pub fn release_profile(pubkey_hex: &str) {
-    PROFILE_FINDER.release(&pubkey_hex.to_string());
-}
-
-/// Acquire an event ID for coalesced engagement lookup.
-#[allow(dead_code)]
-pub fn acquire_event_engagement(event_id_hex: String) {
-    EVENT_ENGAGEMENT_FINDER.acquire(event_id_hex);
-}
-
-/// Release an event ID from engagement tracking.
-#[allow(dead_code)]
-pub fn release_event_engagement(event_id_hex: &str) {
-    EVENT_ENGAGEMENT_FINDER.release(&event_id_hex.to_string());
-}
-
 /// Acquire a referenced event ID for coalesced lookup into `event_cache::NOTES`.
-#[allow(dead_code)]
 pub fn acquire_event_ref(event_id: EventId) {
     EVENT_REF_FINDER.acquire(event_id);
 }
 
 /// Release a referenced event ID.
-#[allow(dead_code)]
 pub fn release_event_ref(event_id: &EventId) {
     EVENT_REF_FINDER.release(event_id);
 }
 
-/// Run the coalescer loop for [`PROFILE_FINDER`] (150ms coalesce window).
-pub async fn run_profile_finder_loop() {
-    loop {
-        PROFILE_FINDER.notified().await;
-        wait_until_coalescers_active().await;
-        crate::platform::timer::sleep_ms(150).await;
-        let batch = PROFILE_FINDER.drain_batch();
-        if batch.is_empty() {
-            continue;
-        }
-        for pk in batch {
-            crate::stores::profiles::queue_profile_request(pk);
-        }
-    }
-}
-
-/// Run the coalescer loop for [`EVENT_ENGAGEMENT_FINDER`] (200ms coalesce window).
-pub async fn run_engagement_finder_loop() {
-    loop {
-        EVENT_ENGAGEMENT_FINDER.notified().await;
-        wait_until_coalescers_active().await;
-        crate::platform::timer::sleep_ms(200).await;
-        let batch = EVENT_ENGAGEMENT_FINDER.drain_batch();
-        if batch.is_empty() {
-            continue;
-        }
-        for id in batch {
-            crate::hooks::enqueue_interaction_fetch(&id);
-        }
-    }
-}
-
 /// Run the coalescer loop for [`EVENT_REF_FINDER`] (150ms coalesce window).
-/// Checks `event_cache::NOTES` and the local database first, then issues a
-/// single batched relay REQ for any remaining missing IDs.
+/// Checks `event_cache::NOTES` first, then the local SDK database, and finally
+/// issues ONE single batched relay REQ for any remaining missing IDs.
 pub async fn run_event_ref_finder_loop() {
     loop {
         EVENT_REF_FINDER.notified().await;
@@ -278,10 +213,28 @@ pub async fn run_event_ref_finder_loop() {
         if batch.is_empty() {
             continue;
         }
-        let missing: Vec<EventId> = batch
+        let mut missing: Vec<EventId> = batch
             .into_iter()
             .filter(|id| crate::stores::event_cache::peek_note(id).is_none())
             .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        // Local-DB-first: resolve already-persisted quoted notes instantaneously
+        // without touching the network.
+        if let Some(client) = crate::stores::nostr_client::get_client() {
+            let db_filter = Filter::new().ids(missing.clone());
+            if let Ok(db_events) = client.database().query(db_filter).await {
+                let mut found_in_db: HashSet<EventId> = HashSet::with_capacity(db_events.len());
+                for event in &db_events {
+                    crate::stores::event_cache::ingest_event(event);
+                    found_in_db.insert(event.id);
+                }
+                if !found_in_db.is_empty() {
+                    missing.retain(|id| !found_in_db.contains(id));
+                }
+            }
+        }
         if missing.is_empty() {
             continue;
         }
@@ -381,6 +334,56 @@ impl RelayCursors {
 static RELAY_CURSORS: LazyLock<Mutex<RelayCursors>> =
     LazyLock::new(|| Mutex::new(RelayCursors::default()));
 
+/// Maps active `SubscriptionId`s to logical holder IDs (e.g. `"home:following"`,
+/// `"dms"`, `"notifications"`) so `EoseTracker::record_eose` (fed by the single
+/// `NotificationDispatcher` funnel) automatically advances holder-scoped
+/// [`RelayCursors`] without duplicate listeners.
+static SUB_ID_TO_HOLDER: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Associate an active `SubscriptionId` with a logical cursor `holder_id`.
+pub fn register_subscription_holder(
+    sub_id: &nostr::message::SubscriptionId,
+    holder_id: impl Into<String>,
+) {
+    let mut map = SUB_ID_TO_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256
+        && let Some(evict) = map.keys().next().cloned()
+    {
+        map.remove(&evict);
+    }
+    map.insert(sub_id.as_str().to_string(), holder_id.into());
+}
+
+/// Remove the `SubscriptionId` -> holder association when a subscription closes.
+pub fn unregister_subscription_holder(sub_id: &nostr::message::SubscriptionId) {
+    SUB_ID_TO_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(sub_id.as_str());
+}
+
+/// Called by `EoseTracker::record_eose` whenever `NotificationDispatcher`
+/// observes a `RelayMessage::EndOfStoredEvents(sub_id)` frame. If `sub_id` was
+/// registered to a logical holder, advances that holder's monotonic cursor for
+/// `relay_url`.
+pub fn record_subscription_eose(
+    sub_id: &nostr::message::SubscriptionId,
+    relay_url: RelayUrl,
+    ts_secs: u64,
+) {
+    let holder = SUB_ID_TO_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sub_id.as_str())
+        .cloned();
+    if let Some(holder_id) = holder {
+        record_holder_eose(&holder_id, relay_url, ts_secs);
+    }
+}
+
 /// Record a monotonic EOSE timestamp for `(holder_id, relay_url)`.
 #[allow(dead_code)]
 pub fn record_holder_eose(holder_id: &str, relay_url: RelayUrl, ts_secs: u64) {
@@ -411,6 +414,26 @@ pub fn holder_min_since(
         .min_since_for_connected(holder_id, connected_read_relays)
 }
 
+/// Query the minimum EOSE cursor for `holder_id` across all currently connected
+/// pool members of `client` (`.all()` so GOSSIP / DM / specialty relays count).
+pub async fn holder_since_for_client(
+    holder_id: &str,
+    client: &nostr_sdk::client::Client,
+) -> Option<u64> {
+    let connected: HashSet<RelayUrl> = client
+        .relays()
+        .all()
+        .await
+        .into_iter()
+        .filter(|(_, r)| r.status().is_connected())
+        .map(|(url, _)| url)
+        .collect();
+    if connected.is_empty() {
+        return None;
+    }
+    holder_min_since(holder_id, &connected)
+}
+
 /// Prune disconnected relays from all holder cursor maps.
 pub fn prune_disconnected_cursors(connected: &HashSet<RelayUrl>) {
     RELAY_CURSORS
@@ -421,9 +444,11 @@ pub fn prune_disconnected_cursors(connected: &HashSet<RelayUrl>) {
 
 /// Reset all per-account coordinator queues and cursors (called on logout).
 pub fn clear_coordinator_state() {
-    PROFILE_FINDER.clear();
-    EVENT_ENGAGEMENT_FINDER.clear();
     EVENT_REF_FINDER.clear();
+    SUB_ID_TO_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     RELAY_CURSORS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

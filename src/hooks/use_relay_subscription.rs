@@ -67,7 +67,7 @@ pub fn use_relay_subscription(
     filter: Option<Filter>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, None, None, on_event);
+    use_relay_subscription_inner(filter, None, None, None, on_event);
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -76,7 +76,7 @@ pub fn use_relay_subscription_opts(
     close_opts: Option<SubscribeAutoCloseOptions>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, close_opts, None, on_event);
+    use_relay_subscription_inner(filter, close_opts, None, None, on_event);
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -86,7 +86,27 @@ pub fn use_relay_subscription_to(
     relay_urls: Vec<String>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, close_opts, Some(relay_urls), on_event);
+    use_relay_subscription_inner(filter, close_opts, Some(relay_urls), None, on_event);
+}
+
+/// Same as [`use_relay_subscription_to`], additionally associating the active
+/// `SubscriptionId` with a logical `RelayCursors` `holder_id` so EOSE frames
+/// observed by `NotificationDispatcher` advance that holder's per-relay cursor.
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn use_relay_subscription_to_holder(
+    holder_id: &'static str,
+    filter: Option<Filter>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    relay_urls: Vec<String>,
+    on_event: impl FnMut(&nostr::event::Event) + 'static,
+) {
+    use_relay_subscription_inner(
+        filter,
+        close_opts,
+        Some(relay_urls),
+        Some(holder_id),
+        on_event,
+    );
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -94,6 +114,7 @@ fn use_relay_subscription_inner(
     filter: Option<Filter>,
     close_opts: Option<SubscribeAutoCloseOptions>,
     relay_urls: Option<Vec<String>>,
+    holder_id: Option<&'static str>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
     let mut sub_state: Signal<Option<Arc<SubState>>> = use_signal(|| None);
@@ -140,6 +161,9 @@ fn use_relay_subscription_inner(
                 sub_state.set(None);
 
                 if let Some(old) = old_sub {
+                    crate::stores::subscription_coordinator::unregister_subscription_holder(
+                        &old.sub_id,
+                    );
                     match Arc::try_unwrap(old) {
                         Ok(mut s) => {
                             drop(s.fallback_cancel.take());
@@ -173,6 +197,12 @@ fn use_relay_subscription_inner(
                 // issuing the REQ so fast relays / local DB replays can never
                 // deliver events before the dispatcher entry exists.
                 let sub_id = SubscriptionId::generate();
+                if let Some(holder) = holder_id {
+                    crate::stores::subscription_coordinator::register_subscription_holder(
+                        &sub_id,
+                        holder,
+                    );
+                }
                 let handle = DispatcherHandle::create(sub_id.clone()).map(|(handle, rx)| {
                     spawn_dispatched_listener(rx, on_event.clone());
                     handle
@@ -193,6 +223,9 @@ fn use_relay_subscription_inner(
                      client: Arc<Client>,
                      sub_id: SubscriptionId,
                      should_unsub: bool| {
+                        crate::stores::subscription_coordinator::unregister_subscription_holder(
+                            &sub_id,
+                        );
                         drop(fallback_cancel);
                         crate::platform::spawn::spawn_forever_catch_unwind(
                             "relay_sub_abort",
@@ -334,6 +367,7 @@ fn use_relay_subscription_inner(
         generation_drop.fetch_add(1, Ordering::SeqCst);
         let old = sub_state.try_write().ok().and_then(|mut w| w.take());
         if let Some(old) = old {
+            crate::stores::subscription_coordinator::unregister_subscription_holder(&old.sub_id);
             crate::platform::spawn::spawn_forever_catch_unwind("relay_sub_cleanup", async move {
                 match Arc::try_unwrap(old) {
                     Ok(mut s) => {

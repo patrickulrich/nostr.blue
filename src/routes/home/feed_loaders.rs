@@ -1284,7 +1284,18 @@ pub async fn load_relay_feed(
     match fetched {
         Ok(events) => {
             log::info!("Relay feed: received {} events", events.len());
-            Ok(feed_page_with_hydration(events, FeedRules::BROADCAST).await)
+            let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
+            let filtered: Vec<_> = events
+                .into_iter()
+                .filter(|ev| {
+                    let pk = ev.pubkey.to_hex();
+                    let trusted = nostr_client::is_following_cached(&pk)
+                        || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                    nostrblue_protocol::anti_spam::classify_spam(ev, trusted, &mut spam_window)
+                        == nostrblue_protocol::anti_spam::SpamVerdict::Clean
+                })
+                .collect();
+            Ok(feed_page_with_hydration(filtered, FeedRules::BROADCAST).await)
         }
         Err(e) => {
             log::error!("Failed to fetch relay feed: {}", e);

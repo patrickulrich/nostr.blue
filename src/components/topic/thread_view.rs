@@ -4,7 +4,7 @@ use crate::components::topic::VoteColumn;
 use crate::components::{RichContent, ZapModal};
 use crate::routes::Route;
 use crate::stores::nostr_client;
-use crate::stores::profiles::get_cached_profile;
+use crate::stores::profiles::get_cached_profile_tracked;
 use crate::stores::topic_store::{TopicThread, VoteCounts};
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
@@ -153,7 +153,7 @@ fn ThreadNode(
         };
     }
 
-    let profile = get_cached_profile(&thread.post.pubkey);
+    let profile = get_cached_profile_tracked(&thread.post.pubkey);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

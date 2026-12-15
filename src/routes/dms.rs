@@ -1,11 +1,10 @@
 use crate::components::chat_message_text::{
     aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
 };
-use crate::components::{ClientInitializing, LoginModal, SensitiveContent};
+use crate::components::modal::ModalSize;
+use crate::components::{ClientInitializing, LoginModal, Modal, SensitiveContent};
 use crate::routes::Route;
-use crate::stores::dms::{
-    ConversationsStoreStoreExt, DecryptedByPartnerStoreStoreExt, LastDmSyncStoreStoreExt,
-};
+use crate::stores::dms::{ConversationsStoreStoreExt, LastDmSyncStoreStoreExt};
 use crate::stores::{auth_store, dms, nostr_client, profiles};
 use crate::utils::nip36;
 use crate::utils::time;
@@ -635,12 +634,7 @@ fn ConversationView(
     #[props(default = None)] on_back: Option<EventHandler<()>>,
     #[props(default = None)] on_preview_update: Option<EventHandler<(String, String)>>,
 ) -> Element {
-    let mut message_input = use_signal(String::new);
-    let mut sending = use_signal(|| false);
-    let uploading_media = use_signal(|| false);
-    let media_picker = use_file_picker();
     let mut reply_to = use_signal(|| Option::<(nostr::event::EventId, String)>::None);
-    let mut expiration_secs = use_signal(|| Option::<u64>::None);
     let mut editing_subject = use_signal(|| false);
     let mut subject_draft = use_signal(String::new);
     let mut delivery_modal_record = use_signal(|| Option::<dms::DmDeliveryRecord>::None);
@@ -649,99 +643,103 @@ fn ConversationView(
     let mut missing_inbox_peers = use_signal(Vec::<String>::new);
     let messages_container_id = use_signal(|| format!("messages-{}", uuid::Uuid::new_v4()));
     let mut send_feedback = use_signal(|| Option::<(bool, String)>::None);
-    let feedback_version = use_stale_guard();
+    let decrypt_guard = use_stale_guard();
+    let profile_guard = use_stale_guard();
+    let inbox_guard = use_stale_guard();
     let mut is_first_load = use_signal(|| true);
     let mut visible_msg_limit = use_signal(|| 80usize);
     let pubkey_for_effect = pubkey.clone();
-    let pubkey_for_send = pubkey.clone();
-    let pubkey_for_input = pubkey.clone();
     let pubkey_for_display = pubkey.clone();
     let pubkey_for_recheck = pubkey.clone();
     let is_group = pubkey.contains(',');
     let pubkey_for_profile = pubkey.clone();
     let pubkey_for_inbox_check = pubkey.clone();
-    use_effect(move || {
-        let pk = pubkey_for_inbox_check.clone();
+    use_effect(use_reactive(&pubkey_for_inbox_check, move |pk| {
+        let stamp = inbox_guard.bump();
+        missing_inbox_peers.set(Vec::new());
         dms::mark_conversation_read(&pk);
         spawn(async move {
             let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
+            if inbox_guard.is_stale(stamp) {
+                return;
+            }
             missing_inbox_peers.set(missing);
         });
-    });
-    use_effect(move || {
-        if is_group {
+    }));
+    use_effect(use_reactive(&pubkey_for_profile, move |pk| {
+        let stamp = profile_guard.bump();
+        if pk.contains(',') {
+            profile.set(None);
             return;
         }
-        let pk = pubkey_for_profile.clone();
+        profile.set(profiles::get_cached_profile(&pk));
         spawn(async move {
             match profiles::fetch_profile(pk).await {
-                Ok(p) => profile.set(Some(p)),
+                Ok(p) => {
+                    if !profile_guard.is_stale(stamp) {
+                        profile.set(Some(p));
+                    }
+                }
                 Err(e) => log::error!("Failed to fetch profile: {}", e),
             }
         });
-    });
+    }));
     // Initial decryption: read messages from CONVERSATIONS, decrypt
-    // them all once, and write the result to DECRYPTED_BY_PARTNER.
-    // The streaming subscription in the parent DMs component writes
-    // subsequent new messages to the same store.
-    use_effect(use_reactive(
-        &pubkey_for_effect,
-        move |pk| {
-            visible_msg_limit.set(80);
-            decrypt_loading.set(true);
-            spawn(async move {
-                log::info!("Loading conversation for: {}", pk);
-                if let Some(conversation) = dms::get_conversation(&pk) {
-                    log::info!(
-                        "Found {} messages in conversation",
-                        conversation.messages.len()
-                    );
-                    let mut decrypted = Vec::new();
-                    for msg in conversation.messages {
-                        if msg.is_expired() {
-                            continue;
+    // them once, and merge into DECRYPTED_BY_PARTNER (preserving any live
+    // messages delivered while decryption was in flight). Guarded by
+    // StaleGuard so rapid conversation switches never commit stale results.
+    use_effect(use_reactive(&pubkey_for_effect, move |pk| {
+        let stamp = decrypt_guard.bump();
+        visible_msg_limit.set(80);
+        is_first_load.set(true);
+        reply_to.set(None);
+        editing_subject.set(false);
+        decrypt_loading.set(true);
+        spawn(async move {
+            log::info!("Loading conversation for: {}", pk);
+            if let Some(conversation) = dms::get_conversation(&pk) {
+                log::info!(
+                    "Found {} messages in conversation",
+                    conversation.messages.len()
+                );
+                let mut decrypted = Vec::new();
+                for msg in conversation.messages {
+                    if decrypt_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if msg.is_expired() {
+                        continue;
+                    }
+                    match dms::decrypt_dm(&msg).await {
+                        Ok(content) => {
+                            log::debug!("Decrypted DM message ({} bytes)", content.len());
+                            decrypted.push((msg, content));
                         }
-                        match dms::decrypt_dm(&msg).await {
-                            Ok(content) => {
-                                log::debug!(
-                                    "Decrypted DM message ({} bytes)",
-                                    content.len()
-                                );
-                                decrypted.push((msg, content));
-                            }
-                            Err(e) => {
-                                log::error!("Failed to decrypt message: {}", e);
-                                decrypted
-                                    .push((msg, "[Failed to decrypt]".to_string()));
-                            }
+                        Err(e) => {
+                            log::error!("Failed to decrypt message: {}", e);
+                            decrypted.push((msg, "[Failed to decrypt]".to_string()));
                         }
                     }
-                    log::info!("Decrypted {} messages", decrypted.len());
-                    dms::DECRYPTED_BY_PARTNER
-                        .resolve()
-                        .data()
-                        .write()
-                        .insert(pk.clone(), decrypted);
-                } else {
-                    log::warn!("No conversation found for: {}", pk);
                 }
+                if decrypt_guard.is_stale(stamp) {
+                    return;
+                }
+                log::info!("Decrypted {} messages", decrypted.len());
+                dms::merge_decrypted_for_partner(pk.clone(), decrypted);
+            } else {
+                log::warn!("No conversation found for: {}", pk);
+            }
+            if !decrypt_guard.is_stale(stamp) {
                 decrypt_loading.set(false);
-            });
-        },
-    ));
-    // Read the current partner's decrypted messages from the store.
-    // This is a closure that re-reads the signal so the rsx below
-    // re-renders when new messages arrive via the streaming callback.
+            }
+        });
+    }));
+    // O(1) per-partner subscription via GlobalEntityStore so live arrivals in
+    // other conversations never re-render this thread.
     let pubkey_for_memo = pubkey.clone();
-    let partner_messages = use_memo(move || {
-        dms::DECRYPTED_BY_PARTNER
-            .resolve()
-            .data()
-            .read()
-            .get(&pubkey_for_memo)
-            .cloned()
-            .unwrap_or_default()
-    });
+    let partner_messages = use_memo(use_reactive(&pubkey_for_memo, move |pk| {
+        dms::get_decrypted_for_partner_tracked(&pk)
+    }));
     use_effect(move || {
         let msg_count = partner_messages.read().len();
         let container_id = messages_container_id.read().clone();
@@ -773,83 +771,8 @@ fn ConversationView(
             }
         });
     });
-    let mut do_send = move |recipient: String| {
-        let content = message_input.read().clone();
-        if content.trim().is_empty() {
-            return;
-        }
-        sending.set(true);
-        send_feedback.set(None);
-        let preview_cb = on_preview_update;
-        let recipient_for_preview = recipient.clone();
-        let content_for_preview = content.clone();
-        let active_reply = reply_to.read().as_ref().map(|(id, _)| *id);
-        let active_ttl = *expiration_secs.read();
-        let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
-        spawn(async move {
-            match dms::send_dm_full(recipient, content, active_reply, current_subject, active_ttl)
-                .await
-            {
-                Ok(result) => {
-                    sending.set(false);
-                    let rate = result.success_rate();
-                    if !result.is_success() {
-                        feedback_version.bump();
-                        let current_version = feedback_version.current();
-                        send_feedback.set(Some((false, "Failed to send to any relay".to_string())));
-                        crate::platform::timer::sleep_ms(3000).await;
-                        if feedback_version.current() == current_version {
-                            send_feedback.set(None);
-                        }
-                    } else if result.has_failures() {
-                        message_input.set(String::new());
-                        reply_to.set(None);
-                        if let Some(cb) = preview_cb {
-                            cb.call((recipient_for_preview, content_for_preview));
-                        }
-                        log::info!("Message sent successfully");
-                        feedback_version.bump();
-                        let current_version = feedback_version.current();
-                        send_feedback.set(Some((
-                            true,
-                            format!(
-                                "Sent to {:.0}% of relays ({}/{})",
-                                rate,
-                                result.success_count(),
-                                result.total_attempted(),
-                            ),
-                        )));
-                        crate::platform::timer::sleep_ms(3000).await;
-                        if feedback_version.current() == current_version {
-                            send_feedback.set(None);
-                        }
-                    } else {
-                        message_input.set(String::new());
-                        reply_to.set(None);
-                        if let Some(cb) = preview_cb {
-                            cb.call((recipient_for_preview, content_for_preview));
-                        }
-                        log::info!("Message sent successfully");
-                    }
-                }
-                Err(e) => {
-                    sending.set(false);
-                    log::error!("Failed to send message: {}", e);
-                    feedback_version.bump();
-                    let current_version = feedback_version.current();
-                    send_feedback.set(Some((false, format!("Error: {}", e))));
-                    crate::platform::timer::sleep_ms(5000).await;
-                    if feedback_version.current() == current_version {
-                        send_feedback.set(None);
-                    }
-                }
-            }
-        });
-    };
-    let send_message = move |_| {
-        do_send(pubkey_for_send.clone());
-    };
     let convo_snapshot = dms::get_conversation(&pubkey_for_display);
+    let subject_for_composer = convo_snapshot.as_ref().and_then(|c| c.subject.clone());
     let display_name = if is_group {
         convo_snapshot
             .as_ref()
@@ -1135,193 +1058,293 @@ fn ConversationView(
                     }
                 }
             }
-            if let Some((is_success, message)) = send_feedback.read().clone() {
-                div { class: if is_success { "mx-4 mb-2 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/20 text-yellow-600 dark:text-yellow-400 text-sm flex items-center gap-2" } else { "mx-4 mb-2 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-sm flex items-center gap-2" },
-                    span { "{message}" }
-                    button {
-                        class: "ml-auto text-current opacity-60 hover:opacity-100",
-                        onclick: move |_| send_feedback.set(None),
-                        "×"
-                    }
-                }
-            }
-            if let Some((_, ref snippet)) = *reply_to.read() {
-                div { class: "mx-4 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-blue-500 text-xs flex items-center justify-between gap-2",
-                    span { class: "truncate text-muted-foreground",
-                        "↩ Replying to: \"{snippet}\""
-                    }
-                    button {
-                        r#type: "button",
-                        class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
-                        aria_label: "Cancel reply",
-                        onclick: move |_| reply_to.set(None),
-                        "×"
-                    }
-                }
-            }
-            div { class: "shrink-0 p-4 border-t border-border",
-                {
-                    let pubkey_for_media = pubkey_for_display.clone();
-                    let subject_for_media = convo_snapshot.as_ref().and_then(|c| c.subject.clone());
-                    let on_media_picked = {
-                        let ck = pubkey_for_media.clone();
-                        let subj = subject_for_media.clone();
-                        let preview_cb = on_preview_update;
-                        move |answer: FilePicked| {
-                            let mut uploading_media = uploading_media;
-                            let mut send_feedback = send_feedback;
-                            let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
-                            match answer {
-                                Ok(file) => {
-                                    let ck = ck.clone();
-                                    let subj = subj.clone();
-                                    uploading_media.set(true);
-                                    send_feedback.set(None);
-                                    spawn(async move {
-                                        let preview = format!("[Encrypted {}]", file.mime_type);
-                                        match dms::send_dm_media(
-                                            ck.clone(),
-                                            file.bytes,
-                                            file.name,
-                                            file.mime_type,
-                                            active_reply,
-                                            subj,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                reply_to.set(None);
-                                                if let Some(cb) = preview_cb {
-                                                    cb.call((ck, preview));
-                                                }
-                                            }
-                                            Err(e) => {
-                                                send_feedback.set(Some((false, e)));
-                                            }
-                                        }
-                                        uploading_media.set(false);
-                                    });
-                                }
-                                Err(reason) => {
-                                    send_feedback.set(Some((false, reason)));
-                                }
-                            }
-                        }
-                    };
-                    let on_media_picked_btn = on_media_picked.clone();
-                    let current_ttl = *expiration_secs.read();
-                    let ttl_label = match current_ttl {
-                        Some(3600) => "⏱ 1h",
-                        Some(86400) => "⏱ 24h",
-                        Some(604800) => "⏱ 7d",
-                        _ => "⏱",
-                    };
-                    rsx! {
-                        div { class: "flex gap-2 items-center",
-                            input {
-                                id: "{media_picker.input_id()}",
-                                class: "hidden",
-                                r#type: "file",
-                                accept: "{DM_ATTACHMENT_SPEC.accept}",
-                                onchange: move |_| media_picker.take_input(DM_ATTACHMENT_SPEC, on_media_picked.clone()),
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-2.5 border border-border hover:bg-accent rounded-lg text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
-                                disabled: *sending.read() || *uploading_media.read(),
-                                title: "Send encrypted attachment (NIP-17)",
-                                aria_label: "Send encrypted attachment",
-                                onclick: move |_| media_picker.pick(DM_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
-                                if *uploading_media.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                                } else {
-                                    crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                class: if current_ttl.is_some() {
-                                    "px-2 py-2 border border-blue-500/50 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-lg text-xs font-medium transition shrink-0"
-                                } else {
-                                    "px-2 py-2 border border-border hover:bg-accent text-muted-foreground hover:text-foreground rounded-lg text-xs transition shrink-0"
-                                },
-                                title: "Disappearing message timer (NIP-40 expiration)",
-                                onclick: move |_| {
-                                    let next = match *expiration_secs.read() {
-                                        None => Some(3600),
-                                        Some(3600) => Some(86400),
-                                        Some(86400) => Some(604800),
-                                        _ => None,
-                                    };
-                                    expiration_secs.set(next);
-                                },
-                                "{ttl_label}"
-                            }
-                            input {
-                                r#type: "text",
-                                class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                                placeholder: if *uploading_media.read() { "Encrypting & uploading attachment..." } else { "Type a message..." },
-                                disabled: *uploading_media.read(),
-                                value: "{message_input.read()}",
-                                oninput: move |evt| message_input.set(evt.value().clone()),
-                                onkeydown: move |evt| {
-                                    if evt.key() == Key::Enter && !evt.modifiers().shift() {
-                                        do_send(pubkey_for_input.clone());
-                                    }
-                                },
-                            }
-                            button {
-                                class: "px-6 py-2 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
-                                disabled: *sending.read() || *uploading_media.read() || message_input.read().trim().is_empty(),
-                                onclick: send_message,
-                                if *sending.read() {
-                                    "Sending..."
-                                } else {
-                                    "Send"
-                                }
-                            }
-                        }
-                    }
-                }
+            DmComposer {
+                pubkey: pubkey_for_display.clone(),
+                subject: subject_for_composer,
+                reply_to,
+                send_feedback,
+                on_preview_update,
             }
             if let Some(rec) = delivery_modal_record.read().clone() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4",
-                    onclick: move |_| delivery_modal_record.set(None),
-                    div {
-                        class: "bg-background border border-border rounded-xl max-w-md w-full p-4 space-y-3 shadow-lg",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "flex items-center justify-between",
-                            h4 { class: "font-semibold text-sm", "Encrypted Delivery Details" }
-                            button {
-                                r#type: "button",
-                                class: "text-muted-foreground hover:text-foreground px-1",
-                                onclick: move |_| delivery_modal_record.set(None),
-                                "×"
+                DmDeliveryModal {
+                    record: rec,
+                    on_close: move |_| delivery_modal_record.set(None),
+                }
+            }
+        }
+    }
+}
+
+/// Isolated DM composer child component so keystrokes in `message_input`
+/// never re-render `ConversationView`'s decrypted message list.
+#[component]
+fn DmComposer(
+    pubkey: String,
+    subject: Option<String>,
+    mut reply_to: Signal<Option<(nostr::event::EventId, String)>>,
+    mut send_feedback: Signal<Option<(bool, String)>>,
+    #[props(default = None)] on_preview_update: Option<EventHandler<(String, String)>>,
+) -> Element {
+    let mut message_input = use_signal(String::new);
+    let mut sending = use_signal(|| false);
+    let uploading_media = use_signal(|| false);
+    let media_picker = use_file_picker();
+    let mut expiration_secs = use_signal(|| Option::<u64>::None);
+    let feedback_version = use_stale_guard();
+    let pubkey_for_send = pubkey.clone();
+    let pubkey_for_input = pubkey.clone();
+    let pubkey_for_media = pubkey.clone();
+
+    let mut do_send = move |recipient: String| {
+        let content = message_input.peek().clone();
+        if content.trim().is_empty() {
+            return;
+        }
+        sending.set(true);
+        send_feedback.set(None);
+        let preview_cb = on_preview_update;
+        let recipient_for_preview = recipient.clone();
+        let content_for_preview = content.clone();
+        let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+        let active_ttl = *expiration_secs.peek();
+        let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
+        spawn(async move {
+            match dms::send_dm_full(recipient, content, active_reply, current_subject, active_ttl)
+                .await
+            {
+                Ok(result) => {
+                    sending.set(false);
+                    let rate = result.success_rate();
+                    if !result.is_success() {
+                        let current_version = feedback_version.bump();
+                        send_feedback.set(Some((false, "Failed to send to any relay".to_string())));
+                        crate::platform::timer::sleep_ms(3000).await;
+                        if !feedback_version.is_stale(current_version) {
+                            send_feedback.set(None);
+                        }
+                    } else if result.has_failures() {
+                        message_input.set(String::new());
+                        reply_to.set(None);
+                        if let Some(cb) = preview_cb {
+                            cb.call((recipient_for_preview, content_for_preview));
+                        }
+                        log::info!("Message sent successfully");
+                        let current_version = feedback_version.bump();
+                        send_feedback.set(Some((
+                            true,
+                            format!(
+                                "Sent to {:.0}% of relays ({}/{})",
+                                rate,
+                                result.success_count(),
+                                result.total_attempted(),
+                            ),
+                        )));
+                        crate::platform::timer::sleep_ms(3000).await;
+                        if !feedback_version.is_stale(current_version) {
+                            send_feedback.set(None);
+                        }
+                    } else {
+                        message_input.set(String::new());
+                        reply_to.set(None);
+                        if let Some(cb) = preview_cb {
+                            cb.call((recipient_for_preview, content_for_preview));
+                        }
+                        log::info!("Message sent successfully");
+                    }
+                }
+                Err(e) => {
+                    sending.set(false);
+                    log::error!("Failed to send message: {}", e);
+                    let current_version = feedback_version.bump();
+                    send_feedback.set(Some((false, format!("Error: {}", e))));
+                    crate::platform::timer::sleep_ms(5000).await;
+                    if !feedback_version.is_stale(current_version) {
+                        send_feedback.set(None);
+                    }
+                }
+            }
+        });
+    };
+    let send_message = move |_| {
+        do_send(pubkey_for_send.clone());
+    };
+
+    let on_media_picked = {
+        let ck = pubkey_for_media.clone();
+        let subj = subject.clone();
+        let preview_cb = on_preview_update;
+        move |answer: FilePicked| {
+            let mut uploading_media = uploading_media;
+            let mut send_feedback = send_feedback;
+            let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+            match answer {
+                Ok(file) => {
+                    let ck = ck.clone();
+                    let subj = subj.clone();
+                    uploading_media.set(true);
+                    send_feedback.set(None);
+                    spawn(async move {
+                        let preview = format!("[Encrypted {}]", file.mime_type);
+                        match dms::send_dm_media(
+                            ck.clone(),
+                            file.bytes,
+                            file.name,
+                            file.mime_type,
+                            active_reply,
+                            subj,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                reply_to.set(None);
+                                if let Some(cb) = preview_cb {
+                                    cb.call((ck, preview));
+                                }
+                            }
+                            Err(e) => {
+                                send_feedback.set(Some((false, e)));
                             }
                         }
-                        p { class: "text-xs text-muted-foreground",
-                            match &rec.status {
-                                dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps…".to_string(),
-                                dms::DmDeliveryStatus::Sent { relay_count } => {
-                                    format!("Status: Queued for delivery across {relay_count} inbox relay(s)")
-                                }
-                                dms::DmDeliveryStatus::Partial { ok, total } => {
-                                    format!("Status: Partial delivery ({ok}/{total} gift wraps queued)")
-                                }
-                                dms::DmDeliveryStatus::Failed(err) => format!("Status: Failed — {err}"),
-                            }
+                        uploading_media.set(false);
+                    });
+                }
+                Err(reason) => {
+                    send_feedback.set(Some((false, reason)));
+                }
+            }
+        }
+    };
+    let on_media_picked_btn = on_media_picked.clone();
+    let current_ttl = *expiration_secs.read();
+    let ttl_label = match current_ttl {
+        Some(3600) => "⏱ 1h",
+        Some(86400) => "⏱ 24h",
+        Some(604800) => "⏱ 7d",
+        _ => "⏱",
+    };
+
+    rsx! {
+        if let Some((is_success, message)) = send_feedback.read().clone() {
+            div { class: if is_success { "mx-4 mb-2 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/20 text-yellow-600 dark:text-yellow-400 text-sm flex items-center gap-2" } else { "mx-4 mb-2 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-sm flex items-center gap-2" },
+                span { "{message}" }
+                button {
+                    class: "ml-auto text-current opacity-60 hover:opacity-100",
+                    onclick: move |_| send_feedback.set(None),
+                    "×"
+                }
+            }
+        }
+        if let Some((_, ref snippet)) = *reply_to.read() {
+            div { class: "mx-4 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-blue-500 text-xs flex items-center justify-between gap-2",
+                span { class: "truncate text-muted-foreground", "↩ Replying to: \"{snippet}\"" }
+                button {
+                    r#type: "button",
+                    class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
+                    aria_label: "Cancel reply",
+                    onclick: move |_| reply_to.set(None),
+                    "×"
+                }
+            }
+        }
+        div { class: "shrink-0 p-4 border-t border-border",
+            div { class: "flex gap-2 items-center",
+                input {
+                    id: "{media_picker.input_id()}",
+                    class: "hidden",
+                    r#type: "file",
+                    accept: "{DM_ATTACHMENT_SPEC.accept}",
+                    onchange: move |_| media_picker.take_input(DM_ATTACHMENT_SPEC, on_media_picked.clone()),
+                }
+                button {
+                    r#type: "button",
+                    class: "p-2.5 border border-border hover:bg-accent rounded-lg text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
+                    disabled: *sending.read() || *uploading_media.read(),
+                    title: "Send encrypted attachment (NIP-17)",
+                    aria_label: "Send encrypted attachment",
+                    onclick: move |_| media_picker.pick(DM_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
+                    if *uploading_media.read() {
+                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                    } else {
+                        crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: if current_ttl.is_some() {
+                        "px-2 py-2 border border-blue-500/50 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-lg text-xs font-medium transition shrink-0"
+                    } else {
+                        "px-2 py-2 border border-border hover:bg-accent text-muted-foreground hover:text-foreground rounded-lg text-xs transition shrink-0"
+                    },
+                    title: "Disappearing message timer (NIP-40 expiration)",
+                    onclick: move |_| {
+                        let next = match *expiration_secs.read() {
+                            None => Some(3600),
+                            Some(3600) => Some(86400),
+                            Some(86400) => Some(604800),
+                            _ => None,
+                        };
+                        expiration_secs.set(next);
+                    },
+                    "{ttl_label}"
+                }
+                input {
+                    r#type: "text",
+                    class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                    placeholder: if *uploading_media.read() { "Encrypting & uploading attachment..." } else { "Type a message..." },
+                    disabled: *uploading_media.read(),
+                    value: "{message_input.read()}",
+                    oninput: move |evt| message_input.set(evt.value().clone()),
+                    onkeydown: move |evt| {
+                        if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                            do_send(pubkey_for_input.clone());
                         }
-                        div { class: "space-y-1",
-                            p { class: "text-xs font-medium", "Target NIP-17 Inbox Relays (kind 10050)" }
-                            if rec.relays.is_empty() {
-                                p { class: "text-xs text-muted-foreground", "None" }
-                            } else {
-                                ul { class: "text-xs text-muted-foreground space-y-0.5 max-h-40 overflow-y-auto",
-                                    for r in rec.relays.iter() {
-                                        li { key: "{r}", class: "truncate", "• {r}" }
-                                    }
-                                }
+                    },
+                }
+                button {
+                    class: "px-6 py-2 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
+                    disabled: *sending.read() || *uploading_media.read() || message_input.read().trim().is_empty(),
+                    onclick: send_message,
+                    if *sending.read() {
+                        "Sending..."
+                    } else {
+                        "Send"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DmDeliveryModal(record: dms::DmDeliveryRecord, on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
+    rsx! {
+        Modal {
+            open,
+            title: Some("Encrypted Delivery Details".to_string()),
+            size: Some(ModalSize::Md),
+            on_close: move |_| on_close.call(()),
+            div { class: "p-4 space-y-3",
+                p { class: "text-xs text-muted-foreground",
+                    match &record.status {
+                        dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps…".to_string(),
+                        dms::DmDeliveryStatus::Sent { relay_count } => {
+                            format!("Status: Queued for delivery across {relay_count} inbox relay(s)")
+                        }
+                        dms::DmDeliveryStatus::Partial { ok, total } => {
+                            format!("Status: Partial delivery ({ok}/{total} gift wraps queued)")
+                        }
+                        dms::DmDeliveryStatus::Failed(err) => format!("Status: Failed — {err}"),
+                    }
+                }
+                div { class: "space-y-1",
+                    p { class: "text-xs font-medium", "Target NIP-17 Inbox Relays (kind 10050)" }
+                    if record.relays.is_empty() {
+                        p { class: "text-xs text-muted-foreground", "None" }
+                    } else {
+                        ul { class: "text-xs text-muted-foreground space-y-0.5 max-h-40 overflow-y-auto",
+                            for r in record.relays.iter() {
+                                li { key: "{r}", class: "truncate", "• {r}" }
                             }
                         }
                     }
@@ -1368,7 +1391,7 @@ fn MessageBubble(
     });
     let avatar_url = if is_mine {
         if let Some(my_pubkey) = auth_store::get_pubkey() {
-            profiles::get_cached_profile(&my_pubkey)
+            profiles::get_cached_profile_tracked(&my_pubkey)
                 .map(|p| p.get_avatar_url())
                 .unwrap_or_else(|| {
                     nostrblue_protocol::identicon::identicon_data_url(&my_pubkey)

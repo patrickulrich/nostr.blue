@@ -75,6 +75,54 @@ pub fn get_or_migrate(key: &str) -> Option<String> {
     None
 }
 
+/// Async wrapper around [`set_secret`] that offloads blocking OS keyring / JNI /
+/// filesystem I/O onto `tokio::task::spawn_blocking` on native targets.
+pub async fn set_secret_async(key: &str, value: &str) -> Result<(), String> {
+    #[cfg(feature = "native")]
+    {
+        let key = key.to_string();
+        let value = value.to_string();
+        tokio::task::spawn_blocking(move || set_secret(&key, &value))
+            .await
+            .map_err(|e| format!("secure_storage::set_secret task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        set_secret(key, value)
+    }
+}
+
+/// Async wrapper around [`delete_secret`] that offloads blocking I/O on native targets.
+pub async fn delete_secret_async(key: &str) -> Result<(), String> {
+    #[cfg(feature = "native")]
+    {
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || delete_secret(&key))
+            .await
+            .map_err(|e| format!("secure_storage::delete_secret task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        delete_secret(key)
+    }
+}
+
+/// Async wrapper around [`get_or_migrate`] that offloads blocking I/O on native targets.
+pub async fn get_or_migrate_async(key: &str) -> Option<String> {
+    #[cfg(feature = "native")]
+    {
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || get_or_migrate(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        get_or_migrate(key)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encrypted large-blob storage (for MLS keystores & decrypted message logs)
 // ---------------------------------------------------------------------------
@@ -125,46 +173,135 @@ fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
 /// Read an encrypted large blob by `key`, transparently migrating any legacy
 /// copy previously saved directly in `secure_storage` (`localStorage` / keyring).
 pub async fn get_blob(key: &str) -> Option<String> {
-    if let Some(raw_enc) = blob_backend::read_raw(key).await {
-        match get_existing_blob_master_key() {
-            Ok(Some(master_key)) => {
-                match nostrblue_protocol::local_blob::open_local_blob(&master_key, key, &raw_enc) {
-                    Ok(plain) => return Some(plain),
+    #[cfg(feature = "native")]
+    {
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            if let Some(raw_enc) = blob_backend::read_raw_sync(&key_owned) {
+                match get_existing_blob_master_key() {
+                    Ok(Some(master_key)) => {
+                        match nostrblue_protocol::local_blob::open_local_blob(
+                            &master_key,
+                            &key_owned,
+                            &raw_enc,
+                        ) {
+                            Ok(plain) => return Some(plain),
+                            Err(e) => {
+                                log::warn!("Failed to decrypt local vault blob `{key_owned}`: {e}");
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        log::warn!(
+                            "Vault blob `{key_owned}` exists on disk but blob master key is absent"
+                        );
+                    }
                     Err(e) => {
-                        log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+                        log::warn!("Cannot decrypt local vault blob `{key_owned}`: {e}");
                     }
                 }
             }
-            Ok(None) => {
-                log::warn!("Vault blob `{key}` exists on disk but blob master key is absent");
+            if let Some(legacy) = get_secret(&key_owned)
+                && !legacy.is_empty()
+            {
+                if let Ok(master_key) = get_or_create_blob_master_key()
+                    && let Ok(sealed) = nostrblue_protocol::local_blob::seal_local_blob(
+                        &master_key,
+                        &key_owned,
+                        &legacy,
+                    )
+                    && blob_backend::write_raw_sync(&key_owned, &sealed).is_ok()
+                {
+                    let _ = delete_secret(&key_owned);
+                }
+                return Some(legacy);
             }
-            Err(e) => {
-                log::warn!("Cannot decrypt local vault blob `{key}`: {e}");
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        if let Some(raw_enc) = blob_backend::read_raw(key).await {
+            match get_existing_blob_master_key() {
+                Ok(Some(master_key)) => {
+                    match nostrblue_protocol::local_blob::open_local_blob(
+                        &master_key,
+                        key,
+                        &raw_enc,
+                    ) {
+                        Ok(plain) => return Some(plain),
+                        Err(e) => {
+                            log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    log::warn!("Vault blob `{key}` exists on disk but blob master key is absent");
+                }
+                Err(e) => {
+                    log::warn!("Cannot decrypt local vault blob `{key}`: {e}");
+                }
             }
         }
-    }
-    // One-time transparent migration from legacy `get_secret(key)`.
-    if let Some(legacy) = get_secret(key)
-        && !legacy.is_empty() {
+        // One-time transparent migration from legacy `get_secret(key)`.
+        if let Some(legacy) = get_secret(key)
+            && !legacy.is_empty()
+        {
             if set_blob(key, &legacy).await.is_ok() {
                 let _ = delete_secret(key);
             }
             return Some(legacy);
         }
-    None
+        None
+    }
 }
 
 /// Encrypt and persist a large blob under `key`.
 pub async fn set_blob(key: &str, plaintext: &str) -> Result<(), String> {
-    let master_key = get_or_create_blob_master_key()?;
-    let sealed = nostrblue_protocol::local_blob::seal_local_blob(&master_key, key, plaintext)?;
-    blob_backend::write_raw(key, &sealed).await
+    #[cfg(feature = "native")]
+    {
+        let key_owned = key.to_string();
+        let plaintext_owned = plaintext.to_string();
+        tokio::task::spawn_blocking(move || {
+            let master_key = get_or_create_blob_master_key()?;
+            let sealed = nostrblue_protocol::local_blob::seal_local_blob(
+                &master_key,
+                &key_owned,
+                &plaintext_owned,
+            )?;
+            blob_backend::write_raw_sync(&key_owned, &sealed)
+        })
+        .await
+        .map_err(|e| format!("secure_storage::set_blob task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let master_key = get_or_create_blob_master_key()?;
+        let sealed = nostrblue_protocol::local_blob::seal_local_blob(&master_key, key, plaintext)?;
+        blob_backend::write_raw(key, &sealed).await
+    }
 }
 
 /// Delete an encrypted large blob under `key` (and any legacy copy).
 pub async fn delete_blob(key: &str) -> Result<(), String> {
-    let _ = delete_secret(key);
-    blob_backend::delete_raw(key).await
+    #[cfg(feature = "native")]
+    {
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _ = delete_secret(&key_owned);
+            blob_backend::delete_raw_sync(&key_owned)
+        })
+        .await
+        .map_err(|e| format!("secure_storage::delete_blob task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = delete_secret(key);
+        blob_backend::delete_raw(key).await
+    }
 }
 
 #[cfg(feature = "web")]
@@ -213,12 +350,12 @@ mod blob_backend {
             .join(format!("{safe_name}.enc"))
     }
 
-    pub async fn read_raw(key: &str) -> Option<String> {
+    pub fn read_raw_sync(key: &str) -> Option<String> {
         let path = blob_path(key);
         std::fs::read_to_string(path).ok()
     }
 
-    pub async fn write_raw(key: &str, value: &str) -> Result<(), String> {
+    pub fn write_raw_sync(key: &str, value: &str) -> Result<(), String> {
         let path = blob_path(key);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -228,13 +365,28 @@ mod blob_backend {
             .map_err(|e| format!("Failed to write encrypted vault blob: {e}"))
     }
 
-    pub async fn delete_raw(key: &str) -> Result<(), String> {
+    pub fn delete_raw_sync(key: &str) -> Result<(), String> {
         let path = blob_path(key);
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("Failed to delete encrypted vault blob: {e}")),
         }
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub async fn read_raw(key: &str) -> Option<String> {
+        read_raw_sync(key)
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub async fn write_raw(key: &str, value: &str) -> Result<(), String> {
+        write_raw_sync(key, value)
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub async fn delete_raw(key: &str) -> Result<(), String> {
+        delete_raw_sync(key)
     }
 }
 

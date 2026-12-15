@@ -56,7 +56,13 @@ pub fn StoryViewer(
     // Whether the current story's media may show and play: false only for
     // a content-warned story the viewer has not revealed yet. Reset from
     // the global setting on every story change.
-    let mut revealed = use_signal(|| settings_store::SETTINGS.read().show_sensitive_content);
+    let mut revealed = use_signal(|| {
+        use crate::stores::ui::settings_store::AppSettingsStoreExt;
+        *settings_store::SETTINGS
+            .resolve()
+            .show_sensitive_content()
+            .read()
+    });
     // The media's aspect ratio when the event carried no `dim`: measured
     // from the loaded element on each story change.
     let mut measured_aspect = use_signal(|| None::<f64>);
@@ -113,7 +119,13 @@ pub fn StoryViewer(
             let Some(story) = groups_reset.get(g).and_then(|grp| grp.stories.get(s)) else {
                 return;
             };
-            let show_all = settings_store::SETTINGS.read().show_sensitive_content;
+            let show_all = {
+                use crate::stores::ui::settings_store::AppSettingsStoreExt;
+                *settings_store::SETTINGS
+                    .resolve()
+                    .show_sensitive_content()
+                    .read()
+            };
             revealed.set(story.content_warning.is_none() || show_all);
             measured_aspect.set(None);
             if story.media.aspect().is_none() {

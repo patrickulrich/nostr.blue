@@ -129,9 +129,9 @@ mod tests {
 
     #[test]
     fn unsupported_nip_bare_link_goes_to_github() {
-        let html = r#"<p>see <a href="13.md" rel="noopener noreferrer">NIP-13</a></p>"#;
+        let html = r#"<p>see <a href="03.md" rel="noopener noreferrer">NIP-03</a></p>"#;
         let out = rewrite_spec_link_html(html, SpecType::Nip);
-        assert!(out.contains("href=\"https://github.com/nostr-protocol/nips/blob/master/13.md\""));
+        assert!(out.contains("href=\"https://github.com/nostr-protocol/nips/blob/master/03.md\""));
         // External (unsupported) links open in a new tab.
         assert!(out.contains("target=\"_blank\""));
         // ammonia's rel is preserved.
@@ -148,13 +148,13 @@ mod tests {
 
     #[test]
     fn bare_number_inherits_source_family() {
-        // NUT-13 is supported; a bare `13.md` in a NUT doc resolves to NUT-13.
-        let html = r#"<a href="13.md">NUT-13</a>"#;
+        // NUT-03 is supported; a bare `03.md` in a NUT doc resolves to NUT-03.
+        let html = r#"<a href="03.md">NUT-03</a>"#;
         let out = rewrite_spec_link_html(html, SpecType::Nut);
-        assert!(out.contains("href=\"/nips/nut-13\""));
-        // The same bare `13.md` in a NIP doc resolves to NIP-13 (unsupported -> GitHub).
+        assert!(out.contains("href=\"/nips/nut-03\""));
+        // The same bare `03.md` in a NIP doc resolves to NIP-03 (unsupported -> GitHub).
         let out2 = rewrite_spec_link_html(html, SpecType::Nip);
-        assert!(out2.contains("nips/blob/master/13.md"));
+        assert!(out2.contains("nips/blob/master/03.md"));
     }
 
     #[test]

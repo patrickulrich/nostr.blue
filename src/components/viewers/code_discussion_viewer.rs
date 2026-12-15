@@ -11,7 +11,6 @@ use crate::services::git_hosting::discussions::{
 };
 use crate::services::git_hosting::fetch_repository;
 use crate::stores::nostr_client::HAS_SIGNER;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Discussion, GitComment, Repository};
@@ -81,7 +80,7 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
     let discussion_id = discussion.event_id.clone();
     let discussion_pubkey = discussion.pubkey.clone();
     let repo_naddr = discussion.repository_naddr.clone();
-    let author_profile = PROFILE_CACHE.read().peek(&discussion.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&discussion.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -301,7 +300,7 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
 fn CommentCard(comment: GitComment, #[props(default = None)] repo: Option<Repository>) -> Element {
     let has_signer = *HAS_SIGNER.read();
     let reaction = use_reaction(comment.event_id.clone(), comment.pubkey.clone(), None);
-    let author_profile = PROFILE_CACHE.read().peek(&comment.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&comment.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

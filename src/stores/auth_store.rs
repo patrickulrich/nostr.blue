@@ -1271,25 +1271,20 @@ fn run_post_login_init() {
         client.connect().await;
         superseded!();
         let connect_start = instant::Instant::now();
-        loop {
-            let relays = client.relays().await;
-            if relays.values().any(|r| r.status().is_connected()) {
-                log::info!(
-                    "Relay connected after {}ms, proceeding with NIP-65 fetch",
-                    connect_start.elapsed().as_millis()
-                );
-                if !*crate::stores::relay::RELAY_CONNECTED.peek() {
-                    *crate::stores::relay::RELAY_CONNECTED.write() = true;
-                }
-                break;
-            }
-            if connect_start.elapsed() > std::time::Duration::from_secs(15) {
-                log::warn!("No relays connected after 15s, proceeding anyway");
-                break;
-            }
-            crate::platform::timer::sleep_ms(200).await;
-            superseded!();
+        if crate::stores::relay::connection::wait_for_any_relay_connected(
+            &client,
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        {
+            log::info!(
+                "Relay connected after {}ms, proceeding with NIP-65 fetch",
+                connect_start.elapsed().as_millis()
+            );
+        } else {
+            log::warn!("No relays connected after 15s, proceeding anyway");
         }
+        superseded!();
 
         // Flip the readiness gate synchronously when the disk seed provided the
         // user's relay list. This unblocks every `wait_for_user_relays` caller
@@ -1314,6 +1309,7 @@ fn run_post_login_init() {
             .await;
             superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
+            crate::stores::nostr_client::notify_readiness_gates();
             log::info!(
                 "User relays seeded from disk — USER_RELAYS_APPLIED flipped early ({} user read relays connected)",
                 connected
@@ -1357,6 +1353,7 @@ fn run_post_login_init() {
             .await;
             superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
+            crate::stores::nostr_client::notify_readiness_gates();
             log::info!(
                 "User relays applied and connected ({} user read relays live), feed fetching unblocked",
                 connected

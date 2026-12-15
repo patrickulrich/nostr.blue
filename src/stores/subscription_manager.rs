@@ -96,6 +96,7 @@ impl SpawnedSubscription {
     /// Close the subscription everywhere (dispatcher unlisten + relay CLOSE).
     /// Idempotent-best-effort: safe to call more than once.
     pub async fn shutdown(mut self) {
+        crate::stores::subscription_coordinator::unregister_subscription_holder(&self.sub_id);
         if let Some(handle) = self.handle.take() {
             handle.unregister().await;
         }
@@ -122,6 +123,7 @@ impl Drop for SpawnedSubscription {
         if self.closed || std::thread::panicking() {
             return;
         }
+        crate::stores::subscription_coordinator::unregister_subscription_holder(&self.sub_id);
         let client = self.client.clone();
         let sub_id = self.sub_id.clone();
         let handle = self.handle.take();

@@ -429,8 +429,13 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             .map(|d| d.events.len())
             .unwrap_or(0)
     };
-    let profile_list_window =
-        crate::hooks::use_windowed_list(active_tab_len, crate::hooks::WindowConfig::FEED);
+    let profile_list_id = use_hook(|| format!("nb-profile-list-{}", uuid::Uuid::new_v4()));
+    let profile_list_window = crate::hooks::use_windowed_list_scoped(
+        active_tab_len,
+        None,
+        Some(profile_list_id.clone()),
+        crate::hooks::WindowConfig::FEED,
+    );
 
     rsx! {
         div { class: "min-h-screen",
@@ -575,6 +580,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             }
                         } else if !current_events.is_empty() {
                             div {
+                                id: "{profile_list_id}",
                                 class: match &tab {
                                     ProfileTab::Articles => {
                                         "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 p-4"
@@ -590,8 +596,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                         style: "height: {profile_list_window.top_spacer_px:.0}px;",
                                     }
                                 }
-                                for event in (if is_grid_tab { &current_events[..] } else { &current_events[profile_list_window.range()] }).iter() {
-                                    div { key: "{event.id}", class: "nb-virtual-item",
+                                for (offset, event) in (if is_grid_tab { &current_events[..] } else { &current_events[profile_list_window.range()] }).iter().enumerate() {
+                                    div {
+                                        key: "{event.id}",
+                                        class: "nb-virtual-item",
+                                        "data-virtual-index": if is_grid_tab { offset.to_string() } else { (profile_list_window.start + offset).to_string() },
                                         crate::components::CardErrorBoundary {
                                             match &tab {
                                                 ProfileTab::Articles => rsx! {

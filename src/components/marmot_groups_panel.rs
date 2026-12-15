@@ -3,7 +3,9 @@
 use crate::components::chat_message_text::{
     aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
 };
-use crate::hooks::{use_file_picker, FilePicked, FileSpec};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{CardErrorBoundary, Modal};
+use crate::hooks::{compute_chat_tail_window, use_file_picker, FilePicked, FileSpec};
 use crate::stores::social::marmot_store;
 use crate::stores::{auth_store, profiles};
 use crate::utils::{time, truncate_pubkey};
@@ -406,36 +408,46 @@ pub fn MarmotGroupChatView(
     mls_group_id_hex: String,
     #[props(default = None)] on_back: Option<EventHandler<()>>,
 ) -> Element {
-    let mut draft = use_signal(String::new);
-    let mut invite_input = use_signal(String::new);
     let mut show_invite = use_signal(|| false);
     let mut show_group_info = use_signal(|| false);
-    let mut sending = use_signal(|| false);
-    let uploading_media = use_signal(|| false);
-    let media_picker = use_file_picker();
+    let mut rotating = use_signal(|| false);
     let mut feedback = use_signal(|| None::<String>);
     let mut reply_to = use_signal(|| Option::<(String, String)>::None);
     let mut editing_msg = use_signal(|| Option::<(String, String)>::None);
     let mut open_react_picker_for = use_signal(|| Option::<String>::None);
+    let mut visible_msg_limit = use_signal(|| 80usize);
     let container_id = use_signal(|| format!("mls-messages-{}", uuid::Uuid::new_v4()));
 
     let gid_for_read = mls_group_id_hex.clone();
-    use_effect(move || {
-        crate::stores::dms::mark_mls_group_read(&gid_for_read);
-    });
+    use_effect(use_reactive(&gid_for_read, move |gid| {
+        visible_msg_limit.set(80);
+        reply_to.set(None);
+        editing_msg.set(None);
+        open_react_picker_for.set(None);
+        crate::stores::dms::mark_mls_group_read(&gid);
+    }));
 
     let group = marmot_store::MARMOT_GROUPS
         .read()
         .iter()
         .find(|g| g.mls_group_id_hex == mls_group_id_hex)
         .cloned();
-    let raw_messages = marmot_store::MARMOT_MESSAGES
-        .read()
-        .get(&mls_group_id_hex)
-        .cloned()
-        .unwrap_or_default();
-    let timeline = build_mls_timeline(&raw_messages);
-    let msg_count = timeline.len();
+
+    let gid_for_timeline = mls_group_id_hex.clone();
+    let timeline_memo = use_memo(use_reactive(&gid_for_timeline, move |gid| {
+        let raw_messages = marmot_store::MARMOT_MESSAGES
+            .read()
+            .get(&gid)
+            .cloned()
+            .unwrap_or_default();
+        let timeline = build_mls_timeline(&raw_messages);
+        let content_lookup: HashMap<String, String> = timeline
+            .iter()
+            .map(|m| (m.original.event_id.clone(), m.effective_content.clone()))
+            .collect();
+        (timeline, content_lookup)
+    }));
+    let msg_count = timeline_memo.read().0.len();
     let cid_for_scroll = container_id.read().clone();
     use_effect(use_reactive(&msg_count, move |count| {
         if count == 0 {
@@ -469,18 +481,17 @@ pub fn MarmotGroupChatView(
 
     let gid_for_invite = mls_group_id_hex.clone();
     let gid_for_rotate = mls_group_id_hex.clone();
-    let gid_for_send = mls_group_id_hex.clone();
-    let gid_for_media = mls_group_id_hex.clone();
+    let gid_for_composer = mls_group_id_hex.clone();
     let is_disbanded = group.lifecycle == GroupLifecycle::Disbanded;
     let is_admin = group
         .admin_pubkeys
         .iter()
         .any(|a| a.eq_ignore_ascii_case(&our_pk));
 
-    let content_lookup: HashMap<String, String> = timeline
-        .iter()
-        .map(|m| (m.original.event_id.clone(), m.effective_content.clone()))
-        .collect();
+    let timeline_guard = timeline_memo.read();
+    let (ref timeline, ref content_lookup) = *timeline_guard;
+    let (visible_range, hidden_earlier) =
+        compute_chat_tail_window(timeline.len(), *visible_msg_limit.read());
 
     rsx! {
         div { class: "flex-1 flex flex-col overflow-hidden relative",
@@ -526,18 +537,18 @@ pub fn MarmotGroupChatView(
                         button {
                             r#type: "button",
                             class: "hidden sm:inline-flex px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition disabled:opacity-50",
-                            disabled: *sending.read(),
+                            disabled: *rotating.read(),
                             title: "Advance MLS epoch for post-compromise security",
                             onclick: move |_| {
                                 let gid = gid_for_rotate.clone();
                                 spawn(async move {
-                                    sending.set(true);
+                                    rotating.set(true);
                                     feedback.set(None);
                                     match marmot_store::rotate_group_keys(&gid).await {
                                         Ok(ep) => feedback.set(Some(format!("Rotated group keys to epoch {ep}"))),
                                         Err(e) => feedback.set(Some(e)),
                                     }
-                                    sending.set(false);
+                                    rotating.set(false);
                                 });
                             },
                             "Rotate Keys"
@@ -559,40 +570,10 @@ pub fn MarmotGroupChatView(
             }
 
             if *show_invite.read() && !is_disbanded {
-                div { class: "px-4 py-2.5 border-b border-border bg-muted/30 flex items-center gap-2",
-                    input {
-                        r#type: "text",
-                        placeholder: "Peer npub1… or 64-char hex pubkey",
-                        class: "flex-1 px-3 py-1.5 text-xs rounded-md border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
-                        value: "{invite_input}",
-                        oninput: move |e| invite_input.set(e.value()),
-                    }
-                    button {
-                        r#type: "button",
-                        class: "px-3 py-1.5 text-xs rounded-md bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                        disabled: *sending.read() || invite_input.read().trim().is_empty(),
-                        onclick: move |_| {
-                            let gid = gid_for_invite.clone();
-                            let peer = invite_input.read().clone();
-                            spawn(async move {
-                                sending.set(true);
-                                feedback.set(None);
-                                match marmot_store::invite_member(&gid, &peer).await {
-                                    Ok(pk) => {
-                                        invite_input.set(String::new());
-                                        show_invite.set(false);
-                                        feedback.set(Some(format!(
-                                            "Invited {} (Commit + NIP-59 Welcome sent)",
-                                            truncate_pubkey(&pk)
-                                        )));
-                                    }
-                                    Err(e) => feedback.set(Some(e)),
-                                }
-                                sending.set(false);
-                            });
-                        },
-                        "Send Invite"
-                    }
+                MarmotInviteBar {
+                    mls_group_id_hex: gid_for_invite.clone(),
+                    feedback,
+                    on_invited: move |_| show_invite.set(false),
                 }
             }
 
@@ -616,12 +597,22 @@ pub fn MarmotGroupChatView(
                         "No messages yet. Messages here are forward-secret MLS encrypted inside ephemeral kind-445 events."
                     }
                 } else {
-                    for item in timeline {
+                    if hidden_earlier > 0 {
+                        div { class: "py-2 flex justify-center",
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 text-xs font-medium rounded-full border border-border bg-card hover:bg-accent transition text-muted-foreground hover:text-foreground",
+                                onclick: move |_| visible_msg_limit.with_mut(|n| *n = n.saturating_add(80)),
+                                "Show {hidden_earlier} earlier messages"
+                            }
+                        }
+                    }
+                    for item in timeline[visible_range].iter() {
                         {
-                            let msg = item.original;
+                            let msg = &item.original;
                             let msg_id = msg.event_id.clone();
                             let is_mine = msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
-                            let sender_label = profiles::get_profile(&msg.sender_pubkey_hex)
+                            let sender_label = profiles::get_cached_profile_tracked(&msg.sender_pubkey_hex)
                                 .and_then(|p| p.display_name.or(p.name))
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or_else(|| truncate_pubkey(&msg.sender_pubkey_hex));
@@ -665,7 +656,8 @@ pub fn MarmotGroupChatView(
                             rsx! {
                                 div {
                                     key: "{msg_id}",
-                                    class: "flex flex-col gap-1 {align}",
+                                    class: "nb-virtual-item flex flex-col gap-1 {align}",
+                                    CardErrorBoundary {
                                     div { class: "max-w-[78%] rounded-2xl px-3.5 py-2 {bubble}",
                                         if !is_mine {
                                             p { class: "text-[11px] font-semibold opacity-80 mb-0.5",
@@ -917,6 +909,7 @@ pub fn MarmotGroupChatView(
                                             }
                                         }
                                     }
+                                    }
                                 }
                             }
                         }
@@ -924,143 +917,11 @@ pub fn MarmotGroupChatView(
                 }
             }
 
-            if let Some((_, ref snippet)) = *reply_to.read() {
-                div { class: "mx-3 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-primary text-xs flex items-center justify-between gap-2",
-                    span { class: "truncate text-muted-foreground", "↩ Replying to: \"{snippet}\"" }
-                    button {
-                        r#type: "button",
-                        class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
-                        aria_label: "Cancel reply",
-                        onclick: move |_| reply_to.set(None),
-                        "×"
-                    }
-                }
-            }
-
-            {
-                let on_media_picked = {
-                    let gid = gid_for_media.clone();
-                    move |answer: FilePicked| {
-                        let mut uploading_media = uploading_media;
-                        let mut feedback = feedback;
-                        let mut draft = draft;
-                        match answer {
-                            Ok(file) => {
-                                let gid = gid.clone();
-                                let caption = draft.read().clone();
-                                uploading_media.set(true);
-                                feedback.set(None);
-                                spawn(async move {
-                                    match marmot_store::send_group_media(
-                                        &gid,
-                                        file.bytes,
-                                        file.name,
-                                        file.mime_type,
-                                        caption,
-                                    )
-                                    .await
-                                    {
-                                        Ok(_) => {
-                                            draft.set(String::new());
-                                            reply_to.set(None);
-                                        }
-                                        Err(e) => {
-                                            feedback.set(Some(e));
-                                        }
-                                    }
-                                    uploading_media.set(false);
-                                });
-                            }
-                            Err(reason) => feedback.set(Some(reason)),
-                        }
-                    }
-                };
-                let on_media_picked_btn = on_media_picked.clone();
-                rsx! {
-                    form {
-                        class: "p-3 border-t border-border bg-background flex items-center gap-2",
-                        onsubmit: move |e| {
-                            e.prevent_default();
-                            if is_disbanded {
-                                return;
-                            }
-                            let gid = gid_for_send.clone();
-                            let text = draft.read().clone();
-                            let trimmed = text.trim().to_string();
-                            if trimmed.is_empty() || *sending.read() || *uploading_media.read() {
-                                return;
-                            }
-                            let reply_tags: Vec<Vec<String>> = reply_to
-                                .peek()
-                                .as_ref()
-                                .map(|(rid, _)| vec![vec!["e".to_string(), rid.clone()]])
-                                .unwrap_or_default();
-                            spawn(async move {
-                                sending.set(true);
-                                feedback.set(None);
-                                let res = if reply_tags.is_empty() {
-                                    marmot_store::send_message(&gid, &trimmed).await
-                                } else {
-                                    marmot_store::send_app_event(
-                                        &gid,
-                                        KIND_INNER_CHAT_RUMOR,
-                                        &trimmed,
-                                        reply_tags,
-                                    )
-                                    .await
-                                };
-                                match res {
-                                    Ok(_) => {
-                                        draft.set(String::new());
-                                        reply_to.set(None);
-                                    }
-                                    Err(err) => feedback.set(Some(err)),
-                                }
-                                sending.set(false);
-                            });
-                        },
-                        input {
-                            id: "{media_picker.input_id()}",
-                            class: "hidden",
-                            r#type: "file",
-                            accept: "{MARMOT_ATTACHMENT_SPEC.accept}",
-                            onchange: move |_| media_picker.take_input(MARMOT_ATTACHMENT_SPEC, on_media_picked.clone()),
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
-                            disabled: is_disbanded || *sending.read() || *uploading_media.read(),
-                            title: "Send MLS encrypted attachment (encrypted-media-v2)",
-                            aria_label: "Send MLS encrypted attachment",
-                            onclick: move |_| media_picker.pick(MARMOT_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
-                            if *uploading_media.read() {
-                                span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                            } else {
-                                crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
-                            }
-                        }
-                        input {
-                            r#type: "text",
-                            placeholder: if is_disbanded {
-                                "This MLS group has been disbanded"
-                            } else if *uploading_media.read() {
-                                "Encrypting & uploading attachment…"
-                            } else {
-                                "Write an MLS-encrypted message…"
-                            },
-                            disabled: is_disbanded || *uploading_media.read(),
-                            class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
-                            value: "{draft}",
-                            oninput: move |e| draft.set(e.value()),
-                        }
-                        button {
-                            r#type: "submit",
-                            class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                            disabled: is_disbanded || *sending.read() || *uploading_media.read() || draft.read().trim().is_empty(),
-                            "Send"
-                        }
-                    }
-                }
+            MarmotChatComposer {
+                mls_group_id_hex: gid_for_composer,
+                is_disbanded,
+                reply_to,
+                feedback,
             }
 
             if *show_group_info.read() {
@@ -1075,6 +936,208 @@ pub fn MarmotGroupChatView(
                         }
                     },
                 }
+            }
+        }
+    }
+}
+
+/// Isolated invite bar so keystrokes in `invite_input` never re-render the chat timeline.
+#[component]
+fn MarmotInviteBar(
+    mls_group_id_hex: String,
+    mut feedback: Signal<Option<String>>,
+    on_invited: EventHandler<()>,
+) -> Element {
+    let mut invite_input = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    rsx! {
+        div { class: "px-4 py-2.5 border-b border-border bg-muted/30 flex items-center gap-2",
+            input {
+                r#type: "text",
+                placeholder: "Peer npub1… or 64-char hex pubkey",
+                class: "flex-1 px-3 py-1.5 text-xs rounded-md border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                value: "{invite_input}",
+                oninput: move |e| invite_input.set(e.value()),
+            }
+            button {
+                r#type: "button",
+                class: "px-3 py-1.5 text-xs rounded-md bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                disabled: *busy.read() || invite_input.read().trim().is_empty(),
+                onclick: move |_| {
+                    let gid = mls_group_id_hex.clone();
+                    let peer = invite_input.peek().clone();
+                    spawn(async move {
+                        busy.set(true);
+                        feedback.set(None);
+                        match marmot_store::invite_member(&gid, &peer).await {
+                            Ok(pk) => {
+                                invite_input.set(String::new());
+                                on_invited.call(());
+                                feedback.set(Some(format!(
+                                    "Invited {} (Commit + NIP-59 Welcome sent)",
+                                    truncate_pubkey(&pk)
+                                )));
+                            }
+                            Err(e) => feedback.set(Some(e)),
+                        }
+                        busy.set(false);
+                    });
+                },
+                "Send Invite"
+            }
+        }
+    }
+}
+
+/// Isolated MLS chat composer so typing keystrokes never re-renders the
+/// parent `MarmotGroupChatView` timeline.
+#[component]
+fn MarmotChatComposer(
+    mls_group_id_hex: String,
+    is_disbanded: bool,
+    mut reply_to: Signal<Option<(String, String)>>,
+    mut feedback: Signal<Option<String>>,
+) -> Element {
+    let mut draft = use_signal(String::new);
+    let mut sending = use_signal(|| false);
+    let uploading_media = use_signal(|| false);
+    let media_picker = use_file_picker();
+    let gid_for_send = mls_group_id_hex.clone();
+    let gid_for_media = mls_group_id_hex.clone();
+
+    let on_media_picked = {
+        let gid = gid_for_media.clone();
+        move |answer: FilePicked| {
+            let mut uploading_media = uploading_media;
+            let mut feedback = feedback;
+            let mut draft = draft;
+            match answer {
+                Ok(file) => {
+                    let gid = gid.clone();
+                    let caption = draft.peek().clone();
+                    uploading_media.set(true);
+                    feedback.set(None);
+                    spawn(async move {
+                        match marmot_store::send_group_media(
+                            &gid,
+                            file.bytes,
+                            file.name,
+                            file.mime_type,
+                            caption,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                draft.set(String::new());
+                                reply_to.set(None);
+                            }
+                            Err(e) => {
+                                feedback.set(Some(e));
+                            }
+                        }
+                        uploading_media.set(false);
+                    });
+                }
+                Err(reason) => feedback.set(Some(reason)),
+            }
+        }
+    };
+    let on_media_picked_btn = on_media_picked.clone();
+
+    rsx! {
+        if let Some((_, ref snippet)) = *reply_to.read() {
+            div { class: "mx-3 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-primary text-xs flex items-center justify-between gap-2",
+                span { class: "truncate text-muted-foreground", "↩ Replying to: \"{snippet}\"" }
+                button {
+                    r#type: "button",
+                    class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
+                    aria_label: "Cancel reply",
+                    onclick: move |_| reply_to.set(None),
+                    "×"
+                }
+            }
+        }
+        form {
+            class: "p-3 border-t border-border bg-background flex items-center gap-2",
+            onsubmit: move |e| {
+                e.prevent_default();
+                if is_disbanded {
+                    return;
+                }
+                let gid = gid_for_send.clone();
+                let text = draft.peek().clone();
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() || *sending.peek() || *uploading_media.peek() {
+                    return;
+                }
+                let reply_tags: Vec<Vec<String>> = reply_to
+                    .peek()
+                    .as_ref()
+                    .map(|(rid, _)| vec![vec!["e".to_string(), rid.clone()]])
+                    .unwrap_or_default();
+                spawn(async move {
+                    sending.set(true);
+                    feedback.set(None);
+                    let res = if reply_tags.is_empty() {
+                        marmot_store::send_message(&gid, &trimmed).await
+                    } else {
+                        marmot_store::send_app_event(
+                            &gid,
+                            KIND_INNER_CHAT_RUMOR,
+                            &trimmed,
+                            reply_tags,
+                        )
+                        .await
+                    };
+                    match res {
+                        Ok(_) => {
+                            draft.set(String::new());
+                            reply_to.set(None);
+                        }
+                        Err(err) => feedback.set(Some(err)),
+                    }
+                    sending.set(false);
+                });
+            },
+            input {
+                id: "{media_picker.input_id()}",
+                class: "hidden",
+                r#type: "file",
+                accept: "{MARMOT_ATTACHMENT_SPEC.accept}",
+                onchange: move |_| media_picker.take_input(MARMOT_ATTACHMENT_SPEC, on_media_picked.clone()),
+            }
+            button {
+                r#type: "button",
+                class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
+                disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                title: "Send MLS encrypted attachment (encrypted-media-v2)",
+                aria_label: "Send MLS encrypted attachment",
+                onclick: move |_| media_picker.pick(MARMOT_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
+                if *uploading_media.read() {
+                    span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                } else {
+                    crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
+                }
+            }
+            input {
+                r#type: "text",
+                placeholder: if is_disbanded {
+                    "This MLS group has been disbanded"
+                } else if *uploading_media.read() {
+                    "Encrypting & uploading attachment…"
+                } else {
+                    "Write an MLS-encrypted message…"
+                },
+                disabled: is_disbanded || *uploading_media.read(),
+                class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
+                value: "{draft}",
+                oninput: move |e| draft.set(e.value()),
+            }
+            button {
+                r#type: "submit",
+                class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                disabled: is_disbanded || *sending.read() || *uploading_media.read() || draft.read().trim().is_empty(),
+                "Send"
             }
         }
     }
@@ -1107,31 +1170,31 @@ fn MarmotGroupInfoModal(
         .any(|a| a.eq_ignore_ascii_case(&our_pubkey));
     let admin_count = group.admin_pubkeys.len();
 
+    let open = use_signal(|| true);
+
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                role: "dialog",
-                aria_label: "MLS Group Info",
-                class: "bg-background border border-border rounded-xl max-w-lg w-full max-h-[85vh] overflow-y-auto p-5 space-y-5 shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between gap-2 border-b border-border pb-3",
-                    div {
-                        h3 { class: "font-bold text-base", "{group.name}" }
-                        p { class: "text-xs text-muted-foreground",
-                            "Epoch {group.epoch} · {group.members.len()} member(s)"
-                            if is_disbanded { " · Disbanded" }
-                        }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "px-2 py-1 text-sm text-muted-foreground hover:text-foreground rounded",
-                        aria_label: "Close Group Info",
-                        onclick: move |_| on_close.call(()),
-                        "×"
+        Modal {
+            open,
+            label: Some("MLS Group Info".to_string()),
+            size: Some(ModalSize::Lg),
+            class: Some("rounded-xl max-h-[85vh] overflow-y-auto p-5 space-y-5".to_string()),
+            on_close: move |_| on_close.call(()),
+            div { class: "flex items-center justify-between gap-2 border-b border-border pb-3",
+                div {
+                    DialogTitle { class: "font-bold text-base", "{group.name}" }
+                    p { class: "text-xs text-muted-foreground",
+                        "Epoch {group.epoch} · {group.members.len()} member(s)"
+                        if is_disbanded { " · Disbanded" }
                     }
                 }
+                button {
+                    r#type: "button",
+                    class: "px-2 py-1 text-sm text-muted-foreground hover:text-foreground rounded",
+                    aria_label: "Close Group Info",
+                    onclick: move |_| on_close.call(()),
+                    "×"
+                }
+            }
 
                 if let Some(ref msg) = *modal_feedback.read() {
                     div { class: "p-2.5 rounded-lg bg-muted/60 border border-border text-xs text-foreground",
@@ -1153,7 +1216,7 @@ fn MarmotGroupInfoModal(
                                     .admin_pubkeys
                                     .iter()
                                     .any(|a| a.eq_ignore_ascii_case(&mpk));
-                                let label = profiles::get_cached_profile(&mpk)
+                                let label = profiles::get_cached_profile_tracked(&mpk)
                                     .map(|p| p.get_display_name())
                                     .unwrap_or_else(|| truncate_pubkey(&mpk));
                                 let gid_role = group.mls_group_id_hex.clone();
@@ -1445,7 +1508,6 @@ fn MarmotGroupInfoModal(
                         }
                     }
                 }
-            }
         }
     }
 }

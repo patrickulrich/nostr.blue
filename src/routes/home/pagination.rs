@@ -12,13 +12,11 @@ use crate::routes::home::progressive_paint::{
     COUNT_FLUSH_MAX_BACKOFF_MS, PROGRESSIVE_MIN_BATCH,
 };
 use crate::routes::home::types::FeedType;
-use crate::services::aggregation::InteractionCounts;
 use crate::stores::nostr_client;
 use crate::utils::pagination::{BackwardPageCursor, RelayCursorSet};
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{EventId, Timestamp};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Phase-1 union page for any feed type: one global `until` for the
@@ -338,7 +336,6 @@ pub(super) fn trigger_home_load_more(
 pub(super) fn spawn_count_flush_round(
     nonce: u64,
     nonce_signal: StaleGuard,
-    mut counts_signal: Signal<HashMap<String, InteractionCounts>>,
     mut pending: Signal<Vec<EventId>>,
     mut failures_signal: Signal<u32>,
 ) {
@@ -373,8 +370,6 @@ pub(super) fn spawn_count_flush_round(
                 }
                 if !new_counts.is_empty() {
                     crate::hooks::merge_global_interactions_batch(&new_counts);
-                    let mut map = counts_signal.write();
-                    crate::services::aggregation::merge_counts_monotonic(&mut map, new_counts);
                 }
             }
             Err(e) => {

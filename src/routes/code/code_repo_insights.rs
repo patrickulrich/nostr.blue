@@ -10,7 +10,6 @@ use crate::services::git_hosting::{
     fetch_repo_issues, fetch_repo_prs, fetch_repository, github_import,
 };
 use crate::stores::nostr_client;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest, Repository};
 use crate::utils::truncate_pubkey;
@@ -486,7 +485,7 @@ struct TimelineEntry {
 /// Single row in the activity timeline
 #[component]
 fn TimelineRow(entry: TimelineEntry) -> Element {
-    let profile = PROFILE_CACHE.read().peek(&entry.pubkey).cloned();
+    let profile = crate::stores::profiles::get_cached_profile_tracked(&entry.pubkey);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -591,7 +590,7 @@ fn ContributorsOverview(repo: Repository) -> Element {
 /// Individual contributor card
 #[component]
 fn ContributorCard(pubkey: String, is_owner: bool) -> Element {
-    let profile = PROFILE_CACHE.read().peek(&pubkey).cloned();
+    let profile = crate::stores::profiles::get_cached_profile_tracked(&pubkey);
     let name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

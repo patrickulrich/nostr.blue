@@ -172,6 +172,28 @@ pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 pub static CLIENT_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CLIENT_REBUILT: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+/// Broadcast notifier waking readiness gates (`wait_for_signer`,
+/// `wait_for_user_relays`, `wait_for_readiness_gate`) immediately whenever
+/// `HAS_SIGNER`, `USER_RELAYS_APPLIED`, `AUTH_RESTORING`, or
+/// `CLIENT_INITIALIZED` changes — replacing 50ms busy-poll loops.
+static READINESS_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake all waiters blocked on readiness gates (`HAS_SIGNER`,
+/// `USER_RELAYS_APPLIED`, `AUTH_RESTORING`, `CLIENT_INITIALIZED`).
+pub fn notify_readiness_gates() {
+    READINESS_NOTIFY.notify_waiters();
+}
+
+/// Access the shared readiness `Notify` for custom readiness-gate loops.
+pub fn readiness_notify() -> &'static tokio::sync::Notify {
+    &READINESS_NOTIFY
+}
+
+/// Subscribe to the shared `nostr_sdk::monitor::Monitor` broadcast stream for
+/// real-time relay status transitions (`Connected`, `Disconnected`, etc.).
+pub fn subscribe_monitor() -> Option<tokio::sync::broadcast::Receiver<nostr_sdk::monitor::MonitorNotification>> {
+    SHARED.get().map(|s| s.monitor.subscribe())
+}
 /// Re-attach watchdog: a consumer that missed its notification (it was not
 /// yet waiting when the rebuild happened, and the generation check raced)
 /// still re-attaches after this long instead of hanging.
@@ -217,51 +239,105 @@ pub async fn wait_for_client_rebuild(seen: u64) {
     }
 }
 
-/// Wait for `HAS_SIGNER` to flip true, polling at 50ms intervals.
-/// Mirrors `relay::wait_for_user_relays` (connection.rs) — callers poll in
-/// bounded windows and decide whether to retry or give up.
+/// Wait for `HAS_SIGNER` to flip true (event-driven via `READINESS_NOTIFY`).
 /// Returns true if a signer attached within the timeout.
 pub async fn wait_for_signer(timeout: Duration, context: &str) -> bool {
     use dioxus::signals::ReadableExt;
-    wait_for_gate(
-        || *HAS_SIGNER.peek(),
-        timeout,
-        50,
-        context,
-    )
-    .await
+    wait_for_readiness_gate(|| *HAS_SIGNER.peek(), timeout, context).await
 }
 
-/// Bounded poll for a boolean readiness gate (shared implementation of the
-/// signer/relay-readiness waits — the poll loops were copy-pasted).
-///
-/// Checks the gate first (fast path), then polls every `poll_ms` until it
-/// flips or `timeout` elapses. The context string only identifies the
-/// waiter in logs.
+/// Event-driven bounded wait for a readiness-gate predicate backed by
+/// [`READINESS_NOTIFY`], with a 1-second safety net for any test or direct
+/// signal write that bypasses [`notify_readiness_gates`].
+pub async fn wait_for_readiness_gate(
+    mut gate: impl FnMut() -> bool,
+    timeout: Duration,
+    context: &str,
+) -> bool {
+    use futures::FutureExt;
+    if gate() {
+        return true;
+    }
+    log::debug!("{context}: waiting on readiness gate (bounded by {timeout:?})...");
+    let start = instant::Instant::now();
+    loop {
+        let notified = READINESS_NOTIFY.notified();
+        tokio::pin!(notified);
+        // Arm before re-checking `gate()` to eliminate lost-wakeup races.
+        notified.as_mut().enable();
+        if gate() {
+            log::debug!(
+                "{context}: gate ready after {}ms",
+                start.elapsed().as_millis()
+            );
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            log::debug!("{context}: gate not ready after {:?}", elapsed);
+            return false;
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        let step_ms = remaining
+            .min(Duration::from_millis(1000))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
+    }
+}
+
+/// Bounded wait for a boolean readiness gate (event-driven on `READINESS_NOTIFY`
+/// with `poll_ms` fallback cadence for predicates not tied to readiness signals).
 pub async fn wait_for_gate(
     mut gate: impl FnMut() -> bool,
     timeout: Duration,
     poll_ms: u64,
     context: &str,
 ) -> bool {
+    use futures::FutureExt;
     if gate() {
         return true;
     }
-    log::debug!("{context}: waiting (polling every {poll_ms}ms, bounded by {timeout:?})...");
+    log::debug!("{context}: waiting (bounded by {timeout:?})...");
     let start = instant::Instant::now();
-    while !gate() && start.elapsed() < timeout {
-        crate::platform::timer::sleep_ms(poll_ms as u32).await;
+    let step_cap = Duration::from_millis(poll_ms.max(50));
+    loop {
+        let notified = READINESS_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if gate() {
+            log::debug!(
+                "{context}: gate ready after {}ms",
+                start.elapsed().as_millis()
+            );
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            log::debug!("{context}: gate not ready after {:?}", elapsed);
+            return false;
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        let step_ms = remaining
+            .min(step_cap)
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
-    let ready = gate();
-    if ready {
-        log::debug!(
-            "{context}: gate ready after {}ms",
-            start.elapsed().as_millis()
-        );
-    } else {
-        log::debug!("{context}: gate not ready after {:?}", start.elapsed());
-    }
-    ready
 }
 
 
@@ -1213,6 +1289,7 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     }
     set_nostr_client(Some(client.clone()));
     *CLIENT_INITIALIZED.write() = true;
+    notify_readiness_gates();
     #[cfg(feature = "native")]
     {
         if crate::stores::ndb::get_ndb().is_some() {
@@ -1242,6 +1319,7 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
             });
         }
     }
+    relay::health::start_monitor_sync();
     relay::start_health_poll(client.clone());
     // The admission policy runs on SDK relay threads: keep its relay mirrors
     // in sync with the reactive relay configuration.
@@ -1290,6 +1368,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     }
     *HAS_SIGNER.write() = true;
     *CURRENT_SIGNER.write() = Some(signer.clone());
+    notify_readiness_gates();
     crate::services::admission_policy::refresh_relay_mirrors();
 
     let nostr_signer = signer.as_nostr_signer();
@@ -1301,6 +1380,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     {
         *HAS_SIGNER.write() = prev_has_signer;
         *CURRENT_SIGNER.write() = prev_signer;
+        notify_readiness_gates();
         crate::services::admission_policy::refresh_relay_mirrors();
         return Err(e);
     }
@@ -1340,6 +1420,7 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;
     *relay::USER_RELAYS_APPLIED.write() = false;
+    notify_readiness_gates();
     if let Some(client) = get_client() {
         relay::pool::reset_pool_to_defaults(&client).await;
     }

@@ -61,7 +61,7 @@ fn search_stream_target(search_urls: &[String], filter: Filter) -> SubTarget {
 pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
-    let cache = PROFILE_CACHE.read();
+    let cache = PROFILE_CACHE.peek();
     for name in names {
         let needle = name.to_lowercase();
         let mut hit: Option<PublicKey> = None;

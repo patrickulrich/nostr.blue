@@ -5,7 +5,6 @@ use crate::components::code::RepoTabNav;
 use crate::routes::Route;
 use crate::services::git_hosting::{fetch_repo_issues, fetch_repo_prs, fetch_repository};
 use crate::stores::nostr_client;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
 use crate::utils::time::format_time_ago;
 use crate::utils::truncate_pubkey;
@@ -270,7 +269,7 @@ fn BoardCard(item: BoardItem) -> Element {
     let time_ago = format_time_ago(item.created_at());
     let author_display = {
         let pk = item.pubkey();
-        let profile = PROFILE_CACHE.read().peek(pk).cloned();
+        let profile = crate::stores::profiles::get_cached_profile_tracked(pk);
         profile
             .as_ref()
             .and_then(|p| p.resolved_name())

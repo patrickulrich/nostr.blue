@@ -82,7 +82,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                     return;
                                 }
                                 if let Some(profile) =
-                                    crate::stores::profiles::get_cached_profile(&author_pk)
+                                    crate::stores::profiles::get_cached_profile_tracked(&author_pk)
                                 {
                                     let mut metadata = nostr::nips::nip01::Metadata::new();
                                     if let Some(name) = profile.name {

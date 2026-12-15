@@ -15,10 +15,26 @@ static PROCESSING_LOCK: std::sync::atomic::AtomicBool =
 static QUEUE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// Broadcast notifier waking `enqueue_and_await` and `drain_before_shutdown`
+/// immediately whenever any queued event transitions status or a processing
+/// pass finishes — replacing 150ms/200ms poll loops.
+static QUEUE_STATE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// Wake the event-driven publish queue processor immediately (called on
 /// enqueue, retry reset, or when network connectivity returns).
 pub fn notify_queue() {
     QUEUE_NOTIFY.notify_one();
+}
+
+/// Wake waiters observing queue item state transitions.
+pub(super) fn notify_queue_state_changed() {
+    QUEUE_STATE_NOTIFY.notify_waiters();
+}
+
+/// Access the state-change notifier for `enqueue_and_await` / `drain_before_shutdown`.
+pub(super) fn queue_state_notify() -> &'static tokio::sync::Notify {
+    &QUEUE_STATE_NOTIFY
 }
 
 const PROCESSING_TIMEOUT_SECS: u64 = 60;
@@ -362,6 +378,7 @@ impl Drop for ProcessingGuard {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
         PROCESSING_LOCK.store(false, Ordering::SeqCst);
+        notify_queue_state_changed();
         log::debug!("ProcessingGuard dropped, lock released");
     }
 }
@@ -1032,6 +1049,7 @@ async fn set_status(id: &str, status: QueueEventStatus) {
         event.status = status.clone();
         let updated = event.clone();
         drop(events_guard);
+        notify_queue_state_changed();
         let _ = persistence::update_queued_event(&updated).await;
     }
 }

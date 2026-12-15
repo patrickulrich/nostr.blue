@@ -61,23 +61,7 @@ pub fn MiniLiveStreamCard(event: NostrEvent) -> Element {
     let naddr = coord
         .to_bech32()
         .unwrap_or_else(|_| format!("30311:{}:{}", event.pubkey, stream_meta.d_tag));
-    let author_metadata = {
-        let cache = profiles::PROFILE_CACHE.read();
-        cache.peek(&author_pubkey).map(|profile| {
-            let mut metadata = nostr::nips::nip01::Metadata::new();
-            if let Some(name) = &profile.name {
-                metadata = metadata.name(name);
-            }
-            if let Some(display_name) = &profile.display_name {
-                metadata = metadata.display_name(display_name);
-            }
-            if let Some(picture) = &profile.picture
-                && let Ok(url) = nostr::types::url::Url::parse(picture) {
-                    metadata = metadata.picture(url);
-                }
-            metadata
-        })
-    };
+    let author_metadata = profiles::get_profile_tracked(&author_pubkey);
     use_effect(use_reactive(
         (&author_pubkey, &*CLIENT_INITIALIZED.read()),
         move |(pk, client_initialized)| {

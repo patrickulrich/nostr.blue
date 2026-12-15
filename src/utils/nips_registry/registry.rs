@@ -213,6 +213,8 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     nip_entry("09", "Event Deletion", Some("nip_09.md")),
     nip_entry("10", "Text Notes and Threads", Some("nip_10.md")),
     nip_entry("11", "Relay Information Document", Some("nip_11.md")),
+    nip_entry("13", "Proof of Work", None),
+    nip_entry("14", "Subject tag", None),
     nip_entry("17", "Private Direct Messages", Some("nip_17.md")),
     nip_entry("18", "Reposts", Some("nip_18.md")),
     nip_entry("19", "bech32 identifiers", Some("nip_19.md")),
@@ -266,6 +268,16 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     nip_entry("77", "Negentropy Syncing", Some("nip_77.md")),
     nip_entry("78", "App-specific data", Some("nip_78.md")),
     nip_entry("84", "Highlights", Some("nip_84.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "85",
+        title: "Trusted Assertions",
+        kinds: Some("10040, 30382"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: None,
+        naddr: None,
+        event: None,
+    },
     nip_entry("87", "Mint Discoverability", Some("nip_87.md")),
     nip_entry("88", "Polls", Some("nip_88.md")),
     nip_entry("89", "App Handlers", Some("nip_89.md")),
@@ -303,6 +315,16 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     nip_entry("B0", "Web Bookmarks", Some("nip_B0.md")),
     nip_entry("B7", "Blossom", Some("nip_B7.md")),
     nip_entry("C0", "Code Snippets", Some("nip_C0.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "EE",
+        title: "E2EE MLS Protocol",
+        kinds: Some("443, 444, 445, 10051"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: None,
+        naddr: None,
+        event: None,
+    },
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: "5A",
@@ -678,11 +700,17 @@ mod tests {
 
     #[test]
     fn test_find_unknown_returns_none() {
-        // NIP-03 (OpenTimestamps) and NIP-13 (PoW) are not supported by nostr.blue.
+        // NIP-03 (OpenTimestamps) and NIP-35 (Torrents) are not supported by nostr.blue.
         assert!(find("nip-03").is_none());
-        assert!(find("nip-13").is_none());
+        assert!(find("nip-35").is_none());
         assert!(find("nonsense").is_none());
         assert!(find("").is_none());
+        // Supported entries synced with protocol crates.
+        assert!(find("nip-13").is_some());
+        assert!(find("nip-32").is_some());
+        assert!(find("nip-85").is_some());
+        assert!(find("nip-89").is_some());
+        assert!(find("nip-ee").is_some());
     }
 
     #[test]

@@ -6,7 +6,6 @@ use crate::routes::Route;
 use crate::services::git_hosting::notifications::{
     fetch_code_notifications, CodeNotification, CodeNotificationType,
 };
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::format_relative_time_or;
@@ -168,10 +167,8 @@ fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<MouseEven
 }
 #[component]
 fn NotificationCard(notification: CodeNotification) -> Element {
-    let author_profile = PROFILE_CACHE
-        .read()
-        .peek(&notification.author_pubkey)
-        .cloned();
+    let author_profile =
+        crate::stores::profiles::get_cached_profile_tracked(&notification.author_pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

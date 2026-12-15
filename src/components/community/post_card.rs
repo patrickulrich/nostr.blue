@@ -12,7 +12,7 @@ use crate::stores::community_store::{
     CommunityPost, UserRole,
 };
 use crate::stores::nostr_client::HAS_SIGNER;
-use crate::stores::profiles::get_cached_profile;
+use crate::stores::profiles::get_cached_profile_tracked;
 use crate::utils::format::{format_relative_time_or, format_sats_human};
 use crate::utils::nip36;
 use dioxus::prelude::*;
@@ -49,7 +49,7 @@ pub fn CommunityPostCard(
         .as_ref()
         .map(|pk| can_moderate(pk, &community))
         .unwrap_or(false);
-    let profile = get_cached_profile(&post.pubkey);
+    let profile = get_cached_profile_tracked(&post.pubkey);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

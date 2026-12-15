@@ -224,7 +224,7 @@ pub fn apply_edits_to_event_map(
         }
     }
     let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
-    let mut changed = false;
+    let mut registry_updates: Vec<(String, EditInfo)> = Vec::new();
     for (original_id_hex, edits) in edits_by_original {
         if let Some(original_event) = event_map.get(&original_id_hex) {
             let original_author = original_event.pubkey;
@@ -248,22 +248,26 @@ pub fn apply_edits_to_event_map(
                 None => true,
             };
             if should_update {
-                insert_edit(
-                    &mut cache,
-                    original_id_hex,
-                    EditInfo {
-                        edited_content: latest.content.clone(),
-                        edited_at: new_created_at,
-                        edit_event_id: latest.id.to_hex(),
-                        edit_count: same_author_edits.len(),
-                    },
-                );
-                changed = true;
+                let info = EditInfo {
+                    edited_content: latest.content.clone(),
+                    edited_at: new_created_at,
+                    edit_event_id: latest.id.to_hex(),
+                    edit_count: same_author_edits.len(),
+                };
+                insert_edit(&mut cache, original_id_hex.clone(), info.clone());
+                registry_updates.push((original_id_hex, info));
             }
         }
     }
     drop(cache);
-    if changed {
+    if !registry_updates.is_empty() {
+        if dioxus_core::Runtime::try_current().is_some() {
+            use crate::stores::entity_store::EntityStoreExt;
+            let registry = EDIT_REGISTRY.resolve();
+            for (key, info) in registry_updates {
+                registry.insert_entry(key, info);
+            }
+        }
         bump_version();
     }
 }
@@ -400,5 +404,34 @@ mod tests {
         assert!(get_edit_history(&original.to_hex()).is_empty());
         assert_eq!(edit_cache_size(), 0);
         assert!(*EDIT_VERSION.read() > version_before);
+    }
+
+    #[test]
+    fn apply_edits_to_event_map_populates_edit_registry() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_vdom, _rt) = runtime();
+        clear_edit_cache();
+        let author = Keys::generate();
+        let original = EventBuilder::new(Kind::TextNote, "original")
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&author)
+            .unwrap();
+        let edit = EventBuilder::new(Kind::Custom(KIND_NOTE_EDIT), "updated batch text")
+            .custom_created_at(Timestamp::from(200))
+            .tags(vec![Tag::parse(["e", &original.id.to_hex()]).unwrap()])
+            .finalize(&author)
+            .unwrap();
+        let mut map = HashMap::new();
+        map.insert(original.id.to_hex(), original.clone());
+
+        apply_edits_to_event_map(&[edit], &map);
+
+        use crate::stores::entity_store::EntityStoreExt;
+        let reg_entry = EDIT_REGISTRY.resolve().peek_entry(&original.id.to_hex());
+        assert_eq!(
+            reg_entry.map(|e| e.edited_content),
+            Some("updated batch text".to_string())
+        );
+        clear_edit_cache();
     }
 }

@@ -7,7 +7,6 @@ use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::discussions::fetch_repo_discussions;
 use crate::stores::nostr_client;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::Discussion;
 use crate::utils::truncate_pubkey;
@@ -203,7 +202,7 @@ fn category_display_label(category: &str) -> &'static str {
 
 #[component]
 fn DiscussionRow(discussion: Discussion) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&discussion.pubkey).cloned();
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&discussion.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())

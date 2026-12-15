@@ -3,7 +3,6 @@
 //! Dioxus GlobalSignal definitions for client state management.
 //! Following Dioxus patterns with section headers and doc comments.
 use super::contacts::EnrichedContact;
-use crate::stores::signer::SignerType;
 use dioxus::prelude::*;
 use nostr_sdk::client::Client;
 use std::collections::HashSet;
@@ -67,8 +66,8 @@ pub fn set_nostr_client(client: Option<Arc<Client>>) {
 pub static CLIENT_INITIALIZED: GlobalSignal<bool> = Signal::global(|| false);
 /// Whether the client has a signer attached (can publish events)
 pub static HAS_SIGNER: GlobalSignal<bool> = Signal::global(|| false);
-/// The current signer type (if any)
-pub static CURRENT_SIGNER: GlobalSignal<Option<SignerType>> = Signal::global(|| None);
+/// Canonical signer signal (consolidated in `stores::signer`).
+pub use crate::stores::signer::CURRENT_SIGNER;
 static CONTACTS_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Get the current cache generation (for staleness checks)
 pub(crate) fn get_cache_generation() -> u64 {

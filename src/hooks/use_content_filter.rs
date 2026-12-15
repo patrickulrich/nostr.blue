@@ -86,24 +86,21 @@ pub fn use_content_filter(
     cached_blocked_users: Option<Rc<HashSet<String>>>,
     cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> ContentFilter {
-    let mut is_muted = use_signal(|| None::<bool>);
-    let mut is_author_blocked = use_signal(|| None::<bool>);
-    let mut is_word_filtered = use_signal(|| None::<bool>);
     let my_pubkey_for_filter = crate::stores::auth_store::get_pubkey().unwrap_or_default();
-    let content_for_word_filter = content;
-    let hashtags_for_word_filter = hashtags;
-    let event_id_mute_check = event_id;
-    let author_pubkey_block_check = author_pubkey;
 
-    use_effect(use_reactive!(|(
+    // Compute hidden reason synchronously on frame 1 inside `use_memo` so
+    // muted posts, blocked authors, and muted-word matches never flash visibly
+    // for a frame waiting on a post-render `use_effect`.
+    let reason = use_memo(use_reactive!(|(
         cached_muted_posts,
         cached_blocked_users,
         cached_muted_words,
-        event_id_mute_check,
-        author_pubkey_block_check,
+        event_id,
+        author_pubkey,
+        content,
+        hashtags,
+        my_pubkey_for_filter,
     )| {
-        let event_id = event_id_mute_check.clone();
-        let author_pubkey = author_pubkey_block_check.clone();
         let need_global = cached_muted_posts.is_none()
             || cached_blocked_users.is_none()
             || cached_muted_words.is_none();
@@ -132,9 +129,6 @@ pub fn use_content_filter(
         } else {
             false
         };
-        if *is_muted.peek() != Some(muted) {
-            is_muted.set(Some(muted));
-        }
 
         let blocked = if let Some(ref blocked_set) = cached_blocked_users {
             nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set).unwrap_or(false)
@@ -144,39 +138,23 @@ pub fn use_content_filter(
         } else {
             false
         };
-        if *is_author_blocked.peek() != Some(blocked) {
-            is_author_blocked.set(Some(blocked));
-        }
 
         let word_filtered = if author_pubkey == my_pubkey_for_filter {
             false
         } else if let Some(ref words_set) = cached_muted_words {
-            crate::utils::content_filter::contains_muted_word(
-                &content_for_word_filter,
-                &hashtags_for_word_filter,
-                words_set,
-            )
+            crate::utils::content_filter::contains_muted_word(&content, &hashtags, words_set)
         } else if let Some(ref global) = global_cache {
             crate::utils::content_filter::contains_muted_word(
-                &content_for_word_filter,
-                &hashtags_for_word_filter,
+                &content,
+                &hashtags,
                 &global.muted_words,
             )
         } else {
             false
         };
-        if *is_word_filtered.peek() != Some(word_filtered) {
-            is_word_filtered.set(Some(word_filtered));
-        }
-    }));
 
-    let reason = use_memo(move || {
-        hidden_reason(
-            is_author_blocked.read().unwrap_or(false),
-            is_muted.read().unwrap_or(false),
-            is_word_filtered.read().unwrap_or(false),
-        )
-    });
+        hidden_reason(blocked, muted, word_filtered)
+    }));
     let show_hidden_anyway = use_signal(|| false);
     ContentFilter {
         hidden_reason: reason,

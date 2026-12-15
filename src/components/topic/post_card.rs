@@ -7,7 +7,7 @@ use crate::components::topic::{TopicBadge, TopicPostMenu, VoteColumn};
 use crate::components::{LinkPreview, RichContent, ZapModal};
 use crate::hooks::use_content_filter;
 use crate::routes::Route;
-use crate::stores::profiles::get_cached_profile;
+use crate::stores::profiles::get_cached_profile_tracked;
 use crate::stores::topic_store::{TopicPost, VoteCounts};
 use crate::utils::format::format_relative_time_or;
 use crate::utils::nip36;
@@ -51,7 +51,7 @@ pub fn TopicPostCard(
 
     let is_hidden = content_filter.hidden();
 
-    let profile = get_cached_profile(&post.pubkey);
+    let profile = get_cached_profile_tracked(&post.pubkey);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())

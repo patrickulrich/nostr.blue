@@ -248,7 +248,25 @@ pub async fn stream_interaction_counts(
 ) -> Result<InteractionStreamHandle, String> {
     stream_interaction_counts_since_inner(
         event_ids,
-        interaction_counts,
+        Some(interaction_counts),
+        post_eose_timeout_secs,
+        None,
+        None,
+        true,
+    )
+    .await
+}
+
+/// Stream live interaction updates directly into the O(1) global
+/// `INTERACTION_REGISTRY` without maintaining a redundant route-local `HashMap`
+/// signal (for surfaces like Home where every card uses `managed_counts: true`).
+pub async fn stream_interaction_counts_global(
+    event_ids: Vec<EventId>,
+    post_eose_timeout_secs: Option<u64>,
+) -> Result<InteractionStreamHandle, String> {
+    stream_interaction_counts_since_inner(
+        event_ids,
+        None,
         post_eose_timeout_secs,
         None,
         None,
@@ -267,7 +285,7 @@ pub async fn stream_interaction_counts_without_zaps(
 ) -> Result<InteractionStreamHandle, String> {
     stream_interaction_counts_since_inner(
         event_ids,
-        interaction_counts,
+        Some(interaction_counts),
         post_eose_timeout_secs,
         None,
         None,
@@ -300,7 +318,7 @@ pub async fn stream_interaction_counts_since(
 ) -> Result<InteractionStreamHandle, String> {
     stream_interaction_counts_since_inner(
         event_ids,
-        interaction_counts,
+        Some(interaction_counts),
         post_eose_timeout_secs,
         since_override,
         delta_ledger,
@@ -311,7 +329,7 @@ pub async fn stream_interaction_counts_since(
 
 async fn stream_interaction_counts_since_inner(
     event_ids: Vec<EventId>,
-    mut interaction_counts: Signal<HashMap<String, InteractionCounts>>,
+    mut interaction_counts: Option<Signal<HashMap<String, InteractionCounts>>>,
     post_eose_timeout_secs: Option<u64>,
     since_override: Option<Timestamp>,
     delta_ledger: Option<StreamDeltaRecorder>,
@@ -484,7 +502,9 @@ async fn stream_interaction_counts_since_inner(
                     // right after `use_reaction` invalidated L2): apply the delta directly to
                     // `INTERACTION_REGISTRY` seeded from the current signal map, and populate
                     // L2 so subsequent live ticks accumulate seamlessly instead of dropping.
-                    let seed = interaction_counts.peek().get(&referenced_id).cloned();
+                    let seed = interaction_counts
+                        .as_ref()
+                        .and_then(|sig| sig.peek().get(&referenced_id).cloned());
                     let next = crate::hooks::apply_global_interaction_delta(
                         &referenced_id,
                         &delta,
@@ -509,9 +529,9 @@ async fn stream_interaction_counts_since_inner(
                 if let Some(record) = delta_ledger.as_ref() {
                     record(&referenced_id, delta);
                 }
-                // Merge, never overwrite: a lower snapshot must never regress painted counts.
-                {
-                    let mut map = interaction_counts.write();
+                // Merge into optional route-local signal (when the caller reads it).
+                if let Some(ref mut counts_sig) = interaction_counts {
+                    let mut map = counts_sig.write();
                     match map.get_mut(&referenced_id) {
                         Some(existing) => existing.merge_max(&updated_counts),
                         None => {
