@@ -101,7 +101,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     });
     use_effect(move || {
         is_starred.set(false);
-        let gen = star_gen.bump();
+        let generation = star_gen.bump();
         let coord = coordinate.read().clone();
         if let Some(coord) = coord {
             let coord_str = format!(
@@ -116,7 +116,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 spawn(async move {
                     match check_user_star(&coord).await {
                         Ok(starred) => {
-                            if star_gen.current() != gen {
+                            if star_gen.current() != generation {
                                 return;
                             }
                             is_starred.set(starred);
@@ -284,8 +284,8 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 .filter(|l| !l.is_empty())
                 .map(|url| {
                     // Normalize SCP-style URLs (user@host:path) to ssh://
-                    if !url.contains("://") {
-                        if let Some(at_pos) = url.find('@') {
+                    if !url.contains("://")
+                        && let Some(at_pos) = url.find('@') {
                             let after_at = &url[at_pos + 1..];
                             let colon_offset = if after_at.starts_with('[') {
                                 after_at.find(']').and_then(|bracket_end| {
@@ -303,7 +303,6 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                                 return format!("ssh://{}@{}/{}", user, host, path);
                             }
                         }
-                    }
                     url
                 })
                 .collect();

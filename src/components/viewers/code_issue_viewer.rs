@@ -33,12 +33,12 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.bump();
+        let generation = fetch_gen.bump();
         issue_result.set(None);
         loading.set(true);
         spawn(async move {
             let result = fetch_issue(&note_id).await;
-            if fetch_gen.current() != gen {
+            if fetch_gen.current() != generation {
                 return;
             }
             issue_result.set(Some(result));
@@ -101,14 +101,14 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let repo_naddr = issue.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
         repo.set(None); // clear stale data
-        let gen = repo_gen.bump();
+        let generation = repo_gen.bump();
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             match fetch_repository(&naddr).await {
                 Ok(r) => {
-                    if repo_gen.current() == gen {
+                    if repo_gen.current() == generation {
                         repo.set(Some(r));
                     }
                 }
@@ -129,18 +129,18 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         bounties.set(Vec::new()); // clear stale data
         bounties_error.set(None);
         bounties_loading.set(true);
-        let gen = bounties_gen.bump();
+        let generation = bounties_gen.bump();
         spawn(async move {
             match fetch_bounties_for_issue(&id).await {
                 Ok(b) => {
-                    if bounties_gen.current() == gen {
+                    if bounties_gen.current() == generation {
                         bounties.set(b);
                         bounties_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to fetch bounties: {e}");
-                    if bounties_gen.current() == gen {
+                    if bounties_gen.current() == generation {
                         bounties_error.set(Some(format!("Failed to load bounties: {e}")));
                         bounties_loading.set(false);
                     }
@@ -488,11 +488,10 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                     } else {
                                                                         bounty_error.set(None);
                                                                         let gen_before = bounties_gen.current();
-                                                                        if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                            if bounties_gen.current() == gen_before {
+                                                                        if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                                            && bounties_gen.current() == gen_before {
                                                                                 bounties.set(refreshed);
                                                                             }
-                                                                        }
                                                                     }
                                                                     claiming_bounty.set(None);
                                                                 });
@@ -552,11 +551,10 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                         Ok(_) => {
                                                                             bounty_error.set(None);
                                                                             let gen_before = bounties_gen.current();
-                                                                            if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                                if bounties_gen.current() == gen_before {
+                                                                            if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                                                && bounties_gen.current() == gen_before {
                                                                                     bounties.set(refreshed);
                                                                                 }
-                                                                            }
                                                                         }
                                                                         Err(e) => {
                                                                             bounty_error.set(Some(format!("Failed to release bounty: {}", e)));

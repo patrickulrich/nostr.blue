@@ -411,15 +411,14 @@ fn measure_stage(mut stage_size: Signal<Option<(f64, f64)>>) {
              return null;",
             id = serde_json::to_string(STAGE_BOX_ID).unwrap_or_default(),
         );
-        if let Ok(value) = document::eval(&script).await {
-            if let Some(dims) = value.as_array() {
+        if let Ok(value) = document::eval(&script).await
+            && let Some(dims) = value.as_array() {
                 let w = dims.first().and_then(|v| v.as_f64());
                 let h = dims.get(1).and_then(|v| v.as_f64());
                 if let (Some(w), Some(h)) = (w, h) {
                     stage_size.set(Some((w, h)));
                 }
             }
-        }
     });
 }
 

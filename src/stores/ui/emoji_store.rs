@@ -324,11 +324,10 @@ pub async fn fetch_custom_emojis(pubkey: String) {
             .identifier(pack_ref.identifier.clone())
             .limit(1);
 
-        if let Some(set_event) = load_latest_event(&client, set_filter, "emoji set").await {
-            if let Some(set) = parse_emoji_set(&set_event) {
+        if let Some(set_event) = load_latest_event(&client, set_filter, "emoji set").await
+            && let Some(set) = parse_emoji_set(&set_event) {
                 emoji_sets.push(set);
             }
-        }
     }
 
     log::info!("Loaded {} emoji sets with emojis", emoji_sets.len());

@@ -148,15 +148,14 @@ async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String
         .map_err(|e| format!("Failed to read response for {}: {}", address, e))?;
     let invoice_response: serde_json::Value = serde_json::from_str(&raw_response)
         .map_err(|e| format!("Failed to parse invoice response for {}: {}", address, e))?;
-    if let Some(error) = invoice_response.get("status").and_then(|v| v.as_str()) {
-        if error.to_uppercase() == "ERROR" {
+    if let Some(error) = invoice_response.get("status").and_then(|v| v.as_str())
+        && error.to_uppercase() == "ERROR" {
             let reason = invoice_response
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Unknown error");
             return Err(format!("Invoice error for {}: {}", address, reason));
         }
-    }
     let pr = invoice_response
         .get("pr")
         .and_then(|v| v.as_str())

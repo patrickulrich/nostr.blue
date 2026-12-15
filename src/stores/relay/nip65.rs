@@ -259,14 +259,13 @@ pub fn parse_relay_list_event(event: &nostr::event::Event) -> Vec<RelayConfig> {
 pub fn parse_dm_relay_list(event: &nostr::event::Event) -> Vec<String> {
     let mut dm_relays: Vec<String> = Vec::new();
     for tag in event.tags.iter() {
-        if tag.kind() == "relay" || tag.kind() == "r" {
-            if let Some(content) = tag.content() {
+        if (tag.kind() == "relay" || tag.kind() == "r")
+            && let Some(content) = tag.content() {
                 let url = crate::utils::relay::upgrade_to_secure_relay_url(content);
                 if !dm_relays.contains(&url) {
                     dm_relays.push(url);
                 }
             }
-        }
     }
     dm_relays
 }
@@ -1332,12 +1331,11 @@ pub async fn publish_event_to_indexers(
     // restore immediately afterwards.
     let mut temp_promoted: Vec<RelayUrl> = Vec::new();
     for url in &urls {
-        if let Ok(Some(relay)) = client.relay(url).await {
-            if !relay.capabilities().load().can_write() {
+        if let Ok(Some(relay)) = client.relay(url).await
+            && !relay.capabilities().load().can_write() {
                 relay.capabilities().add(RelayCapabilities::GOSSIP);
                 temp_promoted.push(url.clone());
             }
-        }
     }
     let send_res = client.send_event(event).to(urls).await;
     for url in &temp_promoted {
@@ -1930,12 +1928,11 @@ pub async fn stop_relay_list_subscription() {
         sub.shutdown().await;
     } else {
         let existing_id = RELAY_LIST_SUBSCRIPTION_ID.peek().clone();
-        if let Some(id) = existing_id {
-            if let Some(client) = crate::stores::nostr_client::get_client() {
+        if let Some(id) = existing_id
+            && let Some(client) = crate::stores::nostr_client::get_client() {
                 log::info!("Stopping relay list subscription: {:?}", id);
                 crate::stores::subscription_manager::unsubscribe(&client, &id).await;
             }
-        }
     }
     *RELAY_LIST_SUBSCRIPTION_ID.write() = None;
 }

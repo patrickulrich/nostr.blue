@@ -535,8 +535,8 @@ pub async fn load_sidebar_preferences() {
         .kind(Kind::from(APP_DATA_KIND))
         .identifier(SIDEBAR_D_TAG)
         .limit(1);
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             log::info!("Found sidebar preference in local database: {}", event.id);
             if let Ok(data) = serde_json::from_str::<SidebarPreferencesData>(&event.content) {
                 let data = data.migrate_to_v2();
@@ -548,7 +548,6 @@ pub async fn load_sidebar_preferences() {
                 }
             }
         }
-    }
     // Gate: ensure the user's NIP-65 outbox relays are in the pool before
     // fetching, so we query the right relays (not the bootstrap set).
     crate::stores::relay::wait_for_user_relays(

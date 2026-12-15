@@ -170,10 +170,10 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         let relay_urls = relays.clone();
                         let order_id_for_remove = order_id_for_bf.clone();
                         spawn(async move {
-                            if let Some(pk_hex) = node_pk_hex {
-                                if let Ok(npk_parsed) = nostr::key::PublicKey::from_hex(&pk_hex) {
-                                    if let Some(required_pow) = mostro::client::fetch_daemon_pow(npk_parsed, &relay_urls).await {
-                                        if required_pow > node_pow {
+                            if let Some(pk_hex) = node_pk_hex
+                                && let Ok(npk_parsed) = nostr::key::PublicKey::from_hex(&pk_hex)
+                                    && let Some(required_pow) = mostro::client::fetch_daemon_pow(npk_parsed, &relay_urls).await
+                                        && required_pow > node_pow {
                                             let toast = consume_toast();
                                             toast.error(
                                                 "PoW too low".to_string(),
@@ -184,9 +184,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                     .duration(Duration::from_secs(10)),
                                             );
                                         }
-                                    }
-                                }
-                            }
                         });
 
                         let toast = consume_toast();
@@ -291,14 +288,13 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     };
                     match action {
                         MostroAction::NewOrder => {
-                            if let Some(MostroPayload::Order(order)) = &unwrapped.message.get_inner_message_kind().payload {
-                                if let Some(real_id) = order.id {
+                            if let Some(MostroPayload::Order(order)) = &unwrapped.message.get_inner_message_kind().payload
+                                && let Some(real_id) = order.id {
                                     current.order_id = real_id.to_string();
                                     nav_for_bf.replace(Route::MostroTradeDetail {
                                         order_id: real_id.to_string(),
                                     });
                                 }
-                            }
                         }
                         MostroAction::CantDo => {
                             if let Some(MostroPayload::CantDo(reason)) = &unwrapped.message.get_inner_message_kind().payload {
@@ -594,8 +590,8 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 // state machine (require nav, trade_signal, async, etc.).
                 match action_for_side_effects {
                     MostroAction::NewOrder => {
-                        if let Some(MostroPayload::Order(order)) = &payload {
-                            if let Some(real_id) = order.id {
+                        if let Some(MostroPayload::Order(order)) = &payload
+                            && let Some(real_id) = order.id {
                                 let was_placeholder = original_order_id.starts_with("maker-")
                                     || original_order_id.starts_with("taker-");
                                 if was_placeholder {
@@ -633,7 +629,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                     );
                                 }
                             }
-                        }
                     }
                     MostroAction::CantDo => {
                         if let Some(MostroPayload::CantDo(Some(r))) = &payload {
@@ -903,13 +898,12 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         // cleanup_expired can delete the trade quickly (no
                         // slash is expected from a cancel the user
                         // themselves triggered or accepted from the peer).
-                        if let Some(mut trade) = mostro::find_by_order_id(&order_uuid.to_string()) {
-                            if trade.cancel_initiator.is_none() {
+                        if let Some(mut trade) = mostro::find_by_order_id(&order_uuid.to_string())
+                            && trade.cancel_initiator.is_none() {
                                 trade.cancel_initiator =
                                     Some(crate::stores::mostro::trade_store::CancelInitiator::User);
                                 mostro::upsert_trade(trade);
                             }
-                        }
                         if action == TradeAction::Cancel {
                             mostro::cancel(&keys, order_uuid, idx)
                         } else {

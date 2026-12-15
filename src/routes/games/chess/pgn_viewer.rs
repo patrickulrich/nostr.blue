@@ -53,24 +53,22 @@ pub fn ChessPgnViewer(note_id: String) -> Element {
             let events = match result {
                 Ok(events) if !events.is_empty() => events,
                 Ok(_) => {
-                    let fallback =
-                        crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
+                    
+                    crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
                             filter,
                             std::time::Duration::from_secs(10),
                         )
                         .await
-                        .unwrap_or_default();
-                    fallback
+                        .unwrap_or_default()
                 }
                 Err(_) => {
-                    let fallback =
-                        crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
+                    
+                    crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
                             filter,
                             std::time::Duration::from_secs(10),
                         )
                         .await
-                        .unwrap_or_default();
-                    fallback
+                        .unwrap_or_default()
                 }
             };
 

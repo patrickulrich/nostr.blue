@@ -580,15 +580,14 @@ pub async fn fetch_event_by_coordinate_with_relays(
         .limit(1);
 
     // Phase 1: DB check (instant)
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().next() {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && let Some(event) = db_events.into_iter().next() {
             log::debug!(
                 "fetch_event_by_coordinate: found kind {} in DB: {}:{}",
                 kind, pubkey, identifier
             );
             return Ok(Some(event));
         }
-    }
 
     log::info!(
         "fetch_event_by_coordinate: fetching kind {} {}:{}",
@@ -623,12 +622,11 @@ pub async fn fetch_event_by_coordinate_with_relays(
             )
             .await;
             super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
-            if let Ok(events) = result {
-                if let Some(event) = events.into_iter().next() {
+            if let Ok(events) = result
+                && let Some(event) = events.into_iter().next() {
                     log::debug!("fetch_event_by_coordinate: found via relay hints");
                     return Ok(Some(event));
                 }
-            }
         }
     }
 
@@ -649,12 +647,11 @@ pub async fn fetch_event_by_coordinate_with_relays(
         )
         .await;
         super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
-        if let Ok(events) = result {
-            if let Some(event) = events.into_iter().next() {
+        if let Ok(events) = result
+            && let Some(event) = events.into_iter().next() {
                 log::debug!("fetch_event_by_coordinate: found via author relays");
                 return Ok(Some(event));
             }
-        }
     }
 
     // Phase 5: Gossip/outbox fallback

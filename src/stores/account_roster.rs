@@ -116,11 +116,10 @@ pub fn record_active_account(
         if let Some(ncryptsec) = storage::get_string("nostr_ncryptsec") {
             let _ = secure_storage::set_secret(&account_ncryptsec_key(&pk), &ncryptsec);
         }
-    } else if method == RosterLoginMethod::RemoteSigner {
-        if let Some(app_keys) = secure_storage::get_secret("nostr_app_keys") {
+    } else if method == RosterLoginMethod::RemoteSigner
+        && let Some(app_keys) = secure_storage::get_secret("nostr_app_keys") {
             let _ = secure_storage::set_secret(&account_app_keys_key(&pk), &app_keys);
         }
-    }
 
     let mut roster = load_roster();
     upsert_account_in(

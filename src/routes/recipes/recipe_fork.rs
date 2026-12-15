@@ -16,11 +16,10 @@ pub fn RecipeFork(naddr: String) -> Element {
     let mut is_submitting = use_signal(|| false);
     let mut form_errors = use_signal(|| None::<Vec<String>>);
     let is_owner = use_memo(move || {
-        if let Some(ref r) = *original_recipe.read() {
-            if let Some(pubkey) = auth_store::get_pubkey() {
+        if let Some(ref r) = *original_recipe.read()
+            && let Some(pubkey) = auth_store::get_pubkey() {
                 return r.event.pubkey.to_hex() == pubkey;
             }
-        }
         false
     });
     use_effect(use_reactive(

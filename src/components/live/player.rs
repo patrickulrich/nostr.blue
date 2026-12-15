@@ -174,18 +174,18 @@ async fn run_native_setup(
     video_id: &str,
     stream_url: &str,
     autoplay: bool,
-    gen: u64,
+    generation: u64,
     init_token: &str,
     mut state: NativeSetupState,
 ) {
-    if !*state.mounted.peek() || state.init_gen.current() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != generation {
         return;
     }
 
-    if stream_requires_hls(stream_url) {
-        if let Err(e) = crate::utils::audio::hls::ensure_hls_manager().await {
+    if stream_requires_hls(stream_url)
+        && let Err(e) = crate::utils::audio::hls::ensure_hls_manager().await {
             log::error!("[Live] {}", e);
-            if state.init_gen.current() == gen && *state.mounted.peek() {
+            if state.init_gen.current() == generation && *state.mounted.peek() {
                 detach_native_stream(video_id).await;
                 state
                     .error
@@ -194,16 +194,15 @@ async fn run_native_setup(
             }
             return;
         }
-    }
 
-    if !*state.mounted.peek() || state.init_gen.current() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != generation {
         return;
     }
 
     let setup_script = build_native_setup_script(video_id, stream_url, autoplay, init_token);
     match document::eval(&setup_script).await {
         Ok(val) => {
-            if !*state.mounted.peek() || state.init_gen.current() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != generation {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -226,7 +225,7 @@ async fn run_native_setup(
             state.loading.set(false);
         }
         Err(e) => {
-            if !*state.mounted.peek() || state.init_gen.current() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != generation {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -467,7 +466,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             let video_id = video_id_str.clone();
             let _stream_url = stream_url_prop.clone();
             let url_valid = validate_stream_url(&_stream_url);
-            let gen = init_gen.bump();
+            let generation = init_gen.bump();
             error.set(None);
             loading.set(url_valid);
             playback_blocked.set(false);
@@ -479,11 +478,11 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                     let stream_url = _stream_url;
                     spawn(async move {
                         crate::platform::timer::sleep_ms(300).await;
-                        let init_token = format!("{}-{}", video_id, gen);
+                        let init_token = format!("{}-{}", video_id, generation);
                         if !*mounted.peek() {
                             return;
                         }
-                        if init_gen.current() != gen {
+                        if init_gen.current() != generation {
                             return;
                         }
                         match init_video_js_player(
@@ -495,7 +494,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         .await
                         {
                             Ok(_) => {
-                                if init_gen.current() == gen {
+                                if init_gen.current() == generation {
                                     loading.set(false);
                                     error.set(None);
                                     cleanup_guard.set(Some(CleanupGuard {
@@ -506,7 +505,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                                 }
                             }
                             Err(e) => {
-                                if init_gen.current() == gen {
+                                if init_gen.current() == generation {
                                     let error_msg = format!("Failed to load stream: {:?}", e);
                                     log::error!("{}", error_msg);
                                     error.set(Some(error_msg));
@@ -521,12 +520,12 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                     let stream_url = _stream_url;
                     spawn(async move {
                         crate::platform::timer::sleep_ms(300).await;
-                        let init_token = format!("{}-{}", video_id, gen);
+                        let init_token = format!("{}-{}", video_id, generation);
                         run_native_setup(
                             &video_id,
                             &stream_url,
                             autoplay_prop,
-                            gen,
+                            generation,
                             &init_token,
                             NativeSetupState {
                                 init_gen,
@@ -545,7 +544,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                 #[cfg(feature = "native")]
                 {
                     let video_id_clone = video_id.clone();
-                    let task_gen = gen;
+                    let task_gen = generation;
                     spawn(async move {
                         if init_gen.current() != task_gen {
                             return;
@@ -574,7 +573,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
         if *loading.peek() {
             return;
         } // Guard: already loading
-        let gen = init_gen.bump();
+        let generation = init_gen.bump();
         error.set(None);
         playback_blocked.set(false);
         loading.set(true);
@@ -587,13 +586,13 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             let stream_url = _stream_url;
             spawn(async move {
                 crate::platform::timer::sleep_ms(100).await;
-                let init_token = format!("{}-{}", video_id, gen);
-                if init_gen.current() != gen {
+                let init_token = format!("{}-{}", video_id, generation);
+                if init_gen.current() != generation {
                     return;
                 }
                 match init_video_js_player(&video_id, &stream_url, autoplay, &init_token).await {
                     Ok(_) => {
-                        if init_gen.current() == gen {
+                        if init_gen.current() == generation {
                             loading.set(false);
                             error.set(None);
                             cleanup_guard.set(Some(CleanupGuard {
@@ -604,7 +603,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         }
                     }
                     Err(e) => {
-                        if init_gen.current() == gen {
+                        if init_gen.current() == generation {
                             let error_msg = format!("Failed to load stream: {:?}", e);
                             log::error!("{}", error_msg);
                             error.set(Some(error_msg));
@@ -621,12 +620,12 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             let init_gen = init_gen;
             spawn(async move {
                 crate::platform::timer::sleep_ms(100).await;
-                let init_token = format!("{}-{}", video_id, gen);
+                let init_token = format!("{}-{}", video_id, generation);
                 run_native_setup(
                     &video_id,
                     &stream_url,
                     autoplay,
-                    gen,
+                    generation,
                     &init_token,
                     NativeSetupState {
                         init_gen,

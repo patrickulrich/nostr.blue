@@ -365,11 +365,10 @@ async fn load_following_articles(until: Option<u64>) -> Result<(Vec<Event>, bool
         authors.push(pk);
     }
     for contact in contacts.iter() {
-        if let Ok(pk) = PublicKey::parse(contact) {
-            if seen_authors.insert(pk) {
+        if let Ok(pk) = PublicKey::parse(contact)
+            && seen_authors.insert(pk) {
                 authors.push(pk);
             }
-        }
     }
     if authors.is_empty() {
         log::warn!("No valid contact pubkeys, falling back to global feed");

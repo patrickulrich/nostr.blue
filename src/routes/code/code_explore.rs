@@ -85,13 +85,13 @@ fn FilterChip(props: FilterChipProps) -> Element {
 fn AllContent() -> Element {
     let mut repos = use_signal(|| None::<Result<Vec<Repository>, String>>);
     let mut snippets = use_signal(|| None::<Result<Vec<DisplaySnippet>, String>>);
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.bump();
+        let current_gen = stale_gen.bump();
         repos.set(None);
         snippets.set(None);
         spawn(async move {
@@ -99,7 +99,7 @@ fn AllContent() -> Element {
                 fetch_recent_repositories(10, None),
                 fetch_recent_snippets(10)
             );
-            if gen.current() != current_gen {
+            if stale_gen.current() != current_gen {
                 return;
             }
             repos.set(Some(repos_res));
@@ -177,17 +177,17 @@ fn AllContent() -> Element {
 #[component]
 fn RepositoriesContent() -> Element {
     let mut repos = use_signal(|| None::<Result<Vec<Repository>, String>>);
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.bump();
+        let current_gen = stale_gen.bump();
         repos.set(None);
         spawn(async move {
             let result = fetch_recent_repositories(50, None).await;
-            if gen.current() != current_gen {
+            if stale_gen.current() != current_gen {
                 return;
             }
             repos.set(Some(result));
@@ -237,17 +237,17 @@ fn RepositoriesContent() -> Element {
 #[component]
 fn SnippetsContent() -> Element {
     let mut snippets = use_signal(|| None::<Result<Vec<DisplaySnippet>, String>>);
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.bump();
+        let current_gen = stale_gen.bump();
         snippets.set(None);
         spawn(async move {
             let result = fetch_recent_snippets(50).await;
-            if gen.current() != current_gen {
+            if stale_gen.current() != current_gen {
                 return;
             }
             snippets.set(Some(result));

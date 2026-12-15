@@ -713,8 +713,8 @@ pub async fn fetch_chess_events(
     let mut all_events: Vec<nostr::event::Event> = vec![];
 
     // 1. DB first (fast paint)
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if !db_events.is_empty() {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && !db_events.is_empty() {
             log::info!("Chess DB cache: {} events", db_events.len());
             let db_vec: Vec<nostr::event::Event> = db_events.into_iter().collect();
             for ev in &db_vec {
@@ -722,7 +722,6 @@ pub async fn fetch_chess_events(
             }
             all_events = db_vec;
         }
-    }
 
     // 2. Always fetch fresh from chess relays
     let chess_urls: Vec<RelayUrl> = crate::utils::nips::chess::CHESS_RELAYS
@@ -772,8 +771,8 @@ pub async fn fetch_events_db_merge(
     let mut seen_ids: std::collections::HashSet<nostr::event::EventId> = std::collections::HashSet::new();
     let mut all_events: Vec<nostr::event::Event> = vec![];
 
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if !db_events.is_empty() {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && !db_events.is_empty() {
             log::info!("DB cache: {} events", db_events.len());
             let db_vec: Vec<nostr::event::Event> = db_events.into_iter().collect();
             for ev in &db_vec {
@@ -781,7 +780,6 @@ pub async fn fetch_events_db_merge(
             }
             all_events = db_vec;
         }
-    }
 
     match client.fetch_events(filter).timeout(timeout).await {
         Ok(relay_events) => {
@@ -836,8 +834,8 @@ pub async fn fetch_events_db_merge_from_connected(
     let mut seen_ids: std::collections::HashSet<nostr::event::EventId> = std::collections::HashSet::new();
     let mut all_events: Vec<nostr::event::Event> = vec![];
 
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if !db_events.is_empty() {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && !db_events.is_empty() {
             log::info!("DB cache: {} events", db_events.len());
             let db_vec: Vec<nostr::event::Event> = db_events.into_iter().collect();
             for ev in &db_vec {
@@ -845,7 +843,6 @@ pub async fn fetch_events_db_merge_from_connected(
             }
             all_events = db_vec;
         }
-    }
 
     match fetch_events_from_connected_relays_with_client(&client, filter, timeout).await {
         Ok(relay_events) => {
@@ -917,8 +914,8 @@ pub async fn fetch_nest_events(
     let mut seen_ids: std::collections::HashSet<nostr::event::EventId> = std::collections::HashSet::new();
     let mut all_events: Vec<nostr::event::Event> = vec![];
 
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if !db_events.is_empty() {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && !db_events.is_empty() {
             log::info!("Nest DB cache: {} events", db_events.len());
             let db_vec: Vec<nostr::event::Event> = db_events.into_iter().collect();
             for ev in &db_vec {
@@ -926,7 +923,6 @@ pub async fn fetch_nest_events(
             }
             all_events = db_vec;
         }
-    }
 
     match client.fetch_events(filter).timeout(timeout).await {
         Ok(relay_events) => {
@@ -1105,7 +1101,8 @@ pub async fn fetch_events_from_relays(
         "fetch_events_from_relays: {} relays connected",
         connected_count
     );
-    let result = client
+    
+    client
         .fetch_events(filter.clone())
         .timeout(timeout)
         .await
@@ -1117,8 +1114,7 @@ pub async fn fetch_events_from_relays(
         .map_err(|e| {
             log::error!("fetch_events_from_relays error: {}", e);
             e.to_string()
-        });
-    result
+        })
 }
 /// Fetch events using gossip (automatic relay routing)
 ///
@@ -1162,8 +1158,8 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
     // Two-pass greedy set-cover outbox bypass for multi-author filters:
     // works around the upstream GossipRelayResolver HashMap::extend overwrite
     // bug when hint/most_received relays collide with NIP-65 write relays.
-    if let Some(ref authors) = filter_authors {
-        if authors.len() > 1 {
+    if let Some(ref authors) = filter_authors
+        && authors.len() > 1 {
             let author_vec: Vec<PublicKey> = authors.iter().copied().collect();
             let plan = crate::stores::relay::coverage::compute_outbox_plan(&author_vec, 2, 12);
             if !plan.is_empty() {
@@ -1241,7 +1237,6 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                 }
             }
         }
-    }
 
     let events = client
         .fetch_events(filter)
@@ -1813,12 +1808,10 @@ pub async fn fetch_events_ndb_first(
                     Ok(note_data) => {
                         if let Ok(event) =
                             crate::stores::ndb::queries::note_data_to_event(&note_data)
-                        {
-                            if !crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&event)
+                            && !crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&event)
                             {
                                 events.push(event);
                             }
-                        }
                     }
                     Err(e) => log::warn!("Failed to get note data: {}", e),
                 }
@@ -1941,14 +1934,13 @@ pub async fn fetch_event_targeted(
             )
             .await;
             ephemeral.cleanup().await;
-            if let Ok(events) = result {
-                if let Some(event) = events.into_iter().next() {
+            if let Ok(events) = result
+                && let Some(event) = events.into_iter().next() {
                     log::debug!("fetch_event_targeted: Phase 3 author relays hit for {:?}", event_id.to_hex());
                     #[cfg(feature = "native")]
                     crate::stores::ndb::cache_event(&event);
                     return Ok(Some(event));
                 }
-            }
         } else {
             ephemeral.cleanup().await;
         }
@@ -1973,14 +1965,13 @@ pub async fn fetch_event_targeted(
             )
             .await;
             ephemeral.cleanup().await;
-            if let Ok(events) = result {
-                if let Some(event) = events.into_iter().next() {
+            if let Ok(events) = result
+                && let Some(event) = events.into_iter().next() {
                     log::debug!("fetch_event_targeted: Phase 4 relay hints hit for {:?}", event_id.to_hex());
                     #[cfg(feature = "native")]
                     crate::stores::ndb::cache_event(&event);
                     return Ok(Some(event));
                 }
-            }
         } else {
             ephemeral.cleanup().await;
         }
@@ -2027,15 +2018,14 @@ pub async fn fetch_profile_events_targeted(
             )
             .await;
             ephemeral.cleanup().await;
-            if let Ok(events) = result {
-                if !events.is_empty() {
+            if let Ok(events) = result
+                && !events.is_empty() {
                     log::debug!(
                         "fetch_profile_events_targeted: got {} events from author relays",
                         events.len()
                     );
                     return Ok(events);
                 }
-            }
         } else {
             ephemeral.cleanup().await;
         }
@@ -2098,8 +2088,8 @@ pub async fn fetch_metadata_targeted(
             ephemeral.cleanup().await;
             // `min()` = first under `Ord for Event` (descending created_at,
             // then id) — the newest snapshot regardless of collection order.
-            if let Ok(events) = result {
-                if let Some(event) = events.into_iter().min() {
+            if let Ok(events) = result
+                && let Some(event) = events.into_iter().min() {
                     match parse_metadata_content(&event) {
                         Ok(metadata) => {
                             log::debug!("fetch_metadata_targeted: found via author relays");
@@ -2110,7 +2100,6 @@ pub async fn fetch_metadata_targeted(
                         }
                     }
                 }
-            }
         } else {
             ephemeral.cleanup().await;
         }

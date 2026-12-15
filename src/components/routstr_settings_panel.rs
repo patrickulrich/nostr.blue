@@ -84,11 +84,10 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                             topup_error.set(None);
                             attempts = 0;
                             let api_key = state.read().routstr_api_key.clone();
-                            if let Some(key) = api_key.as_deref() {
-                                if let Ok(result) = routstr::get_balance(key).await {
+                            if let Some(key) = api_key.as_deref()
+                                && let Ok(result) = routstr::get_balance(key).await {
                                     balance.set(Some(result));
                                 }
-                            }
                         }
                         if status.status.as_deref() == Some("expired") {
                             topup_error

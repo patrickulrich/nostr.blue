@@ -202,15 +202,15 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                             let coords = touch.client_coordinates();
                                             let x = coords.x;
                                             let y = coords.y;
-                                            if let Some(window) = web_sys::window() {
-                                                if let Some(document) = window.document() {
-                                                    if let Some(element) = document
+                                            if let Some(window) = web_sys::window()
+                                                && let Some(document) = window.document()
+                                                    && let Some(element) = document
                                                         .element_from_point(x as f32, y as f32)
                                                     {
                                                         let mut current = Some(element);
                                                         while let Some(el) = current {
-                                                            if let Some(id) = el.get_attribute("id") {
-                                                                if id.starts_with("sidebar-item-") {
+                                                            if let Some(id) = el.get_attribute("id")
+                                                                && id.starts_with("sidebar-item-") {
                                                                     if let Ok(target_idx) = id
                                                                         .replace("sidebar-item-", "")
                                                                         .parse::<usize>()
@@ -219,12 +219,9 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                                                     }
                                                                     break;
                                                                 }
-                                                            }
                                                             current = el.parent_element();
                                                         }
                                                     }
-                                                }
-                                            }
                                         }
                                     },
                                     ontouchend: move |_| {
@@ -234,11 +231,10 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                         if let (Some(from_idx), Some(to_idx)) = (
                                             *touch_dragging_index.read(),
                                             *touch_over_index.read(),
-                                        ) {
-                                            if from_idx != to_idx {
+                                        )
+                                            && from_idx != to_idx {
                                                 reorder_items(from_idx, to_idx);
                                             }
-                                        }
                                         touch_dragging_index.set(None);
                                         touch_over_index.set(None);
                                         is_touch_dragging.set(false);

@@ -295,12 +295,11 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
     use_effect(move || {
         // Defensive: if a future edit makes this effect reactive, the prior
         // listener is unregistered before its Closure drops.
-        if let Some(old) = escape_cb.write().take() {
-            if let Some(window) = web_sys::window() {
+        if let Some(old) = escape_cb.write().take()
+            && let Some(window) = web_sys::window() {
                 let _ = window
                     .remove_event_listener_with_callback("keydown", old.as_ref().unchecked_ref());
             }
-        }
         let Some(window) = web_sys::window() else {
             return;
         };
@@ -316,12 +315,11 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
     });
     #[cfg(feature = "web")]
     use_drop(move || {
-        if let Some(cb) = escape_cb.peek().as_ref() {
-            if let Some(window) = web_sys::window() {
+        if let Some(cb) = escape_cb.peek().as_ref()
+            && let Some(window) = web_sys::window() {
                 let _ = window
                     .remove_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
             }
-        }
     });
     rsx! {
         div {
@@ -452,11 +450,10 @@ fn ChatMessage(
         author_pubkey_check,
     )| {
         let author_pubkey = author_pubkey_check.clone();
-        if let Some(ref blocked_set) = cached_blocked_users {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
+        if let Some(ref blocked_set) = cached_blocked_users
+            && let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
                 is_author_blocked.set(Some(blocked));
             }
-        }
         if let Some(ref words_set) = cached_muted_words {
             if author_pubkey != my_pubkey_for_filter
                 && crate::utils::content_filter::contains_muted_word(

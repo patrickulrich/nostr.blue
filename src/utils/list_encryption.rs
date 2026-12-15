@@ -214,13 +214,11 @@ pub async fn get_all_list_members_with_status(
 ) -> Result<ListMembersResult, String> {
     let mut members = Vec::new();
     for tag in list_event.tags.iter() {
-        if tag.kind() == "p" {
-            if let Some(pk_str) = tag.content() {
-                if let Ok(pk) = PublicKey::parse(pk_str) {
+        if tag.kind() == "p"
+            && let Some(pk_str) = tag.content()
+                && let Ok(pk) = PublicKey::parse(pk_str) {
                     members.push(pk);
                 }
-            }
-        }
     }
     let (private_tags, decryption_succeeded) = match decrypt_private_tags(list_event).await {
         Ok(tags) => (tags, true),
@@ -233,15 +231,12 @@ pub async fn get_all_list_members_with_status(
         }
     };
     for tag in private_tags {
-        if tag.kind() == "p" {
-            if let Some(pk_str) = tag.content() {
-                if let Ok(pk) = PublicKey::parse(pk_str) {
-                    if !members.contains(&pk) {
+        if tag.kind() == "p"
+            && let Some(pk_str) = tag.content()
+                && let Ok(pk) = PublicKey::parse(pk_str)
+                    && !members.contains(&pk) {
                         members.push(pk);
                     }
-                }
-            }
-        }
     }
     Ok(ListMembersResult {
         members,

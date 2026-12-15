@@ -32,7 +32,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
     let mut github_info = use_signal(|| None::<(String, String)>);
     let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let filename = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path),
         move |(naddr, git_ref, path)| {
@@ -40,7 +40,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
             if !client_initialized {
                 return;
             }
-            let current_gen = gen.bump();
+            let current_gen = stale_gen.bump();
             loading.set(true);
             error.set(None);
             commits.set(Vec::new());
@@ -54,7 +54,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Repository not found: {}", e)));
@@ -62,7 +62,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                         return;
                     }
                 };
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
@@ -87,7 +87,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                         fetch_file_commits(&owner, &repo_name, &path, &git_ref, 30);
                     futures::join!(file_future, commits_future)
                 };
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 match file_result {

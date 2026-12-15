@@ -85,8 +85,8 @@ impl ArticleDraft {
             ..Default::default()
         };
         for tag in tags {
-            if let Some(arr) = tag.as_array() {
-                if arr.len() >= 2 {
+            if let Some(arr) = tag.as_array()
+                && arr.len() >= 2 {
                     let key = arr[0].as_str().unwrap_or("");
                     let value = arr[1].as_str().unwrap_or("");
                     match key {
@@ -98,7 +98,6 @@ impl ArticleDraft {
                         _ => {}
                     }
                 }
-            }
         }
         Ok(draft)
     }

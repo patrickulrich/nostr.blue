@@ -190,11 +190,10 @@ pub fn filter_events_with_nip50(
                     }
                 }
             }
-            if let Some(tag) = &filters.hashtag {
-                if !event.hashtags().contains(&tag.as_str()) {
+            if let Some(tag) = &filters.hashtag
+                && !event.hashtags().contains(&tag.as_str()) {
                     return false;
                 }
-            }
             true
         })
         .cloned()

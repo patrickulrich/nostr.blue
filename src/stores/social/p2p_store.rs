@@ -125,21 +125,18 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
     orders
         .iter()
         .filter(|order| {
-            if let Some(ot) = &filters.order_type {
-                if &order.order_type != ot {
+            if let Some(ot) = &filters.order_type
+                && &order.order_type != ot {
                     return false;
                 }
-            }
-            if let Some(status) = &filters.status {
-                if &order.status != status {
+            if let Some(status) = &filters.status
+                && &order.status != status {
                     return false;
                 }
-            }
-            if let Some(currency) = &filters.currency {
-                if &order.currency != currency {
+            if let Some(currency) = &filters.currency
+                && &order.currency != currency {
                     return false;
                 }
-            }
             if let Some(pm) = &filters.payment_method {
                 let pm_lower = pm.to_lowercase();
                 if !order
@@ -150,16 +147,14 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                     return false;
                 }
             }
-            if let Some(layer) = &filters.layer {
-                if &order.layer != layer {
+            if let Some(layer) = &filters.layer
+                && &order.layer != layer {
                     return false;
                 }
-            }
-            if let Some(network) = &filters.network {
-                if &order.network != network {
+            if let Some(network) = &filters.network
+                && &order.network != network {
                     return false;
                 }
-            }
             if let Some(platform) = &filters.platform {
                 match &order.platform {
                     Some(op) if op == platform => {}
@@ -171,16 +166,14 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                     crate::utils::nip69::FiatAmount::Fixed(v) => (*v, *v),
                     crate::utils::nip69::FiatAmount::Range { min, max } => (*min, *max),
                 };
-                if let Some(min_amt) = filters.min_amount {
-                    if min_amt > 0.0 && order_max < min_amt {
+                if let Some(min_amt) = filters.min_amount
+                    && min_amt > 0.0 && order_max < min_amt {
                         return false;
                     }
-                }
-                if let Some(max_amt) = filters.max_amount {
-                    if max_amt > 0.0 && order_min > max_amt {
+                if let Some(max_amt) = filters.max_amount
+                    && max_amt > 0.0 && order_min > max_amt {
                         return false;
                     }
-                }
             }
             if let Some(prefix) = &filters.geohash_prefix {
                 match &order.geohash {
@@ -451,12 +444,11 @@ pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2P
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first() {
-        if let Ok(order) = parse_p2p_order(event) {
+    if let Some(event) = events.first()
+        && let Ok(order) = parse_p2p_order(event) {
             cache_order(order.clone());
             return Ok(Some(order));
         }
-    }
     Ok(None)
 }
 /// Clear all caches (e.g., on logout)

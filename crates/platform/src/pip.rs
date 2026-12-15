@@ -68,7 +68,7 @@ fn expect_ok(result: String) -> Result<(), String> {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyPipModeChanged(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
@@ -77,7 +77,7 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyPipModeChanged(
     PIP_MODE.store(is_in_pip != 0, Ordering::SeqCst);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyPipMuteToggled(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,

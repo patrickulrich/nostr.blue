@@ -329,8 +329,8 @@ pub async fn execute_mpp_melt(
                 all_event_ids_to_delete.extend(event_ids.clone());
             }
             let key = cdk_common::wallet::WalletKey::new(mint_url_parsed.clone(), cdk::nuts::CurrencyUnit::Sat);
-            if let Some(proofs) = remaining_proofs.get(&key) {
-                if !proofs.is_empty() {
+            if let Some(proofs) = remaining_proofs.get(&key)
+                && !proofs.is_empty() {
                     let proof_data: Vec<ProofData> =
                         proofs.iter().map(cdk_proof_to_proof_data).collect();
                     let event_ids_for_mint =
@@ -373,7 +373,6 @@ pub async fn execute_mpp_melt(
                         }
                     }
                 }
-            }
         }
         {
             let store = WALLET_TOKENS.resolve();
@@ -448,11 +447,10 @@ pub async fn mint_supports_mpp(mint_url: &str) -> bool {
     let now = crate::platform::timestamp::now_millis() as f64;
     {
         let cache = MINT_MPP_CACHE.read();
-        if let Some((timestamp, supports)) = cache.get(mint_url) {
-            if now - timestamp < MINT_INFO_CACHE_TTL_MS {
+        if let Some((timestamp, supports)) = cache.get(mint_url)
+            && now - timestamp < MINT_INFO_CACHE_TTL_MS {
                 return *supports;
             }
-        }
     }
     let supports = fetch_mint_mpp_support(mint_url).await;
     MINT_MPP_CACHE

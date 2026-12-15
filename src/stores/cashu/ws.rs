@@ -673,33 +673,27 @@ pub async fn subscribe_to_proof_states(
     let onmessage_callback = Closure::wrap(Box::new(move |e: MessageEvent| {
         if let Ok(text) = e.data().dyn_into::<js_sys::JsString>() {
             let text: String = text.into();
-            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
-                if msg.get("method").and_then(|v| v.as_str()) == Some("subscribe") {
-                    if let Some(params) = msg.get("params") {
+            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text)
+                && msg.get("method").and_then(|v| v.as_str()) == Some("subscribe")
+                    && let Some(params) = msg.get("params") {
                         let sub_id_match = params
                             .get("subId")
                             .and_then(|v| v.as_str())
                             .map(|s| s == sub_id_for_msg)
                             .unwrap_or(false);
-                        if sub_id_match {
-                            if let Some(payload) = params.get("payload") {
-                                if let Ok(notification) =
+                        if sub_id_match
+                            && let Some(payload) = params.get("payload")
+                                && let Ok(notification) =
                                     serde_json::from_value::<ProofStateNotification>(
                                         payload.clone(),
                                     )
-                                {
-                                    if let Err(e) = tx_for_msg.try_send(notification) {
+                                    && let Err(e) = tx_for_msg.try_send(notification) {
                                         log::warn!(
                                             "Channel full, dropping proof state update: {:?}",
                                             e
                                         );
                                     }
-                                }
-                            }
-                        }
                     }
-                }
-            }
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     ws.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
@@ -987,11 +981,10 @@ pub async fn mint_supports_websocket(mint_url: &str) -> bool {
     let now = crate::platform::timestamp::now_millis() as f64;
     {
         let cache = MINT_WS_SUPPORT_CACHE.read();
-        if let Some((timestamp, supports)) = cache.get(mint_url) {
-            if now - timestamp < MINT_WS_CACHE_TTL_MS {
+        if let Some((timestamp, supports)) = cache.get(mint_url)
+            && now - timestamp < MINT_WS_CACHE_TTL_MS {
                 return *supports;
             }
-        }
     }
     let supports = fetch_mint_ws_support(mint_url).await;
     MINT_WS_SUPPORT_CACHE

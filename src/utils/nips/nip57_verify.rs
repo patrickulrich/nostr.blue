@@ -165,11 +165,10 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
         }
     }
 
-    if let Some(target) = expected.target_event {
-        if !request.tags.event_ids().any(|id| id == *target) {
+    if let Some(target) = expected.target_event
+        && !request.tags.event_ids().any(|id| id == *target) {
             return Err(ZapError::TargetMismatch);
         }
-    }
     if let Some(expected_coord) = expected.target_coordinate {
         let has_matching_coord = request
             .tags
@@ -185,11 +184,10 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
     if p_tags.any(|other| other != recipient) {
         return Err(ZapError::InvalidZapRequest);
     }
-    if let Some(target) = expected.target_pubkey {
-        if recipient != *target {
+    if let Some(target) = expected.target_pubkey
+        && recipient != *target {
             return Err(ZapError::TargetMismatch);
         }
-    }
 
     match cached_lnurl_pubkey(&recipient) {
         LnurlPubkeyLookup::Known(Some(provider)) => {

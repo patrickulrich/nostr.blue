@@ -44,11 +44,11 @@ pub fn CodeIssueNew(naddr: String) -> Element {
         if !auth_store::AUTH_STATE.read().is_authenticated {
             return;
         }
-        let gen = labels_gen.bump();
+        let generation = labels_gen.bump();
         existing_labels.set(vec![]);
         spawn(async move {
             if let Ok(issues) = fetch_repo_issues(&n).await {
-                if labels_gen.current() != gen {
+                if labels_gen.current() != generation {
                     return;
                 }
                 let mut labels: Vec<String> =

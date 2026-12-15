@@ -10,15 +10,14 @@ pub fn normalize_mint_url(url: &str) -> String {
     if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
         normalized = format!("https://{}", normalized);
     }
-    if let Ok(parsed) = Url::parse(&normalized) {
-        if let Some(host) = parsed.host_str() {
+    if let Ok(parsed) = Url::parse(&normalized)
+        && let Some(host) = parsed.host_str() {
             let scheme = parsed.scheme();
             let port_str = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
             let path = parsed.path();
             let path_str = if path == "/" { "" } else { path };
             normalized = format!("{}://{}{}{}", scheme, host, port_str, path_str);
         }
-    }
     normalized
 }
 /// Check if a mint URL matches a normalized mint URL

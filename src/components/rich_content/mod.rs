@@ -650,8 +650,7 @@ fn InlineVideoPlayer(
                             use wasm_bindgen::JsCast;
                             if let Some(target) =
                                 _evt.data.try_as_web_event().and_then(|e| e.target())
-                            {
-                                if let Some(video_el) = target.dyn_ref::<web_sys::HtmlVideoElement>() {
+                                && let Some(video_el) = target.dyn_ref::<web_sys::HtmlVideoElement>() {
                                     let w = video_el.video_width();
                                     let h = video_el.video_height();
                                     if w > 0 && h > 0 {
@@ -661,7 +660,6 @@ fn InlineVideoPlayer(
                                         }
                                     }
                                 }
-                            }
                         }
                     },
                     "Your browser does not support the video tag."

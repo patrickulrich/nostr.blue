@@ -21,11 +21,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
     let mut show_share_modal = use_signal(|| false);
     let has_signer = use_memo(move || *HAS_SIGNER.read());
     let author_metadata = use_memo(move || {
-        if let Some(meta) = stream_meta.read().as_ref() {
-            if let Some(host_pk) = &meta.host_pubkey {
+        if let Some(meta) = stream_meta.read().as_ref()
+            && let Some(host_pk) = &meta.host_pubkey {
                 return profiles::get_profile(host_pk);
             }
-        }
         let p = parsed_naddr.read();
         if let Some(ref parsed) = *p {
             profiles::get_profile(&parsed.pubkey)

@@ -147,13 +147,11 @@ pub fn decrypt_sent_private_zap_message(
 
 fn extract_anon_tag_message(event: &Event) -> Result<&str, PrivateZapCryptoError> {
     for tag in event.tags.iter() {
-        if tag.kind() == "anon" {
-            if let Some(msg) = tag.content() {
-                if !msg.is_empty() {
+        if tag.kind() == "anon"
+            && let Some(msg) = tag.content()
+                && !msg.is_empty() {
                     return Ok(msg);
                 }
-            }
-        }
     }
     Err(PrivateZapCryptoError::PrivateZapMessageNotFound)
 }

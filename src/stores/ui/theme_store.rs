@@ -81,14 +81,12 @@ pub fn apply_theme() {
     #[cfg(feature = "web")]
     {
         use web_sys::window;
-        if let Some(win) = window() {
-            if let Some(document) = win.document() {
-                if let Some(root) = document.document_element() {
+        if let Some(win) = window()
+            && let Some(document) = win.document()
+                && let Some(root) = document.document_element() {
                     let class = if is_dark_mode() { "dark" } else { "" };
                     root.set_attribute("class", class).ok();
                 }
-            }
-        }
     }
     #[cfg(feature = "native")]
     {

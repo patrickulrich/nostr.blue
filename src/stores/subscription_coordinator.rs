@@ -60,7 +60,7 @@ pub async fn wait_until_coalescers_active() {
 /// coalescers pause after [`BACKGROUND_PAUSE_GRACE_MS`]; returning to
 /// foreground cancels any pending pause and resumes coalescers immediately.
 pub fn set_app_visibility(hidden: bool) {
-    let gen = VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if dioxus_core::Runtime::try_current().is_some() && *APP_IN_BACKGROUND.peek() != hidden {
         *APP_IN_BACKGROUND.write() = hidden;
     }
@@ -74,7 +74,7 @@ pub fn set_app_visibility(hidden: bool) {
     if dioxus_core::Runtime::try_current().is_some() {
         dioxus_core::spawn_forever(async move {
             crate::platform::timer::sleep_ms(BACKGROUND_PAUSE_GRACE_MS).await;
-            if VISIBILITY_GEN.load(Ordering::SeqCst) == gen {
+            if VISIBILITY_GEN.load(Ordering::SeqCst) == generation {
                 SCREEN_COALESCERS_PAUSED.store(true, Ordering::SeqCst);
                 log::info!(
                     "subscription_coordinator: backgrounded >30s, pausing non-essential screen coalescers"
@@ -316,21 +316,19 @@ pub struct RelayCursors {
 impl RelayCursors {
     /// Record a monotonic EOSE timestamp for `(holder_id, relay_url)`.
     pub fn record_eose(&mut self, holder_id: &str, relay_url: RelayUrl, ts_secs: u64) {
-        if !self.holders.contains_key(holder_id) && self.holders.len() >= MAX_CURSOR_HOLDERS {
-            if let Some(evict_key) = self.holders.keys().next().cloned() {
+        if !self.holders.contains_key(holder_id) && self.holders.len() >= MAX_CURSOR_HOLDERS
+            && let Some(evict_key) = self.holders.keys().next().cloned() {
                 self.holders.remove(&evict_key);
             }
-        }
         let relays = self.holders.entry(holder_id.to_string()).or_default();
-        if !relays.contains_key(&relay_url) && relays.len() >= MAX_RELAYS_PER_HOLDER {
-            if let Some(oldest_url) = relays
+        if !relays.contains_key(&relay_url) && relays.len() >= MAX_RELAYS_PER_HOLDER
+            && let Some(oldest_url) = relays
                 .iter()
-                .min_by_key(|(_, &ts)| ts)
+                .min_by_key(|(_, ts)| **ts)
                 .map(|(u, _)| u.clone())
             {
                 relays.remove(&oldest_url);
             }
-        }
         let entry = relays.entry(relay_url).or_insert(0);
         if ts_secs > *entry {
             *entry = ts_secs;

@@ -304,11 +304,10 @@ impl GameState {
         let side = board.side_to_move();
         for file in 'a'..='h' {
             for rank in '1'..='8' {
-                if let Ok(Some(piece)) = board.occupant_of_square(file, rank) {
-                    if piece.piece_type() == PieceType::K && piece.color() == side {
+                if let Ok(Some(piece)) = board.occupant_of_square(file, rank)
+                    && piece.piece_type() == PieceType::K && piece.color() == side {
                         return Some((file, rank));
                     }
-                }
             }
         }
         None

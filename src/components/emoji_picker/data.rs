@@ -80,13 +80,11 @@ fn entry_for(emoji: &'static emojis::Emoji) -> NativeEmojiEntry {
     // The crate's shortcode set is inconsistent about ISO-2 aliases (🇺🇸 has
     // "us" but 🇨🇦 only "canada"), so derive the two-letter code from the
     // regional indicators — queries like "ca" must exact-match 🇨🇦.
-    if emoji.group() == emojis::Group::Flags {
-        if let Some(country) = country_code_from_flag_glyph(emoji.as_str()) {
-            if !shortcodes.iter().any(|code| code == &country) {
+    if emoji.group() == emojis::Group::Flags
+        && let Some(country) = country_code_from_flag_glyph(emoji.as_str())
+            && !shortcodes.iter().any(|code| code == &country) {
                 shortcodes.push(country);
             }
-        }
-    }
     NativeEmojiEntry {
         glyph: emoji.as_str().to_string(),
         name: emoji.name().to_string(),
@@ -181,11 +179,10 @@ fn flags_with_subdivisions(
     for entry in crate_flags {
         let country = country_code_from_flag_glyph(&entry.glyph);
         out.push(entry);
-        if let Some(country) = country {
-            if let Some(subs) = by_country.get(&country) {
+        if let Some(country) = country
+            && let Some(subs) = by_country.get(&country) {
                 out.extend(subs.iter().cloned());
             }
-        }
     }
     out
 }

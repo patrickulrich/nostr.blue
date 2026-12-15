@@ -193,8 +193,8 @@ pub fn CommunityViewer(naddr: String) -> Element {
     });
     use_effect(move || {
         let _ = refresh_trigger();
-        if *is_moderator.read() && *active_tab.read() == CommunityTab::Pending {
-            if let Some(comm) = community.read().as_ref() {
+        if *is_moderator.read() && *active_tab.read() == CommunityTab::Pending
+            && let Some(comm) = community.read().as_ref() {
                 let community_clone = comm.clone();
                 loading_pending.set(true);
                 spawn(async move {
@@ -210,7 +210,6 @@ pub fn CommunityViewer(naddr: String) -> Element {
                     }
                 });
             }
-        }
     });
     let load_more = move || {
         if *pagination_loading.peek() || !*has_more.peek() {

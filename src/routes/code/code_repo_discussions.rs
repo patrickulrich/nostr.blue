@@ -55,14 +55,14 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         discussions.set(vec![]);
         loading.set(true);
         error.set(None);
         spawn(async move {
             match fetch_repo_discussions(&n).await {
                 Ok(fetched) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     discussions.set(fetched);
@@ -70,7 +70,7 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                     loading.set(false);
                 }
                 Err(e) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     error.set(Some(e));

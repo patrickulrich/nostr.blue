@@ -25,20 +25,18 @@ pub async fn get_connected_search_relays(client: &Client) -> Vec<String> {
         crate::stores::auth_store::get_pubkey().unwrap_or_else(|| "anonymous".to_string());
     {
         let cached = lock.read().await;
-        if let Some(relays) = cached.get(&cache_key) {
-            if !relays.is_empty() {
+        if let Some(relays) = cached.get(&cache_key)
+            && !relays.is_empty() {
                 return relays.clone();
             }
-        }
     }
     let connected = relay::ensure_search_relays_connected(client).await;
     if !connected.is_empty() {
         let mut cached = lock.write().await;
-        if let Some(existing) = cached.get(&cache_key) {
-            if !existing.is_empty() {
+        if let Some(existing) = cached.get(&cache_key)
+            && !existing.is_empty() {
                 return existing.clone();
             }
-        }
         cached.insert(cache_key, connected.clone());
     }
     connected

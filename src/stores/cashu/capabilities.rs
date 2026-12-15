@@ -338,43 +338,39 @@ pub async fn supports_restore(mint_url: &str) -> bool {
 /// Check if an amount is within mint limits for minting
 pub async fn check_mint_limits(mint_url: &str, amount: u64) -> Result<(), String> {
     let caps = get_mint_capabilities(mint_url).await?;
-    if let Some(max) = caps.max_mint_amount {
-        if amount > max {
+    if let Some(max) = caps.max_mint_amount
+        && amount > max {
             return Err(format!(
                 "Amount {} exceeds mint maximum of {} sats",
                 amount, max
             ));
         }
-    }
-    if let Some(min) = caps.min_mint_amount {
-        if amount < min {
+    if let Some(min) = caps.min_mint_amount
+        && amount < min {
             return Err(format!(
                 "Amount {} is below mint minimum of {} sats",
                 amount, min
             ));
         }
-    }
     Ok(())
 }
 /// Check if an amount is within mint limits for melting
 pub async fn check_melt_limits(mint_url: &str, amount: u64) -> Result<(), String> {
     let caps = get_mint_capabilities(mint_url).await?;
-    if let Some(max) = caps.max_melt_amount {
-        if amount > max {
+    if let Some(max) = caps.max_melt_amount
+        && amount > max {
             return Err(format!(
                 "Amount {} exceeds melt maximum of {} sats",
                 amount, max
             ));
         }
-    }
-    if let Some(min) = caps.min_melt_amount {
-        if amount < min {
+    if let Some(min) = caps.min_melt_amount
+        && amount < min {
             return Err(format!(
                 "Amount {} is below melt minimum of {} sats",
                 amount, min
             ));
         }
-    }
     Ok(())
 }
 #[cfg(test)]

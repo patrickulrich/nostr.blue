@@ -300,16 +300,14 @@ pub fn overlays(event: &nostr::event::Event) -> Vec<StoryText> {
     }
     let mut out = Vec::new();
     for tag in event.tags.iter() {
-        if tag.kind() == STORY_TEXT_TAG {
-            if let Some(raw) = tag.content() {
-                if let Some(text) = StoryText::parse(raw) {
+        if tag.kind() == STORY_TEXT_TAG
+            && let Some(raw) = tag.content()
+                && let Some(text) = StoryText::parse(raw) {
                     out.push(text);
                     if out.len() == STORY_TEXT_MAX_COUNT {
                         break;
                     }
                 }
-            }
-        }
     }
     out
 }

@@ -275,11 +275,10 @@ async fn fetch_event_by_coordinate(coordinate: &str) -> StdResult<Option<Unified
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first() {
-        if let Ok(cal_event) = parse_calendar_event(event) {
+    if let Some(event) = events.first()
+        && let Ok(cal_event) = parse_calendar_event(event) {
             return Ok(Some(UnifiedEvent::Calendar(cal_event)));
         }
-    }
     Ok(None)
 }
 /// Fetch RSVPs for a specific event
@@ -669,11 +668,10 @@ pub async fn init_calendar_store() -> StdResult<(), String> {
         *CALENDAR_INITIALIZED.write() = false;
         return Err(e);
     }
-    if let Some(pubkey) = crate::stores::auth_store::get_pubkey() {
-        if let Err(e) = fetch_my_rsvps(&pubkey).await {
+    if let Some(pubkey) = crate::stores::auth_store::get_pubkey()
+        && let Err(e) = fetch_my_rsvps(&pubkey).await {
             log::warn!("Failed to fetch user RSVPs: {}", e);
         }
-    }
     Ok(())
 }
 /// Fetch availability templates for a user (kind 31926)

@@ -63,15 +63,14 @@ pub async fn fetch_gifs(
         .custom_tag(SingleLetterTag::from_char('m').unwrap(), "image/gif")
         .limit(limit);
     let search_query_lower = search_query.as_ref().map(|q| q.to_lowercase());
-    if let Some(ref query) = search_query {
-        if !query.is_empty() {
+    if let Some(ref query) = search_query
+        && !query.is_empty() {
             filter = filter.search(query);
             log::info!(
                 "Using NIP-50 search for: '{}' (relays without NIP-50 will be filtered client-side)",
                 query
             );
         }
-    }
     if let Some(until_ts) = until {
         filter = filter.until(until_ts);
     }

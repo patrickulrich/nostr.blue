@@ -79,11 +79,10 @@ pub async fn load_preferences() {
     }
     // Skips itself when the blob already supplied the credentials.
     crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
-    if !matches!(mostro, SlotLoad::Applied(_)) {
-        if let Err(e) = crate::stores::ui::p2p_settings::load_legacy_settings().await {
+    if !matches!(mostro, SlotLoad::Applied(_))
+        && let Err(e) = crate::stores::ui::p2p_settings::load_legacy_settings().await {
             log::warn!("Failed to load P2P settings: {e}");
         }
-    }
 
     if let Err(e) = crate::stores::mostro::nip78::check_p2p_terms_accepted().await {
         log::warn!("Failed to check Mostro terms: {}", e);

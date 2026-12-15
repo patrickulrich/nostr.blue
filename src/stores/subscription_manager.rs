@@ -392,11 +392,10 @@ async fn spawn_subscription_opts(
     on_end: Option<OnEnd>,
 ) -> Result<SpawnedSubscription, String> {
     fn run_end_hook(on_end: &Option<OnEnd>) {
-        if let Some(hook) = on_end {
-            if let Ok(mut cb) = hook.lock() {
+        if let Some(hook) = on_end
+            && let Ok(mut cb) = hook.lock() {
                 cb();
             }
-        }
     }
     fn run_stale_check(is_stale: &StaleCheck) -> bool {
         is_stale.lock().map(|f| f()).unwrap_or(true)
@@ -480,11 +479,10 @@ async fn spawn_subscription_opts(
                             if run_stale_check(&is_stale) {
                                 break;
                             }
-                            if recent.insert((subscription_id.clone(), event.id)) {
-                                if let Ok(mut cb) = on_event.lock() {
+                            if recent.insert((subscription_id.clone(), event.id))
+                                && let Ok(mut cb) = on_event.lock() {
                                     cb(&event);
                                 }
-                            }
                         }
                     }
                     Some(nostr_sdk::client::ClientNotification::Message { message, .. }) => {
@@ -492,18 +490,15 @@ async fn spawn_subscription_opts(
                             subscription_id,
                             event,
                         } = message.as_ref()
-                        {
-                            if **subscription_id == fallback_sub {
+                            && **subscription_id == fallback_sub {
                                 if run_stale_check(&is_stale) {
                                     break;
                                 }
-                                if recent.insert(((**subscription_id).clone(), event.id)) {
-                                    if let Ok(mut cb) = on_event.lock() {
+                                if recent.insert(((**subscription_id).clone(), event.id))
+                                    && let Ok(mut cb) = on_event.lock() {
                                         cb(event);
                                     }
-                                }
                             }
-                        }
                     }
                     Some(nostr_sdk::client::ClientNotification::Shutdown) => break,
                     None => break,
@@ -842,11 +837,10 @@ impl FilterDiffTracker {
             }
         }
         for url in last.keys() {
-            if !desired.keys().any(|u| u.as_str() == url) {
-                if let Ok(relay_url) = RelayUrl::parse(url) {
+            if !desired.keys().any(|u| u.as_str() == url)
+                && let Ok(relay_url) = RelayUrl::parse(url) {
                     removed.push(relay_url);
                 }
-            }
         }
 
         if added_or_changed.is_empty() && removed.is_empty() {

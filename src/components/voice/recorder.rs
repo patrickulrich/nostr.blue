@@ -46,9 +46,9 @@ async fn stop_and_collect(
                     "window.voiceRecorderManager.getResult('{}')",
                     recorder_id,
                 );
-                if let Ok(result) = js_sys::eval(&get_result_script) {
-                    if !result.is_null() && !result.is_undefined() {
-                        if let Ok(success) = Reflect::get(&result, &JsValue::from_str("success")) {
+                if let Ok(result) = js_sys::eval(&get_result_script)
+                    && !result.is_null() && !result.is_undefined()
+                        && let Ok(success) = Reflect::get(&result, &JsValue::from_str("success")) {
                             if success.as_bool().unwrap_or(false) {
                                 let dur = if let Ok(dur_val) =
                                     Reflect::get(&result, &JsValue::from_str("duration"))
@@ -75,8 +75,8 @@ async fn stop_and_collect(
                                     "#,
                                     recorder_id,
                                 );
-                                if let Ok(url_val) = js_sys::eval(&create_blob_script) {
-                                    if let Some(url) = url_val.as_string() {
+                                if let Ok(url_val) = js_sys::eval(&create_blob_script)
+                                    && let Some(url) = url_val.as_string() {
                                         // A manual Stop racing the 60 s mark
                                         // can run this path twice; never leak
                                         // the previous preview URL.
@@ -88,7 +88,6 @@ async fn stop_and_collect(
                                         }
                                         blob_url_cache.set(Some(url));
                                     }
-                                }
                                 break;
                             } else if let Ok(error) =
                                 Reflect::get(&result, &JsValue::from_str("error"))
@@ -101,8 +100,6 @@ async fn stop_and_collect(
                                 break;
                             }
                         }
-                    }
-                }
             }
         }
         Err(e) => {
@@ -178,9 +175,8 @@ pub fn VoiceRecorder(
                             Ok(result) => {
                                 if let Ok(success) =
                                     Reflect::get(&result, &JsValue::from_str("success"))
-                                {
-                                    if !success.as_bool().unwrap_or(false) {
-                                        if let Ok(error) =
+                                    && !success.as_bool().unwrap_or(false)
+                                        && let Ok(error) =
                                             Reflect::get(&result, &JsValue::from_str("error"))
                                         {
                                             let error_msg = error
@@ -190,8 +186,6 @@ pub fn VoiceRecorder(
                                             state.set(RecorderState::Error { message: error_msg });
                                             return;
                                         }
-                                    }
-                                }
                                 log::info!("Recording started successfully");
                                 let monitor_recorder_id = recorder_id.clone();
                                 let mut monitor_current_time = current_time;

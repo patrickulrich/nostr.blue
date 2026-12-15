@@ -74,11 +74,10 @@ pub fn is_https_page() -> bool {
 pub fn cached_url(sha256_hex: &str) -> Option<String> {
     let now = now_secs();
     let misses = BLOSSOM_MISS_CACHE.read();
-    if let Some(&failed_at) = misses.get(sha256_hex) {
-        if now.saturating_sub(failed_at) < MISS_TTL_SECS {
+    if let Some(&failed_at) = misses.get(sha256_hex)
+        && now.saturating_sub(failed_at) < MISS_TTL_SECS {
             return None;
         }
-    }
     drop(misses);
     BLOSSOM_URL_CACHE
         .read()
@@ -176,8 +175,8 @@ pub async fn fetch_author_servers(pubkey: &PublicKey) -> Vec<Url> {
         .kind(Kind::from(KIND_USER_BLOSSOM_SERVERS))
         .limit(1);
     // DB-first, mirroring `blossom_store::fetch_user_servers`.
-    if let Some(client) = nostr_client::get_client() {
-        if let Ok(events) = client.database().query(filter.clone()).await {
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(events) = client.database().query(filter.clone()).await {
             for event in events {
                 let urls = bud03::server_urls(&event);
                 if !urls.is_empty() {
@@ -185,7 +184,6 @@ pub async fn fetch_author_servers(pubkey: &PublicKey) -> Vec<Url> {
                 }
             }
         }
-    }
     match nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
         Ok(events) => events
             .iter()

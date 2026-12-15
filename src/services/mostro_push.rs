@@ -28,11 +28,10 @@ const PUSH_REGISTERED_TRADE_KEYS: &str = "mostro_push_registered_keys";
 /// Falls back to a default if the daemon doesn't advertise one.
 fn push_server_url() -> Option<String> {
     // Check the parsed MostroNodeInfo first (live from kind 38385).
-    if let Some(info) = node_config::MOSTRO_NODE_INFO().as_ref() {
-        if let Some(ref url) = info.push_server_url {
+    if let Some(info) = node_config::MOSTRO_NODE_INFO().as_ref()
+        && let Some(ref url) = info.push_server_url {
             return Some(url.clone());
         }
-    }
     // Default push server (if the daemon doesn't advertise one).
     // This is best-effort; if the server doesn't exist, registration
     // silently fails and the client falls back to Phase 9 local
@@ -50,11 +49,10 @@ fn push_server_url() -> Option<String> {
 ///   Firebase integration in the Android shell).
 pub async fn acquire_push_token() -> Option<String> {
     // Check if we already have a cached token.
-    if let Ok(Some(token)) = storage::get::<Option<String>>(PUSH_TOKEN_KEY) {
-        if !token.is_empty() {
+    if let Ok(Some(token)) = storage::get::<Option<String>>(PUSH_TOKEN_KEY)
+        && !token.is_empty() {
             return Some(token);
         }
-    }
 
     #[cfg(feature = "web")]
     {
@@ -261,11 +259,10 @@ pub async fn register_all_active_trades() {
     };
 
     for trade in &trades {
-        if let Some(ref tpk) = trade.my_trade_pubkey {
-            if !is_registered(tpk) {
+        if let Some(ref tpk) = trade.my_trade_pubkey
+            && !is_registered(tpk) {
                 register_token(tpk, &mostro_pk).await;
             }
-        }
     }
 }
 

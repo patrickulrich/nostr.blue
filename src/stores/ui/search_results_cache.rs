@@ -44,15 +44,14 @@ pub fn get_cached(query: &str, tab: &str) -> Option<CachedTabResults> {
 /// `cached_at` first).
 pub fn store(query: &str, tab: &str, content: Vec<ContentSearchResult>, profiles: Vec<ProfileSearchResult>) {
     let mut cache = SEARCH_RESULTS_CACHE.write();
-    if cache.len() >= MAX_ENTRIES && !cache.contains_key(&cache_key(query, tab)) {
-        if let Some(oldest_key) = cache
+    if cache.len() >= MAX_ENTRIES && !cache.contains_key(&cache_key(query, tab))
+        && let Some(oldest_key) = cache
             .iter()
             .min_by_key(|(_, entry)| entry.cached_at)
             .map(|(k, _)| k.clone())
         {
             cache.remove(&oldest_key);
         }
-    }
     cache.insert(
         cache_key(query, tab),
         CachedTabResults {

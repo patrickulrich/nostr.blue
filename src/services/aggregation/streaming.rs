@@ -535,8 +535,8 @@ async fn stream_interaction_counts_since_inner(
                     event.kind.as_u16(),
                     is_quote
                 );
-                if event.kind.as_u16() == 1010 {
-                    if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
+                if event.kind.as_u16() == 1010
+                    && let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
                     {
                         // Only the original author may edit a note. The
                         // author is taken from the stored original event —
@@ -553,7 +553,6 @@ async fn stream_interaction_counts_since_inner(
                             );
                         }
                     }
-                }
             }
         }
         // The stream ended (client shut down / dropped, or the channel's

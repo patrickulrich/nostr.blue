@@ -139,7 +139,7 @@ fn apply_station_page(
 /// Parameters for one asynchronous /radio list load.
 struct RadioFetchTask {
     /// Generation guard (invalidates on effect re-run).
-    gen: u64,
+    generation: u64,
     /// Stale-while-revalidate refresh behind an already-painted cached
     /// page: no skeletons, and failures keep the cached paint.
     background: bool,
@@ -161,7 +161,7 @@ async fn run_radio_fetch(
     fetch_gen: StaleGuard,
 ) {
     let RadioFetchTask {
-        gen,
+        generation,
         background,
         in_search_mode,
         in_favorites_mode,
@@ -183,8 +183,7 @@ async fn run_radio_fetch(
         if let Some(db_stations) =
             crate::utils::radio::fetch_radio_stations_from_db(genre_filter.as_deref(), PAGE_SIZE)
                 .await
-        {
-            if fetch_gen.current() == gen {
+            && fetch_gen.current() == generation {
                 apply_station_page(
                     db_stations,
                     false,
@@ -194,7 +193,6 @@ async fn run_radio_fetch(
                 );
                 is_loading.set(false);
             }
-        }
     }
 
     // The favorites coordinate set the resolved page is based on (cache
@@ -226,7 +224,7 @@ async fn run_radio_fetch(
         fetch_radio_stations(genre_filter.as_deref(), PAGE_SIZE, None).await
     };
 
-    if fetch_gen.current() != gen {
+    if fetch_gen.current() != generation {
         return;
     }
     match result {
@@ -306,7 +304,7 @@ pub fn RadioHome() -> Element {
         if nostr_client::NOSTR_CLIENT.read().is_none() {
             return;
         }
-        let gen = fetch_gen.bump();
+        let generation = fetch_gen.bump();
         let in_search_mode = !query.is_empty();
         let in_favorites_mode = !in_search_mode && genre.as_str() == FAVORITES_GENRE;
         // Reactive signer read: a parked favorites load (below) resumes when
@@ -367,7 +365,7 @@ pub fn RadioHome() -> Element {
             // Stale (TTL expired or the favorites set changed): refresh in
             // the background WITHOUT flashing skeletons over the paint.
             let task = RadioFetchTask {
-                gen,
+                generation,
                 background: true,
                 in_search_mode,
                 in_favorites_mode,
@@ -396,7 +394,7 @@ pub fn RadioHome() -> Element {
         oldest_timestamp.set(None);
         has_more.set(true);
         let task = RadioFetchTask {
-            gen,
+            generation,
             background: false,
             in_search_mode,
             in_favorites_mode,
@@ -429,7 +427,7 @@ pub fn RadioHome() -> Element {
             Some(ts) => ts,
             None => return,
         };
-        let gen = fetch_gen.current();
+        let generation = fetch_gen.current();
         let genre = selected_genre.read().clone();
         let query = search_query.read().clone();
         loading_more.set(true);
@@ -450,7 +448,7 @@ pub fn RadioHome() -> Element {
                 )
                 .await
             };
-            if fetch_gen.current() != gen {
+            if fetch_gen.current() != generation {
                 return;
             }
             match result {

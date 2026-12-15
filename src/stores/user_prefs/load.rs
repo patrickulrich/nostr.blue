@@ -79,12 +79,11 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     let cache_key = format!("{}{pubkey}", slot.cache_prefix);
 
     // Step 1: localStorage cache for instant UI.
-    if let Ok(cached_json) = crate::platform::storage::get::<String>(&cache_key) {
-        if let Ok(blob) = serde_json::from_str::<B>(&cached_json) {
+    if let Ok(cached_json) = crate::platform::storage::get::<String>(&cache_key)
+        && let Ok(blob) = serde_json::from_str::<B>(&cached_json) {
             log::debug!("load {}: applying cached blob", slot.name);
             blob.apply(BlobSource::Cache);
         }
-    }
 
     // Step 2: relay readiness gate.
     *slot.load_state.write() = Nip78LoadState::Loading;

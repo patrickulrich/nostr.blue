@@ -112,14 +112,13 @@ pub async fn fetch_file(
                         Err(_) => continue,
                     }
                 }
-            } else if url.contains("codeberg.org") {
-                if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+            } else if url.contains("codeberg.org")
+                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
                     match fetch_codeberg_file(&owner, &repo_name, path, ref_name).await {
                         Ok(content) => return Ok(content),
                         Err(_) => continue,
                     }
                 }
-            }
         }
     }
     Err("Failed to fetch file from any source".to_string())
@@ -151,14 +150,13 @@ pub async fn fetch_file_bytes(
                         Err(_) => continue,
                     }
                 }
-            } else if url.contains("codeberg.org") {
-                if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+            } else if url.contains("codeberg.org")
+                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
                     match fetch_codeberg_file_bytes(&owner, &repo_name, path, ref_name).await {
                         Ok(content) => return Ok(content),
                         Err(_) => continue,
                     }
                 }
-            }
         }
     }
     Err("Failed to fetch file bytes from any source".to_string())
@@ -190,14 +188,13 @@ pub async fn fetch_directory(
                         Err(_) => continue,
                     }
                 }
-            } else if url.contains("codeberg.org") {
-                if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+            } else if url.contains("codeberg.org")
+                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
                     match fetch_codeberg_tree(&owner, &repo_name, path, ref_name).await {
                         Ok(entries) => return Ok(entries),
                         Err(_) => continue,
                     }
                 }
-            }
         }
     }
     Err("Failed to fetch directory from any source".to_string())
@@ -235,15 +232,14 @@ async fn fetch_github_file(
         .json()
         .await
         .map_err(|e| format!("Parse error: {}", e))?;
-    if let (Some(content), Some(encoding)) = (content.content, content.encoding) {
-        if encoding == "base64" {
+    if let (Some(content), Some(encoding)) = (content.content, content.encoding)
+        && encoding == "base64" {
             let cleaned = content.replace('\n', "");
             let decoded =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &cleaned)
                     .map_err(|e| format!("Base64 decode error: {}", e))?;
             return String::from_utf8(decoded).map_err(|e| format!("UTF-8 decode error: {}", e));
         }
-    }
     Err("No content in response".to_string())
 }
 async fn fetch_github_tree(
@@ -427,13 +423,12 @@ async fn fetch_github_file_bytes(
         .json()
         .await
         .map_err(|e| format!("Parse error: {}", e))?;
-    if let (Some(content), Some(encoding)) = (content.content, content.encoding) {
-        if encoding == "base64" {
+    if let (Some(content), Some(encoding)) = (content.content, content.encoding)
+        && encoding == "base64" {
             let cleaned = content.replace('\n', "");
             return base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &cleaned)
                 .map_err(|e| format!("Base64 decode error: {}", e));
         }
-    }
     Err("No content in response".to_string())
 }
 async fn fetch_gitlab_file_bytes(
@@ -549,14 +544,13 @@ pub async fn fetch_all_file_paths(
     };
     for ref_name in refs_to_try {
         for url in &repo.clone {
-            if url.contains("github.com") {
-                if let Some((owner, repo_name)) = parse_github_url(url) {
+            if url.contains("github.com")
+                && let Some((owner, repo_name)) = parse_github_url(url) {
                     match fetch_github_all_paths(&owner, &repo_name, ref_name).await {
                         Ok(paths) => return Ok(paths),
                         Err(_) => continue,
                     }
                 }
-            }
         }
     }
     Err("Recursive file listing is only supported for GitHub repositories".to_string())

@@ -97,29 +97,23 @@ pub fn WikiNew() -> Element {
     };
     let sync_cursor_click = move |_: Event<MouseData>| {
         #[cfg(feature = "web")]
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(elem) = document.get_element_by_id("wiki-content-editor") {
-                    if let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(elem) = document.get_element_by_id("wiki-content-editor")
+                    && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
                         let pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
                         cursor_position.set(pos);
                     }
-                }
-            }
-        }
     };
     let sync_cursor_keyup = move |_: Event<KeyboardData>| {
         #[cfg(feature = "web")]
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(elem) = document.get_element_by_id("wiki-content-editor") {
-                    if let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(elem) = document.get_element_by_id("wiki-content-editor")
+                    && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
                         let pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
                         cursor_position.set(pos);
                     }
-                }
-            }
-        }
     };
     let mut insert_at_cursor = move |text: &str| {
         let current = content.read().clone();

@@ -330,11 +330,10 @@ pub async fn page(
         )
         .await
     };
-    if result.is_ok() {
-        if let Some(authors) = authors_for_side {
+    if result.is_ok()
+        && let Some(authors) = authors_for_side {
             paint.if_current(|| side.followed.set(Some(authors)));
         }
-    }
     result
 }
 

@@ -73,8 +73,8 @@ pub fn validate_invoice_with_amount(
                         inv.currency()
                     ));
                 }
-                if let Some(expected) = expected_sats {
-                    if let Some(msats) = inv.amount_milli_satoshis() {
+                if let Some(expected) = expected_sats
+                    && let Some(msats) = inv.amount_milli_satoshis() {
                         let invoice_sats = msats.div_ceil(1000);
                         if invoice_sats != expected && invoice_sats != 0 {
                             return Err(format!(
@@ -82,7 +82,6 @@ pub fn validate_invoice_with_amount(
                             ));
                         }
                     }
-                }
                 Ok(())
             }
             Err(e) => Err(format!("Invalid BOLT11 invoice: {e}")),

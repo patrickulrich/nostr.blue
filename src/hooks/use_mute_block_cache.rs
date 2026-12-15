@@ -43,15 +43,13 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
         }
         if let (Some(ref last), Some(ref current)) =
             (last_pubkey.peek().as_ref(), current_pubkey.as_ref())
-        {
-            if last != current {
+            && last != current {
                 log::debug!("Account switch detected, clearing mute/block cache");
                 cached_muted_posts.set(None);
                 cached_blocked_users.set(None);
                 cached_muted_words.set(None);
                 last_fetch_error_at.set(None);
             }
-        }
         last_pubkey.set(current_pubkey.clone());
         if !client_initialized {
             return;
@@ -62,11 +60,10 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
         {
             return;
         }
-        if let Some(error_at) = *last_fetch_error_at.peek() {
-            if now_secs().saturating_sub(error_at) < FETCH_ERROR_COOLDOWN_SECS {
+        if let Some(error_at) = *last_fetch_error_at.peek()
+            && now_secs().saturating_sub(error_at) < FETCH_ERROR_COOLDOWN_SECS {
                 return;
             }
-        }
         let auth_pubkey_snapshot = current_pubkey.clone();
         let invalidate_token_snapshot = current_token;
         spawn(async move {

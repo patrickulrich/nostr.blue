@@ -299,16 +299,14 @@ fn filter_publications_by_query(
             if p.title.to_lowercase().contains(query_lower) {
                 return true;
             }
-            if let Some(ref summary) = p.summary {
-                if summary.to_lowercase().contains(query_lower) {
+            if let Some(ref summary) = p.summary
+                && summary.to_lowercase().contains(query_lower) {
                     return true;
                 }
-            }
-            if let Some(ref author) = p.author {
-                if author.to_lowercase().contains(query_lower) {
+            if let Some(ref author) = p.author
+                && author.to_lowercase().contains(query_lower) {
                     return true;
                 }
-            }
             for topic in &p.topics {
                 if topic.to_lowercase().contains(query_lower) {
                     return true;
@@ -334,8 +332,8 @@ pub fn clear_cache() {
 /// - "my-article-title" -> "My Article Title"
 fn format_d_tag_as_title(d_tag: &str) -> String {
     let segments: Vec<&str> = d_tag.split('-').collect();
-    if segments.len() > 3 {
-        if let Some(pos) = segments.iter().position(|&s| s == "bk" || s == "book") {
+    if segments.len() > 3
+        && let Some(pos) = segments.iter().position(|&s| s == "bk" || s == "book") {
             let title_parts: Vec<&str> = segments[pos + 1..].to_vec();
             if !title_parts.is_empty() {
                 return title_parts
@@ -351,7 +349,6 @@ fn format_d_tag_as_title(d_tag: &str) -> String {
                     .join(" ");
             }
         }
-    }
     segments
         .iter()
         .map(|s| {
@@ -917,8 +914,8 @@ async fn normalize_event_id_refs(publication: &mut PublicationIndex) -> StdResul
         .await
         {
             Ok(events) => {
-                if let Some(event) = events.first() {
-                    if let Some(d_tag) = event.tags.identifier() {
+                if let Some(event) = events.first()
+                    && let Some(d_tag) = event.tags.identifier() {
                         let coordinate = format!(
                             "{}:{}:{}",
                             event.kind.as_u16(),
@@ -935,7 +932,6 @@ async fn normalize_event_id_refs(publication: &mut PublicationIndex) -> StdResul
                             cache_section(section);
                         }
                     }
-                }
             }
             Err(e) => {
                 log::warn!(
@@ -1111,11 +1107,10 @@ pub async fn publish_publication_index(
             vec![s.to_string()],
         ));
     }
-    if let Some(img) = cover_image {
-        if let Ok(url) = Url::parse(img) {
+    if let Some(img) = cover_image
+        && let Ok(url) = Url::parse(img) {
             tags.push(Tag::custom("image", vec![url.to_string()]));
         }
-    }
     for topic in topics {
         tags.push(Tag::hashtag(topic));
     }

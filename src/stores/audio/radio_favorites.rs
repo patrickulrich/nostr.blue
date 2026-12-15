@@ -149,11 +149,10 @@ impl Drop for LoadingGuard {
         // runtime teardown this task may be dropped along with the Runtime,
         // in which case the global's storage is already gone and there is
         // nothing to restore.
-        if let Ok(mut state) = RADIO_FAVORITES.try_write_unchecked() {
-            if state.status == RadioFavoritesStatus::Loading {
+        if let Ok(mut state) = RADIO_FAVORITES.try_write_unchecked()
+            && state.status == RadioFavoritesStatus::Loading {
                 state.status = RadioFavoritesStatus::Idle;
             }
-        }
     }
 }
 

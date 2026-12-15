@@ -327,8 +327,8 @@ fn item_from_external_id(identifier: &str) -> Option<MusicLibraryItem> {
             album_art_url: None,
         });
     }
-    if let Some(episode_id_str) = identifier.strip_prefix("podcast:item:") {
-        if let Ok(episode_id) = episode_id_str.parse::<u64>() {
+    if let Some(episode_id_str) = identifier.strip_prefix("podcast:item:")
+        && let Ok(episode_id) = episode_id_str.parse::<u64>() {
             return Some(MusicLibraryItem {
                 track_id: episode_id_str.to_string(),
                 source: TrackSource::RssMusic {
@@ -343,7 +343,6 @@ fn item_from_external_id(identifier: &str) -> Option<MusicLibraryItem> {
                 album_art_url: None,
             });
         }
-    }
     None
 }
 

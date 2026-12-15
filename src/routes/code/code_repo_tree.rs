@@ -46,8 +46,8 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             };
             let closure = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
                 // Skip if typing in an input, textarea, or select
-                if let Some(target) = event.target() {
-                    if let Some(element) = target.dyn_ref::<web_sys::HtmlElement>() {
+                if let Some(target) = event.target()
+                    && let Some(element) = target.dyn_ref::<web_sys::HtmlElement>() {
                         let tag = element.tag_name().to_lowercase();
                         if tag == "input" || tag == "textarea" || tag == "select" {
                             return;
@@ -56,7 +56,6 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                             return;
                         }
                     }
-                }
                 if event.key() == "t" && !event.ctrl_key() && !event.meta_key() && !event.alt_key()
                 {
                     event.prevent_default();
@@ -75,13 +74,12 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
 
     use_drop(move || {
         #[cfg(feature = "web")]
-        if let Some(closure) = t_key_closure.write().take() {
-            if let Some(window) = web_sys::window() {
+        if let Some(closure) = t_key_closure.write().take()
+            && let Some(window) = web_sys::window() {
                 let _ = window
                     .remove_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
             }
             // closure drops here AFTER removeEventListener — slot safe to reclaim
-        }
     });
 
     // Clear cached file paths when repo or git_ref changes
@@ -99,8 +97,8 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
         use_effect(move || {
             let is_open = *show_fuzzy_finder.read();
             let paths_empty = all_file_paths.read().is_empty();
-            if is_open && paths_empty {
-                if let Some(repo) = repo_signal.read().clone() {
+            if is_open && paths_empty
+                && let Some(repo) = repo_signal.read().clone() {
                     let ref_str = git_ref_for_finder.clone();
                     let cache_key = finder_cache_key.read().clone();
                     spawn(async move {
@@ -126,11 +124,10 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         }
                     });
                 }
-            }
         });
     }
 
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path),
         move |(naddr, git_ref, path)| {
@@ -138,14 +135,14 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             if !client_initialized {
                 return;
             }
-            let current_gen = gen.bump();
+            let current_gen = stale_gen.bump();
             spawn(async move {
                 loading.set(true);
                 error.set(None);
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Repository not found: {}", e)));
@@ -153,42 +150,41 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 };
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
-                if !git_service::GitService::is_initialized() {
-                    if let Err(e) = git_service::GitService::init().await {
-                        if gen.current() != current_gen {
+                if !git_service::GitService::is_initialized()
+                    && let Err(e) = git_service::GitService::init().await {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to initialize git: {}", e)));
                         loading.set(false);
                         return;
                     }
-                }
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 match git_service().list_files(&repo, &path, Some(&git_ref)).await {
                     Ok(entries) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         files.set(entries);
                     }
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to load files: {}", e)));
                     }
                 }
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 if let Ok(branch_list) = git_service().get_branches(&repo).await {
-                    if gen.current() != current_gen {
+                    if stale_gen.current() != current_gen {
                         return;
                     }
                     branches.set(branch_list);

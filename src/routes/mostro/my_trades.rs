@@ -78,11 +78,10 @@ pub fn MostroMyTrades() -> Element {
                 }
             }
             // 3. RestoreSession for non-terminal gaps
-            if !crate::stores::mostro::is_restore_in_progress() {
-                if let Err(e) = crate::stores::mostro::request_restore().await {
+            if !crate::stores::mostro::is_restore_in_progress()
+                && let Err(e) = crate::stores::mostro::request_restore().await {
                     log::warn!("My Trades self-heal: restore failed: {e}");
                 }
-            }
         });
     });
 

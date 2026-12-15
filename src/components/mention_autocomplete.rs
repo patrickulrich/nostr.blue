@@ -197,12 +197,11 @@ pub fn MentionAutocomplete(props: MentionAutocompleteProps) -> Element {
     };
     let sync_cursor_position = move || {
         let text = props.content.read().clone();
-        if let Some(cursor_pos) = get_cursor_position(&textarea_id.read(), &text) {
-            if let Some(mut signal) = props.cursor_position {
+        if let Some(cursor_pos) = get_cursor_position(&textarea_id.read(), &text)
+            && let Some(mut signal) = props.cursor_position {
                 let cursor_utf8 = utf16_to_utf8_index(&text, cursor_pos);
                 signal.set(cursor_utf8);
             }
-        }
     };
     let handle_keyup = move |_| {
         sync_cursor_position();
@@ -382,11 +381,10 @@ fn insert_mention(
         };
 
         on_input.call(new_content.clone());
-        if let Some(mut ranges) = mention_ranges {
-            if let Some(range) = range {
+        if let Some(mut ranges) = mention_ranges
+            && let Some(range) = range {
                 ranges.write().push(range);
             }
-        }
         show_autocomplete.set(false);
         if let Some(mut signal) = external_cursor_position {
             signal.set(new_cursor_byte_pos);
@@ -401,19 +399,16 @@ fn insert_mention(
 fn get_cursor_position(textarea_id: &str, current_text: &str) -> Option<usize> {
     #[cfg(feature = "web")]
     {
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(element) = document.get_element_by_id(textarea_id) {
-                    if let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(element) = document.get_element_by_id(textarea_id)
+                    && let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
                         return textarea
                             .selection_start()
                             .ok()
                             .flatten()
                             .map(|pos| pos as usize);
                     }
-                }
-            }
-        }
         None
     }
     #[cfg(not(feature = "web"))]
@@ -450,9 +445,9 @@ fn update_dropdown_position(
         if !has_cursor_position {
             return;
         }
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(element) = document.get_element_by_id(textarea_id) {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(element) = document.get_element_by_id(textarea_id) {
                     let rect = element.get_bounding_client_rect();
                     let viewport_width = window
                         .inner_width()
@@ -487,8 +482,6 @@ fn update_dropdown_position(
                     }
                     dropdown_left.set(rect.left());
                 }
-            }
-        }
     }
 }
 /// Render the autocomplete dropdown

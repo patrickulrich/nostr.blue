@@ -82,8 +82,7 @@ pub fn generate_unique_id() -> String {
     }
     #[cfg(feature = "native")]
     {
-        use rand::Rng;
-        let bytes: [u8; 16] = rand::thread_rng().gen();
+        let bytes: [u8; 16] = rand::random();
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 }

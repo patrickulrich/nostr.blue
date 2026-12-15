@@ -71,13 +71,12 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
         let station_id_clone = station_id.clone();
         move |_| {
             let player_state = MUSIC_PLAYER.read();
-            if let Some(ref current) = player_state.current_track {
-                if current.id == station_id_clone && player_state.is_playing {
+            if let Some(ref current) = player_state.current_track
+                && current.id == station_id_clone && player_state.is_playing {
                     drop(player_state);
                     music_player::toggle_play();
                     return;
                 }
-            }
             drop(player_state);
             let ranked_streams = get_ranked_stream_urls(&station.streams);
             if ranked_streams.is_empty() {

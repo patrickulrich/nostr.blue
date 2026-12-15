@@ -138,12 +138,11 @@ pub(super) fn render_account_info() -> Element {
                                 onclick: move |_| {
                                     if let Ok(app_keys_str) = storage::get::<
                                         String,
-                                    >("nostr_app_keys") {
-                                        if let Ok(keys) = nostr::key::Keys::parse(&app_keys_str) {
+                                    >("nostr_app_keys")
+                                        && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str) {
                                             let npub = keys.public_key().to_bech32().unwrap();
                                             copy_to_clipboard(npub, "App public key");
                                         }
-                                    }
                                 },
                                 "📋 Copy"
                             }

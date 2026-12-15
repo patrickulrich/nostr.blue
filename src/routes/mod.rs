@@ -991,7 +991,7 @@ fn handle_android_back(navigator: dioxus::router::Navigator, current_route: &Rou
 }
 
 #[cfg(target_os = "android")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPressed(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
@@ -1249,11 +1249,10 @@ fn LayoutBackgroundWatchers() -> Element {
                 let urls = crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
                 if !urls.is_empty() {
                     bg_dm_relays.set(urls);
-                    if !crate::stores::dms::has_synced() {
-                        if let Err(e) = crate::stores::dms::init_dms().await {
+                    if !crate::stores::dms::has_synced()
+                        && let Err(e) = crate::stores::dms::init_dms().await {
                             log::debug!("Background initial DM sync skipped/failed: {e}");
                         }
-                    }
                 }
                 if !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty() {
                     let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;

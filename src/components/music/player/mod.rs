@@ -98,13 +98,13 @@ pub fn PersistentMusicPlayer() -> Element {
         use_future(move || async move {
             let mut last_flushed_gen = 0u64;
             loop {
-                let gen = music_player::queue_save_gen();
-                if gen != last_flushed_gen {
+                let generation = music_player::queue_save_gen();
+                if generation != last_flushed_gen {
                     crate::platform::timer::sleep_ms(1200).await;
                     let latest = music_player::queue_save_gen();
-                    if latest == gen {
+                    if latest == generation {
                         music_player::persist_queue_snapshot();
-                        last_flushed_gen = gen;
+                        last_flushed_gen = generation;
                     }
                 } else {
                     crate::platform::timer::sleep_ms(250).await;
@@ -225,8 +225,8 @@ pub fn PersistentMusicPlayer() -> Element {
             let media_url = track.media_url.clone();
             let is_hls = media_url.to_lowercase().contains(".m3u8");
             spawn(async move {
-                if is_hls {
-                    if let Err(e) = ensure_audio_hls_manager().await {
+                if is_hls
+                    && let Err(e) = ensure_audio_hls_manager().await {
                         if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
@@ -238,7 +238,6 @@ pub fn PersistentMusicPlayer() -> Element {
                         }
                         return;
                     }
-                }
                 let audio_id_json = serde_json::to_string(&audio_id)
                     .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
                 let media_url_json =
@@ -419,7 +418,7 @@ pub fn PersistentMusicPlayer() -> Element {
         let last_time = last_synced_time();
         if (current_time - last_time).abs() > 0.5 {
             last_synced_time.set(current_time);
-            let gen = seek_gen.bump();
+            let generation = seek_gen.bump();
             is_seeking.set(true);
             spawn(async move {
                 {
@@ -441,7 +440,7 @@ pub fn PersistentMusicPlayer() -> Element {
                     let _ = document::eval(&script).await;
                 }
                 crate::platform::timer::sleep_ms(500).await;
-                if seek_gen.current() == gen {
+                if seek_gen.current() == generation {
                     is_seeking.set(false);
                 }
             });
@@ -572,15 +571,12 @@ pub fn PersistentMusicPlayer() -> Element {
                 "#,
             )
             .await;
-            if let Ok(json_val) = result {
-                if let Some(json_str) = json_val.as_str() {
-                    if let Ok(now_playing) = serde_json::from_str::<NowPlaying>(json_str) {
-                        if now_playing.has_data() {
+            if let Ok(json_val) = result
+                && let Some(json_str) = json_val.as_str()
+                    && let Ok(now_playing) = serde_json::from_str::<NowPlaying>(json_str)
+                        && now_playing.has_data() {
                             music_player::set_now_playing(Some(now_playing));
                         }
-                    }
-                }
-            }
         }
     });
 
@@ -621,8 +617,8 @@ pub fn PersistentMusicPlayer() -> Element {
                 ontimeupdate: move |_evt| {
                     if !*is_seeking.read() {
                         #[cfg(feature = "web")]
-                        if let Some(target) = _evt.data.as_web_event().target() {
-                            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                        if let Some(target) = _evt.data.as_web_event().target()
+                            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                                 let current_time = audio.current_time();
                                 if !current_time.is_nan() {
                                     last_synced_time.set(current_time);
@@ -635,13 +631,12 @@ pub fn PersistentMusicPlayer() -> Element {
                                     }
                                 }
                             }
-                        }
                     }
                 },
                 onloadedmetadata: move |_evt| {
                     #[cfg(feature = "web")]
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                    if let Some(target) = _evt.data.as_web_event().target()
+                        && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                             let duration = audio.duration();
                             if !duration.is_nan() {
                                 music_player::set_duration(duration);
@@ -651,7 +646,6 @@ pub fn PersistentMusicPlayer() -> Element {
                                 });
                             }
                         }
-                    }
                 },
                 onended: move |_| {
                     music_player::next_track();
@@ -679,8 +673,8 @@ pub fn PersistentMusicPlayer() -> Element {
                 ontimeupdate: move |_evt| {
                     if !*is_seeking.read() {
                         #[cfg(feature = "web")]
-                        if let Some(target) = _evt.data.as_web_event().target() {
-                            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                        if let Some(target) = _evt.data.as_web_event().target()
+                            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                                 let current_time = audio.current_time();
                                 if !current_time.is_nan() {
                                     last_synced_time.set(current_time);
@@ -693,13 +687,12 @@ pub fn PersistentMusicPlayer() -> Element {
                                     }
                                 }
                             }
-                        }
                     }
                 },
                 onloadedmetadata: move |_evt| {
                     #[cfg(feature = "web")]
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                    if let Some(target) = _evt.data.as_web_event().target()
+                        && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                             let duration = audio.duration();
                             if !duration.is_nan() {
                                 music_player::set_duration(duration);
@@ -709,7 +702,6 @@ pub fn PersistentMusicPlayer() -> Element {
                                 });
                             }
                         }
-                    }
                 },
                 onended: move |_| {
                     music_player::next_track();

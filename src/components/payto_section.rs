@@ -149,12 +149,11 @@ fn PayToChip(
     let click_target = target.clone();
     let click_toast = toast;
     let on_click = move |_| {
-        if is_lightning {
-            if let Some(handler) = on_zap.as_ref() {
+        if is_lightning
+            && let Some(handler) = on_zap.as_ref() {
                 handler.call(());
                 return;
             }
-        }
         open_target(click_target.clone(), click_toast);
     };
 

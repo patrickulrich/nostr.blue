@@ -69,11 +69,11 @@ pub fn CodePullViewer(note_id: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let gen = pr_gen.bump();
+            let generation = pr_gen.bump();
             pr_result.set(None);
             spawn(async move {
                 let result = fetch_pull_request(&note_id).await;
-                if pr_gen.current() == gen {
+                if pr_gen.current() == generation {
                     pr_result.set(Some(result));
                 }
             });
@@ -164,17 +164,16 @@ fn PRContent(
     let repo_gen = use_stale_guard();
     let repo_naddr = pr.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.bump();
+        let generation = repo_gen.bump();
         repo.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
-            if let Ok(r) = fetch_repository(&naddr).await {
-                if repo_gen.current() == gen {
+            if let Ok(r) = fetch_repository(&naddr).await
+                && repo_gen.current() == generation {
                     repo.set(Some(r));
                 }
-            }
         });
     }));
 
@@ -294,18 +293,18 @@ fn PRContent(
     let mut line_comment_error = use_signal(|| None::<String>);
     let line_comments_gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
-        let gen = line_comments_gen.bump();
+        let generation = line_comments_gen.bump();
         line_comments.set(Vec::new());
         line_comment_error.set(None);
         spawn(async move {
             match fetch_line_comments_by_id(&id).await {
                 Ok(lcs) => {
-                    if line_comments_gen.current() == gen {
+                    if line_comments_gen.current() == generation {
                         line_comments.set(lcs);
                     }
                 }
                 Err(e) => {
-                    if line_comments_gen.current() == gen {
+                    if line_comments_gen.current() == generation {
                         line_comment_error.set(Some(e));
                     }
                 }
@@ -918,19 +917,19 @@ fn PRContent(
                                     let id = pr_id_for_handler.clone();
                                     let author = pr_author_for_handler.clone();
                                     line_comment_error.set(None);
-                                    let gen = line_comments_gen.bump();
+                                    let generation = line_comments_gen.bump();
                                     spawn(async move {
                                         match publish_line_comment_by_id(&id, &author, &text, &file, line_num).await {
                                             Ok(_) => {
                                                 // Refresh line comments after publishing
                                                 match fetch_line_comments_by_id(&id).await {
                                                     Ok(lcs) => {
-                                                        if line_comments_gen.current() == gen {
+                                                        if line_comments_gen.current() == generation {
                                                             line_comments.set(lcs);
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        if line_comments_gen.current() == gen {
+                                                        if line_comments_gen.current() == generation {
                                                             log::warn!("Comment published but failed to refresh: {}", e);
                                                             line_comment_error.set(Some(format!("Comment published but failed to refresh: {}", e)));
                                                         }
@@ -938,7 +937,7 @@ fn PRContent(
                                                 }
                                             }
                                             Err(e) => {
-                                                if line_comments_gen.current() == gen {
+                                                if line_comments_gen.current() == generation {
                                                     line_comment_error.set(Some(format!("Failed to publish line comment: {}", e)));
                                                 }
                                             }
@@ -1067,7 +1066,7 @@ fn ConflictDetectionBanner(
     use_effect(use_reactive(
         (&diff_content, &parent_commit, &repo_key, &repo),
         move |(diff, parent, _repo_key, repo)| {
-            let gen = detect_gen.bump();
+            let generation = detect_gen.bump();
             conflicts.set(Vec::new());
             checking.set(false);
             if diff.is_empty() {
@@ -1078,7 +1077,7 @@ fn ConflictDetectionBanner(
                 checking.set(true);
                 spawn(async move {
                     let results = detect_conflicts(&r, &diff, &parent).await;
-                    if detect_gen.current() != gen {
+                    if detect_gen.current() != generation {
                         return;
                     }
                     conflicts.set(results);

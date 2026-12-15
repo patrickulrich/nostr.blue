@@ -464,11 +464,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, St
 
     let mut content_len = 0usize;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse::<usize>().unwrap_or(0);
             }
-        }
     }
     if content_len > 16 * 1024 * 1024 {
         return Err("body too large".to_string());

@@ -233,11 +233,10 @@ async fn send_routed(
                 )
                 .await;
                 for u in &eph.connected {
-                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u) {
-                        if !send_urls.contains(&parsed) {
+                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u)
+                        && !send_urls.contains(&parsed) {
                             send_urls.push(parsed);
                         }
-                    }
                 }
                 ephemeral_guard = Some(eph);
             }
@@ -457,14 +456,13 @@ pub async fn process_once() -> Result<(), String> {
                 if !matches!(e.status, QueueEventStatus::Pending) {
                     return false;
                 }
-                if e.retry_count > 0 {
-                    if let Some(last) = e.last_retry_at {
+                if e.retry_count > 0
+                    && let Some(last) = e.last_retry_at {
                         let due = last.saturating_add(retry_backoff_secs(e.retry_count));
                         if now_secs < due {
                             return false;
                         }
                     }
-                }
                 true
             })
             .take(MAX_EVENTS_PER_CYCLE)
@@ -530,21 +528,19 @@ pub async fn process_once() -> Result<(), String> {
         // but never reach a relay). Retry once without the local save; if
         // the corruption failure persists it is the gossip store (not
         // skippable per-call) — schedule a cache rebuild + reload.
-        if let Err(msg) = &result {
-            if crate::utils::db_corruption::is_corruption_error(msg) {
+        if let Err(msg) = &result
+            && crate::utils::db_corruption::is_corruption_error(msg) {
                 log::warn!(
                     "[PQ] corruption-class failure for {}: {} — retrying without local DB save",
                     event.event_id,
                     msg
                 );
                 result = send_routed(&client, &event, &event_obj, true, send_timeout).await;
-                if let Err(retry_msg) = &result {
-                    if crate::utils::db_corruption::is_corruption_error(retry_msg) {
+                if let Err(retry_msg) = &result
+                    && crate::utils::db_corruption::is_corruption_error(retry_msg) {
                         schedule_corruption_recovery(retry_msg).await;
                     }
-                }
             }
-        }
 
         match result {
             Ok(output) => {
@@ -856,14 +852,12 @@ pub fn resume_gossip_propagation() {
                     }
                 }
                 "done" | "skipped" => {
-                    if let Some(ts_str) = event.metadata.get("auto_remove_after") {
-                        if let Ok(ts) = ts_str.parse::<i64>() {
-                            if now_ts >= ts {
+                    if let Some(ts_str) = event.metadata.get("auto_remove_after")
+                        && let Ok(ts) = ts_str.parse::<i64>()
+                            && now_ts >= ts {
                                 deque(&event.id).await;
                                 continue;
                             }
-                        }
-                    }
                     schedule_auto_remove(&event.id, 30);
                 }
                 _ => {

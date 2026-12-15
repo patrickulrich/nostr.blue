@@ -1074,14 +1074,13 @@ impl IndexedDbDatabase {
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
         let mut results = Vec::new();
         for js_val in js_values_array.into_iter() {
-            if !js_val.is_undefined() && !js_val.is_null() {
-                if let Some(json_str) = js_val.as_string() {
+            if !js_val.is_undefined() && !js_val.is_null()
+                && let Some(json_str) = js_val.as_string() {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {
                         Self::make_error(format!("JSON deserialization error: {}", e))
                     })?;
                     results.push(deserialized);
                 }
-            }
         }
         Ok(results)
     }
@@ -1112,14 +1111,13 @@ impl IndexedDbDatabase {
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
         let mut results = Vec::new();
         for (key_js, val_js) in js_keys_array.into_iter().zip(js_values_array) {
-            if !val_js.is_undefined() && !val_js.is_null() {
-                if let (Some(key_str), Some(json_str)) = (key_js.as_string(), val_js.as_string()) {
+            if !val_js.is_undefined() && !val_js.is_null()
+                && let (Some(key_str), Some(json_str)) = (key_js.as_string(), val_js.as_string()) {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {
                         Self::make_error(format!("JSON deserialization error: {}", e))
                     })?;
                     results.push((key_str, deserialized));
                 }
-            }
         }
         Ok(results)
     }
@@ -1949,21 +1947,18 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let filtered: Vec<ProofInfo> = all_proofs
             .into_iter()
             .filter(|proof_info| {
-                if let Some(ref filter_mint_url) = mint_url {
-                    if &proof_info.mint_url != filter_mint_url {
+                if let Some(ref filter_mint_url) = mint_url
+                    && &proof_info.mint_url != filter_mint_url {
                         return false;
                     }
-                }
-                if let Some(ref filter_unit) = unit {
-                    if &proof_info.unit != filter_unit {
+                if let Some(ref filter_unit) = unit
+                    && &proof_info.unit != filter_unit {
                         return false;
                     }
-                }
-                if let Some(ref states) = state {
-                    if !states.contains(&proof_info.state) {
+                if let Some(ref states) = state
+                    && !states.contains(&proof_info.state) {
                         return false;
                     }
-                }
                 if let Some(ref filter_conditions) = spending_conditions {
                     match &proof_info.spending_condition {
                         Some(proof_condition) => {
@@ -2052,21 +2047,18 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let filtered: Vec<Transaction> = all_transactions
             .into_iter()
             .filter(|transaction| {
-                if let Some(ref filter_mint_url) = mint_url {
-                    if &transaction.mint_url != filter_mint_url {
+                if let Some(ref filter_mint_url) = mint_url
+                    && &transaction.mint_url != filter_mint_url {
                         return false;
                     }
-                }
-                if let Some(ref filter_direction) = direction {
-                    if &transaction.direction != filter_direction {
+                if let Some(ref filter_direction) = direction
+                    && &transaction.direction != filter_direction {
                         return false;
                     }
-                }
-                if let Some(ref filter_unit) = unit {
-                    if &transaction.unit != filter_unit {
+                if let Some(ref filter_unit) = unit
+                    && &transaction.unit != filter_unit {
                         return false;
                     }
-                }
                 true
             })
             .collect();
@@ -2324,12 +2316,11 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let legacy_prefix = format!("{}:{}:", primary_namespace, secondary_namespace);
         let mut out = std::collections::BTreeSet::new();
         for (k, _) in all {
-            if let Ok((p, s, key)) = serde_json::from_str::<(String, String, String)>(&k) {
-                if p == primary_namespace && s == secondary_namespace {
+            if let Ok((p, s, key)) = serde_json::from_str::<(String, String, String)>(&k)
+                && p == primary_namespace && s == secondary_namespace {
                     out.insert(key);
                     continue;
                 }
-            }
             if let Some(rest) = k.strip_prefix(&legacy_prefix) {
                 out.insert(rest.to_string());
             }

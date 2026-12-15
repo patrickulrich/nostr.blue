@@ -70,13 +70,12 @@ pub fn score_local_match(event: &Event, terms: &[String]) -> Option<u32> {
                 if !MATCHABLE_TAG_NAMES.contains(&tag.kind()) {
                     continue;
                 }
-                if let Some(value) = tag.content() {
-                    if value.to_lowercase().contains(term.as_str()) {
+                if let Some(value) = tag.content()
+                    && value.to_lowercase().contains(term.as_str()) {
                         score += 8;
                         matched = true;
                         break;
                     }
-                }
             }
         }
         if !matched {

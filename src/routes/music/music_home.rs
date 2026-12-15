@@ -136,11 +136,10 @@ pub fn MusicHome() -> Element {
                             }
                             let mut updated = unified_tracks.read().clone();
                             for track in updated.iter_mut() {
-                                if let TrackSource::Nostr { coordinate, .. } = &track.source {
-                                    if let Some(total) = zap_totals.get(coordinate) {
+                                if let TrackSource::Nostr { coordinate, .. } = &track.source
+                                    && let Some(total) = zap_totals.get(coordinate) {
                                         track.msat_total = Some(*total);
                                     }
-                                }
                             }
                             if matches!(tab_for_zaps, DiscoveryTab::Trending) {
                                 updated

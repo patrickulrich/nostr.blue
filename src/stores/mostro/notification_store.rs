@@ -134,12 +134,11 @@ pub fn mark_read(id: &str) {
     let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
     let mut changed = false;
-    if let Some(n) = list.iter_mut().find(|n| n.id == id) {
-        if n.read_at.is_none() {
+    if let Some(n) = list.iter_mut().find(|n| n.id == id)
+        && n.read_at.is_none() {
             n.read_at = Some(now);
             changed = true;
         }
-    }
     if changed {
         let snapshot = list.clone();
         drop(list);

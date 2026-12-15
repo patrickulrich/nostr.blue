@@ -140,8 +140,8 @@ pub fn SshKeyManager() -> Element {
                         return;
                     }
                     // Refresh the key list
-                    if let Some(pubkey_hex) = auth_store::get_pubkey() {
-                        if let Ok(pk) = PublicKey::from_hex(&pubkey_hex) {
+                    if let Some(pubkey_hex) = auth_store::get_pubkey()
+                        && let Ok(pk) = PublicKey::from_hex(&pubkey_hex) {
                             match ssh_keys::fetch_ssh_keys(&pk).await {
                                 Ok(k) => {
                                     if auth_store::get_pubkey() != captured_pubkey
@@ -155,7 +155,6 @@ pub fn SshKeyManager() -> Element {
                                 Err(e) => log::warn!("SSH key added but list refresh failed: {e}"),
                             }
                         }
-                    }
                     new_title.set(String::new());
                     new_key.set(String::new());
                     show_add_form.set(false);

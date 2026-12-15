@@ -698,11 +698,10 @@ pub fn ZapDistribution(
                         oninput: move |e| {
                             let val = e.value();
                             custom_amount.set(val.clone());
-                            if let Ok(n) = val.parse::<u64>() {
-                                if n > 0 {
+                            if let Ok(n) = val.parse::<u64>()
+                                && n > 0 {
                                     total_amount.set(n);
                                 }
-                            }
                         },
                     }
                 }

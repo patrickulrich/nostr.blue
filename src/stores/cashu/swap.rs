@@ -437,8 +437,8 @@ pub async fn execute_swap_with_nip60(
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    if !valid_created.is_empty() {
-        if let Err(e) = super::events::create_history_event(
+    if !valid_created.is_empty()
+        && let Err(e) = super::events::create_history_event(
             "in",
             output_value,
             valid_created.clone(),
@@ -448,7 +448,6 @@ pub async fn execute_swap_with_nip60(
         {
             log::error!("Failed to create history event: {}", e);
         }
-    }
     let publish_outcome = match publish_outcome {
         SwapPublishOutcome::Published { event_id } if !valid_created.is_empty() => {
             if let Some(client) = nostr_client::get_client() {

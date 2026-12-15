@@ -29,11 +29,10 @@ pub fn TopicsHome() -> Element {
     let list_generation = use_stale_guard();
 
     let _subscriptions = use_resource(move || async move {
-        if let Some(pk) = auth_store::get_pubkey() {
-            if let Ok(pubkey) = PublicKey::from_hex(&pk) {
+        if let Some(pk) = auth_store::get_pubkey()
+            && let Ok(pubkey) = PublicKey::from_hex(&pk) {
                 let _ = fetch_subscriptions(pubkey).await;
             }
-        }
     });
 
     use_effect(move || {

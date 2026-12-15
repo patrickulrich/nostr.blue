@@ -58,8 +58,8 @@ pub fn ExpandedSeekBar(current_time: f64, duration: f64) -> Element {
                         if gesture_id() != current_gesture {
                             return;
                         }
-                        if let Ok(val) = result {
-                            if let Some(arr) = val.as_array() {
+                        if let Ok(val) = result
+                            && let Some(arr) = val.as_array() {
                                 let left = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let width = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(1.0).max(1.0);
                                 let percent = arr.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -68,7 +68,6 @@ pub fn ExpandedSeekBar(current_time: f64, duration: f64) -> Element {
                                 scrub_position.set(Some(percent));
                                 is_scrubbing.set(true);
                             }
-                        }
                     });
                 },
                 onpointermove: move |evt: Event<PointerData>| {

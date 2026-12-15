@@ -556,8 +556,8 @@ async fn generate_wavlake_lnurl_invoice(
     let mut callback_url = params.callback.clone();
     let separator = if callback_url.contains('?') { "&" } else { "?" };
     callback_url.push_str(&format!("{}amount={}", separator, amount_millisats));
-    if !comment.is_empty() {
-        if let Some(max_comment) = params.comment_allowed {
+    if !comment.is_empty()
+        && let Some(max_comment) = params.comment_allowed {
             let truncated_comment = comment
                 .chars()
                 .take(max_comment as usize)
@@ -569,7 +569,6 @@ async fn generate_wavlake_lnurl_invoice(
                 ));
             }
         }
-    }
     log::info!(
         "Requesting invoice from callback: {}",
         redact_url(&callback_url)
@@ -600,15 +599,14 @@ async fn generate_wavlake_lnurl_invoice(
     if let Some(error) = &invoice_response.error {
         return Err(format!("Invoice generation failed: {}", error));
     }
-    if let Some(status) = &invoice_response.status {
-        if status.to_uppercase() == "ERROR" {
+    if let Some(status) = &invoice_response.status
+        && status.to_uppercase() == "ERROR" {
             let reason = invoice_response
                 .reason
                 .as_deref()
                 .unwrap_or("Unknown error");
             return Err(format!("Invoice generation failed: {}", reason));
         }
-    }
     let pr = invoice_response.pr.ok_or_else(|| {
         format!(
             "No invoice in response. Response size: {}",
@@ -834,8 +832,8 @@ async fn generate_v4v_single_invoice(
     let mut callback_url = pay_info.callback.clone();
     let separator = if callback_url.contains('?') { "&" } else { "?" };
     callback_url.push_str(&format!("{}amount={}", separator, amount_msats));
-    if !full_comment.is_empty() {
-        if let Some(max_comment) = pay_info.comment_allowed {
+    if !full_comment.is_empty()
+        && let Some(max_comment) = pay_info.comment_allowed {
             let max = max_comment as usize;
             let char_count = full_comment.chars().count();
             let text = if char_count <= max {
@@ -848,7 +846,6 @@ async fn generate_v4v_single_invoice(
                 callback_url.push_str(&format!("&comment={encoded}"));
             }
         }
-    }
     let client = crate::platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
     let response = client
@@ -866,15 +863,14 @@ async fn generate_v4v_single_invoice(
     if let Some(error) = &invoice_response.error {
         return Err(format!("Invoice generation failed: {}", error));
     }
-    if let Some(status) = &invoice_response.status {
-        if status.to_uppercase() == "ERROR" {
+    if let Some(status) = &invoice_response.status
+        && status.to_uppercase() == "ERROR" {
             let reason = invoice_response
                 .reason
                 .as_deref()
                 .unwrap_or("Unknown error");
             return Err(format!("Invoice generation failed: {}", reason));
         }
-    }
     let pr = invoice_response
         .pr
         .ok_or_else(|| "No invoice in response".to_string())?;

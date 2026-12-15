@@ -27,13 +27,11 @@ pub fn route_for_naddr(
 pub fn route_for_event(event: &Event) -> Route {
     let hex_id = event.id.to_hex();
 
-    if event.kind.is_addressable() {
-        if let Some(coord) = event.coordinate() {
-            if let Ok(naddr) = coord.to_bech32() {
+    if event.kind.is_addressable()
+        && let Some(coord) = event.coordinate()
+            && let Ok(naddr) = coord.to_bech32() {
                 return Route::AddressViewer { address: naddr };
             }
-        }
-    }
 
     Route::AddressViewer {
         address: note_route_id_with_kind(

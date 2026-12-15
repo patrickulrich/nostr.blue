@@ -337,12 +337,11 @@ pub fn fetch_wiki_page_by_identifier(
                 .await;
         match result {
             Ok(events) => {
-                if let Some(event) = events.iter().max_by_key(|e| e.created_at) {
-                    if let Some(page) = parse_wiki_page_event(event) {
+                if let Some(event) = events.iter().max_by_key(|e| e.created_at)
+                    && let Some(page) = parse_wiki_page_event(event) {
                         cache_wiki_page(page.clone());
                         return Ok(Some(page));
                     }
-                }
                 Ok(None)
             }
             Err(e) => {
@@ -367,12 +366,11 @@ pub async fn fetch_wiki_page(npub: &str, identifier: &str) -> StdResult<Option<C
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.iter().max_by_key(|e| e.created_at) {
-                if let Some(page) = parse_wiki_page_event(event) {
+            if let Some(event) = events.iter().max_by_key(|e| e.created_at)
+                && let Some(page) = parse_wiki_page_event(event) {
                     cache_wiki_page(page.clone());
                     return Ok(Some(page));
                 }
-            }
             Ok(None)
         }
         Err(e) => {
@@ -417,12 +415,11 @@ pub async fn fetch_wiki_page_by_naddr(naddr: &str) -> StdResult<Option<CachedWik
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.first() {
-                if let Some(page) = parse_wiki_page_event(event) {
+            if let Some(event) = events.first()
+                && let Some(page) = parse_wiki_page_event(event) {
                     cache_wiki_page(page.clone());
                     return Ok(Some(page));
                 }
-            }
             Ok(None)
         }
         Err(e) => Err(e),
@@ -537,11 +534,10 @@ pub async fn search_wiki_pages(
             if p.article.title.to_lowercase().contains(&query_lower) {
                 return true;
             }
-            if let Some(ref summary) = p.article.summary {
-                if summary.to_lowercase().contains(&query_lower) {
+            if let Some(ref summary) = p.article.summary
+                && summary.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
             if p.event.content.to_lowercase().contains(&query_lower) {
                 return true;
             }

@@ -32,26 +32,26 @@ pub fn CodeNotifications() -> Element {
         if pubkey.is_empty() {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         notifications.set(Vec::new());
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_code_notifications(50).await {
                 Ok(notifs) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     notifications.set(notifs);
                 }
                 Err(e) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     error.set(Some(e));
                 }
             }
-            if request_gen.current() == gen {
+            if request_gen.current() == generation {
                 loading.set(false);
             }
         });

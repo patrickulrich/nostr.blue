@@ -372,14 +372,13 @@ fn strip_handle(address: &str) -> &str {
 
 fn is_bitcoin_address(address: &str) -> bool {
     // Mainnet on-chain address (base58, bech32, bech32m).
-    if let Ok(unchecked) = bitcoin::Address::from_str(address) {
-        if unchecked
+    if let Ok(unchecked) = bitcoin::Address::from_str(address)
+        && unchecked
             .require_network(bitcoin::Network::Bitcoin)
             .is_ok()
         {
             return true;
         }
-    }
     // BIP-352 silent payment codes are also valid bitcoin targets.
     is_silent_payment_code(address)
 }

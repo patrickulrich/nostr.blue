@@ -701,11 +701,10 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
 }
 
 pub fn resolve_p2p_relay_urls() -> Vec<String> {
-    if let Some(cfg) = crate::stores::mostro::try_get_node_config() {
-        if !cfg.relays.is_empty() {
+    if let Some(cfg) = crate::stores::mostro::try_get_node_config()
+        && !cfg.relays.is_empty() {
             return cfg.relays;
         }
-    }
     p2p_urls::MOSTRO_DEFAULT_RELAYS
         .iter()
         .map(|s| s.to_string())

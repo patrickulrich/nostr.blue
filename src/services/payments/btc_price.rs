@@ -128,11 +128,10 @@ pub fn mostro_rates_are_fresh() -> bool {
 /// fall back to CoinGecko `BTC_PRICES`, then USD as a last resort.
 pub fn get_btc_price(currency: &str) -> Option<f64> {
     let upper = currency.to_uppercase();
-    if mostro_rates_are_fresh() {
-        if let Some(price) = MOSTRO_RATES.read().get(&upper).copied() {
+    if mostro_rates_are_fresh()
+        && let Some(price) = MOSTRO_RATES.read().get(&upper).copied() {
             return Some(price);
         }
-    }
     let prices = BTC_PRICES.read();
     prices
         .get(&upper)

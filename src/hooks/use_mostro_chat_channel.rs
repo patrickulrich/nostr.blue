@@ -149,11 +149,10 @@ pub fn use_mostro_chat_channel(
                         .await;
                         // The peer's device may be asleep: the push server
                         // wakes it.
-                        if wake_peer {
-                            if let Some(peer) = peer.as_ref() {
+                        if wake_peer
+                            && let Some(peer) = peer.as_ref() {
                                 crate::services::mostro_push::notify_peer(peer).await;
                             }
-                        }
                     }
                     Err(e) => log::warn!("chat wrap failed: {e}"),
                 }

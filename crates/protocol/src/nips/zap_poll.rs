@@ -93,11 +93,10 @@ impl ZapPoll {
 
         let value_minimum = tag_value(event, "value_minimum").and_then(|v| v.parse::<u64>().ok());
         let value_maximum = tag_value(event, "value_maximum").and_then(|v| v.parse::<u64>().ok());
-        if let (Some(min), Some(max)) = (value_minimum, value_maximum) {
-            if min > max {
+        if let (Some(min), Some(max)) = (value_minimum, value_maximum)
+            && min > max {
                 return None;
             }
-        }
 
         let consensus_threshold = tag_value(event, "consensus_threshold")
             .and_then(|v| v.parse::<u8>().ok())
@@ -134,16 +133,14 @@ impl ZapPoll {
             return false;
         }
         let amt = u128::from(amount_msats);
-        if let Some(min) = self.value_minimum {
-            if amt < u128::from(min) * 1_000 {
+        if let Some(min) = self.value_minimum
+            && amt < u128::from(min) * 1_000 {
                 return false;
             }
-        }
-        if let Some(max) = self.value_maximum {
-            if amt > u128::from(max) * 1_000 {
+        if let Some(max) = self.value_maximum
+            && amt > u128::from(max) * 1_000 {
                 return false;
             }
-        }
         true
     }
 
@@ -153,16 +150,14 @@ impl ZapPoll {
             return false;
         }
         let amt = u128::from(amount_sats) * 1_000;
-        if let Some(min) = self.value_minimum {
-            if amt < u128::from(min) * 1_000 {
+        if let Some(min) = self.value_minimum
+            && amt < u128::from(min) * 1_000 {
                 return false;
             }
-        }
-        if let Some(max) = self.value_maximum {
-            if amt > u128::from(max) * 1_000 {
+        if let Some(max) = self.value_maximum
+            && amt > u128::from(max) * 1_000 {
                 return false;
             }
-        }
         true
     }
 
@@ -284,26 +279,22 @@ pub fn build_zap_poll_event(params: &ZapPollBuildParams) -> Result<EventBuilder,
     if params.options.len() > 10 {
         return Err("Zap poll cannot have more than 10 options".to_string());
     }
-    if let Some(min) = params.value_minimum {
-        if min == 0 {
+    if let Some(min) = params.value_minimum
+        && min == 0 {
             return Err("Minimum sats must be at least 1".to_string());
         }
-    }
-    if let Some(max) = params.value_maximum {
-        if max == 0 {
+    if let Some(max) = params.value_maximum
+        && max == 0 {
             return Err("Maximum sats must be at least 1".to_string());
         }
-    }
-    if let (Some(min), Some(max)) = (params.value_minimum, params.value_maximum) {
-        if min > max {
+    if let (Some(min), Some(max)) = (params.value_minimum, params.value_maximum)
+        && min > max {
             return Err("Minimum sats cannot exceed maximum sats".to_string());
         }
-    }
-    if let Some(pct) = params.consensus_threshold {
-        if pct == 0 || pct > 100 {
+    if let Some(pct) = params.consensus_threshold
+        && (pct == 0 || pct > 100) {
             return Err("Consensus threshold must be between 1 and 100".to_string());
         }
-    }
 
     let mut tags: Vec<Tag> = Vec::with_capacity(params.options.len() + 4 + params.hashtags.len());
     for (idx, raw_label) in params.options.iter().enumerate() {

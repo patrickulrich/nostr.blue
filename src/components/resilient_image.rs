@@ -208,11 +208,10 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 loading: "{props.loading}",
                 onload: move |_evt: Event<ImageData>| {
                     loaded.set(true);
-                    if let Some(ref sha) = sha_for_load {
-                        if src_for_load != url_for_load {
+                    if let Some(ref sha) = sha_for_load
+                        && src_for_load != url_for_load {
                             blossom_uri::record_hit(sha, &src_for_load);
                         }
-                    }
                     #[cfg(feature = "web")]
                     {
                         // Work around upstream dioxus-web 0.7.10 bug in `events/load.rs`:
@@ -256,17 +255,15 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                             let script = format!(
                                 "const el = document.getElementById({dom_id_js}); return el ? [el.naturalWidth || 0, el.naturalHeight || 0] : [0, 0];"
                             );
-                            if let Ok(dims) = document::eval(&script).await {
-                                if !stale.is_stale(req) {
-                                    if let Some(arr) = dims.as_array() {
+                            if let Ok(dims) = document::eval(&script).await
+                                && !stale.is_stale(req)
+                                    && let Some(arr) = dims.as_array() {
                                         let w = arr.first().and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                                         let h = arr.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                                         if w > 0 && h > 0 {
                                             record_aspect_ratio(&url_key, w, h);
                                         }
                                     }
-                                }
-                            }
                         });
                     }
                 },
@@ -292,8 +289,8 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                     }
                     // Phase-2 Blossom failover: lazily fetch author's kind-10063
                     // Blossom servers once when a content-addressed SHA-256 is known.
-                    if !*author_servers_checked.peek() {
-                        if let (Some(sha), Some(author_hex)) =
+                    if !*author_servers_checked.peek()
+                        && let (Some(sha), Some(author_hex)) =
                             (sha_for_err.clone(), author_prop.clone())
                         {
                             author_servers_checked.set(true);
@@ -344,7 +341,6 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                             });
                             return;
                         }
-                    }
                     failed.set(true);
                     if let Some(handler) = on_all_failed {
                         handler.call(());

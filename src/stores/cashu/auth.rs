@@ -109,18 +109,16 @@ impl MintAuthState {
 pub fn parse_auth_from_mint_info(mint_info: &serde_json::Value) -> MintAuthState {
     let mut state = MintAuthState::default();
     if let Some(nuts) = mint_info.get("nuts") {
-        if let Some(nut21) = nuts.get("21") {
-            if let Ok(settings) = serde_json::from_value::<ClearAuthSettings>(nut21.clone()) {
+        if let Some(nut21) = nuts.get("21")
+            && let Ok(settings) = serde_json::from_value::<ClearAuthSettings>(nut21.clone()) {
                 state.clear_auth = Some(settings);
                 log::debug!("Mint supports Clear Auth (NUT-21)");
             }
-        }
-        if let Some(nut22) = nuts.get("22") {
-            if let Ok(settings) = serde_json::from_value::<BlindAuthSettings>(nut22.clone()) {
+        if let Some(nut22) = nuts.get("22")
+            && let Ok(settings) = serde_json::from_value::<BlindAuthSettings>(nut22.clone()) {
                 state.blind_auth = Some(settings);
                 log::debug!("Mint supports Blind Auth (NUT-22)");
             }
-        }
     }
     state.build_protected_map();
     state

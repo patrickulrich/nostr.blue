@@ -385,11 +385,10 @@ async fn fetch_commit_detail(owner: &str, repo: &str, sha: &str) -> Result<Commi
             let mut cache = c.borrow_mut();
             let mut order = order.borrow_mut();
             if !cache.contains_key(&cache_key) {
-                if order.len() >= COMMIT_CACHE_MAX {
-                    if let Some(oldest) = order.pop_front() {
+                if order.len() >= COMMIT_CACHE_MAX
+                    && let Some(oldest) = order.pop_front() {
                         cache.remove(&oldest);
                     }
-                }
                 order.push_back(cache_key.clone());
             }
             cache.insert(cache_key, detail.clone());

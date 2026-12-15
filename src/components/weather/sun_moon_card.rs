@@ -68,11 +68,10 @@ pub fn SunMoonCard(sunrise: String, sunset: String, utc_offset_seconds: i32) -> 
 fn parse_iso_to_hours(iso: &str) -> f64 {
     if let Some(time_part) = iso.split('T').nth(1) {
         let parts: Vec<&str> = time_part.split(':').collect();
-        if parts.len() >= 2 {
-            if let (Ok(h), Ok(m)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+        if parts.len() >= 2
+            && let (Ok(h), Ok(m)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
                 return h + m / 60.0;
             }
-        }
     }
     12.0
 }

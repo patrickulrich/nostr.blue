@@ -508,11 +508,10 @@ pub fn Home(list: String) -> Element {
                 log::debug!("Discarding stale feed request {}", token);
                 return;
             }
-            if is_wake_epoch {
-                if let Some(client) = nostr_client::get_client() {
+            if is_wake_epoch
+                && let Some(client) = nostr_client::get_client() {
                     relay::connection::revive_stale_pool(&client).await;
                 }
-            }
             let buffer_new_items = !refresh_changed;
             let base_ctx = FeedPhaseCtx {
                 feed_type,
@@ -623,7 +622,7 @@ pub fn Home(list: String) -> Element {
             realtime_started.set(false);
         }
         let since_timestamp = match &*feed_state.peek() {
-            DataState::Loaded(ref items) => items
+            DataState::Loaded(items) => items
                 .first()
                 .map(|i| i.sort_timestamp())
                 .unwrap_or_else(realtime_since_floor),
@@ -738,8 +737,8 @@ pub fn Home(list: String) -> Element {
 
     // Restore scroll position after feed content loads (popstate/back nav)
     use_effect(move || {
-        if let DataState::Loaded(items) = &*feed_state.read() {
-            if !items.is_empty() {
+        if let DataState::Loaded(items) = &*feed_state.read()
+            && !items.is_empty() {
                 let anchor = scroll_restore::HOME_SCROLL_ANCHOR.read();
                 if anchor.is_set {
                     let label = anchor.feed_type_label.clone();
@@ -758,7 +757,6 @@ pub fn Home(list: String) -> Element {
                     }
                 }
             }
-        }
     });
 
     // Viewport-aware engagement via IntersectionObserver + MutationObserver

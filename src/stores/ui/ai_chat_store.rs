@@ -116,15 +116,14 @@ pub fn current_account_key() -> String {
 }
 
 pub fn has_saved_conversation_context(state: &PersistedChatState) -> bool {
-    if let Some(active_id) = state.active_conversation_id.as_deref() {
-        if state
+    if let Some(active_id) = state.active_conversation_id.as_deref()
+        && state
             .conversations
             .iter()
             .any(|conversation| conversation.id == active_id)
         {
             return true;
         }
-    }
 
     !state.conversations.is_empty()
 }

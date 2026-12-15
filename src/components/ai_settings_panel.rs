@@ -322,11 +322,10 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                         {
                                             *existing = provider.clone();
                                         }
-                                        if original_id != provider.id {
-                                            if let Some(saved_model) = next_state.selected_model_by_provider.remove(original_id) {
+                                        if original_id != provider.id
+                                            && let Some(saved_model) = next_state.selected_model_by_provider.remove(original_id) {
                                                 next_state.selected_model_by_provider.insert(provider.id.clone(), saved_model);
                                             }
-                                        }
                                         if Some(current_selected.as_str()) == editing.as_deref() {
                                             next_state.selected_provider_id = provider.id.clone();
                                         }

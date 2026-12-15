@@ -89,11 +89,10 @@ impl ParsedQuery {
     }
 
     fn matches_issue(&self, issue: &Issue) -> bool {
-        if let Some(ref status) = self.status {
-            if issue.status != *status {
+        if let Some(ref status) = self.status
+            && issue.status != *status {
                 return false;
             }
-        }
         if !self.labels.is_empty()
             && !self
                 .labels
@@ -102,20 +101,18 @@ impl ParsedQuery {
         {
             return false;
         }
-        if let Some(ref author) = self.author {
-            if issue.pubkey != *author {
+        if let Some(ref author) = self.author
+            && issue.pubkey != *author {
                 return false;
             }
-        }
         true
     }
 
     fn matches_pr(&self, pr: &PullRequest) -> bool {
-        if let Some(ref status) = self.status {
-            if pr.status != *status {
+        if let Some(ref status) = self.status
+            && pr.status != *status {
                 return false;
             }
-        }
         if !self.labels.is_empty()
             && !self
                 .labels
@@ -124,20 +121,18 @@ impl ParsedQuery {
         {
             return false;
         }
-        if let Some(ref author) = self.author {
-            if pr.pubkey != *author {
+        if let Some(ref author) = self.author
+            && pr.pubkey != *author {
                 return false;
             }
-        }
         true
     }
 
     fn matches_repo(&self, repo: &Repository) -> bool {
-        if let Some(ref author) = self.author {
-            if repo.pubkey != *author {
+        if let Some(ref author) = self.author
+            && repo.pubkey != *author {
                 return false;
             }
-        }
         if !self.labels.is_empty()
             && !self
                 .labels
@@ -150,11 +145,10 @@ impl ParsedQuery {
     }
 
     fn matches_snippet(&self, snippet: &DisplaySnippet) -> bool {
-        if let Some(ref author) = self.author {
-            if snippet.pubkey != *author {
+        if let Some(ref author) = self.author
+            && snippet.pubkey != *author {
                 return false;
             }
-        }
         true
     }
 
@@ -208,7 +202,7 @@ pub fn CodeSearch(q: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         if q.is_empty() {
             repos.set(Some(Ok(vec![])));
             snippets.set(Some(Ok(vec![])));
@@ -266,7 +260,7 @@ pub fn CodeSearch(q: String) -> Element {
                     }
                 }
             );
-            if request_gen.current() != gen {
+            if request_gen.current() != generation {
                 return;
             }
             // Apply client-side filters and set results

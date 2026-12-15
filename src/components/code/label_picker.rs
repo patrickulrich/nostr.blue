@@ -115,10 +115,10 @@ pub fn LabelPicker(
                     },
                     onfocusout: move |_| {
                         // Delay hiding to check if focus moved within the component
-                        let gen = focus_gen.current();
+                        let generation = focus_gen.current();
                         spawn(async move {
                             crate::platform::timer::sleep_ms(200).await;
-                            if focus_gen.current() == gen {
+                            if focus_gen.current() == generation {
                                 show_suggestions.set(false);
                             }
                         });
@@ -156,10 +156,10 @@ pub fn LabelPicker(
                                             focus_gen.bump();
                                         },
                                         onfocusout: move |_| {
-                                            let gen = focus_gen.current();
+                                            let generation = focus_gen.current();
                                             spawn(async move {
                                                 crate::platform::timer::sleep_ms(200).await;
-                                                if focus_gen.current() == gen {
+                                                if focus_gen.current() == generation {
                                                     show_suggestions.set(false);
                                                 }
                                             });

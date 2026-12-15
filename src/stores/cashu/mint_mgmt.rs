@@ -165,8 +165,8 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
     let mut collisions = Vec::new();
     for keyset in new_keysets {
         let keyset_id = keyset.id.to_string();
-        if let Some(existing_mint) = existing_keyset_to_mint.get(&keyset_id) {
-            if existing_mint != new_mint_url {
+        if let Some(existing_mint) = existing_keyset_to_mint.get(&keyset_id)
+            && existing_mint != new_mint_url {
                 log::warn!(
                     "Keyset collision detected! Keyset {} exists on both {} and {}",
                     keyset_id,
@@ -179,7 +179,6 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
                     new_mint: new_mint_url.to_string(),
                 });
             }
-        }
     }
     if collisions.is_empty() {
         log::debug!("No keyset collisions found for {}", new_mint_url);
@@ -1393,8 +1392,8 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     for event in recommendation_events.iter() {
         for tag in event.tags.iter() {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
-            if values.first() == Some(&"u") {
-                if let Some(url) = values.get(1) {
+            if values.first() == Some(&"u")
+                && let Some(url) = values.get(1) {
                     let is_cashu = values.get(2).map(|t| *t == "cashu").unwrap_or(true);
                     if is_cashu && url.starts_with("http") {
                         let recommender = event.pubkey.to_hex();
@@ -1427,7 +1426,6 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
                         }
                     }
                 }
-            }
         }
     }
     let mut mints: Vec<DiscoveredMint> = mints_by_url.into_values().collect();

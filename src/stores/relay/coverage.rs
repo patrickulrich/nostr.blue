@@ -148,11 +148,10 @@ pub const MAX_TRACKED_PUBKEYS: usize = 5000;
 
 /// Make room for a new `key` in `map` when it is at [`MAX_TRACKED_PUBKEYS`].
 fn evict_if_at_cap<V>(map: &mut std::collections::HashMap<String, V>, key: &str) {
-    if !map.contains_key(key) && map.len() >= MAX_TRACKED_PUBKEYS {
-        if let Some(victim) = map.keys().next().cloned() {
+    if !map.contains_key(key) && map.len() >= MAX_TRACKED_PUBKEYS
+        && let Some(victim) = map.keys().next().cloned() {
             map.remove(&victim);
         }
-    }
 }
 
 pub static RELAY_COVERAGE: GlobalSignal<RelayCoverageMap> =
@@ -400,8 +399,8 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
         }
     }
 
-    if let Some(client) = nostr_client::get_client() {
-        if let Ok(pk) = PublicKey::from_hex(pubkey) {
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(pk) = PublicKey::from_hex(pubkey) {
             let filter = Filter::new().kind(Kind::RelayList).author(pk);
             if let Ok(events) = client.database().query(filter).await {
                 // Kind 10002 is replaceable: keep the newest event if several exist
@@ -429,7 +428,6 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
                 }
             }
         }
-    }
 
     match fetch_10002_from_network(pubkey, purpose).await {
         Some(urls) => urls,
@@ -743,15 +741,14 @@ pub fn record_relay_list_from_event_by_map(
 fn extract_and_record_hints(event: &nostr::event::Event) {
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("p") && slice.len() >= 3 {
-            if let Some(url) = slice.get(2) {
+        if slice.first().map(|s| s.as_str()) == Some("p") && slice.len() >= 3
+            && let Some(url) = slice.get(2) {
                 let url_str = url.as_str();
                 if url_str.starts_with("wss://") || url_str.starts_with("ws://") {
                     let pk = slice[1].as_str();
                     record_relay_hint(pk, url_str);
                 }
             }
-        }
     }
 }
 

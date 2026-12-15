@@ -69,27 +69,27 @@ fn next_upload_gen() -> u32 {
     })
 }
 
-fn clear_progress_if_gen_matches(gen: u32) {
-    if *UPLOAD_PROGRESS_GEN.read() == gen {
+fn clear_progress_if_gen_matches(generation: u32) {
+    if *UPLOAD_PROGRESS_GEN.read() == generation {
         *UPLOAD_PROGRESS.write() = None;
     }
 }
 
-fn set_progress_if_gen_matches(gen: u32, value: Option<f32>) {
-    if *UPLOAD_PROGRESS_GEN.read() == gen {
+fn set_progress_if_gen_matches(generation: u32, value: Option<f32>) {
+    if *UPLOAD_PROGRESS_GEN.read() == generation {
         *UPLOAD_PROGRESS.write() = value;
     }
 }
 
 struct UploadProgressGuard {
-    gen: u32,
+    generation: u32,
     clear_on_drop: bool,
 }
 
 impl UploadProgressGuard {
-    fn new(gen: u32) -> Self {
+    fn new(generation: u32) -> Self {
         Self {
-            gen,
+            generation,
             clear_on_drop: true,
         }
     }
@@ -102,7 +102,7 @@ impl UploadProgressGuard {
 impl Drop for UploadProgressGuard {
     fn drop(&mut self) {
         if self.clear_on_drop {
-            clear_progress_if_gen_matches(self.gen);
+            clear_progress_if_gen_matches(self.generation);
         }
     }
 }
@@ -473,10 +473,10 @@ pub async fn upload_image_with_meta(
     quality: u8,
     server_url: Option<String>,
 ) -> Result<UploadedMediaMeta, String> {
-    let gen = next_upload_gen();
-    let mut progress_guard = UploadProgressGuard::new(gen);
+    let generation = next_upload_gen();
+    let mut progress_guard = UploadProgressGuard::new(generation);
     log::info!("Uploading image: {} bytes, type: {}", data.len(), content_type);
-    set_progress_if_gen_matches(gen, Some(0.0));
+    set_progress_if_gen_matches(generation, Some(0.0));
     if nostr_client::get_signer().is_none() {
         return Err("Not authenticated. Please sign in to upload media.".to_string());
     }
@@ -494,7 +494,7 @@ pub async fn upload_image_with_meta(
             "Orienting & encoding image at {}% quality (stripping EXIF)",
             effective_quality
         );
-        set_progress_if_gen_matches(gen, Some(25.0));
+        set_progress_if_gen_matches(generation, Some(25.0));
         compress_image(data, content_type.clone(), effective_quality).await?
     } else {
         log::info!(
@@ -502,21 +502,21 @@ pub async fn upload_image_with_meta(
             content_type,
             quality
         );
-        set_progress_if_gen_matches(gen, Some(25.0));
+        set_progress_if_gen_matches(generation, Some(25.0));
         nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type)
     };
     // Dimensions & BlurHash describe the bytes as uploaded (post-orientation/compression).
     let dim = sniff_dimensions(&final_data);
     let blurhash = compute_blurhash(&final_data);
     log::info!("Final image size: {} bytes", final_data.len());
-    set_progress_if_gen_matches(gen, Some(50.0));
+    set_progress_if_gen_matches(generation, Some(50.0));
     let mut result = upload_blob_with_auth(
         final_data,
         content_type,
         "Upload image via nostr.blue".to_string(),
         50.0,
         server_url,
-        gen,
+        generation,
     )
     .await;
     if let Ok(meta) = result.as_mut() {
@@ -597,16 +597,16 @@ async fn upload_blob_with_auth(
     auth_content: String,
     start_progress: f32,
     server_url: Option<String>,
-    gen: u32,
+    generation: u32,
 ) -> Result<UploadedMediaMeta, String> {
-    let mut progress_guard = UploadProgressGuard::new(gen);
+    let mut progress_guard = UploadProgressGuard::new(generation);
     let signer =
         nostr_client::get_signer().ok_or("Not authenticated. Please sign in to upload.")?;
-    set_progress_if_gen_matches(gen, Some(start_progress));
+    set_progress_if_gen_matches(generation, Some(start_progress));
     let server_url = server_url.unwrap_or_else(get_primary_server);
     let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {}", e))?;
     log::info!("Uploading {} bytes to {} (BUD pipeline)", data.len(), server_url);
-    set_progress_if_gen_matches(gen, Some(start_progress + 25.0));
+    set_progress_if_gen_matches(generation, Some(start_progress + 25.0));
     let adapter = BlossomSignerAdapter(signer.as_nostr_signer());
     let auth_options = BlossomAuthorizationOptions {
         content: Some(auth_content),
@@ -617,13 +617,13 @@ async fn upload_blob_with_auth(
         upload_pipeline(&adapter, data, Some(content_type), auth_options, &url)
             .await
             .map_err(|e| format!("Upload failed: {e}"))?;
-    set_progress_if_gen_matches(gen, Some(100.0));
+    set_progress_if_gen_matches(generation, Some(100.0));
     log::info!("Upload successful: {} (path: {path:?})", descriptor.url);
     progress_guard.disarm();
     spawn(async move {
         crate::platform::timer::sleep_ms(1000).await;
         // Only clear if generation hasn't changed (no new upload started)
-        clear_progress_if_gen_matches(gen);
+        clear_progress_if_gen_matches(generation);
     });
     Ok(UploadedMediaMeta {
         url: descriptor.url.to_string(),
@@ -1006,21 +1006,21 @@ pub async fn upload_audio(
     content_type: String,
     server_url: Option<String>,
 ) -> Result<String, String> {
-    let gen = next_upload_gen();
-    let mut progress_guard = UploadProgressGuard::new(gen);
+    let generation = next_upload_gen();
+    let mut progress_guard = UploadProgressGuard::new(generation);
     log::info!(
         "Uploading audio: {} bytes, type: {}",
         data.len(),
         content_type
     );
-    set_progress_if_gen_matches(gen, Some(0.0));
+    set_progress_if_gen_matches(generation, Some(0.0));
     let result = upload_blob_with_auth(
         data,
         content_type,
         "Upload voice message via nostr.blue".to_string(),
         25.0,
         server_url,
-        gen,
+        generation,
     )
     .await;
     if result.is_ok() {
@@ -1059,14 +1059,14 @@ pub async fn upload_file_with_meta(
     content_type: String,
     server_url: Option<String>,
 ) -> Result<UploadedMediaMeta, String> {
-    let gen = next_upload_gen();
-    let mut progress_guard = UploadProgressGuard::new(gen);
+    let generation = next_upload_gen();
+    let mut progress_guard = UploadProgressGuard::new(generation);
     log::info!(
         "Uploading file: {} bytes, type: {}",
         data.len(),
         content_type
     );
-    set_progress_if_gen_matches(gen, Some(0.0));
+    set_progress_if_gen_matches(generation, Some(0.0));
     let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
     let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
     let dim = sniff_dimensions(&cleaned);
@@ -1081,7 +1081,7 @@ pub async fn upload_file_with_meta(
         "Upload file via nostr.blue".to_string(),
         25.0,
         server_url,
-        gen,
+        generation,
     )
     .await;
     if let Ok(meta) = result.as_mut() {
@@ -1106,16 +1106,16 @@ pub async fn upload_encrypted_blob(
     ciphertext: Vec<u8>,
     server_url: Option<String>,
 ) -> Result<String, String> {
-    let gen = next_upload_gen();
-    let mut progress_guard = UploadProgressGuard::new(gen);
-    set_progress_if_gen_matches(gen, Some(10.0));
+    let generation = next_upload_gen();
+    let mut progress_guard = UploadProgressGuard::new(generation);
+    set_progress_if_gen_matches(generation, Some(10.0));
     let meta = upload_blob_with_auth(
         ciphertext,
         "application/octet-stream".to_string(),
         "Upload encrypted attachment via nostr.blue".to_string(),
         25.0,
         server_url,
-        gen,
+        generation,
     )
     .await?;
     progress_guard.disarm();
@@ -1240,8 +1240,8 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         .author(pubkey)
         .kind(Kind::from(KIND_USER_BLOSSOM_SERVERS))
         .limit(1);
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             let servers = parse_server_tags(&event.tags);
             if !servers.is_empty() {
                 log::info!("Found {} Blossom servers in DB", servers.len());
@@ -1250,7 +1250,6 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
                 return Ok(servers);
             }
         }
-    }
     // Gate: ensure the user's NIP-65 outbox relays are in the pool before
     // fetching, so we query the right relays (not the bootstrap set).
     crate::stores::relay::wait_for_user_relays(
@@ -1783,11 +1782,10 @@ pub async fn mirror_file(
                 log::info!("Successfully mirrored to {}: {}", server, new_url);
                 new_mirrors.push(new_url.clone());
                 let mut items = MEDIA_ITEMS.write();
-                if let Some(item) = items.iter_mut().find(|i| i.sha256 == sha256) {
-                    if !item.mirrors.contains(&new_url) {
+                if let Some(item) = items.iter_mut().find(|i| i.sha256 == sha256)
+                    && !item.mirrors.contains(&new_url) {
                         item.mirrors.push(new_url);
                     }
-                }
             }
             Err(e) => {
                 log::warn!("Failed to mirror to {}: {}", server, e);

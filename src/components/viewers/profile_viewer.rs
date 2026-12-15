@@ -251,14 +251,13 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         let hex_for_stats = hex_pubkey.clone();
 
         spawn(async move {
-            if is_auth {
-                if let Ok(following) = nostr_client::is_following(hex_for_following).await {
+            if is_auth
+                && let Ok(following) = nostr_client::is_following(hex_for_following).await {
                     if rid.current() != current_id {
                         return;
                     }
                     is_following.set(following);
                 }
-            }
         });
         spawn(async move {
             if let Ok(contacts) = nostr_client::fetch_contacts(hex_pubkey).await {
@@ -266,13 +265,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     return;
                 }
                 following_count.set(contacts.len());
-                if is_auth {
-                    if let Some(ref my_pk) = my_pubkey {
-                        if let Ok(pk) = PublicKey::parse(my_pk) {
+                if is_auth
+                    && let Some(ref my_pk) = my_pubkey
+                        && let Ok(pk) = PublicKey::parse(my_pk) {
                             follows_you.set(contacts.contains(&pk.to_hex()));
                         }
-                    }
-                }
             }
         });
         spawn(async move {
@@ -407,16 +404,14 @@ pub fn ProfileViewer(pubkey: String) -> Element {
     {
         let pubkey_for_nip05 = pubkey.clone();
         use_effect(move || {
-            if let Some(metadata) = profile_data.read().as_ref() {
-                if let Some(nip05_str) = &metadata.nip05 {
-                    if !nip05_str.is_empty() {
+            if let Some(metadata) = profile_data.read().as_ref()
+                && let Some(nip05_str) = &metadata.nip05
+                    && !nip05_str.is_empty() {
                         let pk_hex = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_nip05)
                             .map(|p| p.to_hex())
                             .unwrap_or_else(|| pubkey_for_nip05.clone());
                         nip05::verify_nip05(&pk_hex, nip05_str);
                     }
-                }
-            }
         });
     }
 

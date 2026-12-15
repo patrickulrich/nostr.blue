@@ -835,8 +835,8 @@ where
     {
         if let Some(client) = nostr_client::get_client() {
             let ndb_filter = filter.clone().limit(NDB_FEED_LIMIT);
-            if let Ok(db_events) = client.database().query(ndb_filter).await {
-                if !db_events.is_empty() {
+            if let Ok(db_events) = client.database().query(ndb_filter).await
+                && !db_events.is_empty() {
                     let db_events: Vec<nostr::event::Event> =
                         db_events.into_iter().collect();
                     // E-tag-only reposts in the local DB are dropped by the
@@ -856,7 +856,6 @@ where
                     on_batch(db_items.clone());
                     all_items = db_items;
                 }
-            }
         }
     }
 
@@ -884,9 +883,9 @@ where
     // (only DEFAULT relays served the REQ, and followed authors mostly post
     // on their own write relays). Wait for a user read relay to connect
     // and retry once.
-    if all_items.is_empty() {
-        if let Some(client) = nostr_client::get_client() {
-            if !crate::stores::relay::any_user_read_relay_connected(&client).await {
+    if all_items.is_empty()
+        && let Some(client) = nostr_client::get_client()
+            && !crate::stores::relay::any_user_read_relay_connected(&client).await {
                 log::info!(
                     "Following stream empty with no user NIP-65 relays connected; waiting and retrying once"
                 );
@@ -906,8 +905,6 @@ where
                 )
                 .await;
             }
-        }
-    }
     // NIP-18 e-tag-only reposts dropped during the NDB pre-step / stream:
     // hydrate their originals in one bounded fetch so they join the page —
     // without this the feed cursor stays pinned below them and every load

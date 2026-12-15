@@ -28,16 +28,14 @@ struct UserEntry {
 }
 
 fn get_display_name_from_metadata(meta: &ProfileMetadata) -> String {
-    if let Some(name) = &meta.display_name {
-        if !name.trim().is_empty() {
+    if let Some(name) = &meta.display_name
+        && !name.trim().is_empty() {
             return name.clone();
         }
-    }
-    if let Some(name) = &meta.name {
-        if !name.trim().is_empty() {
+    if let Some(name) = &meta.name
+        && !name.trim().is_empty() {
             return name.clone();
         }
-    }
     truncate_pubkey(&meta.pubkey)
 }
 

@@ -97,11 +97,9 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
             .read()
             .as_ref()
             .and_then(|w| w.privkey.clone())
-        {
-            if let Ok(sk) = cdk::nuts::SecretKey::from_hex(&wallet_privkey) {
+            && let Ok(sk) = cdk::nuts::SecretKey::from_hex(&wallet_privkey) {
                 our_pubkeys.push(sk.public_key());
             }
-        }
         token_data
             .proofs
             .first()
@@ -271,8 +269,8 @@ pub async fn receive_tokens_with_options(
     let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
     match super::keyset::wallet_keyset_infos(&wallet).await {
         Ok(keysets) => {
-            if let Ok(proofs) = token.proofs(&keysets) {
-                if let Some(first_proof) = proofs.first() {
+            if let Ok(proofs) = token.proofs(&keysets)
+                && let Some(first_proof) = proofs.first() {
                     let keyset_id = first_proof.keyset_id;
                     if let Some(keyset_info) = keysets.iter().find(|k| k.id == keyset_id) {
                         if !keyset_info.active {
@@ -285,7 +283,6 @@ pub async fn receive_tokens_with_options(
                         log::warn!("Keyset {} not found on mint {}", keyset_id, mint_url);
                     }
                 }
-            }
         }
         Err(e) => {
             log::debug!("Could not fetch keysets to verify status: {}", e);
@@ -297,15 +294,15 @@ pub async fn receive_tokens_with_options(
         "Using {} P2PK signing keys for receive",
         p2pk_signing_keys.len()
     );
-    if log::log_enabled!(log::Level::Debug) {
-        if let Ok(keysets) = super::keyset::wallet_keyset_infos(&wallet).await {
-            if let Ok(proofs) = token.proofs(&keysets) {
+    if log::log_enabled!(log::Level::Debug)
+        && let Ok(keysets) = super::keyset::wallet_keyset_infos(&wallet).await
+            && let Ok(proofs) = token.proofs(&keysets) {
                 for proof in &proofs {
                     use cdk::nuts::SpendingConditions;
                     let spending_conditions: Option<SpendingConditions> =
                         (&proof.secret).try_into().ok();
-                    if let Some(conditions) = spending_conditions {
-                        if let Some(pubkeys) = conditions.pubkeys() {
+                    if let Some(conditions) = spending_conditions
+                        && let Some(pubkeys) = conditions.pubkeys() {
                             for pubkey in pubkeys {
                                 log::debug!(
                                     "Token P2PK locked to pubkey: {}",
@@ -313,11 +310,8 @@ pub async fn receive_tokens_with_options(
                                 );
                             }
                         }
-                    }
                 }
             }
-        }
-    }
     if !options.preimages.is_empty() {
         log::info!(
             "Using {} HTLC preimages for receive (NUT-14)",

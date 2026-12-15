@@ -112,16 +112,14 @@ pub fn parse_zap_poll_bounds(
     if max == Some(0) {
         return Err("Maximum sats must be at least 1".to_string());
     }
-    if let (Some(lo), Some(hi)) = (min, max) {
-        if lo > hi {
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi {
             return Err("Minimum sats cannot exceed maximum sats".to_string());
         }
-    }
-    if let Some(pct) = threshold {
-        if pct == 0 || pct > 100 {
+    if let Some(pct) = threshold
+        && (pct == 0 || pct > 100) {
             return Err("Consensus threshold must be between 1 and 100".to_string());
         }
-    }
     Ok(ZapPollBounds {
         value_minimum: min,
         value_maximum: max,

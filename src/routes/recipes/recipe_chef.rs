@@ -17,11 +17,10 @@ pub fn RecipeChef(npub: String) -> Element {
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut pagination_loading = use_signal(|| false);
     let pubkey_hex = use_memo(move || {
-        if npub.starts_with("npub") {
-            if let Ok(key) = PublicKey::from_bech32(&npub) {
+        if npub.starts_with("npub")
+            && let Ok(key) = PublicKey::from_bech32(&npub) {
                 return Some(key.to_hex());
             }
-        }
         if PublicKey::from_hex(&npub).is_ok() {
             return Some(npub.clone());
         }

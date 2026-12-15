@@ -99,12 +99,11 @@ fn record_following_sub_id(
     token: u64,
     sub_id: SubscriptionId,
 ) -> bool {
-    if let Some((active_token, _, ids)) = slot.borrow_mut().as_mut() {
-        if *active_token == token {
+    if let Some((active_token, _, ids)) = slot.borrow_mut().as_mut()
+        && *active_token == token {
             ids.push(sub_id);
             return true;
         }
-    }
     false
 }
 
@@ -450,11 +449,10 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
                         if let Some(guard) = global_guard {
                             guard.shutdown().await;
                         }
-                        if let Some((_, client, sub_ids)) = following_batch {
-                            if !sub_ids.is_empty() {
+                        if let Some((_, client, sub_ids)) = following_batch
+                            && !sub_ids.is_empty() {
                                 subscription_manager::unsubscribe_all(&client, &sub_ids).await;
                             }
-                        }
                     },
                 );
             }

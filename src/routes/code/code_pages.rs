@@ -10,27 +10,27 @@ pub fn CodePages() -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut search = use_signal(String::new);
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
 
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.bump();
+        let current_gen = stale_gen.bump();
         spawn(async move {
             loading.set(true);
             error.set(None);
             match pages::fetch_recent_pages(100).await {
                 Ok(m) => {
-                    if gen.current() != current_gen {
+                    if stale_gen.current() != current_gen {
                         return;
                     }
                     manifests.set(m);
                     loading.set(false);
                 }
                 Err(e) => {
-                    if gen.current() != current_gen {
+                    if stale_gen.current() != current_gen {
                         return;
                     }
                     error.set(Some(e));

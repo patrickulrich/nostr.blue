@@ -38,11 +38,9 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                 source_mint.set(new_source.clone());
             }
             if let Some(new_target) = select_valid_mint(&target, &current_mints, Some(&new_source))
-            {
-                if new_target != target {
+                && new_target != target {
                     target_mint.set(new_target);
                 }
-            }
         }
     });
     let source_balance = cashu::get_mint_balance(&source_mint.read().clone());

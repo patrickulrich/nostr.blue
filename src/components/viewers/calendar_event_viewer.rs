@@ -98,10 +98,9 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                         async fn fetch_parent_space_url(
                             unified_event: &UnifiedEvent,
                         ) -> Option<String> {
-                            if let UnifiedEvent::Live(LiveActivityEvent::Meeting(ref meeting)) =
+                            if let UnifiedEvent::Live(LiveActivityEvent::Meeting(meeting)) =
                                 unified_event
-                            {
-                                if let Some(ref space_coord) = meeting.space_coordinate {
+                                && let Some(space_coord) = &meeting.space_coordinate {
                                     let parts: Vec<&str> =
                                         space_coord.splitn(3, ':').collect();
                                     if parts.len() >= 3 {
@@ -112,8 +111,8 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                                     .identifier(parts[2]);
                                             let nip19 =
                                                 Nip19Coordinate::new(coordinate, vec![]);
-                                            if let Ok(naddr_str) = nip19.to_bech32() {
-                                                if let Ok(Some(UnifiedEvent::Live(
+                                            if let Ok(naddr_str) = nip19.to_bech32()
+                                                && let Ok(Some(UnifiedEvent::Live(
                                                     LiveActivityEvent::Space(space),
                                                 ))) = calendar_store::fetch_unified_event_by_naddr(
                                                     &naddr_str,
@@ -122,11 +121,9 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                                 {
                                                     return Some(space.service_url);
                                                 }
-                                            }
                                         }
                                     }
                                 }
-                            }
                             None
                         }
                         let (presence_result, parent_url) = futures::join!(
@@ -407,9 +404,9 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                             let is_calendar = evt.is_calendar_event();
                                             let event_id_hex = {
                                                 match evt {
-                                                    UnifiedEvent::Calendar(ref cal) => cal.event_id.clone(),
-                                                    UnifiedEvent::Live(crate::utils::nip53::LiveActivityEvent::Meeting(ref m)) => m.event_id.clone(),
-                                                    UnifiedEvent::Live(crate::utils::nip53::LiveActivityEvent::Space(ref s)) => s.event_id.clone(),
+                                                    UnifiedEvent::Calendar(cal) => cal.event_id.clone(),
+                                                    UnifiedEvent::Live(crate::utils::nip53::LiveActivityEvent::Meeting(m)) => m.event_id.clone(),
+                                                    UnifiedEvent::Live(crate::utils::nip53::LiveActivityEvent::Space(s)) => s.event_id.clone(),
                                                 }
                                             };
                                             let naddr_val = evt.naddr().to_string();
@@ -853,7 +850,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                 }
                             }
                         }
-                        if let UnifiedEvent::Calendar(ref cal_event) = evt {
+                        if let UnifiedEvent::Calendar(cal_event) = evt {
                             div { class: "border-t border-border pt-4 mt-4",
                                 button {
                                     class: "w-full flex items-center justify-center gap-2 px-4 py-2 text-sm rounded-lg border border-border hover:bg-accent transition",

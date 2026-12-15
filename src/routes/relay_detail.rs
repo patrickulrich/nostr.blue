@@ -98,8 +98,8 @@ fn fee_section_rows(fees: &[FeeSchedule]) -> Vec<String> {
             if let Some(period) = fee.period {
                 parts.push(format!("period {}", period));
             }
-            if let Some(kinds) = &fee.kinds {
-                if !kinds.is_empty() {
+            if let Some(kinds) = &fee.kinds
+                && !kinds.is_empty() {
                     let kinds = kinds
                         .iter()
                         .map(|kind| kind.to_string())
@@ -107,7 +107,6 @@ fn fee_section_rows(fees: &[FeeSchedule]) -> Vec<String> {
                         .join(", ");
                     parts.push(format!("kinds {}", kinds));
                 }
-            }
             parts.join(" • ")
         })
         .collect()
@@ -158,8 +157,8 @@ pub fn RelayDetail(relay_id: String) -> Element {
     });
 
     let relay_url_for_monitor = use_signal(|| {
-        let rid = detail.read().as_ref().and_then(|r| r.as_ref().ok()).map(|d| d.relay_url.clone()).unwrap_or_default();
-        rid
+        
+        detail.read().as_ref().and_then(|r| r.as_ref().ok()).map(|d| d.relay_url.clone()).unwrap_or_default()
     });
     let monitor_reports = use_signal(Vec::<nip66::RelayDiscoveryData>::new);
 

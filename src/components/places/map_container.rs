@@ -519,13 +519,11 @@ pub fn PlacesMapContainer() -> Element {
                 .join()
                 .await
                 .unwrap_or_default();
-                if click_result != "null" {
-                    if let Ok(click) = serde_json::from_str::<serde_json::Value>(&click_result) {
-                        if let (Some(clat), Some(clng)) = (click["lat"].as_f64(), click["lng"].as_f64()) {
+                if click_result != "null"
+                    && let Ok(click) = serde_json::from_str::<serde_json::Value>(&click_result)
+                        && let (Some(clat), Some(clng)) = (click["lat"].as_f64(), click["lng"].as_f64()) {
                             *places_store::PENDING_PLACE_COORDS.write() = Some((clat, clng));
                         }
-                    }
-                }
             }
         });
     });

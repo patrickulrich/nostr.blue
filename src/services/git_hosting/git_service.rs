@@ -23,8 +23,8 @@ fn redact_url_for_log(url: &str) -> String {
             parsed.to_string()
         }
         Err(_) => {
-            if url.contains('@') && url.contains(':') && !url.contains("://") {
-                if let Some(at_pos) = url.find('@') {
+            if url.contains('@') && url.contains(':') && !url.contains("://")
+                && let Some(at_pos) = url.find('@') {
                     let host_start = at_pos + 1;
                     if let Some(colon_pos) = url[host_start..].find(':') {
                         let host = &url[host_start..host_start + colon_pos];
@@ -35,7 +35,6 @@ fn redact_url_for_log(url: &str) -> String {
                         );
                     }
                 }
-            }
             if let Some(qmark_pos) = url.find('?') {
                 format!("{}?**REDACTED**", &url[..qmark_pos])
             } else {

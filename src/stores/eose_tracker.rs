@@ -85,21 +85,19 @@ impl EoseTracker {
                                             })
                                             .or_insert(now);
                                         // Cap tracked sub_id scopes to prevent unbounded growth.
-                                        if guard.scope_map.len() > 256 {
-                                            if let Some(evict) = guard.scope_map.keys().next().cloned() {
+                                        if guard.scope_map.len() > 256
+                                            && let Some(evict) = guard.scope_map.keys().next().cloned() {
                                                 guard.scope_map.remove(&evict);
                                             }
-                                        }
                                     }
                                 }
                                 Some(ClientNotification::Event { relay_url, .. }) => {
                                     let now = Timestamp::now().as_secs();
                                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(ts) = guard.eose_map.get_mut(relay_url.as_str()) {
-                                        if now > *ts {
+                                    if let Some(ts) = guard.eose_map.get_mut(relay_url.as_str())
+                                        && now > *ts {
                                             *ts = now;
                                         }
-                                    }
                                 }
                                 Some(ClientNotification::Shutdown) => break,
                                 // Stream ended (client shut down / dropped).
@@ -163,21 +161,19 @@ impl EoseTracker {
                                         }
                                     })
                                     .or_insert(now);
-                                if guard.scope_map.len() > 256 {
-                                    if let Some(evict) = guard.scope_map.keys().next().cloned() {
+                                if guard.scope_map.len() > 256
+                                    && let Some(evict) = guard.scope_map.keys().next().cloned() {
                                         guard.scope_map.remove(&evict);
                                     }
-                                }
                             }
                         }
                         Some(ClientNotification::Event { relay_url, .. }) => {
                             let now = Timestamp::now().as_secs();
                             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(ts) = guard.eose_map.get_mut(relay_url.as_str()) {
-                                if now > *ts {
+                            if let Some(ts) = guard.eose_map.get_mut(relay_url.as_str())
+                                && now > *ts {
                                     *ts = now;
                                 }
-                            }
                             if guard.eose_map.len() > 512 {
                                 // Evict the oldest 128 entries to keep memory bounded.
                                 let mut by_ts: Vec<(String, u64)> = guard

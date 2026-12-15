@@ -166,12 +166,11 @@ pub fn clear_all() {
 pub fn mark_auto_closed_by_release(dispute_id: &str) {
     let mut list = DISPUTES.write();
     let mut changed = false;
-    if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id) {
-        if matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress) {
+    if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id)
+        && matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress) {
             d.status = DisputeStatus::Settled;
             changed = true;
         }
-    }
     drop(list);
     if changed {
         log::debug!(
@@ -188,12 +187,11 @@ pub fn mark_auto_closed_by_release(dispute_id: &str) {
 pub fn mark_auto_closed_by_cancel(dispute_id: &str) {
     let mut list = DISPUTES.write();
     let mut changed = false;
-    if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id) {
-        if matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress) {
+    if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id)
+        && matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress) {
             d.status = DisputeStatus::SellerRefunded;
             changed = true;
         }
-    }
     drop(list);
     if changed {
         log::debug!(

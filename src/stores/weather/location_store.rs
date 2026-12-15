@@ -22,16 +22,14 @@ pub static LOCATIONS: GlobalSignal<Vec<SavedLocation>> = Signal::global(Vec::new
 pub static SELECTED_LOCATION_INDEX: GlobalSignal<usize> = Signal::global(|| 0);
 
 pub fn init_from_cache() {
-    if let Ok(locs) = storage::get::<Vec<SavedLocation>>(LOCATIONS_KEY) {
-        if !locs.is_empty() {
+    if let Ok(locs) = storage::get::<Vec<SavedLocation>>(LOCATIONS_KEY)
+        && !locs.is_empty() {
             *LOCATIONS.write() = locs;
         }
-    }
-    if let Ok(idx) = storage::get::<usize>(SELECTED_KEY) {
-        if idx < LOCATIONS.read().len() {
+    if let Ok(idx) = storage::get::<usize>(SELECTED_KEY)
+        && idx < LOCATIONS.read().len() {
             *SELECTED_LOCATION_INDEX.write() = idx;
         }
-    }
 }
 
 fn save_to_cache() {

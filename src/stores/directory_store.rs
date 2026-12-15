@@ -246,11 +246,10 @@ pub fn parse_drive_event(event: &NostrEvent) -> Option<DriveEvent> {
                 description = slice.get(1).map(|s| s.to_string());
             }
             Some("a") => {
-                if let Some(addr) = slice.get(1) {
-                    if addr.starts_with("30045:") {
+                if let Some(addr) = slice.get(1)
+                    && addr.starts_with("30045:") {
                         root_directories.push(addr.to_string());
                     }
-                }
             }
             _ => {}
         }
@@ -482,12 +481,11 @@ pub async fn fetch_drive_by_naddr(naddr: &str) -> StdResult<Option<DriveEvent>, 
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.first() {
-                if let Some(drive) = parse_drive_event(event) {
+            if let Some(event) = events.first()
+                && let Some(drive) = parse_drive_event(event) {
                     cache_drive(drive.clone());
                     return Ok(Some(drive));
                 }
-            }
             Ok(None)
         }
         Err(e) => Err(e),
@@ -517,12 +515,11 @@ pub async fn fetch_directory_by_address(
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.first() {
-                if let Some(dir) = parse_directory_event(event) {
+            if let Some(event) = events.first()
+                && let Some(dir) = parse_directory_event(event) {
                     cache_directory(dir.clone());
                     return Ok(Some(dir));
                 }
-            }
             Ok(None)
         }
         Err(e) => Err(e),
@@ -564,14 +561,12 @@ pub async fn fetch_drive_tree(naddr: &str) -> StdResult<DriveTree, String> {
 /// Recursively fetch subdirectories
 async fn fetch_subdirectories_recursive(tree: &mut DriveTree, directory: &DirectoryEvent) {
     for entry in &directory.entries {
-        if let DirectoryEntry::Subdirectory { address, .. } = entry {
-            if !tree.directories.contains_key(address) {
-                if let Ok(Some(subdir)) = fetch_directory_by_address(address).await {
+        if let DirectoryEntry::Subdirectory { address, .. } = entry
+            && !tree.directories.contains_key(address)
+                && let Ok(Some(subdir)) = fetch_directory_by_address(address).await {
                     tree.directories.insert(address.clone(), subdir.clone());
                     Box::pin(fetch_subdirectories_recursive(tree, &subdir)).await;
                 }
-            }
-        }
     }
 }
 /// Publish a new drive

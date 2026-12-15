@@ -606,14 +606,13 @@ impl Nip55Signer {
                     }
                     Self::clear_pending_result();
 
-                    if let Some(package) = package.as_deref() {
-                        if package != self.signer_package {
+                    if let Some(package) = package.as_deref()
+                        && package != self.signer_package {
                             return Err(SignerError::from(format!(
                                 "NIP-55 signer operation returned unexpected package {}",
                                 package
                             )));
                         }
-                    }
 
                     if rejected {
                         return Err(SignerError::from(

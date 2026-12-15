@@ -63,11 +63,10 @@ impl DuplicateSpamWindow {
         }
         let hash = fnv1a_64(normalized_body.as_bytes());
         if !self.seen_authors.contains_key(&hash) {
-            if self.order.len() >= self.cap {
-                if let Some(evicted) = self.order.pop_front() {
+            if self.order.len() >= self.cap
+                && let Some(evicted) = self.order.pop_front() {
                     self.seen_authors.remove(&evicted);
                 }
-            }
             self.order.push_back(hash);
         }
         let authors = self.seen_authors.entry(hash).or_default();

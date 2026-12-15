@@ -95,16 +95,14 @@ fn ThreadNode(
     )| {
         let post_id = post_id_for_check.clone();
         let author_pubkey = author_pubkey_for_check.clone();
-        if let Some(ref muted_set) = cached_muted_posts_reactive {
-            if let Ok(muted) = nostr_client::is_post_muted_cached(&post_id, muted_set) {
+        if let Some(ref muted_set) = cached_muted_posts_reactive
+            && let Ok(muted) = nostr_client::is_post_muted_cached(&post_id, muted_set) {
                 is_muted.set(Some(muted));
             }
-        }
-        if let Some(ref blocked_set) = cached_blocked_users_reactive {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
+        if let Some(ref blocked_set) = cached_blocked_users_reactive
+            && let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
                 is_author_blocked.set(Some(blocked));
             }
-        }
         if let Some(ref words_set) = cached_muted_words_reactive {
             if author_pubkey != my_pubkey_for_filter
                 && crate::utils::content_filter::contains_muted_word(

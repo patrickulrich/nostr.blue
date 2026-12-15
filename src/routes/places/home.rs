@@ -85,8 +85,8 @@ pub fn PlacesHome() -> Element {
     use_effect(move || {
         let loc = *user_location.read();
         let already = *places_loaded.read();
-        if let Some((lat, lon)) = loc {
-            if !already {
+        if let Some((lat, lon)) = loc
+            && !already {
                 loading_places.set(true);
                 let mut fetched = fetched_geohashes.write().clone();
                 let prefix = places::geohash_prefix(lat, lon, 3);
@@ -126,7 +126,6 @@ pub fn PlacesHome() -> Element {
                     places_loaded.set(true);
                 });
             }
-        }
     });
 
     let loc = *user_location.read();

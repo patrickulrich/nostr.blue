@@ -141,11 +141,10 @@ pub fn Modal(props: ModalProps) -> Element {
     // Once the caller has closed a modal it kept in the tree, the focus the
     // dialog returns outside its panel reads as another request, and is not.
     let on_open_change = move |next: bool| {
-        if !next && dismissible && shown && overlay.is_top() {
-            if let Some(on_close) = on_close {
+        if !next && dismissible && shown && overlay.is_top()
+            && let Some(on_close) = on_close {
                 on_close.call(());
             }
-        }
     };
 
     let (width, caller_class) = match (props.size, props.class.as_deref()) {
@@ -164,11 +163,10 @@ pub fn Modal(props: ModalProps) -> Element {
         .or_else(|| props.label.clone())
         .unwrap_or_else(|| "Dialog".to_string());
     let close = move |_| {
-        if dismissible {
-            if let Some(on_close) = on_close {
+        if dismissible
+            && let Some(on_close) = on_close {
                 on_close.call(());
             }
-        }
     };
 
     rsx! {

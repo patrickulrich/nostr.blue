@@ -67,7 +67,7 @@ fn pubkey_mirror() -> &'static std::sync::RwLock<Option<String>> {
 fn write_auth_state(state: AuthState) {
     *pubkey_mirror().write().expect("pubkey mirror poisoned") = state.pubkey.clone();
     #[cfg(not(test))]
-    if let (Some(ref pk), Some(ref method)) = (&state.pubkey, &state.login_method) {
+    if let (Some(pk), Some(method)) = (&state.pubkey, &state.login_method) {
         use crate::stores::account_roster::{self, RosterLoginMethod};
         let roster_method = match method {
             LoginMethod::PrivateKey => RosterLoginMethod::PrivateKey,
@@ -324,12 +324,11 @@ pub async fn restore_session_async() {
                 }
             }
             "read_only" => {
-                if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
-                    if let Err(e) = login_with_npub(&npub).await {
+                if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
+                    && let Err(e) = login_with_npub(&npub).await {
                         log::error!("Failed to restore read-only session: {}", e);
                         clear_auth();
                     }
-                }
             }
             #[cfg(feature = "mobile_platform")]
             "android_signer" => {
@@ -384,8 +383,7 @@ pub async fn restore_session_async() {
                             );
                             if let Ok(cached_pk) =
                                 crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
-                            {
-                                if let Ok(normalized_pk) =
+                                && let Ok(normalized_pk) =
                                     crate::utils::nips::nip19::normalize_pubkey(&cached_pk)
                                 {
                                     write_auth_state(AuthState {
@@ -394,7 +392,6 @@ pub async fn restore_session_async() {
                                         login_method: Some(LoginMethod::RemoteSigner),
                                     });
                                 }
-                            }
                             set_bunker_reconnect_error(Some(e));
                         }
                     }
@@ -768,8 +765,8 @@ async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google
         let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
     }
     let prev_account = AUTH_STATE.peek().pubkey.clone();
-    if let Some(ref prev) = prev_account {
-        if !prev.eq_ignore_ascii_case(incoming_pubkey_hex) {
+    if let Some(ref prev) = prev_account
+        && !prev.eq_ignore_ascii_case(incoming_pubkey_hex) {
             log::info!(
                 "Transitioning active session from {} to {}; resetting previous account state",
                 prev,
@@ -791,7 +788,6 @@ async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google
             crate::stores::signer::clear_signer();
             crate::stores::account_reset::reset_all_account_state_async().await;
         }
-    }
 }
 
 /// Login with private key (nsec) and encrypt with password (NIP-49)

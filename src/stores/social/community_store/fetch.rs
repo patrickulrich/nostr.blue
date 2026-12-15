@@ -35,12 +35,11 @@ pub async fn fetch_community_by_naddr(
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first() {
-        if let Some(community) = parse_community_event(event) {
+    if let Some(event) = events.first()
+        && let Some(community) = parse_community_event(event) {
             cache_community(community.clone());
             return Ok(Some(community));
         }
-    }
     Ok(None)
 }
 
@@ -62,12 +61,11 @@ pub async fn fetch_community_by_a_tag(
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first() {
-        if let Some(community) = parse_community_event(event) {
+    if let Some(event) = events.first()
+        && let Some(community) = parse_community_event(event) {
             cache_community(community.clone());
             return Ok(Some(community));
         }
-    }
     Ok(None)
 }
 
@@ -264,15 +262,14 @@ pub async fn fetch_user_communities(
     let mut communities = Vec::new();
     let user_pk_str = user_pubkey.to_lowercase();
     for event in owned_events.into_iter() {
-        if let Some(community) = parse_community_event(&event) {
-            if seen.insert(community.a_tag.clone()) {
+        if let Some(community) = parse_community_event(&event)
+            && seen.insert(community.a_tag.clone()) {
                 communities.push(community);
             }
-        }
     }
     for event in mod_events.into_iter() {
-        if let Some(community) = parse_community_event(&event) {
-            if community
+        if let Some(community) = parse_community_event(&event)
+            && community
                 .moderators
                 .iter()
                 .any(|m| m.to_lowercase() == user_pk_str)
@@ -280,7 +277,6 @@ pub async fn fetch_user_communities(
             {
                 communities.push(community);
             }
-        }
     }
     let mut member_community_a_tags: HashSet<String> = HashSet::new();
     for event in member_events.into_iter() {
@@ -438,8 +434,8 @@ pub async fn search_communities(
         crate::stores::nostr_client::FetchProfile::Search,
     )
     .await;
-    if let Ok(events) = search_result {
-        if !events.is_empty() {
+    if let Ok(events) = search_result
+        && !events.is_empty() {
             let communities: Vec<Community> = events
                 .into_iter()
                 .filter_map(|e| parse_community_event(&e))
@@ -452,7 +448,6 @@ pub async fn search_communities(
             );
             return Ok(communities);
         }
-    }
     let fallback_filter = Filter::new()
         .kind(Kind::Custom(KIND_COMMUNITY_DEFINITION))
         .limit(500);

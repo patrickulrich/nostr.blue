@@ -234,20 +234,18 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                     }
                 }
             }
-            if let Some(addr) = msg.payload.get("shipping_address").and_then(|v| v.as_str()) {
-                if !addr.is_empty() {
+            if let Some(addr) = msg.payload.get("shipping_address").and_then(|v| v.as_str())
+                && !addr.is_empty() {
                     tags.push(Tag::custom("address",
                         vec![addr.to_string()],
                     ));
                 }
-            }
-            if let Some(ship) = msg.payload.get("shipping_option").and_then(|v| v.as_str()) {
-                if !ship.is_empty() {
+            if let Some(ship) = msg.payload.get("shipping_option").and_then(|v| v.as_str())
+                && !ship.is_empty() {
                     tags.push(Tag::custom("shipping",
                         vec![ship.to_string()],
                     ));
                 }
-            }
         }
         Some(OrderMessageType::PaymentRequest) => {
             if let (Some(m), Some(p)) = (
@@ -330,11 +328,10 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
     if !items.is_empty() {
         payload.insert("items".into(), serde_json::Value::Array(items));
     }
-    if let Some(amt) = first_tag_value(&rumor.tags, "amount") {
-        if let Ok(n) = amt.parse::<u64>() {
+    if let Some(amt) = first_tag_value(&rumor.tags, "amount")
+        && let Ok(n) = amt.parse::<u64>() {
             payload.insert("amount_sats".into(), n.into());
         }
-    }
     for (payload_key, tag_name) in [
         ("status", "status"),
         ("carrier", "carrier"),
@@ -813,9 +810,9 @@ pub async fn process_order_message(
         Some(OrderMessageType::PaymentRequest)
             | Some(OrderMessageType::StatusUpdate)
             | Some(OrderMessageType::ShippingUpdate)
-    ) {
-        if let Some(order) = BUYER_ORDERS.read().iter().find(|o| o.order_id == *order_id) {
-            if !sender_is_merchant(&order.merchant_pubkey, sender_pubkey) {
+    )
+        && let Some(order) = BUYER_ORDERS.read().iter().find(|o| o.order_id == *order_id)
+            && !sender_is_merchant(&order.merchant_pubkey, sender_pubkey) {
                 log::warn!(
                     "Ignoring {:?} for order {} from {} (not the merchant {})",
                     msg.get_type(),
@@ -825,14 +822,12 @@ pub async fn process_order_message(
                 );
                 return Ok(());
             }
-        }
-    }
     let updated_order: Option<ShopOrder> = match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => {
             log::info!("Received new order: {}", order_id);
-            if let Some(buyer) = sender_pubkey {
-                if let Some(items_value) = msg.payload.get("items") {
-                    if let Ok(items) = serde_json::from_value::<Vec<OrderItem>>(items_value.clone())
+            if let Some(buyer) = sender_pubkey
+                && let Some(items_value) = msg.payload.get("items")
+                    && let Ok(items) = serde_json::from_value::<Vec<OrderItem>>(items_value.clone())
                     {
                         let shipping_address = msg
                             .payload
@@ -885,8 +880,6 @@ pub async fn process_order_message(
                         add_seller_order(order).await;
                         log::info!("Added order {} to seller orders", order_id);
                     }
-                }
-            }
             None
         }
         Some(OrderMessageType::PaymentRequest) => {
@@ -940,8 +933,8 @@ pub async fn process_order_message(
                 if let Some(c) = carrier {
                     order.carrier = Some(c.to_string());
                 }
-                if let Some(s) = status_str {
-                    if let Some(ship_status) = ShippingStatus::from_str(s) {
+                if let Some(s) = status_str
+                    && let Some(ship_status) = ShippingStatus::from_str(s) {
                         order.shipping_status = Some(ship_status);
                         if ship_status == ShippingStatus::Shipped {
                             order.shipped_at = Some(msg.timestamp);
@@ -949,7 +942,6 @@ pub async fn process_order_message(
                             order.delivered_at = Some(msg.timestamp);
                         }
                     }
-                }
                 order.updated_at = msg.timestamp;
                 Some(order.clone())
             } else {
@@ -967,11 +959,10 @@ pub async fn process_order_message(
             None
         }
     };
-    if let Some(order) = updated_order {
-        if let Err(e) = update_persisted_order(&order).await {
+    if let Some(order) = updated_order
+        && let Err(e) = update_persisted_order(&order).await {
             log::warn!("Failed to persist order update to IndexedDB: {}", e);
         }
-    }
     Ok(())
 }
 

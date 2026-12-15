@@ -58,8 +58,8 @@ impl PaymentAddress {
                 domain: None,
             };
         }
-        if let Some((user, domain)) = lowercased.split_once('@') {
-            if !user.is_empty() && !domain.is_empty() && domain.contains('.') {
+        if let Some((user, domain)) = lowercased.split_once('@')
+            && !user.is_empty() && !domain.is_empty() && domain.contains('.') {
                 return Self {
                     original: address.to_string(),
                     address_type: AddressType::Lightning,
@@ -67,7 +67,6 @@ impl PaymentAddress {
                     domain: Some(domain.to_string()),
                 };
             }
-        }
         Self {
             original: address.to_string(),
             address_type: AddressType::Unknown,
@@ -176,15 +175,14 @@ pub async fn request_invoice(
         ));
     }
     let mut url = format!("{}?amount={}", lnurl_pay.callback, amount_msats);
-    if let Some(comment_text) = comment {
-        if lnurl_pay.comment_allowed > 0 {
+    if let Some(comment_text) = comment
+        && lnurl_pay.comment_allowed > 0 {
             let truncated: String = comment_text
                 .chars()
                 .take(lnurl_pay.comment_allowed as usize)
                 .collect();
             url.push_str(&format!("&comment={}", urlencoding::encode(&truncated)));
         }
-    }
     log::info!("Requesting invoice from: {}", url);
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?

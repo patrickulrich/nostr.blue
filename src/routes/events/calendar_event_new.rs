@@ -181,9 +181,9 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
     use_effect(move || {
         if edit_naddr.is_none() && !*draft_loaded.read() && !*is_edit_mode.read() {
             draft_loaded.set(true);
-            if let Some(pk) = auth_store::get_pubkey() {
-                if let Some(draft) = calendar_draft_store::read_calendar_draft(&pk) {
-                    if !draft.title.is_empty() {
+            if let Some(pk) = auth_store::get_pubkey()
+                && let Some(draft) = calendar_draft_store::read_calendar_draft(&pk)
+                    && !draft.title.is_empty() {
                         title.set(draft.title);
                         summary.set(draft.summary);
                         content.set(draft.content);
@@ -202,8 +202,6 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         timezone.set(draft.timezone);
                         participants.set(draft.participants);
                     }
-                }
-            }
         }
     });
     // Draft auto-save (only when NOT in edit mode)
@@ -339,9 +337,8 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             if let Some(input) = document
                 .get_element_by_id("ics-file-input")
                 .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-            {
-                if let Some(files) = input.files() {
-                    if let Some(file) = files.get(0) {
+                && let Some(files) = input.files()
+                    && let Some(file) = files.get(0) {
                         let size = file.size() as u64;
                         if size > MAX_ICS_FILE_SIZE {
                             error_message.set(Some(format!(
@@ -352,8 +349,6 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             return;
                         }
                     }
-                }
-            }
             spawn(async move {
                 if let Ok(content) = read_ics_file_content("ics-file-input").await {
                     let events = parse_ics(&content);
@@ -1412,13 +1407,10 @@ async fn read_ics_file_content(element_id: &str) -> Result<String, String> {
 /// Clear file input value to allow re-selecting the same file
 #[cfg(feature = "web")]
 fn clear_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(input_id) {
-                if let Ok(input) = element.dyn_into::<HtmlInputElement>() {
+    if let Some(window) = web_sys::window()
+        && let Some(document) = window.document()
+            && let Some(element) = document.get_element_by_id(input_id)
+                && let Ok(input) = element.dyn_into::<HtmlInputElement>() {
                     input.set_value("");
                 }
-            }
-        }
-    }
 }

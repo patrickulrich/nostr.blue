@@ -58,11 +58,10 @@ pub fn cross_ref_places_with_btcmap() {
 
     let mut places = PLACES.write();
     for place in places.iter_mut() {
-        if let Some(ref osm_ref) = place.osm_ref {
-            if let Some(btcmap_place) = osm_map.get(osm_ref) {
+        if let Some(ref osm_ref) = place.osm_ref
+            && let Some(btcmap_place) = osm_map.get(osm_ref) {
                 place.btcmap_match = Some(btcmap_place.clone());
             }
-        }
     }
 }
 

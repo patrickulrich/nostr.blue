@@ -359,21 +359,17 @@ pub async fn check_nip42_support() -> bool {
     };
 
     for url in &write_relays {
-        if let Ok(http_url) = relay_http_url(url) {
-            if let Ok(body) = fetch_nip11_body(&http_url).await {
-                if let Ok(doc) =
+        if let Ok(http_url) = relay_http_url(url)
+            && let Ok(body) = fetch_nip11_body(&http_url).await
+                && let Ok(doc) =
                     nostr::nips::nip11::RelayInformationDocument::from_json(&body)
-                {
-                    if doc
+                    && doc
                         .supported_nips
                         .as_ref()
                         .is_some_and(|nips| nips.contains(&42))
                     {
                         return true;
                     }
-                }
-            }
-        }
     }
     false
 }

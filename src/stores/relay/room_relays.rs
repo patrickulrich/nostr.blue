@@ -183,11 +183,10 @@ pub async fn cleanup_room_relays(client: &nostr_sdk::client::Client, urls: &[Str
         .map(|(url, _)| url.clone())
         .collect();
     for url in urls {
-        if let Ok(parsed) = RelayUrl::parse(url) {
-            if gossip_only.contains(&parsed) {
+        if let Ok(parsed) = RelayUrl::parse(url)
+            && gossip_only.contains(&parsed) {
                 let _ = client.remove_relay(parsed).force().await;
             }
-        }
     }
 }
 

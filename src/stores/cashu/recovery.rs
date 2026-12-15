@@ -34,11 +34,10 @@ fn get_unit_for_proofs(mint_url: &str, proofs: &[ProofData]) -> String {
         None => return "sat".to_string(),
     };
     let cache = MINT_CACHE.read();
-    if let Some(entry) = cache.get_mint(mint_url) {
-        if let Some(keyset) = entry.keysets.get(keyset_id) {
+    if let Some(entry) = cache.get_mint(mint_url)
+        && let Some(keyset) = entry.keysets.get(keyset_id) {
             return keyset.unit.clone();
         }
-    }
     log::debug!(
         "Keyset {} not in cache for {}, defaulting to sat",
         keyset_id,
@@ -1351,11 +1350,10 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
             e
         );
     }
-    if result.change_recovered > 0 || result.quotes_checked > 0 {
-        if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if (result.change_recovered > 0 || result.quotes_checked > 0)
+        && let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
             log::warn!("Failed to sync wallet state after melt recovery: {}", e);
         }
-    }
     log::info!(
         "In-flight melt recovery complete: {} checked, {} paid, {} sats recovered, {} errors",
         result.quotes_checked,
@@ -2033,12 +2031,11 @@ pub async fn process_pending_mint_quotes() -> Result<(usize, usize, u64), String
     let now = crate::platform::timestamp::now_secs();
     let mut expired_ids = Vec::new();
     for quote in &quotes {
-        if let Some(expiry) = quote.expiry {
-            if now >= expiry {
+        if let Some(expiry) = quote.expiry
+            && now >= expiry {
                 log::info!("Quote {} expired, removing", quote.quote_id);
                 expired_ids.push(quote.quote_id.clone());
             }
-        }
     }
     for id in &expired_ids {
         remove_expired_mint_quote(id);
@@ -2146,13 +2143,12 @@ pub async fn process_pending_melt_quotes() -> Result<(usize, usize, usize), Stri
     let now = crate::platform::timestamp::now_secs();
     for quote in quotes {
         checked += 1;
-        if let Some(expiry) = quote.expiry {
-            if now >= expiry {
+        if let Some(expiry) = quote.expiry
+            && now >= expiry {
                 log::info!("Melt quote {} expired, removing", quote.quote_id);
                 remove_expired_melt_quote(&quote.quote_id);
                 expired += 1;
             }
-        }
     }
     Ok((checked, 0, expired))
 }

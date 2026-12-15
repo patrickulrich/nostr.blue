@@ -160,11 +160,10 @@ pub fn update_issue_statuses(status_events: &[NostrEvent]) {
             for tag in event.tags.iter() {
                 if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
                     let target_id = id.to_hex();
-                    if let Some(issue) = cache.get_mut(&target_id) {
-                        if event.created_at.as_secs() > issue.created_at {
+                    if let Some(issue) = cache.get_mut(&target_id)
+                        && event.created_at.as_secs() > issue.created_at {
                             issue.status = status;
                         }
-                    }
                 }
             }
         }
@@ -209,11 +208,10 @@ pub fn update_pr_statuses(status_events: &[NostrEvent]) {
             for tag in event.tags.iter() {
                 if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
                     let target_id = id.to_hex();
-                    if let Some(pr) = cache.get_mut(&target_id) {
-                        if event.created_at.as_secs() > pr.created_at {
+                    if let Some(pr) = cache.get_mut(&target_id)
+                        && event.created_at.as_secs() > pr.created_at {
                             pr.status = status;
                         }
-                    }
                 }
             }
         }

@@ -150,8 +150,8 @@ async fn compute_mint_swap_fee(mint_url: &str, proofs: &[ProofData]) -> u64 {
     if proofs.is_empty() {
         return 0;
     }
-    if let Ok(wallet) = get_or_create_wallet(mint_url).await {
-        if let Ok(keysets) = wallet_keyset_infos(&wallet).await {
+    if let Ok(wallet) = get_or_create_wallet(mint_url).await
+        && let Ok(keysets) = wallet_keyset_infos(&wallet).await {
             let fee_by_id: HashMap<String, u64> = keysets
                 .into_iter()
                 .map(|ks| (ks.id.to_string(), ks.input_fee_ppk))
@@ -162,7 +162,6 @@ async fn compute_mint_swap_fee(mint_url: &str, proofs: &[ProofData]) -> u64 {
                     .map(|p| fee_by_id.get(&p.id).copied().unwrap_or(0)),
             );
         }
-    }
     super::keyset::calculate_proofs_fee(mint_url, proofs)
 }
 

@@ -159,7 +159,7 @@ pub fn Lists() -> Element {
                     DialogTitle { class: "text-xl font-bold mb-2", "Delete List?" }
                     p { class: "text-muted-foreground mb-6",
                         "Are you sure you want to delete \""
-                        {list_to_delete.read().as_ref().map(|l| l.name.as_str()).unwrap_or("")}
+                        {list_to_delete.read().as_ref().map(|l| l.name.clone()).unwrap_or_default()}
                         "\"? This action cannot be undone."
                     }
                     div { class: "flex gap-2 justify-end",

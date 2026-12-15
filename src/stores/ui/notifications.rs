@@ -535,7 +535,7 @@ fn clear_published_subscription_id(id: &SubscriptionId) {
 fn take_realtime_sub(generation: Option<u64>) -> Option<crate::stores::subscription_manager::SpawnedSubscription> {
     let mut slot = REALTIME_SUB.write();
     let owned = match slot.as_ref() {
-        Some((owner, _)) => generation.is_none_or(|gen| gen == *owner),
+        Some((owner, _)) => generation.is_none_or(|g| g == *owner),
         None => false,
     };
     if owned {
@@ -553,7 +553,7 @@ fn take_etag_qtag_subscriptions(
     let mut taken = Vec::new();
     let mut kept = Vec::new();
     for (owner, sub) in slot.drain(..) {
-        if generation.is_none_or(|gen| gen == owner) {
+        if generation.is_none_or(|g| g == owner) {
             taken.push(sub);
         } else {
             kept.push((owner, sub));

@@ -190,8 +190,8 @@ pub fn VoiceMessageCard(
     });
     #[cfg(feature = "web")]
     let _handle_timeupdate = move |_evt: Event<MediaData>| {
-        if let Some(target) = _evt.data.as_web_event().target() {
-            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+        if let Some(target) = _evt.data.as_web_event().target()
+            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                 let time = audio.current_time();
                 if !time.is_nan() {
                     current_time.set(time);
@@ -200,14 +200,13 @@ pub fn VoiceMessageCard(
                     }
                 }
             }
-        }
     };
     #[cfg(not(feature = "web"))]
     let _handle_timeupdate = move |_: Event<MediaData>| {};
     #[cfg(feature = "web")]
     let _handle_loadedmetadata = move |_evt: Event<MediaData>| {
-        if let Some(target) = _evt.data.as_web_event().target() {
-            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+        if let Some(target) = _evt.data.as_web_event().target()
+            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                 let dur = audio.duration();
                 if !dur.is_nan() {
                     duration.set(dur);
@@ -217,7 +216,6 @@ pub fn VoiceMessageCard(
                 }
                 is_loading.set(false);
             }
-        }
     };
     #[cfg(not(feature = "web"))]
     let _handle_loadedmetadata = move |_: Event<MediaData>| {};
@@ -243,8 +241,8 @@ pub fn VoiceMessageCard(
                         "(function(){{var a=document.getElementById({id});if(!a)return null;return [a.currentTime||0,a.duration||0,a.ended];}})();",
                         id = id,
                     );
-                    if let Ok(v) = document::eval(&js).await {
-                        if let Some(arr) = v.as_array() {
+                    if let Ok(v) = document::eval(&js).await
+                        && let Some(arr) = v.as_array() {
                             let t = arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
                             let d = arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
                             let ended = arr.get(2).and_then(|x| x.as_bool()).unwrap_or(false);
@@ -262,7 +260,6 @@ pub fn VoiceMessageCard(
                                 current_time.set(0.0);
                             }
                         }
-                    }
                 }
             }
         });

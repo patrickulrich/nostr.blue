@@ -20,11 +20,9 @@ fn extract_root_from_event(
             marker,
             public_key,
         }) = Nip10Tag::try_from(tag)
-        {
-            if marker == Some(nostr::nips::nip10::Marker::Root) {
+            && marker == Some(nostr::nips::nip10::Marker::Root) {
                 return Some((Some(id.to_hex()), public_key, relay_hint.clone()));
             }
-        }
         None
     }) {
         return result;
@@ -36,11 +34,9 @@ fn extract_root_from_event(
             marker,
             public_key,
         }) = Nip10Tag::try_from(tag)
-        {
-            if marker.is_none() {
+            && marker.is_none() {
                 return Some((Some(id.to_hex()), public_key, relay_hint.clone()));
             }
-        }
         None
     }) {
         return result;
@@ -137,18 +133,16 @@ pub async fn publish_picture_tracked(
             let prefix = format!("{key} ");
             fields.iter().any(|f| f.starts_with(&prefix))
         };
-        if !has_field(&imeta_fields, "m") {
-            if let Some(mime_type) = detect_mime_type(url) {
+        if !has_field(&imeta_fields, "m")
+            && let Some(mime_type) = detect_mime_type(url) {
                 imeta_fields.push(format!("m {}", mime_type));
             }
-        }
         // BUD-08: content-address the attachment so receivers can verify
         // bytes and resolve via BUD-10 mirrors.
-        if !has_field(&imeta_fields, "x") {
-            if let Some(hash) = nostr_blossom::bud03::extract_sha256(url) {
+        if !has_field(&imeta_fields, "x")
+            && let Some(hash) = nostr_blossom::bud03::extract_sha256(url) {
                 imeta_fields.push(format!("x {}", hash));
             }
-        }
         tags.push(Tag::custom("imeta", imeta_fields));
     }
     if !location.is_empty() {
@@ -310,16 +304,14 @@ pub fn story_tags(
             fields.push(format!("m {m}"));
         }
     }
-    if let Some((w, h)) = dim {
-        if !has(&fields, "dim") {
+    if let Some((w, h)) = dim
+        && !has(&fields, "dim") {
             fields.push(format!("dim {w}x{h}"));
         }
-    }
-    if !has(&fields, "x") {
-        if let Some(hash) = nostr_blossom::bud03::extract_sha256(media_url) {
+    if !has(&fields, "x")
+        && let Some(hash) = nostr_blossom::bud03::extract_sha256(media_url) {
             fields.push(format!("x {hash}"));
         }
-    }
 
     let alt = if is_video { "24-hour story video" } else { "24-hour story photo" };
     let mut tags: Vec<Tag> = vec![
@@ -443,16 +435,14 @@ pub async fn publish_video_tracked(
             _ => None,
         }
     };
-    if !has_field(&imeta_fields, "m") {
-        if let Some(mime) = video_mime {
+    if !has_field(&imeta_fields, "m")
+        && let Some(mime) = video_mime {
             imeta_fields.push(format!("m {}", mime));
         }
-    }
-    if !has_field(&imeta_fields, "x") {
-        if let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url) {
+    if !has_field(&imeta_fields, "x")
+        && let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url) {
             imeta_fields.push(format!("x {}", hash));
         }
-    }
     if !thumbnail_url.is_empty() && !has_field(&imeta_fields, "image") {
         imeta_fields.push(format!("image {}", thumbnail_url));
     }
@@ -629,14 +619,13 @@ pub async fn publish_voice_message_reply_tracked(
     imeta_fields.push(format!("m {}", final_mime_type));
     tags.push(Tag::custom("imeta", imeta_fields));
     tags.push(Tag::public_key(parent_pubkey));
-    if let Some(root_pk) = root_pubkey {
-        if root_pk != parent_pubkey {
+    if let Some(root_pk) = root_pubkey
+        && root_pk != parent_pubkey {
             let already_tagged = reply_to.tags.public_keys().any(|pk| pk == root_pk);
             if !already_tagged {
                 tags.push(Tag::public_key(root_pk));
             }
         }
-    }
     for public_key in reply_to.tags.public_keys() {
         if public_key != parent_pubkey {
             tags.push(Tag::public_key(public_key));

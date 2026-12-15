@@ -286,7 +286,7 @@ fn LongFormResolver(naddr: String) -> Element {
     let generation = use_stale_guard();
 
     use_effect(use_reactive!(|naddr| {
-        let gen = generation.bump();
+        let current_gen = generation.bump();
         let naddr_str = naddr.clone();
         spawn(async move {
             let state = match crate::utils::nips::nip19::parse_naddr(&naddr_str) {
@@ -318,7 +318,7 @@ fn LongFormResolver(naddr: String) -> Element {
                 }
                 Err(_) => AddressState::Article { naddr: naddr_str.clone() },
             };
-            if generation.current() == gen {
+            if generation.current() == current_gen {
                 resolved.set(Some(state));
             }
         });
@@ -567,11 +567,10 @@ async fn dispatch_long_form(
             .author(coord.coordinate.public_key)
             .identifier(identifier.to_string())
             .limit(1);
-        if let Ok(events) = client.database().query(filter).await {
-            if let Some(event) = events.into_iter().next() {
+        if let Ok(events) = client.database().query(filter).await
+            && let Some(event) = events.into_iter().next() {
                 return Ok(long_form_state_for_event(&event, naddr));
             }
-        }
     }
     Ok(AddressState::LongForm { naddr })
 }
@@ -594,11 +593,10 @@ async fn dispatch_event_by_kind(
     // that were already persisted via feeds/the sidebar even when the nevent
     // carried a kind hint, so the detail view gets a prefetched event instead
     // of re-fetching cold.
-    if let Some(client) = crate::stores::nostr_client::get_client() {
-        if let Ok(Some(event)) = client.database().event_by_id(&event_id).await {
+    if let Some(client) = crate::stores::nostr_client::get_client()
+        && let Ok(Some(event)) = client.database().event_by_id(&event_id).await {
             return dispatch_by_event_kind(event.kind.as_u16(), id_str, Some(event));
         }
-    }
 
     // DB miss. If we know the kind, render the appropriate viewer immediately;
     // it will fetch the event itself.
@@ -606,8 +604,8 @@ async fn dispatch_event_by_kind(
         // Kind 30023 needs the event itself: recipe discrimination reads the
         // t tags and the naddr is rebuilt from the coordinate. NoteViewer
         // would fetch by id anyway — same cost, wrong view.
-        if kind.as_u16() == 30023 {
-            if let Some(parsed) = parse_event_id(&event_id.to_hex()) {
+        if kind.as_u16() == 30023
+            && let Some(parsed) = parse_event_id(&event_id.to_hex()) {
                 return match fetch_event_targeted(parsed, std::time::Duration::from_secs(12))
                     .await
                 {
@@ -616,7 +614,6 @@ async fn dispatch_event_by_kind(
                     Err(e) => Err(e),
                 };
             }
-        }
         return dispatch_by_event_kind(kind.as_u16(), id_str, None);
     }
 

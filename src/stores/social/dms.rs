@@ -747,11 +747,10 @@ fn determine_partner_pubkey(
         // For NIP-17 the caller already unwrapped. Use the rumor p-tag
         // (the other party, when we sent) or fall back to the rumor author
         // (the other party, when we received).
-        if let Some(p) = rumor_p_tag {
-            if !p.is_empty() {
+        if let Some(p) = rumor_p_tag
+            && !p.is_empty() {
                 return Some(p.to_string());
             }
-        }
         None
     } else if event.pubkey.to_string() == our_pubkey {
         event
@@ -783,16 +782,14 @@ pub(crate) fn classify_nip17_conversation(
 
     let mut all_p_hex: Vec<String> = Vec::new();
     for tag in rumor.tags.iter() {
-        if tag.kind() == "p" {
-            if let Some(raw) = tag.content() {
-                if let Ok(pk) = PublicKey::parse(raw) {
+        if tag.kind() == "p"
+            && let Some(raw) = tag.content()
+                && let Ok(pk) = PublicKey::parse(raw) {
                     let h = pk.to_hex();
                     if !all_p_hex.contains(&h) {
                         all_p_hex.push(h);
                     }
                 }
-            }
-        }
     }
 
     // Verify we are actually a participant (either sender or tagged recipient).
@@ -1738,11 +1735,10 @@ async fn deliver_nip17_rumor(
                 .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
         )
     };
-    if let Some(rid) = rumor_id {
-        if let Some(rec) = DM_DELIVERY_STATUS.write().get_mut(&rid) {
+    if let Some(rid) = rumor_id
+        && let Some(rec) = DM_DELIVERY_STATUS.write().get_mut(&rid) {
             rec.status = final_status.clone();
         }
-    }
 
     match optimistic {
         Some((message, key)) => {
@@ -2021,8 +2017,8 @@ pub async fn send_dm_reaction(
         }
     }
     let own_urls = own_inbox_relay_urls(&client).await;
-    if !own_urls.is_empty() {
-        if let Ok(wrap) =
+    if !own_urls.is_empty()
+        && let Ok(wrap) =
             crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor).await
         {
             let _ = crate::stores::publish_queue::enqueue_targeted(
@@ -2033,7 +2029,6 @@ pub async fn send_dm_reaction(
             )
             .await;
         }
-    }
     let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
     upsert_dm_reaction(
         conversation_key,
@@ -2169,11 +2164,10 @@ pub async fn send_dm_with_temporary_keys(
 /// NIP-04 results are cached to avoid repeated signer popup spam.
 pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueError> {
     if let ConversationMessage::Nip17 { rumor, .. } = msg {
-        if rumor.kind.as_u16() == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE {
-            if let Some(meta) = msg.encrypted_file_attachment() {
+        if rumor.kind.as_u16() == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE
+            && let Some(meta) = msg.encrypted_file_attachment() {
                 return Ok(format!("[Encrypted attachment: {}]", meta.file_type));
             }
-        }
         log::debug!("Returning NIP-17 message content from rumor");
         return Ok(rumor.content.clone());
     }

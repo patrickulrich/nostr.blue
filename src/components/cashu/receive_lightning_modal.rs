@@ -151,8 +151,8 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
     use_effect(move || {
-        if let Some(q) = quote_info.read().as_ref() {
-            if !*is_polling.read() && success_message.read().is_none() {
+        if let Some(q) = quote_info.read().as_ref()
+            && !*is_polling.read() && success_message.read().is_none() {
                 let quote_id = q.quote_id.clone();
                 let mint_url = q.mint_url.clone();
                 is_polling.set(true);
@@ -343,7 +343,6 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                     }
                 });
             }
-        }
     });
     let on_generate = move |_| {
         if *is_generating.read() {

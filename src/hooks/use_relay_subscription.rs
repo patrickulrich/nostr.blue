@@ -380,26 +380,20 @@ fn spawn_fallback_listener(
                 }) => {
                     if subscription_id == sub_id
                         && recent.insert((subscription_id.clone(), event.id))
-                    {
-                        if let Ok(mut cb) = on_event.lock() {
+                        && let Ok(mut cb) = on_event.lock() {
                             cb(&event);
                         }
-                    }
                 }
                 Some(nostr_sdk::client::ClientNotification::Message { message, .. }) => {
                     if let nostr::message::relay::RelayMessage::Event {
                         subscription_id,
                         event,
                     } = message.as_ref()
-                    {
-                        if **subscription_id == sub_id
+                        && **subscription_id == sub_id
                             && recent.insert(((**subscription_id).clone(), event.id))
-                        {
-                            if let Ok(mut cb) = on_event.lock() {
+                            && let Ok(mut cb) = on_event.lock() {
                                 cb(event);
                             }
-                        }
-                    }
                 }
                 Some(nostr_sdk::client::ClientNotification::Shutdown) => break,
                 // Stream ended (client shut down / dropped).

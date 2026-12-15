@@ -171,12 +171,11 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
                 id = crate::platform::editor_dom::js_string_literal(&id)
             );
             let mut eval = dioxus::document::eval(&script);
-            if let Ok(outcome) = eval.recv::<String>().await {
-                if outcome == "error" && generation.current() == task_generation {
+            if let Ok(outcome) = eval.recv::<String>().await
+                && outcome == "error" && generation.current() == task_generation {
                     log::warn!("Video element {id} failed to load its source");
                     failed_sig.set(true);
                 }
-            }
         });
     }));
     failed
@@ -936,11 +935,10 @@ fn VideoInfo(
                         Kind::TextNote | Kind::Comment => replies += 1,
                         Kind::Reaction => {
                             likes += 1;
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                if event.pubkey.to_string() == *user_pk {
+                            if let Some(ref user_pk) = current_user_pubkey
+                                && event.pubkey.to_string() == *user_pk {
                                     user_has_liked = true;
                                 }
-                            }
                         }
                         Kind::ZapReceipt => {
                             if let Some(amount) = event.tags.iter().find_map(|tag| {
@@ -949,29 +947,22 @@ fn VideoInfo(
                                     let zap_request_json = tag_vec.get(1)?.as_str();
                                     if let Ok(zap_request) =
                                         serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                    {
-                                        if let Some(tags) =
+                                        && let Some(tags) =
                                             zap_request.get("tags").and_then(|t| t.as_array())
                                         {
                                             for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array() {
-                                                    if tag_vals.first().and_then(|v| v.as_str())
+                                                if let Some(tag_vals) = tag_array.as_array()
+                                                    && tag_vals.first().and_then(|v| v.as_str())
                                                         == Some("amount")
-                                                    {
-                                                        if let Some(amount_str) =
+                                                        && let Some(amount_str) =
                                                             tag_vals.get(1).and_then(|v| v.as_str())
-                                                        {
-                                                            if let Ok(millisats) =
+                                                            && let Ok(millisats) =
                                                                 amount_str.parse::<u64>()
                                                             {
                                                                 return Some(millisats / 1000);
                                                             }
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
-                                    }
                                 }
                                 None
                             }) {
@@ -1342,11 +1333,10 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
                         Kind::TextNote | Kind::Comment => replies += 1,
                         Kind::Reaction => {
                             likes += 1;
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                if event.pubkey.to_string() == *user_pk {
+                            if let Some(ref user_pk) = current_user_pubkey
+                                && event.pubkey.to_string() == *user_pk {
                                     user_has_liked = true;
                                 }
-                            }
                         }
                         Kind::ZapReceipt => {
                             if let Some(amount) = event.tags.iter().find_map(|tag| {
@@ -1355,29 +1345,22 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
                                     let zap_request_json = tag_vec.get(1)?.as_str();
                                     if let Ok(zap_request) =
                                         serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                    {
-                                        if let Some(tags) =
+                                        && let Some(tags) =
                                             zap_request.get("tags").and_then(|t| t.as_array())
                                         {
                                             for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array() {
-                                                    if tag_vals.first().and_then(|v| v.as_str())
+                                                if let Some(tag_vals) = tag_array.as_array()
+                                                    && tag_vals.first().and_then(|v| v.as_str())
                                                         == Some("amount")
-                                                    {
-                                                        if let Some(amount_str) =
+                                                        && let Some(amount_str) =
                                                             tag_vals.get(1).and_then(|v| v.as_str())
-                                                        {
-                                                            if let Ok(millisats) =
+                                                            && let Ok(millisats) =
                                                                 amount_str.parse::<u64>()
                                                             {
                                                                 return Some(millisats / 1000);
                                                             }
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
-                                    }
                                 }
                                 None
                             }) {

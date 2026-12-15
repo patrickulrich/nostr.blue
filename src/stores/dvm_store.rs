@@ -203,15 +203,13 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
             nostr_client::FetchProfile::Fast,
         )
         .await
-        {
-            if let Some(response) = responses.into_iter().next() {
+            && let Some(response) = responses.into_iter().next() {
                 log::info!("Received DVM response: {}", response.id.to_hex());
                 let feed_events = parse_feed_response(&response, &client).await?;
                 *DVM_FEED_EVENTS.write() = feed_events.clone();
                 *DVM_FEED_LOADING.write() = false;
                 return Ok(feed_events);
             }
-        }
         log::debug!(
             "Waiting for DVM response... attempt {}/{}",
             attempts,

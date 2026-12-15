@@ -78,7 +78,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.bump();
+        let generation = repo_gen.bump();
         repo_result.set(None);
         form_initialized.set(false);
         repo_name.set(String::new());
@@ -103,13 +103,13 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         new_topic.set(String::new());
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if repo_gen.current() == gen {
+            if repo_gen.current() == generation {
                 repo_result.set(Some(result));
             }
         });
     }));
-    if let Some(Ok(r)) = repo_result.read().as_ref() {
-        if !*form_initialized.read() {
+    if let Some(Ok(r)) = repo_result.read().as_ref()
+        && !*form_initialized.read() {
             repo_name.set(r.name.clone().unwrap_or_default());
             repo_description.set(r.description.clone().unwrap_or_default());
             clone_url.set(r.clone.first().cloned().unwrap_or_default());
@@ -128,7 +128,6 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
             form_initialized.set(true);
             unsaved.mark_saved(*content_hash.read());
         }
-    }
     let is_owner = if let Some(Ok(r)) = repo_result.read().as_ref() {
         auth.pubkey
             .as_ref()

@@ -82,18 +82,16 @@ impl PolicyState {
                 return Some(RejectedReason::Vanished);
             }
         }
-        if let Some(deleters) = self.deleted_ids.get(&event.id) {
-            if deleters.contains(&event.pubkey) {
+        if let Some(deleters) = self.deleted_ids.get(&event.id)
+            && deleters.contains(&event.pubkey) {
                 return Some(RejectedReason::Deleted);
             }
-        }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
-            if let Some(&deleted_at) = self.deleted_coords.get(&key) {
-                if event.created_at.as_secs() <= deleted_at {
+            if let Some(&deleted_at) = self.deleted_coords.get(&key)
+                && event.created_at.as_secs() <= deleted_at {
                     return Some(RejectedReason::Deleted);
                 }
-            }
         }
         None
     }
@@ -103,25 +101,22 @@ impl PolicyState {
         if event.is_expired_at(now) {
             return Some(RejectedReason::Expired);
         }
-        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey) {
-            if event.kind.as_u16() != KIND_REQUEST_TO_VANISH
+        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey)
+            && event.kind.as_u16() != KIND_REQUEST_TO_VANISH
                 && event.created_at.as_secs() <= vanished_at
             {
                 return Some(RejectedReason::Vanished);
             }
-        }
-        if let Some(deleters) = self.deleted_ids.get(&event.id) {
-            if deleters.contains(&event.pubkey) {
+        if let Some(deleters) = self.deleted_ids.get(&event.id)
+            && deleters.contains(&event.pubkey) {
                 return Some(RejectedReason::Deleted);
             }
-        }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
-            if let Some(&deleted_at) = self.deleted_coords.get(&key) {
-                if event.created_at.as_secs() <= deleted_at {
+            if let Some(&deleted_at) = self.deleted_coords.get(&key)
+                && event.created_at.as_secs() <= deleted_at {
                     return Some(RejectedReason::Deleted);
                 }
-            }
         }
         None
     }
@@ -208,8 +203,8 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Ok(mut stmt) = conn.prepare("SELECT event_id, author_pubkey FROM deleted_ids_v2") {
-            if let Ok(rows) = stmt.query_map([], |row| {
+        if let Ok(mut stmt) = conn.prepare("SELECT event_id, author_pubkey FROM deleted_ids_v2")
+            && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             }) {
                 for row in rows.flatten() {
@@ -220,11 +215,9 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                     }
                 }
             }
-        }
         if let Ok(mut stmt) =
             conn.prepare("SELECT kind, author_pubkey, d_tag, deleted_at FROM deleted_coords")
-        {
-            if let Ok(rows) = stmt.query_map([], |row| {
+            && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, u16>(0)?,
                     row.get::<_, String>(1)?,
@@ -238,11 +231,9 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                     }
                 }
             }
-        }
         if let Ok(mut stmt) =
             conn.prepare("SELECT author_pubkey, vanished_at FROM vanished_pubkeys")
-        {
-            if let Ok(rows) = stmt.query_map([], |row| {
+            && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?.max(0) as u64,
@@ -254,7 +245,6 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                     }
                 }
             }
-        }
         Ok(conn)
     }
 
@@ -402,11 +392,10 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
         Box::pin(async move {
             if let Some(event) = self.inner.event_by_id(event_id).await? {
                 let now = Timestamp::now();
-                if let Ok(st) = self.state.read() {
-                    if st.is_event_suppressed(&event, now).is_some() {
+                if let Ok(st) = self.state.read()
+                    && st.is_event_suppressed(&event, now).is_some() {
                         return Ok(DatabaseEventStatus::Deleted);
                     }
-                }
                 return Ok(DatabaseEventStatus::Saved);
             }
             // Do NOT return `Deleted` purely from `deleted_ids.contains_key`
@@ -428,11 +417,10 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                 return Ok(None);
             };
             let now = Timestamp::now();
-            if let Ok(st) = self.state.read() {
-                if st.is_event_suppressed(&event, now).is_some() {
+            if let Ok(st) = self.state.read()
+                && st.is_event_suppressed(&event, now).is_some() {
                     return Ok(None);
                 }
-            }
             Ok(Some(event))
         })
     }
@@ -462,11 +450,10 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
             if let Ok(st) = self.state.read() {
                 events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
             }
-            if let Some(limit) = requested_limit {
-                if events.len() > limit {
+            if let Some(limit) = requested_limit
+                && events.len() > limit {
                     events = events.into_iter().take(limit).collect();
                 }
-            }
             Ok(events)
         })
     }

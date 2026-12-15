@@ -45,11 +45,10 @@ fn get_limits_cache() -> &'static std::sync::Mutex<HashMap<String, MintLimits>> 
 }
 /// Fetch and cache mint limits
 pub async fn fetch_mint_limits(mint_url: &str) -> Result<MintLimits, String> {
-    if let Ok(cache) = get_limits_cache().lock() {
-        if let Some(limits) = cache.get(mint_url) {
+    if let Ok(cache) = get_limits_cache().lock()
+        && let Some(limits) = cache.get(mint_url) {
             return Ok(*limits);
         }
-    }
     let caps = get_mint_capabilities(mint_url).await?;
     let limits = MintLimits {
         max_inputs: caps.max_inputs.unwrap_or(DEFAULT_MAX_INPUTS),
@@ -64,11 +63,10 @@ pub async fn fetch_mint_limits(mint_url: &str) -> Result<MintLimits, String> {
 }
 /// Get cached limits or defaults
 pub fn get_cached_limits(mint_url: &str) -> MintLimits {
-    if let Ok(cache) = get_limits_cache().lock() {
-        if let Some(limits) = cache.get(mint_url) {
+    if let Ok(cache) = get_limits_cache().lock()
+        && let Some(limits) = cache.get(mint_url) {
             return *limits;
         }
-    }
     MintLimits::default()
 }
 /// Clear limits cache for a mint

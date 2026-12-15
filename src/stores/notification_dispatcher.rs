@@ -93,11 +93,10 @@ impl RecentEvents {
     pub(crate) fn insert(&mut self, key: (SubscriptionId, nostr::event::EventId)) -> bool {
         if self.seen.insert(key.clone()) {
             self.order.push_back(key);
-            if self.order.len() > Self::CAP {
-                if let Some(evicted) = self.order.pop_front() {
+            if self.order.len() > Self::CAP
+                && let Some(evicted) = self.order.pop_front() {
                     self.seen.remove(&evicted);
                 }
-            }
             true
         } else {
             false

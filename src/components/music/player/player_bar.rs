@@ -67,8 +67,8 @@ pub fn PlayerBar() -> Element {
                 let client_x = evt.client_coordinates().x;
                 let client_y = evt.client_coordinates().y;
                 spawn(async move {
-                    if let Some(window) = web_sys::window() {
-                        if let Some(document) = window.document() {
+                    if let Some(window) = web_sys::window()
+                        && let Some(document) = window.document() {
                             let element = document.element_from_point(client_x as f32, client_y as f32);
                             if let Some(el) = element {
                                 let closest_result = el.closest(".cursor-pointer");
@@ -82,17 +82,16 @@ pub fn PlayerBar() -> Element {
                                 let percent = ((client_x - left) / width).clamp(0.0, 1.0);
                                 let new_time = percent * duration;
                                 if new_time.is_finite() {
-                                    let gen = seek_gen.bump();
+                                    let generation = seek_gen.bump();
                                     is_seeking.set(true);
                                     music_player::seek_to(new_time);
                                     crate::platform::timer::sleep_ms(500).await;
-                                    if seek_gen.current() == gen {
+                                    if seek_gen.current() == generation {
                                         is_seeking.set(false);
                                     }
                                 }
                             }
                         }
-                    }
                 });
             }
         }
@@ -123,11 +122,11 @@ pub fn PlayerBar() -> Element {
                             .or_else(|| result.as_str().and_then(|s| s.parse::<f64>().ok()))
                             .unwrap_or(-1.0);
                         if new_time >= 0.0 && new_time.is_finite() {
-                            let gen = seek_gen.bump();
+                            let generation = seek_gen.bump();
                             is_seeking.set(true);
                             music_player::seek_to(new_time);
                             crate::platform::timer::sleep_ms(500).await;
-                            if seek_gen.current() == gen {
+                            if seek_gen.current() == generation {
                                 is_seeking.set(false);
                             }
                         }
@@ -174,11 +173,11 @@ pub fn PlayerBar() -> Element {
                             .or_else(|| result.as_str().and_then(|s| s.parse::<f64>().ok()))
                             .unwrap_or(-1.0);
                         if new_time >= 0.0 && new_time.is_finite() {
-                            let gen = seek_gen.bump();
+                            let generation = seek_gen.bump();
                             is_seeking.set(true);
                             music_player::seek_to(new_time);
                             crate::platform::timer::sleep_ms(500).await;
-                            if seek_gen.current() == gen {
+                            if seek_gen.current() == generation {
                                 is_seeking.set(false);
                             }
                         }

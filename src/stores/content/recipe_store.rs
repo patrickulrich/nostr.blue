@@ -348,12 +348,11 @@ pub async fn fetch_recipe_by_naddr(naddr: &str) -> StdResult<Option<CachedRecipe
         parsed.relay_hints,
     )
     .await?;
-    if let Some(event) = event {
-        if let Some(recipe) = parse_recipe_event(&event) {
+    if let Some(event) = event
+        && let Some(recipe) = parse_recipe_event(&event) {
             cache_recipe(recipe.clone());
             return Ok(Some(recipe));
         }
-    }
     Ok(None)
 }
 /// Fetch recipe engagement stats
@@ -494,11 +493,10 @@ pub async fn search_recipes(query: &str, limit: usize) -> StdResult<Vec<CachedRe
             if r.metadata.title.to_lowercase().contains(&query_lower) {
                 return true;
             }
-            if let Some(ref summary) = r.metadata.summary {
-                if summary.to_lowercase().contains(&query_lower) {
+            if let Some(ref summary) = r.metadata.summary
+                && summary.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
             for tag in &r.metadata.tags {
                 let tag_lower = tag.to_lowercase();
                 if tag_lower.contains(&query_lower) {
@@ -880,11 +878,10 @@ pub async fn fetch_collection_image(tag: &str) -> StdResult<Option<String>, Stri
     let filters = recipes_by_tag_filters(tag, 5, None);
     let events = fetch_with_multiple_filters(filters, Duration::from_secs(3)).await?;
     for event in events {
-        if let Some(recipe) = parse_recipe_event(&event) {
-            if let Some(img) = recipe.metadata.primary_image() {
+        if let Some(recipe) = parse_recipe_event(&event)
+            && let Some(img) = recipe.metadata.primary_image() {
                 return Ok(Some(img.clone()));
             }
-        }
     }
     Ok(None)
 }
@@ -917,8 +914,8 @@ pub async fn compute_popular_tags(limit: usize) -> StdResult<Vec<TagWithCount>, 
             continue;
         }
         for tag in event.tags.iter() {
-            if tag.kind() == "t" {
-                if let Some(content) = tag.content() {
+            if tag.kind() == "t"
+                && let Some(content) = tag.content() {
                     let tag_name = prefixes
                         .iter()
                         .find_map(|prefix| content.strip_prefix(prefix.as_str()));
@@ -937,7 +934,6 @@ pub async fn compute_popular_tags(limit: usize) -> StdResult<Vec<TagWithCount>, 
                         *tag_counts.entry(display_name).or_insert(0) += 1;
                     }
                 }
-            }
         }
     }
     let mut tags: Vec<TagWithCount> = tag_counts

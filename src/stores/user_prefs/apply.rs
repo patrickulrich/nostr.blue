@@ -74,17 +74,15 @@ pub async fn check_and_lock(
     // Layer 2: phantom-decrypt prevention (our own published event
     // echoing back via the subscription). For Cache/LocalDb/Relay sources
     // this check is irrelevant; only LiveSubscription sees our own echo.
-    if source == BlobSource::LiveSubscription {
-        if let Some(ref published_id) = *last_published.peek() {
-            if published_id == &event_id {
+    if source == BlobSource::LiveSubscription
+        && let Some(ref published_id) = *last_published.peek()
+            && published_id == &event_id {
                 log::debug!(
                     "apply_blob: skipping self-published event {event_id} \
                      (phantom-decrypt prevention)"
                 );
                 return None;
             }
-        }
-    }
     let guard = apply_mutex().lock().await;
     Some(ApplyGuard {
         _guard: guard,

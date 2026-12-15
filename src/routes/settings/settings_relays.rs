@@ -416,34 +416,29 @@ pub fn SettingsRelays() -> Element {
                 publishing.set(false);
                 return;
             }
-            if !indexer.is_empty() {
-                if let Err(e) = relay::publish_indexer_relays(indexer.clone(), client.clone()).await {
+            if !indexer.is_empty()
+                && let Err(e) = relay::publish_indexer_relays(indexer.clone(), client.clone()).await {
                     log::warn!("Failed to publish indexer relays: {}", e);
                 }
-            }
-            if !outbox.is_empty() {
-                if let Err(e) = relay::publish_outbox_relays(outbox.clone(), client.clone()).await {
+            if !outbox.is_empty()
+                && let Err(e) = relay::publish_outbox_relays(outbox.clone(), client.clone()).await {
                     log::warn!("Failed to publish outbox relays: {}", e);
                 }
-            }
             if let Err(e) = relay::publish_favorite_relays(favorites.clone(), client.clone()).await {
                 log::warn!("Failed to publish favorite relays: {}", e);
             }
-            if !proxy.is_empty() {
-                if let Err(e) = relay::publish_proxy_relays(proxy.clone(), client.clone()).await {
+            if !proxy.is_empty()
+                && let Err(e) = relay::publish_proxy_relays(proxy.clone(), client.clone()).await {
                     log::warn!("Failed to publish proxy relays: {}", e);
                 }
-            }
-            if !trusted.is_empty() {
-                if let Err(e) = relay::publish_trusted_relays(trusted.clone(), client.clone()).await {
+            if !trusted.is_empty()
+                && let Err(e) = relay::publish_trusted_relays(trusted.clone(), client.clone()).await {
                     log::warn!("Failed to publish trusted relays: {}", e);
                 }
-            }
-            if !broadcast.is_empty() {
-                if let Err(e) = relay::publish_broadcast_relays(broadcast.clone(), client.clone()).await {
+            if !broadcast.is_empty()
+                && let Err(e) = relay::publish_broadcast_relays(broadcast.clone(), client.clone()).await {
                     log::warn!("Failed to publish broadcast relays: {}", e);
                 }
-            }
             // v3 panic fix: scope the write guard. It used to live until the
             // end of this block — across reconcile_indexer_pool().await,
             // invalidate_search_relay_cache().await and the 3s status sleep —

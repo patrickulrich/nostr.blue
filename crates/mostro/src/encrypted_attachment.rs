@@ -177,22 +177,20 @@ impl AttachmentMeta {
     /// (legacy nostr.blue format) for backward compat.
     pub fn parse_nonce(&self) -> Result<[u8; NONCE_SIZE], String> {
         // Spec: hex-encoded 24 chars.
-        if let Ok(bytes) = hex::decode(&self.nonce) {
-            if bytes.len() == NONCE_SIZE {
+        if let Ok(bytes) = hex::decode(&self.nonce)
+            && bytes.len() == NONCE_SIZE {
                 let mut arr = [0u8; NONCE_SIZE];
                 arr.copy_from_slice(&bytes);
                 return Ok(arr);
             }
-        }
 
         // Legacy: base64-encoded 16 chars.
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&self.nonce) {
-            if bytes.len() == NONCE_SIZE {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&self.nonce)
+            && bytes.len() == NONCE_SIZE {
                 let mut arr = [0u8; NONCE_SIZE];
                 arr.copy_from_slice(&bytes);
                 return Ok(arr);
             }
-        }
 
         Err(format!(
             "nonce must be 24 hex chars or base64 of 12 bytes, got {:?}",

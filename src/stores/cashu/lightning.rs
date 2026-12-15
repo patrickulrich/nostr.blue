@@ -239,8 +239,8 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         register_proofs_in_event_map(&stored_event_id, &proof_data);
     }
     super::signals::update_wallet_balances();
-    if let Some(event_id) = published_event_id {
-        if let Err(error) = create_history_event_with_type(
+    if let Some(event_id) = published_event_id
+        && let Err(error) = create_history_event_with_type(
             "in",
             amount_minted,
             vec![event_id],
@@ -257,7 +257,6 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
                 error
             );
         }
-    }
     if let Err(e) = wallet.localstore.remove_mint_quote(&quote_id).await {
         log::warn!("Failed to remove mint quote from database: {}", e);
     }
@@ -533,8 +532,8 @@ pub async fn melt_tokens(
         .amount
         .checked_add(fee_paid)
         .ok_or_else(|| "Overflow adding quote amount and fee".to_string())?;
-    if !valid_created.is_empty() || !valid_destroyed.is_empty() {
-        if let Err(e) = create_history_event_with_type(
+    if (!valid_created.is_empty() || !valid_destroyed.is_empty())
+        && let Err(e) = create_history_event_with_type(
             "out",
             total_amount,
             valid_created,
@@ -546,7 +545,6 @@ pub async fn melt_tokens(
         {
             log::error!("Failed to create melt history event: {}", e);
         }
-    }
     if let Err(e) = remove_melt_quote_from_db(&quote_id).await {
         log::warn!("Failed to remove melt quote from database: {}", e);
     }
@@ -822,7 +820,7 @@ fn update_local_state_after_melt(
     event_ids_to_delete: &[String],
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
-    let tokens_to_add = if let Some(ref event_id) = new_event_id {
+    let tokens_to_add = if let Some(event_id) = new_event_id {
         if keep_proofs.is_empty() {
             vec![]
         } else {

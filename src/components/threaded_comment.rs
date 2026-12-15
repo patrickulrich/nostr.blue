@@ -120,16 +120,14 @@ pub fn ThreadedComment(
         )| {
             let event_id = event_id_mute_check.clone();
             let author_pubkey = author_pubkey_block_check.clone();
-            if let Some(ref muted_set) = cached_muted_posts_reactive {
-                if let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
+            if let Some(ref muted_set) = cached_muted_posts_reactive
+                && let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
                     is_muted.set(Some(muted));
                 }
-            }
-            if let Some(ref blocked_set) = cached_blocked_users_reactive {
-                if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
+            if let Some(ref blocked_set) = cached_blocked_users_reactive
+                && let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
                     is_author_blocked.set(Some(blocked));
                 }
-            }
             if let Some(ref words_set) = cached_muted_words_reactive {
                 if author_pubkey != my_pubkey_for_filter
                     && crate::utils::content_filter::contains_muted_word(
@@ -231,11 +229,10 @@ pub fn ThreadedComment(
                             Kind::TextNote => replies += 1,
                             Kind::Repost => {
                                 reposts += 1;
-                                if let Some(ref user_pk) = current_user_pubkey {
-                                    if event.pubkey.to_string() == *user_pk {
+                                if let Some(ref user_pk) = current_user_pubkey
+                                    && event.pubkey.to_string() == *user_pk {
                                         user_has_reposted = true;
                                     }
-                                }
                             }
                             Kind::ZapReceipt => {
                                 if let Some(amount) = event.tags.iter().find_map(|tag| {
@@ -246,30 +243,23 @@ pub fn ThreadedComment(
                                             serde_json::from_str::<serde_json::Value>(
                                                 zap_request_json,
                                             )
-                                        {
-                                            if let Some(tags) =
+                                            && let Some(tags) =
                                                 zap_request.get("tags").and_then(|t| t.as_array())
                                             {
                                                 for tag_array in tags {
-                                                    if let Some(tag_vals) = tag_array.as_array() {
-                                                        if tag_vals.first().and_then(|v| v.as_str())
+                                                    if let Some(tag_vals) = tag_array.as_array()
+                                                        && tag_vals.first().and_then(|v| v.as_str())
                                                             == Some("amount")
-                                                        {
-                                                            if let Some(amount_str) = tag_vals
+                                                            && let Some(amount_str) = tag_vals
                                                                 .get(1)
                                                                 .and_then(|v| v.as_str())
-                                                            {
-                                                                if let Ok(millisats) =
+                                                                && let Ok(millisats) =
                                                                     amount_str.parse::<u64>()
                                                                 {
                                                                     return Some(millisats / 1000);
                                                                 }
-                                                            }
-                                                        }
-                                                    }
                                                 }
                                             }
-                                        }
                                     }
                                     None
                                 }) {
@@ -341,23 +331,22 @@ pub fn ThreadedComment(
     let handle_timeupdate = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target()) {
-                if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target())
+                && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let time = audio.current_time();
                     current_time.set(time);
                     if voice_messages_store::is_playing(&event_id_parsed) {
                         voice_messages_store::set_current_time(time);
                     }
                 }
-            }
         }
     };
 
     let handle_loadedmetadata = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target()) {
-                if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target())
+                && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let dur = audio.duration();
                     if !dur.is_nan() {
                         duration.set(dur);
@@ -366,7 +355,6 @@ pub fn ThreadedComment(
                         }
                     }
                 }
-            }
         }
     };
 

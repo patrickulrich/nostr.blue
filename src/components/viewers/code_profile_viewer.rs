@@ -161,14 +161,13 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             }
 
             // Check following status
-            if auth_store::is_authenticated() {
-                if let Ok(following) = nostr_client::is_following(parsed.to_hex()).await {
+            if auth_store::is_authenticated()
+                && let Ok(following) = nostr_client::is_following(parsed.to_hex()).await {
                     if request_id.current() != current_id {
                         return;
                     }
                     is_following.set(following);
                 }
-            }
 
             // Load repos (default tab) and counts for all tabs concurrently
             let (repos_result, issues_result, prs_result, snippets_result) = futures::join!(

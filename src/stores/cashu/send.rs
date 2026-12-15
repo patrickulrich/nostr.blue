@@ -162,13 +162,12 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    if !valid_created.is_empty() || !valid_destroyed.is_empty() {
-        if let Err(e) =
+    if (!valid_created.is_empty() || !valid_destroyed.is_empty())
+        && let Err(e) =
             super::events::create_history_event("out", amount, valid_created, valid_destroyed).await
         {
             log::error!("Failed to create history event: {}", e);
         }
-    }
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync WalletRepository state after send: {}", e);
     }
@@ -300,13 +299,12 @@ pub async fn send_tokens_p2pk(
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    if !valid_created.is_empty() || !valid_destroyed.is_empty() {
-        if let Err(e) =
+    if (!valid_created.is_empty() || !valid_destroyed.is_empty())
+        && let Err(e) =
             super::events::create_history_event("out", amount, valid_created, valid_destroyed).await
         {
             log::error!("Failed to create history event: {}", e);
         }
-    }
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!(
             "Failed to sync WalletRepository state after P2PK send: {}",
@@ -644,7 +642,7 @@ fn update_local_state_after_send(
     event_ids_to_delete: &[String],
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
-    let tokens_to_add = if let Some(ref event_id) = new_event_id {
+    let tokens_to_add = if let Some(event_id) = new_event_id {
         if keep_proofs.is_empty() {
             vec![]
         } else {

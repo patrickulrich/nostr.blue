@@ -219,11 +219,10 @@ pub async fn fetch_history() -> Result<(), String> {
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
             let localstore = SHARED_LOCALSTORE.peek().clone();
-            if let Some(localstore) = localstore {
-                if let Err(e) = localstore.save_sync_state(&new_sync_state).await {
+            if let Some(localstore) = localstore
+                && let Err(e) = localstore.save_sync_state(&new_sync_state).await {
                     log::warn!("Failed to persist sync state to IndexedDB: {}", e);
                 }
-            }
             Ok(())
         }
         Err(e) => {

@@ -45,11 +45,9 @@ fn find_root_e_tag_hints(
             public_key,
             ..
         }) = Nip10Tag::try_from(tag)
-        {
-            if id == root_id {
+            && id == root_id {
                 return (relay_hint, public_key);
             }
-        }
     }
     (None, None)
 }
@@ -132,11 +130,10 @@ pub(crate) fn build_reply_event_builder(
         // Deduplicate `p` tags while preserving order.
         let mut seen_pubkeys: HashSet<String> = HashSet::new();
         tags.retain(|tag| {
-            if tag.kind() == "p" {
-                if let Some(pk) = tag.content() {
+            if tag.kind() == "p"
+                && let Some(pk) = tag.content() {
                     return seen_pubkeys.insert(pk.to_string());
                 }
-            }
             true
         });
 
@@ -203,11 +200,10 @@ pub(crate) fn build_reply_event_builder(
         // Deduplicate lowercase `p` tags while preserving uppercase `P` root tags.
         let mut seen_lower_p: HashSet<String> = HashSet::new();
         tags.retain(|tag| {
-            if tag.kind() == "p" {
-                if let Some(pk) = tag.content() {
+            if tag.kind() == "p"
+                && let Some(pk) = tag.content() {
                     return seen_lower_p.insert(pk.to_string());
                 }
-            }
             true
         });
 

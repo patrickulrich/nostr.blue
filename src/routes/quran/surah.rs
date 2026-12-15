@@ -147,11 +147,10 @@ pub fn QuranSurah(surah: u32) -> Element {
             if on_the_page {
                 let surah_highlights = quran_store::fetch_surah_highlights(surah);
                 let user_highlights = async {
-                    if auth_store::is_authenticated() {
-                        if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
+                    if auth_store::is_authenticated()
+                        && let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
                             let _ = quran_store::fetch_user_highlights(&pubkey).await;
                         }
-                    }
                 };
                 let _ = futures::join!(surah_highlights, user_highlights);
             }

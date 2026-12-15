@@ -109,11 +109,10 @@ pub async fn publish_note_tracked(
     }
     let mut seen_pubkeys = std::collections::HashSet::new();
     mention_tags.retain(|tag| {
-        if tag.kind() == "p" {
-            if let Some(pk) = tag.content() {
+        if tag.kind() == "p"
+            && let Some(pk) = tag.content() {
                 return seen_pubkeys.insert(pk.to_string());
             }
-        }
         true
     });
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::TextNote, &content).tags(mention_tags);

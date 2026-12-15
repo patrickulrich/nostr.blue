@@ -387,11 +387,10 @@ pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationRe
     }
     rebuild_proof_event_map();
     super::signals::update_wallet_balances();
-    if !event_ids_to_delete.is_empty() {
-        if let Err(e) = super::events::publish_token_deletion(&event_ids_to_delete, "Keyset migration").await {
+    if !event_ids_to_delete.is_empty()
+        && let Err(e) = super::events::publish_token_deletion(&event_ids_to_delete, "Keyset migration").await {
             log::warn!("Failed to publish NIP-09 deletion for migrated keyset events: {}", e);
         }
-    }
     log::info!(
         "Migration complete: {} proofs ({} sats) migrated to keyset {}, fee: {} sats",
         proof_count,

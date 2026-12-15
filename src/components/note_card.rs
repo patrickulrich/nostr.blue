@@ -789,20 +789,18 @@ fn NoteGlobalCountsSync(
             if c.likes != current_likes && (c.likes > current_likes || c.user_liked == Some(false)) {
                 like_count.set(c.likes);
             }
-            if let Some(liked) = c.user_liked {
-                if *is_liked.peek() != liked {
+            if let Some(liked) = c.user_liked
+                && *is_liked.peek() != liked {
                     is_liked.set(liked);
                 }
-            }
             if c.user_liked == Some(false) {
                 if user_reaction.peek().is_some() {
                     user_reaction.set(None);
                 }
-            } else if let Some(emoji) = reaction_emoji_from_counts(c) {
-                if user_reaction.peek().as_ref() != Some(&emoji) {
+            } else if let Some(emoji) = reaction_emoji_from_counts(c)
+                && user_reaction.peek().as_ref() != Some(&emoji) {
                     user_reaction.set(Some(emoji));
                 }
-            }
         }
     }));
     rsx! {}

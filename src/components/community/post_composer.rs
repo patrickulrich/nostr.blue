@@ -163,11 +163,10 @@ pub fn CommunityPostComposer(
             }
             {
                 let mut thread_participants = Vec::new();
-                if let Some(ref parent) = reply_to {
-                    if let Ok(pk) = PublicKey::parse(&parent.pubkey) {
+                if let Some(ref parent) = reply_to
+                    && let Ok(pk) = PublicKey::parse(&parent.pubkey) {
                         thread_participants.push(pk);
                     }
-                }
                 rsx! {
                     MentionAutocomplete {
                         content,

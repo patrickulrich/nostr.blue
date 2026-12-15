@@ -131,8 +131,8 @@ pub async fn claim_bounty(
     let bounty_events = fetch_events_aggregated(bounty_filter, FETCH_TIMEOUT)
         .await
         .map_err(|e| format!("Failed to verify bounty state: {e}"))?;
-    if let Some(bounty_event) = bounty_events.first() {
-        if let Some(current) = Bounty::from_event(bounty_event) {
+    if let Some(bounty_event) = bounty_events.first()
+        && let Some(current) = Bounty::from_event(bounty_event) {
             if current.status == BountyStatus::Paid {
                 return Err("Cannot claim a bounty that has already been paid".to_string());
             }
@@ -140,7 +140,6 @@ pub async fn claim_bounty(
                 return Err("Bounty has already been claimed".to_string());
             }
         }
-    }
 
     let claimer_pubkey = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get public key: {}", e))?;

@@ -75,15 +75,12 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                 {
                     let id = file_input_id.read().clone();
                     use wasm_bindgen::JsCast;
-                    if let Some(window) = web_sys::window() {
-                        if let Some(doc) = window.document() {
-                            if let Some(el) = doc.get_element_by_id(&id) {
-                                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    if let Some(window) = web_sys::window()
+                        && let Some(doc) = window.document()
+                            && let Some(el) = doc.get_element_by_id(&id)
+                                && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
                                     input.click();
                                 }
-                            }
-                        }
-                    }
                 }
                 // Android: the rsx file input is dead on dioxus 0.7.9
                 // native (`__file_dialog` returns no files on android) —
@@ -225,11 +222,10 @@ fn decode_qr_from_bytes(file_bytes: &[u8]) -> Result<String, String> {
     // tolerates a blurred/unreadable first grid when a later grid is clean,
     // and handles multi-QR images by yielding the first valid code.
     for grid in &grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            if !content.trim().is_empty() {
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.trim().is_empty() {
                 return Ok(content);
             }
-        }
     }
     Err("Unable to decode any QR code in the image".to_string())
 }
@@ -297,11 +293,10 @@ impl LivePayloadTracker {
                     .resolved_fragment_count()
                     .unwrap_or_default();
                 let total = Some(self.ur_decoder.fragment_count());
-                if self.ur_decoder.complete() {
-                    if let Ok(Some(token)) = self.ur_decoder.token() {
+                if self.ur_decoder.complete()
+                    && let Ok(Some(token)) = self.ur_decoder.token() {
                         return LiveFeed::Complete(token.to_string());
                     }
-                }
                 return LiveFeed::Fragment { resolved, total };
             }
             return LiveFeed::Fragment { resolved: 0, total: None };
@@ -766,24 +761,20 @@ fn stop_camera() {
     // the loop is bounded by the overlay's lifetime: clicking Close while a
     // camera runs stops the tracks through this helper as a belt-and-braces.
     use wasm_bindgen::JsCast;
-    if let Some(window) = web_sys::window() {
-        if let Some(doc) = window.document() {
-            if let Some(el) = doc.get_element_by_id("qr-live-video") {
-                if let Ok(video) = el.dyn_into::<web_sys::HtmlVideoElement>() {
-                    if let Some(stream) = video.src_object() {
-                        if let Ok(stream) = stream.dyn_into::<web_sys::MediaStream>() {
+    if let Some(window) = web_sys::window()
+        && let Some(doc) = window.document()
+            && let Some(el) = doc.get_element_by_id("qr-live-video")
+                && let Ok(video) = el.dyn_into::<web_sys::HtmlVideoElement>() {
+                    if let Some(stream) = video.src_object()
+                        && let Ok(stream) = stream.dyn_into::<web_sys::MediaStream>() {
                             for track in stream.get_tracks() {
                                 if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
                                     track.stop();
                                 }
                             }
                         }
-                    }
                     video.set_src_object(None);
                 }
-            }
-        }
-    }
 }
 
 /// JS camera-capture loop for the Android WebView live scanner (R2
@@ -932,11 +923,11 @@ async fn read_file_bytes_web(filename: &str) -> Result<Vec<u8>, String> {
         .query_selector_all("input[type='file']")
         .map_err(|e| format!("querySelectorAll failed: {e:?}"))?;
     for i in 0..inputs.length() {
-        if let Some(input) = inputs.get(i) {
-            if let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>() {
-                if let Some(files) = input.files() {
-                    if let Some(file) = files.get(0) {
-                        if file.name() == filename {
+        if let Some(input) = inputs.get(i)
+            && let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>()
+                && let Some(files) = input.files()
+                    && let Some(file) = files.get(0)
+                        && file.name() == filename {
                             let array_buffer = JsFuture::from(file.array_buffer())
                                 .await
                                 .map_err(|e| format!("arrayBuffer failed: {e:?}"))?;
@@ -945,10 +936,6 @@ async fn read_file_bytes_web(filename: &str) -> Result<Vec<u8>, String> {
                             uint8.copy_to(&mut bytes);
                             return Ok(bytes);
                         }
-                    }
-                }
-            }
-        }
     }
     Err(format!("Could not find file {filename:?} in any file input"))
 }

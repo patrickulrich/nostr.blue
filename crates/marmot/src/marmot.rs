@@ -1132,13 +1132,12 @@ impl MarmotEngine {
             for (gid, list) in m {
                 let mut decoded = Vec::new();
                 for (ep, b64) in list {
-                    if let Ok(raw) = BASE64_STANDARD.decode(b64) {
-                        if raw.len() == 32 {
+                    if let Ok(raw) = BASE64_STANDARD.decode(b64)
+                        && raw.len() == 32 {
                             let mut arr = [0u8; 32];
                             arr.copy_from_slice(&raw);
                             decoded.push((ep, arr));
                         }
-                    }
                 }
                 if !decoded.is_empty() {
                     out.insert(gid, decoded);
@@ -1942,13 +1941,12 @@ impl MarmotEngine {
         let nostr_group_id_hex = group_data.nostr_group_id_hex();
         let mut group = self.load_group(mls_group_id_hex)?;
         let epoch = group.epoch().as_u64();
-        if let Some(expected) = expected_epoch {
-            if epoch != expected {
+        if let Some(expected) = expected_epoch
+            && epoch != expected {
                 return Err(format!(
                     "Group keys rotated while preparing attachment (expected epoch {expected}, current epoch {epoch}); please retry"
                 ));
             }
-        }
 
         let sender_pk = PublicKey::from_slice(&self.identity_pubkey_bytes)
             .map_err(|e| format!("parse sender pubkey: {e}"))?;

@@ -89,11 +89,10 @@ pub fn detect_search_type(input: &str) -> SearchType {
         };
     }
 
-    if let Some(tag) = normalized.strip_prefix('#') {
-        if !tag.is_empty() && !tag.contains(' ') && !tag.contains(':') {
+    if let Some(tag) = normalized.strip_prefix('#')
+        && !tag.is_empty() && !tag.contains(' ') && !tag.contains(':') {
             return SearchType::Hashtag(tag.to_lowercase());
         }
-    }
 
     SearchType::FullText(parse_query(trimmed))
 }

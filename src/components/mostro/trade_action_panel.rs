@@ -229,7 +229,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                             let _ = props.countdown_tick;
                             let now = crate::platform::timestamp::now_secs() as i64;
                             let remaining = (deadline - now).max(0);
-                            let rsx_elem = if remaining > 0 {
+                            
+                            if remaining > 0 {
                                 rsx! {
                                     p { class: "text-xs text-amber-500",
                                         "Deadline: {format_deadline_countdown(remaining)}"
@@ -241,8 +242,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                         "Claim window has expired"
                                     }
                                 }
-                            };
-                            rsx_elem
+                            }
                         }
                     }
                     input {

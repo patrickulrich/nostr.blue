@@ -525,24 +525,21 @@ pub fn validate_against_node_limits(
     }
 
     // Sats amount range check (only for fixed-price orders where amount > 0).
-    if let Some(sats) = sats_amount {
-        if sats > 0 {
-            if let Some(min) = cfg.min_order_amount {
-                if (sats as u64) < min {
+    if let Some(sats) = sats_amount
+        && sats > 0 {
+            if let Some(min) = cfg.min_order_amount
+                && (sats as u64) < min {
                     warnings.push(format!(
                         "Sats amount {sats} is below this daemon's minimum ({min})"
                     ));
                 }
-            }
-            if let Some(max) = cfg.max_order_amount {
-                if (sats as u64) > max {
+            if let Some(max) = cfg.max_order_amount
+                && (sats as u64) > max {
                     warnings.push(format!(
                         "Sats amount {sats} exceeds this daemon's maximum ({max})"
                     ));
                 }
-            }
         }
-    }
 
     // Bond warning: if bonds are enabled and apply_to matches the user's
     // role, warn about the bond cost AND the slash policy. Phase 3a
@@ -550,8 +547,8 @@ pub fn validate_against_node_limits(
     // AFTER the daemon requests payment leave the user committed before
     // they learn the slash risk; surfacing it up front is a genuine UX
     // improvement.
-    if cfg.bond_enabled {
-        if let Some(ref apply_to) = cfg.bond_apply_to {
+    if cfg.bond_enabled
+        && let Some(ref apply_to) = cfg.bond_apply_to {
             let needs_bond = match apply_to.as_str() {
                 "both" => true,
                 "take" => user_role == "taker",
@@ -575,8 +572,8 @@ pub fn validate_against_node_limits(
                 ));
                 // Slash-on-timeout: the key risk disclosure mobile makes in
                 // its About screen. Here it's surfaced proactively.
-                if let Some(slash_timeout) = cfg.bond_slash_on_waiting_timeout {
-                    if slash_timeout {
+                if let Some(slash_timeout) = cfg.bond_slash_on_waiting_timeout
+                    && slash_timeout {
                         let node_share = cfg
                             .bond_slash_node_share_pct
                             .map(|p| {
@@ -591,7 +588,6 @@ pub fn validate_against_node_limits(
                              permanently.{node_share}"
                         ));
                     }
-                }
                 // Claim window: only relevant if you're the honest party on a
                 // slash, but worth knowing upfront.
                 if cfg.bond_payout_claim_window_days > 0 && cfg.bond_payout_claim_window_days != 30 {
@@ -603,7 +599,6 @@ pub fn validate_against_node_limits(
                 }
             }
         }
-    }
 
     warnings
 }

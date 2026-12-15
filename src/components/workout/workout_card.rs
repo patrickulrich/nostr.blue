@@ -82,11 +82,10 @@ fn summary_line(group: &ExerciseGroup, u: WorkoutUnits) -> String {
 
 /// Hero metric precedence: distance (> 0) > steps > duration > none.
 fn hero_kind(workout: &WorkoutRecord) -> HeroKind {
-    if let Some(d) = &workout.distance {
-        if d.to_meters() > 0.0 {
+    if let Some(d) = &workout.distance
+        && d.to_meters() > 0.0 {
             return HeroKind::Distance;
         }
-    }
     if workout.steps.is_some() {
         return HeroKind::Steps;
     }
@@ -113,19 +112,17 @@ fn build_stats(workout: &WorkoutRecord, hero: HeroKind, u: WorkoutUnits) -> Vec<
     }
     let duration = workout.effective_duration_seconds();
     let distance = workout.distance.as_ref();
-    if hero != HeroKind::Duration {
-        if let Some(d) = duration {
+    if hero != HeroKind::Duration
+        && let Some(d) = duration {
             stats.push((format_duration_time(d), "Duration".to_string()));
         }
-    }
-    if hero != HeroKind::Distance {
-        if let Some(d) = distance {
+    if hero != HeroKind::Distance
+        && let Some(d) = distance {
             let (value, unit) = units::format_distance_parts(d.to_meters(), u);
             stats.push((format!("{} {}", value, unit), "Distance".to_string()));
         }
-    }
-    if let (Some(d), Some(dist)) = (duration, distance) {
-        if dist.to_meters() > 0.0 {
+    if let (Some(d), Some(dist)) = (duration, distance)
+        && dist.to_meters() > 0.0 {
             let label = if workout.activity_type() == Some(ExerciseType::Cycling) {
                 units::speed_label(d, dist.to_meters(), u)
             } else {
@@ -140,7 +137,6 @@ fn build_stats(workout: &WorkoutRecord, hero: HeroKind, u: WorkoutUnits) -> Vec<
                 stats.push((label, name.to_string()));
             }
         }
-    }
     if let Some(gain) = &workout.elevation_gain {
         stats.push((units::format_elevation(gain.to_meters(), u), "Elevation gain".to_string()));
     }
@@ -150,11 +146,10 @@ fn build_stats(workout: &WorkoutRecord, hero: HeroKind, u: WorkoutUnits) -> Vec<
     if let Some(kcal) = workout.calories {
         stats.push((format!("{} kcal", kcal), "Calories".to_string()));
     }
-    if hero != HeroKind::Steps {
-        if let Some(steps) = workout.steps {
+    if hero != HeroKind::Steps
+        && let Some(steps) = workout.steps {
             stats.push((steps.to_string(), "Steps".to_string()));
         }
-    }
     if let Some(bpm) = workout.avg_heart_rate {
         stats.push((format!("{} bpm", bpm), "Heart rate".to_string()));
     }

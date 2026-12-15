@@ -191,11 +191,10 @@ pub fn PhotoCard(
                         Kind::TextNote | Kind::Comment => replies += 1,
                         Kind::Repost => {
                             reposts += 1;
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                if event.pubkey.to_string() == *user_pk {
+                            if let Some(ref user_pk) = current_user_pubkey
+                                && event.pubkey.to_string() == *user_pk {
                                     user_has_reposted = true;
                                 }
-                            }
                         }
                         _ => {}
                     }

@@ -25,16 +25,14 @@ pub struct ProfileSearchResult {
 impl ProfileSearchResult {
     /// Get the display name with fallback logic
     pub fn get_display_name(&self) -> String {
-        if let Some(display_name) = &self.display_name {
-            if !display_name.is_empty() {
+        if let Some(display_name) = &self.display_name
+            && !display_name.is_empty() {
                 return display_name.clone();
             }
-        }
-        if let Some(name) = &self.name {
-            if !name.is_empty() {
+        if let Some(name) = &self.name
+            && !name.is_empty() {
                 return name.clone();
             }
-        }
         let hex = self.pubkey.to_hex();
         format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
     }
@@ -468,21 +466,17 @@ pub async fn get_contact_pubkeys() -> Vec<PublicKey> {
         Some(c) => c,
         None => return Vec::new(),
     };
-    if let Some(pubkey_str) = crate::stores::auth_store::get_pubkey() {
-        if let Ok(pk) = PublicKey::from_hex(&pubkey_str) {
-            if let Ok(pubkeys) =
+    if let Some(pubkey_str) = crate::stores::auth_store::get_pubkey()
+        && let Ok(pk) = PublicKey::from_hex(&pubkey_str)
+            && let Ok(pubkeys) =
                 crate::utils::sdk_compat::db_contacts_public_keys(&client, pk).await
-            {
-                if !pubkeys.is_empty() {
+                && !pubkeys.is_empty() {
                     log::debug!(
                         "Loaded {} contact pubkeys from SDK database",
                         pubkeys.len()
                     );
                     return pubkeys.into_iter().collect();
                 }
-            }
-        }
-    }
     // 0.45 removed `Client::get_contact_list_public_keys` — fetch the own
     // kind 3 contact list and extract the p-tag pubkeys inline.
     let Some(pubkey_str) = crate::stores::auth_store::get_pubkey() else {

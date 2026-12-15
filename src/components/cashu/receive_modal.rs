@@ -115,12 +115,11 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
         });
     };
     let on_receive = move |_| {
-        if let Some(p) = preview.read().as_ref() {
-            if p.is_new_mint && !*show_trust_prompt.read() {
+        if let Some(p) = preview.read().as_ref()
+            && p.is_new_mint && !*show_trust_prompt.read() {
                 show_trust_prompt.set(true);
                 return;
             }
-        }
         do_receive();
     };
     let on_trust_and_receive = move |_| {

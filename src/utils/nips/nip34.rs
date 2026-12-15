@@ -184,11 +184,10 @@ impl Repository {
                 }
                 // 0.44 TagStandard::Hashtag rejected hashtags containing uppercase chars
                 "t" => {
-                    if let Some(t) = tag.content() {
-                        if !t.chars().any(char::is_uppercase) {
+                    if let Some(t) = tag.content()
+                        && !t.chars().any(char::is_uppercase) {
                             topics.push(t.to_string());
                         }
-                    }
                 }
                 _ => {}
             }
@@ -335,11 +334,10 @@ impl Issue {
                 }
                 // 0.44 TagStandard::Hashtag rejected hashtags containing uppercase chars
                 "t" => {
-                    if let Some(t) = tag.content() {
-                        if !t.chars().any(char::is_uppercase) {
+                    if let Some(t) = tag.content()
+                        && !t.chars().any(char::is_uppercase) {
                             labels.push(t.to_string());
                         }
-                    }
                 }
                 _ => {}
             }
@@ -462,24 +460,22 @@ impl PullRequest {
             }
             // 0.44 TagStandard::Hashtag rejected hashtags containing uppercase chars
             // ("cover-letter" is all-lowercase so it is unaffected)
-            if tag.kind() == "t" {
-                if let Some(t) = tag.content() {
+            if tag.kind() == "t"
+                && let Some(t) = tag.content() {
                     if t == "cover-letter" {
                         is_cover_letter = true;
                     } else if !t.chars().any(char::is_uppercase) {
                         labels.push(t.to_string());
                     }
                 }
-            }
             // Parse branch name (custom tag)
             if tag_vec.len() >= 2 && tag_vec[0] == "branch" {
                 branch_name = Some(tag_vec[1].to_string());
             }
-            if tag.kind() == "parent-commit" {
-                if let Some(hash) = tag.content() {
+            if tag.kind() == "parent-commit"
+                && let Some(hash) = tag.content() {
                     parent_commit = Some(hash.to_string());
                 }
-            }
         }
         let repository = repository?;
         let repository_naddr = Nip19Coordinate::new(repository, vec![])
@@ -577,11 +573,10 @@ impl Discussion {
             match tag.kind() {
                 // 0.44 TagStandard::Hashtag rejected hashtags containing uppercase chars
                 "t" => {
-                    if let Some(t) = tag.content() {
-                        if !t.chars().any(char::is_uppercase) {
+                    if let Some(t) = tag.content()
+                        && !t.chars().any(char::is_uppercase) {
                             hashtags.push(t.to_string());
                         }
-                    }
                 }
                 "subject" => {
                     if let Some(s) = tag.content() {
@@ -595,12 +590,11 @@ impl Discussion {
         // above. NIP-34 discussions may use the full "subject" tag name.
         // Check after the loop so it always wins.
         for tag in event.tags.iter() {
-            if tag.kind() == "subject" {
-                if let Some(s) = tag.content() {
+            if tag.kind() == "subject"
+                && let Some(s) = tag.content() {
                     subject = Some(s.to_string());
                     break;
                 }
-            }
         }
         let repository = repository?;
         let repository_naddr = Nip19Coordinate::new(repository, vec![])
@@ -788,16 +782,14 @@ impl Bounty {
         let mut status = BountyStatus::Pending;
         let mut claimer_pubkey = None;
         for tag in event.tags.iter() {
-            if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
-                if issue_event_id.is_none() {
+            if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag)
+                && issue_event_id.is_none() {
                     issue_event_id = Some(id.to_hex());
                 }
-            }
-            if let Ok(Nip01Tag::PublicKey { public_key, .. }) = Nip01Tag::try_from(tag) {
-                if claimer_pubkey.is_none() {
+            if let Ok(Nip01Tag::PublicKey { public_key, .. }) = Nip01Tag::try_from(tag)
+                && claimer_pubkey.is_none() {
                     claimer_pubkey = Some(public_key.to_hex());
                 }
-            }
             match tag.kind() {
                 "amount" => {
                     if let Some(amt) = tag.content() {
@@ -894,16 +886,14 @@ impl PersistedReview {
         let mut pr_event_id = None;
         let mut state = ReviewState::Commented;
         for tag in event.tags.iter() {
-            if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
-                if pr_event_id.is_none() {
+            if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag)
+                && pr_event_id.is_none() {
                     pr_event_id = Some(id.to_hex());
                 }
-            }
-            if tag.kind() == "state" {
-                if let Some(s) = tag.content() {
+            if tag.kind() == "state"
+                && let Some(s) = tag.content() {
                     state = ReviewState::from_str(s);
                 }
-            }
         }
         let pr_event_id = pr_event_id?;
         Some(Self {

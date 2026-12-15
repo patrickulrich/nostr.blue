@@ -419,8 +419,8 @@ pub fn MediaLightbox() -> Element {
                             let first = touches[0].client_coordinates();
                             let second = touches[1].client_coordinates();
                             let distance = distance_between((first.x, first.y), (second.x, second.y));
-                            if let Some(start_distance) = *pinch_start_distance.read() {
-                                if start_distance > 0.0 {
+                            if let Some(start_distance) = *pinch_start_distance.read()
+                                && start_distance > 0.0 {
                                     let next_zoom =
                                         clamp_zoom(*pinch_start_zoom.read() * (distance / start_distance));
                                     let current_pan = *pan_offset.read();
@@ -438,7 +438,6 @@ pub fn MediaLightbox() -> Element {
                                         pan_offset.set(current_pan);
                                     }
                                 }
-                            }
                         } else if touches.len() == 1 && *zoom_level.read() > 1.0 {
                             evt.stop_propagation();
                             evt.prevent_default();
@@ -538,11 +537,10 @@ pub fn MediaLightbox() -> Element {
                                     }
                                 },
                                 onmounted: move |evt| async move {
-                                    if let Ok(rect) = evt.data().get_client_rect().await {
-                                        if rect.width() > 0.0 && rect.height() > 0.0 {
+                                    if let Ok(rect) = evt.data().get_client_rect().await
+                                        && rect.width() > 0.0 && rect.height() > 0.0 {
                                             image_intrinsic_size.set((rect.width(), rect.height()));
                                         }
-                                    }
                                     #[cfg(feature = "web")]
                                     {
                                         if let Some(element) = evt.data().downcast::<web_sys::HtmlElement>() {

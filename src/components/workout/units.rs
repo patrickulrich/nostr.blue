@@ -30,11 +30,10 @@ pub fn locale_prefers_imperial() -> bool {
                     tags.push(s);
                 }
             }
-            if tags.is_empty() {
-                if let Some(language) = navigator.language() {
+            if tags.is_empty()
+                && let Some(language) = navigator.language() {
                     tags.push(language);
                 }
-            }
             for tag in tags {
                 let region = tag
                     .rsplit(['-', '_'])

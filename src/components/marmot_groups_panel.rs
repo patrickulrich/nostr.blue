@@ -65,15 +65,14 @@ fn build_mls_timeline(messages: &[DecryptedMarmotMessage]) -> Vec<RenderedMlsMes
             }
             KIND_INNER_DELETE => {
                 for tag in &msg.tags {
-                    if tag.first().map(String::as_str) == Some("e") {
-                        if let Some(target_id) = tag.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())
+                    if tag.first().map(String::as_str) == Some("e")
+                        && let Some(target_id) = tag.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())
                         {
                             deletes_by_target
                                 .entry(target_id.to_string())
                                 .or_default()
                                 .insert(msg.sender_pubkey_hex.to_ascii_lowercase());
                         }
-                    }
                 }
             }
             _ => {}
@@ -92,9 +91,9 @@ fn build_mls_timeline(messages: &[DecryptedMarmotMessage]) -> Vec<RenderedMlsMes
 
         let mut effective_content = msg.content.clone();
         let mut is_edited = false;
-        if !is_deleted {
-            if let Some(edits) = edits_by_target.get(&msg.event_id) {
-                if let Some(latest_edit) = edits
+        if !is_deleted
+            && let Some(edits) = edits_by_target.get(&msg.event_id)
+                && let Some(latest_edit) = edits
                     .iter()
                     .filter(|e| e.sender_pubkey_hex.eq_ignore_ascii_case(&msg.sender_pubkey_hex))
                     .max_by_key(|e| (e.created_at, &e.event_id))
@@ -102,8 +101,6 @@ fn build_mls_timeline(messages: &[DecryptedMarmotMessage]) -> Vec<RenderedMlsMes
                     effective_content = latest_edit.content.clone();
                     is_edited = true;
                 }
-            }
-        }
 
         let reply_to_id = first_e_tag(&msg.tags);
         let reactions = reactions_by_target

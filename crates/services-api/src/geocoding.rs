@@ -143,12 +143,11 @@ pub async fn geocode(query: &str) -> Result<Option<GeoLocation>, String> {
         return Ok(None);
     }
     let mut cache = load_cache();
-    if let Some(cached) = cache.entries.get(&normalized) {
-        if is_valid_cache(cached) {
+    if let Some(cached) = cache.entries.get(&normalized)
+        && is_valid_cache(cached) {
             log::debug!("Geocode cache hit for: {}", query);
             return Ok(cached.location.clone());
         }
-    }
     let result = query_photon(&normalized).await;
     if let Ok(ref location) = result {
         cache.entries.insert(
@@ -198,21 +197,18 @@ fn feature_to_location(feature: &PhotonFeature) -> Option<GeoLocation> {
             name_parts.push(street.clone());
         }
     }
-    if let Some(city) = &props.city {
-        if !name_parts.iter().any(|p| p == city) {
+    if let Some(city) = &props.city
+        && !name_parts.iter().any(|p| p == city) {
             name_parts.push(city.clone());
         }
-    }
-    if let Some(state) = &props.state {
-        if !name_parts.iter().any(|p| p == state) {
+    if let Some(state) = &props.state
+        && !name_parts.iter().any(|p| p == state) {
             name_parts.push(state.clone());
         }
-    }
-    if let Some(country) = &props.country {
-        if !name_parts.iter().any(|p| p == country) {
+    if let Some(country) = &props.country
+        && !name_parts.iter().any(|p| p == country) {
             name_parts.push(country.clone());
         }
-    }
     let lat = *coords.get(1)?;
     let lon = *coords.first()?;
     let display_name = if name_parts.is_empty() {
@@ -302,12 +298,11 @@ pub async fn geocode_suggestions(query: &str, limit: u8) -> Result<Vec<GeoLocati
     }
     let normalized = format!("{}|{}", normalize_query(trimmed), limit);
     let mut cache = load_suggest_cache();
-    if let Some(cached) = cache.entries.get(&normalized) {
-        if is_valid_suggest_cache(cached) {
+    if let Some(cached) = cache.entries.get(&normalized)
+        && is_valid_suggest_cache(cached) {
             log::debug!("Suggest cache hit for: {}", trimmed);
             return Ok(cached.locations.clone());
         }
-    }
     let now_ms = nostrblue_platform::timestamp::now_millis() as f64;
     let elapsed = LAST_NOMINATIM_REQUEST.with(|last| {
         let prev = last.get();

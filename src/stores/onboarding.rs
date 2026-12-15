@@ -224,11 +224,10 @@ pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
 pub async fn accept_app_terms_and_sync() -> Result<(), String> {
     let pk = active_pubkey_scope();
     accept_app_terms_local(pk.as_deref());
-    if auth_store::is_authenticated() {
-        if let Err(e) = crate::stores::user_prefs::sidecar::publish_main_now().await {
+    if auth_store::is_authenticated()
+        && let Err(e) = crate::stores::user_prefs::sidecar::publish_main_now().await {
             log::warn!("accept_app_terms_and_sync: main blob publish deferred ({e})");
         }
-    }
     Ok(())
 }
 
@@ -369,11 +368,10 @@ pub fn store_funds_mnemonic(words: &str) -> Result<(), String> {
     *FUNDS_KEY_READY.write() = true;
     // If Mostro doesn't already have its own distinct mnemonic, hydrate it from
     // the unified phrase without disturbing any existing trade index.
-    if crate::stores::mostro::keys::stored_mnemonic().is_none() {
-        if let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid) {
+    if crate::stores::mostro::keys::stored_mnemonic().is_none()
+        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid) {
             log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
         }
-    }
     Ok(())
 }
 

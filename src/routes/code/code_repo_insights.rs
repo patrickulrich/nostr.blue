@@ -29,11 +29,11 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.bump();
+        let generation = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&naddr).await;
-            if repo_gen.current() != gen {
+            if repo_gen.current() != generation {
                 return;
             }
             repo_result.set(Some(result));
@@ -101,7 +101,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
     let mut commits_error = use_signal(|| None::<String>);
 
     use_effect(use_reactive((&naddr, &repo), move |(n, r)| {
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         data_loading.set(true);
         issues.set(Vec::new());
         prs.set(Vec::new());
@@ -122,7 +122,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
             // Fetch issues, PRs, and commits in parallel
             let (issues_result, prs_result, commits_result) =
                 futures::join!(fetch_repo_issues(&n), fetch_repo_prs(&n), commit_future);
-            if request_gen.current() != gen {
+            if request_gen.current() != generation {
                 return;
             }
             match issues_result {

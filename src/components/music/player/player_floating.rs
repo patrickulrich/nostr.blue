@@ -111,8 +111,8 @@ pub fn PlayerFloating() -> Element {
                 #[cfg(feature = "web")]
                 let final_x = {
                     let mut x = cx;
-                    if let Some(window) = web_sys::window() {
-                        if let Ok(w) = window.inner_width() {
+                    if let Some(window) = web_sys::window()
+                        && let Ok(w) = window.inner_width() {
                             let view_w = w.as_f64().unwrap_or(375.0);
                             if cx < view_w / 2.0 {
                                 x = 16.0;
@@ -120,7 +120,6 @@ pub fn PlayerFloating() -> Element {
                                 x = cx.max(16.0);
                             }
                         }
-                    }
                     x
                 };
                 #[cfg(not(feature = "web"))]

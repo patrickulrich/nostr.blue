@@ -59,11 +59,10 @@ pub fn use_shop_orders(side: OrderSide) -> ShopOrders {
         spawn(async move {
             loading.set(true);
             error.set(None);
-            if side == OrderSide::Buyer {
-                if let Err(e) = ensure_orders_loaded().await {
+            if side == OrderSide::Buyer
+                && let Err(e) = ensure_orders_loaded().await {
                     log::warn!("Failed to ensure orders loaded: {}", e);
                 }
-            }
             // What came in since the last load; the fetch below reads the store they update.
             if let Err(e) = listen_for_order_updates().await {
                 log::warn!("Failed to fetch order updates: {}", e);

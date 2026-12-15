@@ -193,19 +193,17 @@ pub fn ensure_loaded(me: &str) {
 }
 
 fn persist_pending(me: &str) {
-    if let Ok(raw) = serde_json::to_string(&*PENDING.read()) {
-        if let Err(e) = crate::platform::storage::set_string(&pending_key(me), &raw) {
+    if let Ok(raw) = serde_json::to_string(&*PENDING.read())
+        && let Err(e) = crate::platform::storage::set_string(&pending_key(me), &raw) {
             log::warn!("Stories: failed to persist pending receipts: {e}");
         }
-    }
 }
 
 fn persist_sent(me: &str) {
-    if let Ok(raw) = serde_json::to_string(&*SENT.read()) {
-        if let Err(e) = crate::platform::storage::set_string(&sent_key(me), &raw) {
+    if let Ok(raw) = serde_json::to_string(&*SENT.read())
+        && let Err(e) = crate::platform::storage::set_string(&sent_key(me), &raw) {
             log::warn!("Stories: failed to persist sent receipts: {e}");
         }
-    }
 }
 
 /// Record a watched story for a receipt, when the setting is on. Nothing

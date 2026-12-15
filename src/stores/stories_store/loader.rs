@@ -31,8 +31,8 @@ static REFRESH_DIRTY: AtomicBool = AtomicBool::new(false);
 async fn rail_authors() -> Option<Vec<String>> {
     let me = auth_store::get_pubkey()?;
     let mut authors = Vec::new();
-    if let Some(client) = crate::stores::nostr_client::get_client() {
-        if let Ok(pk) = PublicKey::parse(&me) {
+    if let Some(client) = crate::stores::nostr_client::get_client()
+        && let Ok(pk) = PublicKey::parse(&me) {
             match crate::stores::nostr_client::compat::db_contacts_public_keys(&client, pk).await {
                 Ok(follows) => {
                     authors.extend(follows.into_iter().map(|p| p.to_hex()));
@@ -45,7 +45,6 @@ async fn rail_authors() -> Option<Vec<String>> {
                 }
             }
         }
-    }
     authors.push(me);
     Some(authors)
 }

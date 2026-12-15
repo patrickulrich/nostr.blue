@@ -367,16 +367,14 @@ pub(crate) fn build_highlight_tags(
         }
         HighlightSource::Unknown => {}
     }
-    if let Some(ctx) = context {
-        if !ctx.trim().is_empty() {
+    if let Some(ctx) = context
+        && !ctx.trim().is_empty() {
             tags.push(Tag::custom("context", [ctx.to_string()]));
         }
-    }
-    if let Some(cmt) = comment {
-        if !cmt.trim().is_empty() {
+    if let Some(cmt) = comment
+        && !cmt.trim().is_empty() {
             tags.push(Tag::custom("comment", [cmt.to_string()]));
         }
-    }
     for hashtag in hashtags {
         if !hashtag.trim().is_empty() {
             tags.push(Tag::hashtag(*hashtag));

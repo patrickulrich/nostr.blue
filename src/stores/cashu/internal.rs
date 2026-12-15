@@ -465,12 +465,11 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
         );
     }
     if aside.exists() && !claimed.exists() && !account_path.exists() && account_path != aside {
-        if let Some(parent) = account_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+        if let Some(parent) = account_path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent) {
                 log::warn!("Could not create wallet data dir {}: {e}", parent.display());
                 return;
             }
-        }
         match std::fs::copy(&aside, account_path) {
             Ok(_) => {
                 if let Err(e) = std::fs::write(
@@ -857,8 +856,8 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
 /// Includes the wallet's private key and the Nostr identity key.
 pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
     let mut keys = Vec::new();
-    if let Some(state) = WALLET_STATE.read().as_ref() {
-        if let Some(ref privkey) = state.privkey {
+    if let Some(state) = WALLET_STATE.read().as_ref()
+        && let Some(ref privkey) = state.privkey {
             match cdk::nuts::SecretKey::from_hex(privkey) {
                 Ok(key) => {
                     log::debug!("Added wallet privkey to P2PK signing keys");
@@ -869,7 +868,6 @@ pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
                 }
             }
         }
-    }
     // Include archived legacy Cashu P2PK private keys so late-arriving NIP-61
     // nutzaps locked to pre-conversion P2PK pubkeys redeem transparently.
     for legacy_privkey in crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys() {
@@ -942,11 +940,10 @@ pub(crate) async fn init_multi_mint_wallet(mints: &[nostr::types::url::Url]) -> 
     let multi_wallet = cashu_cdk_bridge::init_multi_wallet(localstore, seed).await?;
     for mint_url in mints {
         let mint_str = mint_url.to_string();
-        if !cashu_cdk_bridge::has_mint(&mint_str).await {
-            if let Err(e) = cashu_cdk_bridge::add_mint(&mint_str).await {
+        if !cashu_cdk_bridge::has_mint(&mint_str).await
+            && let Err(e) = cashu_cdk_bridge::add_mint(&mint_str).await {
                 log::warn!("Failed to add mint {}: {}", mint_str, e);
             }
-        }
     }
     log::info!(
         "WalletRepository initialized with {} wallets",

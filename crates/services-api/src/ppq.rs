@@ -245,17 +245,15 @@ pub async fn import_credit_id(credit_id: &str) -> Result<PpqImportedAccount, Str
         .map(|item| parse_api_key(item))
         .collect::<Result<Vec<_>, _>>()?;
 
-    if let Some(key_id) = pick_import_key(&keys) {
-        if let Ok(existing) = get_api_key(&credit_id, &key_id, true).await {
-            if let Some(full_key) = existing.api_key {
+    if let Some(key_id) = pick_import_key(&keys)
+        && let Ok(existing) = get_api_key(&credit_id, &key_id, true).await
+            && let Some(full_key) = existing.api_key {
                 return Ok(PpqImportedAccount {
                     credit_id,
                     api_key: Some(full_key),
                     key_id: Some(existing.id),
                 });
             }
-        }
-    }
 
     let input = PpqApiKeyInput {
         name: next_import_key_name(&keys),

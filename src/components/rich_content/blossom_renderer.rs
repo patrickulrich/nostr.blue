@@ -213,11 +213,9 @@ async fn deep_resolve(uri: &BlossomUri, sha_hex: &str) -> DeepOutcome {
                     if let Some(proof) =
                         blossom_payment::wait_for_proof(&origin_of(url).unwrap_or_default(), sha_hex)
                             .await
-                    {
-                        if let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await {
+                        && let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await {
                             return DeepOutcome::Resolved(data_url(&data, &uri.extension));
                         }
-                    }
                     return DeepOutcome::Failed(
                         "payment did not complete — try another mirror".to_string(),
                     );
@@ -327,13 +325,11 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
                     reason,
                 };
                 if prompt_for_payment(prompt) {
-                    if let Some(proof) = blossom_payment::wait_for_proof(&server, sha_hex).await {
-                        if let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await {
-                            if data.len() as u64 <= DATA_URL_MEDIA_CAP {
+                    if let Some(proof) = blossom_payment::wait_for_proof(&server, sha_hex).await
+                        && let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await
+                            && data.len() as u64 <= DATA_URL_MEDIA_CAP {
                                 return MediaOutcome::Ready(data_url(&data, &uri.extension));
                             }
-                        }
-                    }
                     return MediaOutcome::Paywall;
                 }
             }

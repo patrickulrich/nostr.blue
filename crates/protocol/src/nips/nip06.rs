@@ -11,14 +11,13 @@
 use bip39::Mnemonic;
 use nostr::key::Keys;
 use nostr::nips::nip06::FromMnemonic;
-use rand::Rng;
 
 /// Generate a fresh 12-word BIP-39 mnemonic using 128 bits of entropy.
 ///
 /// Returns the space-separated words. To derive keys, pass this string to
 /// [`keys_from_mnemonic`] or [`derive_at`].
 pub fn generate_mnemonic() -> Result<String, String> {
-    let entropy: [u8; 16] = rand::thread_rng().gen();
+    let entropy: [u8; 16] = rand::random();
     let mnemonic = Mnemonic::from_entropy(&entropy).map_err(|e| e.to_string())?;
     Ok(mnemonic.to_string())
 }

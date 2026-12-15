@@ -397,8 +397,8 @@ pub(crate) fn spawn_profile_tab_load(
             if matches!(
                 tab_for_relay,
                 ProfileTab::Media(MediaSubTab::Videos) | ProfileTab::Media(MediaSubTab::Verts)
-            ) {
-                if let Some(client) = nostr_client::get_client() {
+            )
+                && let Some(client) = nostr_client::get_client() {
                     crate::stores::relay::ensure_video_relay_connected_bounded(
                         &client,
                         Duration::from_secs(5),
@@ -409,7 +409,6 @@ pub(crate) fn spawn_profile_tab_load(
                         return;
                     }
                 }
-            }
             let filter = build_tab_filter(public_key_for_relay, &tab_for_relay, None, 100);
 
             if matches!(tab_for_relay, ProfileTab::Likes) {

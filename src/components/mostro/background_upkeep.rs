@@ -20,11 +20,10 @@ pub fn MostroBackgroundUpkeep() -> Element {
             if !mostro::trade_store::active_trades().is_empty() {
                 mostro::client::backfill_active_trades().await;
             }
-            if mostro::notification_store::is_dirty() {
-                if let Err(e) = mostro::notification_store::publish().await {
+            if mostro::notification_store::is_dirty()
+                && let Err(e) = mostro::notification_store::publish().await {
                     log::debug!("Mostro notifications publish failed (non-fatal): {e}");
                 }
-            }
         }
     });
     rsx! {}

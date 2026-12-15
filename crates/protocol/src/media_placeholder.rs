@@ -764,11 +764,10 @@ pub fn media_placeholder_data_url(
     width: u32,
     height: u32,
 ) -> Option<String> {
-    if let Some(th) = thumbhash {
-        if let Some(url) = thumbhash_to_data_url(th) {
+    if let Some(th) = thumbhash
+        && let Some(url) = thumbhash_to_data_url(th) {
             return Some(url);
         }
-    }
     if let Some(bh) = blurhash {
         return blurhash_to_data_url(bh, width, height);
     }
@@ -788,9 +787,9 @@ mod tests {
         assert_eq!(decoded.height, 16);
         assert_eq!(decoded.rgba.len(), 16 * 16 * 4);
         // Must not collapse to solid black (alpha is always 255 and RGB varies).
-        assert!(decoded.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(decoded.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         let unique_r: std::collections::HashSet<u8> =
-            decoded.rgba.chunks_exact(4).map(|px| px[0]).collect();
+            decoded.rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert!(unique_r.len() > 3, "decoded BlurHash should vary smoothly");
     }
 

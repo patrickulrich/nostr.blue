@@ -970,13 +970,11 @@ pub fn is_podcast_metadata(event: &Event) -> bool {
     if d_tag.to_lowercase().contains("podcast") {
         return true;
     }
-    if !event.content.is_empty() {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.content) {
-            if json.get("title").is_some() {
+    if !event.content.is_empty()
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.content)
+            && json.get("title").is_some() {
                 return true;
             }
-        }
-    }
     tag_value(event, "title").is_some()
 }
 #[cfg(test)]

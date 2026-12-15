@@ -100,11 +100,10 @@ fn format_vevent(event: &CalendarEvent) -> String {
     if !event.hashtags.is_empty() {
         vevent.push_str(&format!("CATEGORIES:{}\r\n", event.hashtags.join(",")));
     }
-    if let Some(geohash) = &event.geohash {
-        if let Some((lat, lon)) = decode_geohash(geohash) {
+    if let Some(geohash) = &event.geohash
+        && let Some((lat, lon)) = decode_geohash(geohash) {
             vevent.push_str(&format!("GEO:{};{}\r\n", lat, lon));
         }
-    }
     vevent.push_str(&format!(
         "X-NOSTR-COORDINATE:{}\r\n",
         escape_ics_text(&event.coordinate)
@@ -229,17 +228,15 @@ pub fn parse_ics(content: &str) -> Vec<IcsEvent> {
             in_vevent = true;
             current_event = Some(IcsEvent::default());
         } else if line == "END:VEVENT" {
-            if let Some(event) = current_event.take() {
-                if !event.title.is_empty() || event.start.is_some() {
+            if let Some(event) = current_event.take()
+                && (!event.title.is_empty() || event.start.is_some()) {
                     events.push(event);
                 }
-            }
             in_vevent = false;
-        } else if in_vevent {
-            if let Some(ref mut event) = current_event {
+        } else if in_vevent
+            && let Some(ref mut event) = current_event {
                 parse_ics_property(line, event);
             }
-        }
     }
     events
 }
@@ -289,13 +286,11 @@ fn parse_ics_property(line: &str, event: &mut IcsEvent) {
         }
         "GEO" => {
             let parts: Vec<&str> = value.split(';').collect();
-            if parts.len() == 2 {
-                if let (Ok(lat), Ok(lon)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+            if parts.len() == 2
+                && let (Ok(lat), Ok(lon)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+                    && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
                         event.geo = Some((lat, lon));
                     }
-                }
-            }
         }
         "DTSTART" => {
             event.start = parse_ics_datetime(value, params);

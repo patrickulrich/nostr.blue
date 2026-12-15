@@ -83,11 +83,11 @@ pub fn CodeRepoProjects(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut repo = use_signal(|| None);
     let mut fetch_error = use_signal(|| None::<String>);
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
 
     // Fetch repo + issues + PRs
     use_effect(use_reactive(&naddr, move |n| {
-        let captured_gen = gen.bump();
+        let captured_gen = stale_gen.bump();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             repo.set(None);
@@ -109,7 +109,7 @@ pub fn CodeRepoProjects(naddr: String) -> Element {
                 fetch_repo_issues(&n),
                 fetch_repo_prs(&n)
             );
-            if gen.current() != captured_gen {
+            if stale_gen.current() != captured_gen {
                 return;
             }
 

@@ -447,11 +447,9 @@ pub fn MostroCreateOrder() -> Element {
                     mostro_core::prelude::Action::NewOrder => {
                         if let Some(mostro_core::prelude::Payload::Order(ord)) =
                             &unwrapped.message.get_inner_message_kind().payload
-                        {
-                            if let Some(id) = ord.id {
+                            && let Some(id) = ord.id {
                                 real_order_id = Some(id.to_string());
                             }
-                        }
                     }
                     mostro_core::prelude::Action::CantDo => {
                         let msg =

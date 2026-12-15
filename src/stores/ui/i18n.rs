@@ -136,11 +136,10 @@ pub fn detect_system_locale() -> Locale {
                     tags.push(s);
                 }
             }
-            if tags.is_empty() {
-                if let Some(language) = navigator.language() {
+            if tags.is_empty()
+                && let Some(language) = navigator.language() {
                     tags.push(language);
                 }
-            }
             return resolve_locale_from_tags(tags.iter().map(String::as_str));
         }
         Locale::En
@@ -1302,12 +1301,11 @@ pub fn is_rtl_language_code(tag: &str) -> bool {
 pub fn apply_document_direction(locale: Locale) {
     #[cfg(feature = "web")]
     {
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            if let Some(root) = doc.document_element() {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document())
+            && let Some(root) = doc.document_element() {
                 let _ = root.set_attribute("dir", locale.text_dir());
                 let _ = root.set_attribute("lang", locale.code());
             }
-        }
     }
     #[cfg(not(feature = "web"))]
     let _ = locale;

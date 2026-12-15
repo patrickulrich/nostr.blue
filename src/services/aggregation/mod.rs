@@ -232,11 +232,10 @@ impl CountsCache {
 
     /// Get cached counts if they exist and are still valid
     pub(crate) fn get(&mut self, event_id: &str) -> Option<InteractionCounts> {
-        if let Some(cached) = self.cache.get(event_id) {
-            if cached.is_valid(self.ttl) {
+        if let Some(cached) = self.cache.get(event_id)
+            && cached.is_valid(self.ttl) {
                 return Some(cached.counts.clone());
             }
-        }
         // Pop expired entry outside the borrow
         self.cache.pop(event_id);
         None

@@ -104,11 +104,10 @@ pub fn cache_product(product: Product) {
     let mut cache = PRODUCTS_CACHE.write();
     // Addressable event (kind 30402): newest `created_at` wins (replaceable semantics).
     // Guards against a stale DB-cached copy winning over a fresher relay copy.
-    if let Some(existing) = cache.peek(&product.naddr) {
-        if product.created_at <= existing.created_at {
+    if let Some(existing) = cache.peek(&product.naddr)
+        && product.created_at <= existing.created_at {
             return;
         }
-    }
     cache.put(product.naddr.clone(), product);
 }
 
@@ -117,11 +116,10 @@ pub fn cache_product_events(events: &[NostrEvent]) {
     let mut cache = PRODUCTS_CACHE.write();
     for event in events {
         if let Ok(product) = parse_product(event) {
-            if let Some(existing) = cache.peek(&product.naddr) {
-                if product.created_at <= existing.created_at {
+            if let Some(existing) = cache.peek(&product.naddr)
+                && product.created_at <= existing.created_at {
                     continue;
                 }
-            }
             cache.put(product.naddr.clone(), product);
         }
     }
@@ -147,8 +145,8 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
     let mut shipping_options = Vec::new();
     for coord in coordinates {
         let parts: Vec<&str> = coord.split(':').collect();
-        if parts.len() >= 3 && parts[0] == "30406" {
-            if let Ok(pubkey) = PublicKey::from_hex(parts[1]) {
+        if parts.len() >= 3 && parts[0] == "30406"
+            && let Ok(pubkey) = PublicKey::from_hex(parts[1]) {
                 let d_tag = parts[2..].join(":");
                 let filter = Filter::new()
                     .kind(Kind::Custom(KIND_SHIPPING))
@@ -170,7 +168,6 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
                     }
                 }
             }
-        }
     }
     Ok(shipping_options)
 }
@@ -381,12 +378,11 @@ pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
     let events =
         crate::stores::nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first() {
-        if let Ok(product) = parse_product(event) {
+    if let Some(event) = events.first()
+        && let Ok(product) = parse_product(event) {
             cache_product(product.clone());
             return Ok(Some(product));
         }
-    }
     Ok(None)
 }
 
@@ -549,13 +545,11 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
         ));
     }
     // Variation -> parent product reference (market-spec `a` tag, kind 30402).
-    if data.product_type == ProductType::Variation {
-        if let Some(parent) = &data.parent_product {
-            if !parent.is_empty() {
+    if data.product_type == ProductType::Variation
+        && let Some(parent) = &data.parent_product
+            && !parent.is_empty() {
                 tags.push(Tag::custom("a", vec![parent.clone()]));
             }
-        }
-    }
     for img_url in &data.images {
         if !img_url.is_empty() {
             tags.push(Tag::custom("image",
@@ -588,33 +582,29 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
             }
         }
     }
-    if let Some(ref condition) = data.condition {
-        if !condition.is_empty() {
+    if let Some(ref condition) = data.condition
+        && !condition.is_empty() {
             tags.push(Tag::custom("condition",
                 vec![condition.clone()],
             ));
         }
-    }
-    if let Some(ref status) = data.status {
-        if !status.is_empty() {
+    if let Some(ref status) = data.status
+        && !status.is_empty() {
             // NIP-99 base spec: ["status", "active"|"sold"]
             tags.push(Tag::custom("status",
                 vec![status.clone()],
             ));
         }
-    }
-    if let Some(ref location) = data.location {
-        if !location.is_empty() {
+    if let Some(ref location) = data.location
+        && !location.is_empty() {
             tags.push(Tag::custom("location",
                 vec![location.clone()],
             ));
         }
-    }
-    if let Some(ref geohash) = data.geohash {
-        if !geohash.is_empty() {
+    if let Some(ref geohash) = data.geohash
+        && !geohash.is_empty() {
             tags.push(Tag::custom("g", vec![geohash.clone()]));
         }
-    }
     tags
 }
 
@@ -765,13 +755,10 @@ pub async fn fetch_collection_products(collection: &ProductCollection) -> Result
                     .limit(1);
                 if let Ok(events) =
                     nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                {
-                    if let Some(event) = events.first() {
-                        if let Ok(product) = parse_product(event) {
+                    && let Some(event) = events.first()
+                        && let Ok(product) = parse_product(event) {
                             products.push(product);
                         }
-                    }
-                }
             }
         }
     }
@@ -845,13 +832,12 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
         Tag::custom("country", data.countries.clone()),
         Tag::custom("service", vec![data.service.clone()]),
     ];
-    if let Some(carrier) = &data.carrier {
-        if !carrier.is_empty() {
+    if let Some(carrier) = &data.carrier
+        && !carrier.is_empty() {
             tags.push(Tag::custom("carrier",
                 vec![carrier.clone()],
             ));
         }
-    }
     if !data.regions.is_empty() {
         tags.push(Tag::custom("region", data.regions.clone()));
     }
@@ -862,16 +848,14 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
             vec![min.to_string(), max.to_string(), unit.clone()],
         ));
     }
-    if let Some(loc) = &data.location {
-        if !loc.is_empty() {
+    if let Some(loc) = &data.location
+        && !loc.is_empty() {
             tags.push(Tag::custom("location", vec![loc.clone()]));
         }
-    }
-    if let Some(g) = &data.geohash {
-        if !g.is_empty() {
+    if let Some(g) = &data.geohash
+        && !g.is_empty() {
             tags.push(Tag::custom("g", vec![g.clone()]));
         }
-    }
     crate::stores::publish_queue::enqueue_builder(
         EventBuilder::new(Kind::Custom(KIND_SHIPPING), data.description.clone()).tags(tags),
         crate::stores::publish_queue::types::QueueEventType::Shop,
@@ -943,11 +927,10 @@ pub async fn publish_collection(
             vec![data.description.clone()],
         ));
     }
-    if let Some(ref img) = data.image {
-        if !img.trim().is_empty() {
+    if let Some(ref img) = data.image
+        && !img.trim().is_empty() {
             tags.push(Tag::custom("image", vec![img.clone()]));
         }
-    }
     for coord in &data.products {
         tags.push(Tag::custom("a", vec![coord.clone()]));
     }
@@ -1276,11 +1259,10 @@ impl MerchantPaymentPreference {
 /// Lightning address is present, else falls back to `manual` (the spec default).
 pub fn resolve_merchant_payment(merchant_pubkey: &str) -> MerchantPaymentPreference {
     if let Some(profile) = crate::stores::profiles::get_cached_profile(merchant_pubkey) {
-        if let Some(pref) = profile.payment_preference() {
-            if let Some(mode) = MerchantPaymentPreference::from_str(&pref) {
+        if let Some(pref) = profile.payment_preference()
+            && let Some(mode) = MerchantPaymentPreference::from_str(&pref) {
                 return mode;
             }
-        }
         if profile
             .lud16
             .as_ref()

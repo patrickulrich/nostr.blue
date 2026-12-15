@@ -33,23 +33,21 @@ pub fn LinkPreview(props: LinkPreviewProps) -> Element {
     let url_key = props.url.clone();
 
     use_effect(use_reactive!(|(url_key, should_fetch)| {
-        if let Some(cached) = url_metadata::get_cached_url_metadata(&url_key) {
-            if cached.title.is_some() || cached.description.is_some() || cached.image.is_some() {
+        if let Some(cached) = url_metadata::get_cached_url_metadata(&url_key)
+            && (cached.title.is_some() || cached.description.is_some() || cached.image.is_some()) {
                 metadata.set(Some(cached));
                 return;
             }
-        }
         if !should_fetch || *fetching.peek() {
             return;
         }
         fetching.set(true);
         let url = url_key.clone();
         spawn(async move {
-            if let Ok(meta) = url_metadata::fetch_url_metadata(url.clone()).await {
-                if meta.title.is_some() || meta.description.is_some() || meta.image.is_some() {
+            if let Ok(meta) = url_metadata::fetch_url_metadata(url.clone()).await
+                && (meta.title.is_some() || meta.description.is_some() || meta.image.is_some()) {
                     metadata.set(Some(meta));
                 }
-            }
             fetching.set(false);
         });
     }));

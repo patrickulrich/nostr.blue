@@ -265,8 +265,8 @@ pub fn CurrentChapterDisplay(chapters: Vec<Chapter>, current_time: f64) -> Eleme
         .iter()
         .filter(|ch| ch.toc.unwrap_or(true))
         .collect();
-    if let Some(idx) = find_current_chapter(&visible_chapters, current_time) {
-        if let Some(chapter) = visible_chapters.get(idx) {
+    if let Some(idx) = find_current_chapter(&visible_chapters, current_time)
+        && let Some(chapter) = visible_chapters.get(idx) {
             let title = chapter.title.as_deref().unwrap_or("Untitled");
             return rsx! {
                 div { class: "flex items-center gap-2 text-xs text-muted-foreground truncate",
@@ -275,6 +275,5 @@ pub fn CurrentChapterDisplay(chapters: Vec<Chapter>, current_time: f64) -> Eleme
                 }
             };
         }
-    }
     rsx! {}
 }

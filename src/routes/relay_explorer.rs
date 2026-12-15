@@ -27,7 +27,7 @@ pub fn RelayExplorer() -> Element {
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.bump();
+        let generation = fetch_gen.bump();
         is_loading.set(true);
         error.set(None);
 
@@ -39,7 +39,7 @@ pub fn RelayExplorer() -> Element {
             )
             .await;
 
-            if fetch_gen.current() != gen {
+            if fetch_gen.current() != generation {
                 return;
             }
 

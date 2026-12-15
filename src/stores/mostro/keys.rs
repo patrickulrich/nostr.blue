@@ -358,8 +358,8 @@ pub fn stored_mnemonic() -> Option<String> {
     {
         return Some(m);
     }
-    if scoped != KEY_MNEMONIC {
-        if let Some(legacy) = crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC)
+    if scoped != KEY_MNEMONIC
+        && let Some(legacy) = crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC)
             .filter(|m| !m.is_empty())
         {
             if crate::platform::secure_storage::set_secret(&scoped, &legacy).is_ok() {
@@ -368,7 +368,6 @@ pub fn stored_mnemonic() -> Option<String> {
             }
             return Some(legacy);
         }
-    }
     // Unified Funds Key fallback: if the user generated/imported a unified
     // 12-word BIP-39 Funds Recovery Phrase, use it directly for Mostro P2P too.
     if let Some(unified) = crate::stores::onboarding::load_funds_mnemonic() {

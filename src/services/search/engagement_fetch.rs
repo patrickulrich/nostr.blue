@@ -59,8 +59,8 @@ pub async fn fetch_engagement(
                 prime_zap_recipient_keys(&events).await;
                 for event in events {
                     let target_id = extract_e_tag_event_id(&event);
-                    if let Some(target_id) = target_id {
-                        if let Some(data) = engagement.get_mut(&target_id) {
+                    if let Some(target_id) = target_id
+                        && let Some(data) = engagement.get_mut(&target_id) {
                             match event.kind.as_u16() {
                                 7 => data.reaction_count += 1,
                                 6 => data.repost_count += 1,
@@ -74,7 +74,6 @@ pub async fn fetch_engagement(
                                 _ => {}
                             }
                         }
-                    }
                 }
             }
             Err(e) => {
@@ -88,20 +87,16 @@ pub async fn fetch_engagement(
 
 fn extract_e_tag_event_id(event: &Event) -> Option<EventId> {
     for tag in event.tags.iter() {
-        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('e').unwrap()) {
-            if let Some(content) = tag.content() {
-                if let Ok(id) = EventId::from_hex(content) {
+        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('e').unwrap())
+            && let Some(content) = tag.content()
+                && let Ok(id) = EventId::from_hex(content) {
                     return Some(id);
                 }
-            }
-        }
-        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()) {
-            if let Some(content) = tag.content() {
-                if let Ok(id) = EventId::from_hex(content) {
+        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap())
+            && let Some(content) = tag.content()
+                && let Ok(id) = EventId::from_hex(content) {
                     return Some(id);
                 }
-            }
-        }
     }
     None
 }

@@ -247,11 +247,10 @@ fn MultiSetCard(
 
     // O(1) tracked lookup of the batch-prefetched target post.
     let target_post = notification_event_cache::get_cached_referenced_event_tracked(&group.target_event_id);
-    if let Some(ref post) = target_post {
-        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+    if let Some(ref post) = target_post
+        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
             return rsx! {};
         }
-    }
 
     let first_actor = group.actors.first();
     let second_actor = group.actors.get(1);
@@ -599,11 +598,10 @@ fn ReactionNotification(
     let reacted_post = validated_reacted_eid
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
-    if let Some(ref post) = reacted_post {
-        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+    if let Some(ref post) = reacted_post
+        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
             return rsx! {};
         }
-    }
 
     let display_name = display_name_for_tracked(&reactor_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
@@ -712,11 +710,10 @@ fn RepostNotification(
     let reposted_post = validated_reposted_eid
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
-    if let Some(ref post) = reposted_post {
-        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+    if let Some(ref post) = reposted_post
+        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
             return rsx! {};
         }
-    }
 
     let display_name = display_name_for_tracked(&reposter_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
@@ -792,11 +789,10 @@ fn ZapNotification(
 ) -> Element {
     let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
     let verification = nip57_verify::verify_zap_receipt(&event, &ZapExpectation::default());
-    if let Err(ZapError::UnboundSigner) = &verification {
-        if let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
+    if let Err(ZapError::UnboundSigner) = &verification
+        && let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
             lnurl::request_lnurl_pubkey_resolution(&recipient);
         }
-    }
     let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
     if forged {
         return rsx! {};
@@ -892,11 +888,10 @@ fn ZapNotification(
     let zapped_post = validated_zapped_eid
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
-    if let Some(ref post) = zapped_post {
-        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+    if let Some(ref post) = zapped_post
+        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
             return rsx! {};
         }
-    }
 
     let meta = if zapper_link_pubkey.is_empty() {
         None
@@ -1075,11 +1070,10 @@ fn QuoteNotification(
     let quoted_post = validated_quoted_eid
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
-    if let Some(ref post) = quoted_post {
-        if !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
+    if let Some(ref post) = quoted_post
+        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
             return rsx! {};
         }
-    }
 
     let display_name = display_name_for_tracked(&quoter_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());

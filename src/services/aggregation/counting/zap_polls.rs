@@ -408,27 +408,22 @@ pub async fn fetch_zap_poll_votes_batch(
         for receipt in receipts {
             let mut matched_ids: HashSet<EventId> = HashSet::new();
             for tag in receipt.tags.iter() {
-                if tag.kind() == "e" {
-                    if let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok()) {
-                        if chunk_id_set.contains(&id) {
+                if tag.kind() == "e"
+                    && let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok())
+                        && chunk_id_set.contains(&id) {
                             matched_ids.insert(id);
                         }
-                    }
-                }
             }
-            if matched_ids.is_empty() {
-                if let Ok(req) = nip57_verify::zap_request_from_receipt(&receipt) {
+            if matched_ids.is_empty()
+                && let Ok(req) = nip57_verify::zap_request_from_receipt(&receipt) {
                     for tag in req.tags.iter() {
-                        if tag.kind() == "e" {
-                            if let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok()) {
-                                if chunk_id_set.contains(&id) {
+                        if tag.kind() == "e"
+                            && let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok())
+                                && chunk_id_set.contains(&id) {
                                     matched_ids.insert(id);
                                 }
-                            }
-                        }
                     }
                 }
-            }
             for poll_id in matched_ids {
                 grouped.entry(poll_id).or_default().push(receipt.clone());
             }

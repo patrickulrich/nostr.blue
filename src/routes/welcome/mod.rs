@@ -224,15 +224,14 @@ pub fn Welcome() -> Element {
         spawn(async move {
             let mut combined: Vec<StarterPack> = Vec::new();
             let mut seen_naddrs: HashSet<String> = HashSet::new();
-            if !CURATED_STARTER_PACK_NADDRS.is_empty() {
-                if let Ok(curated) = packs_store::fetch_packs_by_naddrs(CURATED_STARTER_PACK_NADDRS).await {
+            if !CURATED_STARTER_PACK_NADDRS.is_empty()
+                && let Ok(curated) = packs_store::fetch_packs_by_naddrs(CURATED_STARTER_PACK_NADDRS).await {
                     for p in curated {
                         if seen_naddrs.insert(p.naddr.clone()) {
                             combined.push(p);
                         }
                     }
                 }
-            }
             if let Ok(live) = packs_store::fetch_starter_packs(36).await {
                 for p in live {
                     if seen_naddrs.insert(p.naddr.clone()) {

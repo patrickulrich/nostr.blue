@@ -538,11 +538,10 @@ pub async fn load_spec_notes(spec: &SupportedSpec) -> Result<Option<String>, Str
     let Some(filename) = spec.notes_file else {
         return Ok(None);
     };
-    if let Ok(cache) = notes_cache().lock() {
-        if let Some(cached) = cache.get(filename) {
+    if let Ok(cache) = notes_cache().lock()
+        && let Some(cached) = cache.get(filename) {
             return Ok(Some(cached.clone()));
         }
-    }
     let asset_url = format!("{NIPS_DOCS_DIR}/{filename}");
     let content = crate::platform::dom::read_bundled_text_asset(&asset_url).await?;
     if let Ok(mut cache) = notes_cache().lock() {

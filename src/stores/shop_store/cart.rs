@@ -84,8 +84,8 @@ pub(super) fn recalculate_cart_total() {
                 item.product.title
             );
         }
-        if let Some(shipping_naddr) = &item.selected_shipping {
-            if let Some(shipping) = get_cached_shipping(shipping_naddr) {
+        if let Some(shipping_naddr) = &item.selected_shipping
+            && let Some(shipping) = get_cached_shipping(shipping_naddr) {
                 if let Some(shipping_sats) = shipping.to_sats() {
                     total += shipping_sats;
                 } else {
@@ -97,7 +97,6 @@ pub(super) fn recalculate_cart_total() {
                     );
                 }
             }
-        }
     }
     *CART_TOTAL_SATS.write() = total;
 }

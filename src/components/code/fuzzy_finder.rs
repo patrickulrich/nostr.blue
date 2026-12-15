@@ -162,8 +162,8 @@ fn highlight_matches(text: &str, query: &str) -> Element {
     let text_lower = text.to_lowercase();
 
     for (tc, original) in text_lower.chars().zip(text.chars()) {
-        if let Some(&qc) = query_chars.peek() {
-            if tc == qc {
+        if let Some(&qc) = query_chars.peek()
+            && tc == qc {
                 if !current.is_empty() {
                     parts.push((current.clone(), false));
                     current.clear();
@@ -172,7 +172,6 @@ fn highlight_matches(text: &str, query: &str) -> Element {
                 query_chars.next();
                 continue;
             }
-        }
         current.push(original);
     }
     if !current.is_empty() {

@@ -74,8 +74,8 @@ impl Default for RestoreState {
 pub static RESTORE_STATE: GlobalSignal<RestoreState> = Signal::global(RestoreState::default);
 
 pub fn init_from_cache() {
-    if let Ok(state) = crate::platform::storage::get::<String>(RESTORE_STATE_KEY) {
-        if let Ok(mut parsed) = serde_json::from_str::<RestoreState>(&state) {
+    if let Ok(state) = crate::platform::storage::get::<String>(RESTORE_STATE_KEY)
+        && let Ok(mut parsed) = serde_json::from_str::<RestoreState>(&state) {
             // A restore that was interrupted mid-flight (SendingRequest /
             // WaitingResponse) when the app was closed can NEVER complete
             // on the next boot: the reply listener is live-only (it does
@@ -104,7 +104,6 @@ pub fn init_from_cache() {
             }
             *RESTORE_STATE.write() = parsed;
         }
-    }
 }
 
 pub fn reset() {
@@ -695,12 +694,10 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
         .filter(|o| o.trade_index >= 0)
         .map(|o| o.trade_index as u32)
         .max()
-    {
-        if let Some(mut k) = keys::try_get() {
+        && let Some(mut k) = keys::try_get() {
             let _ = k.sync_trade_index(max_idx);
             keys::write_back_trade_index(k.trade_index);
         }
-    }
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::Done,
@@ -852,11 +849,10 @@ pub fn merge_small_orders(orders: &[mostro_core::prelude::SmallOrder]) -> usize 
             None => create_trade_from_small_order(&mostro_keys, small_order),
         };
 
-        if trade.kind.is_empty() {
-            if let Some(ref k) = small_order.kind {
+        if trade.kind.is_empty()
+            && let Some(ref k) = small_order.kind {
                 trade.kind = k.to_string();
             }
-        }
         if trade.fiat_code.is_empty() {
             trade.fiat_code = small_order.fiat_code.clone();
         }
@@ -866,17 +862,15 @@ pub fn merge_small_orders(orders: &[mostro_core::prelude::SmallOrder]) -> usize 
         if trade.sats_amount.is_none() && small_order.amount > 0 {
             trade.sats_amount = Some(small_order.amount);
         }
-        if trade.maker_pubkey.is_empty() {
-            if let Some(ref buyer_pk) = small_order.buyer_trade_pubkey {
-                if let Some(ref seller_pk) = small_order.seller_trade_pubkey {
+        if trade.maker_pubkey.is_empty()
+            && let Some(ref buyer_pk) = small_order.buyer_trade_pubkey
+                && let Some(ref seller_pk) = small_order.seller_trade_pubkey {
                     trade.maker_pubkey = if small_order.kind == Some(mostro_core::order::Kind::Sell) {
                         seller_pk.clone()
                     } else {
                         buyer_pk.clone()
                     };
                 }
-            }
-        }
         if trade.payment_methods.is_empty() {
             trade.payment_methods = vec![small_order.payment_method.clone()];
         }
@@ -1086,7 +1080,7 @@ fn create_trade_from_small_order(
     };
     // maker_pubkey: the daemon records the maker's trade pubkey in
     // buyer_trade_pubkey (buy order) or seller_trade_pubkey (sell order).
-    if let (Some(ref buyer_pk), Some(ref seller_pk)) = (
+    if let (Some(buyer_pk), Some(seller_pk)) = (
         &small_order.buyer_trade_pubkey,
         &small_order.seller_trade_pubkey,
     ) {
@@ -1327,8 +1321,8 @@ fn enrich_from_order_events() {
         };
 
         for event in events.iter() {
-            if let Ok(order) = crate::utils::nip69::parse_p2p_order(event) {
-                if let Some(mut trade) = trade_store::find_by_order_id(&order.order_id) {
+            if let Ok(order) = crate::utils::nip69::parse_p2p_order(event)
+                && let Some(mut trade) = trade_store::find_by_order_id(&order.order_id) {
                     if trade.kind.is_empty() {
                         trade.kind = order.order_type.as_str().to_string();
                     }
@@ -1361,7 +1355,6 @@ fn enrich_from_order_events() {
                     trade_store::upsert(trade);
                     enriched += 1;
                 }
-            }
         }
 
         if enriched > 0 {

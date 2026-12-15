@@ -122,13 +122,10 @@ pub fn select_hydration_candidates(events: &[Event]) -> Vec<Event> {
     for event in events {
         if crate::utils::repost::is_repost(event)
             && crate::utils::repost::extract_reposted_event(event).is_err()
-        {
-            if let Some(ref_id) = crate::utils::repost::repost_original_ref(event) {
-                if seen_refs.insert(ref_id) {
+            && let Some(ref_id) = crate::utils::repost::repost_original_ref(event)
+                && seen_refs.insert(ref_id) {
                     out.push(event.clone());
                 }
-            }
-        }
     }
     out
 }

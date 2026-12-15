@@ -254,11 +254,10 @@ pub fn StoryViewer(
                                  return 0;",
                                 id = serde_json::to_string(&id).unwrap_or_default(),
                             );
-                            if let Ok(value) = document::eval(&script).await {
-                                if let Some(ratio) = value.as_f64() {
+                            if let Ok(value) = document::eval(&script).await
+                                && let Some(ratio) = value.as_f64() {
                                     progress.set(ratio.clamp(0.0, 1.0));
                                 }
-                            }
                         });
                     }
                 },

@@ -327,11 +327,10 @@ pub async fn get_podcast_by_url(feed_url: &str) -> Result<PodcastFeed, String> {
 pub async fn get_podcast_by_id(feed_id: u64) -> Result<PodcastFeed, String> {
     {
         let cache = PODCAST_BY_ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(&feed_id)) {
-            if at.elapsed() < PI_CACHE_TTL {
+        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(&feed_id))
+            && at.elapsed() < PI_CACHE_TTL {
                 return Ok(feed.clone());
             }
-        }
     }
     let url = format!("{}/podcasts/byfeedid?id={}", API_BASE, feed_id);
     #[derive(Deserialize)]
@@ -355,11 +354,10 @@ pub async fn get_podcast_by_id(feed_id: u64) -> Result<PodcastFeed, String> {
 pub async fn get_podcast_by_guid(guid: &str) -> Result<PodcastFeed, String> {
     {
         let cache = PODCAST_BY_GUID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(guid)) {
-            if at.elapsed() < PI_CACHE_TTL {
+        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(guid))
+            && at.elapsed() < PI_CACHE_TTL {
                 return Ok(feed.clone());
             }
-        }
     }
     let url = format!(
         "{}/podcasts/byguid?guid={}",
@@ -517,11 +515,10 @@ pub async fn search_music(query: &str, max: Option<u32>) -> Result<Vec<PodcastFe
 pub async fn get_v4v_music_chart() -> Result<V4VMusicChart, String> {
     {
         let cache = V4V_CHART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, chart)) = cache.as_ref() {
-            if at.elapsed() < PI_CACHE_TTL {
+        if let Some((at, chart)) = cache.as_ref()
+            && at.elapsed() < PI_CACHE_TTL {
                 return Ok(chart.clone());
             }
-        }
     }
     let chart: V4VMusicChart = fetch_via_proxy(
         "https://stats.podcastindex.org/v4vmusic.json",

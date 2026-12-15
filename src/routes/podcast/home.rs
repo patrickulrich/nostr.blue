@@ -594,15 +594,13 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
             let mut all_episodes = Vec::new();
             if let Ok(live_episodes) = podcast_index::get_live_episodes(Some(50)).await {
                 for ep in live_episodes {
-                    if let Some(feed_id) = ep.feed_id {
-                        if podcast_ids_set.contains(&feed_id) {
-                            if let Ok(feed) = podcast_index::get_podcast_by_id(feed_id).await {
+                    if let Some(feed_id) = ep.feed_id
+                        && podcast_ids_set.contains(&feed_id)
+                            && let Ok(feed) = podcast_index::get_podcast_by_id(feed_id).await {
                                 all_episodes.push(DisplayEpisode::from_podcast_index_live_episode(
                                     &ep, &feed,
                                 ));
                             }
-                        }
-                    }
                 }
             }
             let fetch_futures: Vec<_> = subscriptions
@@ -690,16 +688,14 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
     });
     let merged_episodes = {
         let mut all = Vec::new();
-        if show_rss {
-            if let Some(ref eps) = *rss_episodes.read() {
+        if show_rss
+            && let Some(ref eps) = *rss_episodes.read() {
                 all.extend(eps.clone());
             }
-        }
-        if show_nostr {
-            if let Some(ref eps) = *nostr_episodes.read() {
+        if show_nostr
+            && let Some(ref eps) = *nostr_episodes.read() {
                 all.extend(eps.clone());
             }
-        }
         all.sort_by(|a, b| match (a.is_live, b.is_live) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
@@ -934,17 +930,14 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                         if let Ok(events) =
                             nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
                                 .await
-                        {
-                            if let Some(event) = events.into_iter().next() {
-                                if let Ok(metadata) = podcast::parse_any_podcast_metadata(&event) {
+                            && let Some(event) = events.into_iter().next()
+                                && let Ok(metadata) = podcast::parse_any_podcast_metadata(&event) {
                                     return Some(SubscriptionMetadata::Nostr {
                                         title: metadata.title,
                                         image: metadata.image,
                                         author: metadata.author,
                                     });
                                 }
-                            }
-                        }
                     }
                 }
                 return None;
@@ -1003,7 +996,7 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                 podcast_id: podcast_id.to_string(),
             })
             .or_else(|| {
-                if let Some(SubscriptionMetadata::Rss(ref feed)) = metadata {
+                if let Some(SubscriptionMetadata::Rss(feed)) = metadata {
                     Some(Route::PodcastRssFeedDetail {
                         podcast_id: feed.id.to_string(),
                     })

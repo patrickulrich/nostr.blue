@@ -124,8 +124,8 @@ fn PeopleListView(list: UserList) -> Element {
                 loading.set(true);
                 let mut all_members = Vec::new();
                 for tag in list_event.tags.iter() {
-                    if tag.kind() == "p" {
-                        if let Some(pk_str) = tag.content() {
+                    if tag.kind() == "p"
+                        && let Some(pk_str) = tag.content() {
                             let display_name = get_member_display_name(pk_str);
                             all_members.push(ListMember {
                                 pubkey: pk_str.to_string(),
@@ -133,14 +133,13 @@ fn PeopleListView(list: UserList) -> Element {
                                 is_private: false,
                             });
                         }
-                    }
                 }
                 match decrypt_private_tags(&list_event).await {
                     Ok(private_tags) => {
                         for tag in private_tags {
-                            if tag.kind() == "p" {
-                                if let Some(pk_str) = tag.content() {
-                                    if !all_members.iter().any(|m| m.pubkey == pk_str) {
+                            if tag.kind() == "p"
+                                && let Some(pk_str) = tag.content()
+                                    && !all_members.iter().any(|m| m.pubkey == pk_str) {
                                         let display_name = get_member_display_name(pk_str);
                                         all_members.push(ListMember {
                                             pubkey: pk_str.to_string(),
@@ -148,8 +147,6 @@ fn PeopleListView(list: UserList) -> Element {
                                             is_private: true,
                                         });
                                     }
-                                }
-                            }
                         }
                     }
                     Err(e) => {
@@ -240,8 +237,8 @@ fn RelayListView(list: UserList) -> Element {
             let mut entries = Vec::new();
             for tag in tags.iter() {
                 let tag_slice = tag.as_slice();
-                if tag_slice.first().map(|s| s.as_str()) == Some("relay") {
-                    if let Some(url) = tag_slice.get(1) {
+                if tag_slice.first().map(|s| s.as_str()) == Some("relay")
+                    && let Some(url) = tag_slice.get(1) {
                         let marker = tag_slice.get(2).map(|s| s.as_str());
                         let (read, write) = match marker {
                             Some("read") => (true, false),
@@ -254,7 +251,6 @@ fn RelayListView(list: UserList) -> Element {
                             write,
                         });
                     }
-                }
             }
             entries
         }
@@ -326,26 +322,21 @@ fn EventListView(list: UserList) -> Element {
                 error_msg.set(None);
                 let mut event_ids: Vec<EventId> = Vec::new();
                 for tag in list_event.tags.iter() {
-                    if tag.kind() == "e" {
-                        if let Some(id_str) = tag.content() {
-                            if let Ok(id) = EventId::parse(id_str) {
+                    if tag.kind() == "e"
+                        && let Some(id_str) = tag.content()
+                            && let Ok(id) = EventId::parse(id_str) {
                                 event_ids.push(id);
                             }
-                        }
-                    }
                 }
                 match decrypt_private_tags(&list_event).await {
                     Ok(private_tags) => {
                         for tag in private_tags {
-                            if tag.kind() == "e" {
-                                if let Some(id_str) = tag.content() {
-                                    if let Ok(id) = EventId::parse(id_str) {
-                                        if !event_ids.contains(&id) {
+                            if tag.kind() == "e"
+                                && let Some(id_str) = tag.content()
+                                    && let Ok(id) = EventId::parse(id_str)
+                                        && !event_ids.contains(&id) {
                                             event_ids.push(id);
                                         }
-                                    }
-                                }
-                            }
                         }
                     }
                     Err(e) => {

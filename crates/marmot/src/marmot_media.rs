@@ -81,16 +81,14 @@ impl MarmotMediaAttachment {
         tag.push(format!("nonce {}", self.nonce_hex));
         tag.push(format!("m {}", self.media_type));
         tag.push(format!("filename {}", self.filename));
-        if let Some(ref dim) = self.dim {
-            if !dim.trim().is_empty() {
+        if let Some(ref dim) = self.dim
+            && !dim.trim().is_empty() {
                 tag.push(format!("dim {}", dim.trim()));
             }
-        }
-        if let Some(ref th) = self.thumbhash {
-            if !th.trim().is_empty() {
+        if let Some(ref th) = self.thumbhash
+            && !th.trim().is_empty() {
                 tag.push(format!("thumbhash {}", th.trim()));
             }
-        }
         tag
     }
 }

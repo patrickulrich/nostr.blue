@@ -139,8 +139,8 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
         let mut cache = get_contacts_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ref mut cached) = *cache {
-            if cached.pubkey == normalized_pubkey
+        if let Some(ref mut cached) = *cache
+            && cached.pubkey == normalized_pubkey
                 && cached.cached_at.elapsed() < Duration::from_secs(300)
             {
                 log::debug!("Contacts cache hit ({} contacts)", cached.contacts.len());
@@ -163,7 +163,6 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
                 }
                 return Ok(contacts);
             }
-        }
     }
 
     // In-flight dedup: grab-or-init a OnceCell keyed on the normalized pubkey.
@@ -185,11 +184,10 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
 
     {
         let mut map = IN_FLIGHT_CONTACTS.lock().await;
-        if let Some(c) = map.get(&normalized_pubkey) {
-            if Arc::ptr_eq(c, &cell) {
+        if let Some(c) = map.get(&normalized_pubkey)
+            && Arc::ptr_eq(c, &cell) {
                 map.remove(&normalized_pubkey);
             }
-        }
     }
 
     result
@@ -286,16 +284,15 @@ async fn fetch_enriched_contacts_from_relay_impl(
             .collect();
         log::info!("Found {} enriched contacts from relay", contacts.len());
         let current_gen = get_cache_generation();
-        if let Some(gen) = start_gen {
-            if gen != current_gen {
+        if let Some(generation) = start_gen
+            && generation != current_gen {
                 log::debug!(
                     "Discarding stale background refresh (gen {} vs current {})",
-                    gen,
+                    generation,
                     current_gen
                 );
                 return Ok(contacts);
             }
-        }
         {
             let mut cache = get_contacts_cache()
                 .lock()
@@ -318,16 +315,15 @@ async fn fetch_enriched_contacts_from_relay_impl(
     } else {
         log::info!("No contact list found for {}", normalized_pubkey);
         let current_gen = get_cache_generation();
-        if let Some(gen) = start_gen {
-            if gen != current_gen {
+        if let Some(generation) = start_gen
+            && generation != current_gen {
                 log::debug!(
                     "Discarding stale background refresh (gen {} vs current {})",
-                    gen,
+                    generation,
                     current_gen
                 );
                 return Ok(Vec::new());
             }
-        }
         // Do NOT cache an empty result. Caching empty contacts for 5
         // minutes would poison every subsequent caller — including the
         // home feed, which would fall back to Global instead of showing
@@ -548,8 +544,8 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
         let cache = get_contacts_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.as_ref() {
-            if existing.pubkey == pubkey
+        if let Some(existing) = cache.as_ref()
+            && existing.pubkey == pubkey
                 && existing
                     .contacts
                     .iter()
@@ -557,7 +553,6 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
             {
                 return;
             }
-        }
     }
     let enriched: Vec<EnrichedContact> = contact_pubkeys
         .into_iter()

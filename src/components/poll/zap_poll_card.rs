@@ -227,11 +227,10 @@ pub fn ZapPollCard(
             if tally_stale.is_stale(stamp) {
                 return;
             }
-            if let Ok(report) = fetch_zap_poll_votes(&ev, Duration::from_secs(10)).await {
-                if !tally_stale.is_stale(stamp) {
+            if let Ok(report) = fetch_zap_poll_votes(&ev, Duration::from_secs(10)).await
+                && !tally_stale.is_stale(stamp) {
                     reverified_tally.set(Some((ev.id, report)));
                 }
-            }
         });
     };
 

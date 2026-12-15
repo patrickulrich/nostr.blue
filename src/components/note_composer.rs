@@ -81,14 +81,13 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         };
         let is_protected = *editor.is_protected.read();
         let mut extra_tags: Vec<Vec<String>> = Vec::new();
-        if let Ok(target_sats) = zapraiser_sats_input.read().trim().parse::<u64>() {
-            if target_sats > 0 {
+        if let Ok(target_sats) = zapraiser_sats_input.read().trim().parse::<u64>()
+            && target_sats > 0 {
                 extra_tags.push(vec![
                     "zapraiser".to_string(),
                     target_sats.saturating_mul(1000).to_string(),
                 ]);
             }
-        }
         let configured_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit> = zap_splits_state
             .read()
             .iter()

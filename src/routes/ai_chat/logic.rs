@@ -37,15 +37,14 @@ pub fn current_model(models: &[ChatModel], selected_model_id: &str) -> Option<Ch
 }
 
 pub fn resolve_active_conversation_id(state: &PersistedChatState) -> Option<String> {
-    if let Some(active_id) = state.active_conversation_id.as_deref() {
-        if state
+    if let Some(active_id) = state.active_conversation_id.as_deref()
+        && state
             .conversations
             .iter()
             .any(|conversation| conversation.id == active_id)
         {
             return Some(active_id.to_string());
         }
-    }
 
     state
         .conversations
@@ -774,14 +773,13 @@ pub fn resolve_selected_model(
         return current_model_id.to_string();
     }
 
-    if let Some(saved_model_id) = saved_model_id {
-        if available_models
+    if let Some(saved_model_id) = saved_model_id
+        && available_models
             .iter()
             .any(|model| model.id == saved_model_id)
         {
             return saved_model_id.to_string();
         }
-    }
 
     available_models
         .first()

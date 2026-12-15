@@ -15,11 +15,10 @@ fn to_naddr(address: &str) -> String {
     if address.starts_with("naddr1") {
         return address.to_string();
     }
-    if let Ok(coord) = Coordinate::parse(address) {
-        if let Ok(naddr) = coord.to_bech32() {
+    if let Ok(coord) = Coordinate::parse(address)
+        && let Ok(naddr) = coord.to_bech32() {
             return naddr;
         }
-    }
     address.to_string()
 }
 /// Parse a coordinate from address supporting both formats.

@@ -329,11 +329,10 @@ impl PrefsBlob for UserPrefsBlob {
         if !matches!(source, BlobSource::Cache) {
             if let Some(ref remote_funds) = self.funds_mnemonic {
                 let local_funds = crate::stores::onboarding::load_funds_mnemonic();
-                if local_funds.as_deref() != Some(remote_funds.as_str()) {
-                    if let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds) {
+                if local_funds.as_deref() != Some(remote_funds.as_str())
+                    && let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds) {
                         log::warn!("apply (main): failed to restore funds mnemonic: {e}");
                     }
-                }
             }
             for legacy_pk in &self.legacy_cashu_p2pk_privkeys {
                 let _ = crate::stores::onboarding::archive_legacy_cashu_keys(Some(legacy_pk), None);

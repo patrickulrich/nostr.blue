@@ -262,12 +262,11 @@ pub async fn fetch_osm_enrichment(osm_ref: &str) -> Option<OsmEnrichment> {
 
     {
         let cache = OSM_CACHE.lock().ok()?;
-        if let Some((enrichment, fetched_at)) = cache.get(osm_ref) {
-            if fetched_at.elapsed() < OSM_CACHE_TTL {
+        if let Some((enrichment, fetched_at)) = cache.get(osm_ref)
+            && fetched_at.elapsed() < OSM_CACHE_TTL {
                 log::debug!("Places: OSM cache hit for '{}'", osm_ref);
                 return Some(enrichment.clone());
             }
-        }
     }
 
     let url = format!(
@@ -368,11 +367,11 @@ pub fn parse_place(event: &Event) -> Option<Place> {
     let content = &event.content;
     let mut coordinates = None::<[f64; 2]>;
 
-    if let Ok(fc) = serde_json::from_str::<GeoJsonFeatureCollection>(content) {
-        if let Some(features) = &fc.features {
+    if let Ok(fc) = serde_json::from_str::<GeoJsonFeatureCollection>(content)
+        && let Some(features) = &fc.features {
             for feature in features {
-                if let Some(geom) = &feature.geometry {
-                    if let Some(coords) = &geom.coordinates {
+                if let Some(geom) = &feature.geometry
+                    && let Some(coords) = &geom.coordinates {
                         if let Some(arr) = coords.as_array() {
                             if arr.len() >= 2 {
                                 let lng = arr[0].as_f64()?;
@@ -387,26 +386,19 @@ pub fn parse_place(event: &Event) -> Option<Place> {
                             break;
                         }
                     }
-                }
             }
         }
-    }
 
-    if coordinates.is_none() {
-        if let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content) {
-            if let Some(geom) = &feature.geometry {
-                if let Some(coords) = &geom.coordinates {
-                    if let Some(arr) = coords.as_array() {
-                        if arr.len() >= 2 {
+    if coordinates.is_none()
+        && let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content)
+            && let Some(geom) = &feature.geometry
+                && let Some(coords) = &geom.coordinates
+                    && let Some(arr) = coords.as_array()
+                        && arr.len() >= 2 {
                             let lng = arr[0].as_f64()?;
                             let lat = arr[1].as_f64()?;
                             coordinates = Some([lng, lat]);
                         }
-                    }
-                }
-            }
-        }
-    }
 
     coordinates?;
 
@@ -455,9 +447,9 @@ pub fn parse_place(event: &Event) -> Option<Place> {
         .filter_map(|t| t.content().map(|s| s.to_string()))
         .collect();
 
-    if name.is_empty() {
-        if let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content) {
-            if let Some(props) = &feature.properties {
+    if name.is_empty()
+        && let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content)
+            && let Some(props) = &feature.properties {
                 if let Some(n) = props.get("name").and_then(|v| v.as_str()) {
                     name = n.to_string();
                 }
@@ -476,8 +468,8 @@ pub fn parse_place(event: &Event) -> Option<Place> {
                 if logo_url.is_none() {
                     logo_url = props.get("logo_url").and_then(|v| v.as_str()).map(|s| s.to_string());
                 }
-                if street.is_none() || city.is_none() {
-                    if let Some(addr) = props.get("address") {
+                if (street.is_none() || city.is_none())
+                    && let Some(addr) = props.get("address") {
                         if street.is_none() {
                             street = addr.get("street-address").and_then(|v| v.as_str()).map(|s| s.to_string());
                         }
@@ -485,10 +477,7 @@ pub fn parse_place(event: &Event) -> Option<Place> {
                             city = addr.get("locality").and_then(|v| v.as_str()).map(|s| s.to_string());
                         }
                     }
-                }
             }
-        }
-    }
 
     let address = if street.is_some() || city.is_some() || state.is_some() || postcode.is_some() || country.is_some() {
         Some(PlaceAddress { street, city, state, postcode, country })

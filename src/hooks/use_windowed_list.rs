@@ -352,11 +352,10 @@ pub fn use_windowed_list_anchored(
                     let (cur_y, _, cur_avg) = *cur;
                     drop(cur);
                     let step = cur_avg.max(60.0) * 0.5;
-                    if (next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0) {
-                        if let Ok(mut w) = scroll_state.try_write() {
+                    if ((next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0))
+                        && let Ok(mut w) = scroll_state.try_write() {
                             *w = (next_y, next_vh, next_avg);
                         }
-                    }
                 });
                 if let Ok(id) =
                     win_clone.request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(&cb))
@@ -368,11 +367,10 @@ pub fn use_windowed_list_anchored(
         });
         use_drop(move || {
             mounted.set(false);
-            if let Some(id) = raf_id.take() {
-                if let Some(window) = web_sys::window() {
+            if let Some(id) = raf_id.take()
+                && let Some(window) = web_sys::window() {
                     let _ = window.cancel_animation_frame(id);
                 }
-            }
         });
     }
 

@@ -125,7 +125,7 @@ pub fn Polls() -> Element {
         }
         drop(items);
 
-        let gen = list_gen.current();
+        let generation = list_gen.current();
 
         if !nip88_ids.is_empty() {
             all_streamed_ids.with_mut(|set| set.extend(nip88_ids.iter().copied()));
@@ -134,7 +134,7 @@ pub fn Polls() -> Element {
                     .await
                 {
                     Ok(counts) => {
-                        if list_gen.is_stale(gen) {
+                        if list_gen.is_stale(generation) {
                             return;
                         }
                         interaction_counts.with_mut(|existing| existing.extend(counts));
@@ -143,12 +143,12 @@ pub fn Polls() -> Element {
                         log::warn!("Failed to fetch interaction counts for polls: {e}");
                     }
                 }
-                if list_gen.is_stale(gen) {
+                if list_gen.is_stale(generation) {
                     return;
                 }
                 match stream_interaction_counts(nip88_ids, interaction_counts, Some(600)).await {
                     Ok(handle) => {
-                        if list_gen.is_stale(gen) {
+                        if list_gen.is_stale(generation) {
                             handle.unsubscribe().await;
                             return;
                         }
@@ -171,7 +171,7 @@ pub fn Polls() -> Element {
                 .await
                 {
                     Ok(counts) => {
-                        if list_gen.is_stale(gen) {
+                        if list_gen.is_stale(generation) {
                             return;
                         }
                         interaction_counts.with_mut(|existing| existing.extend(counts));
@@ -182,7 +182,7 @@ pub fn Polls() -> Element {
                         );
                     }
                 }
-                if list_gen.is_stale(gen) {
+                if list_gen.is_stale(generation) {
                     return;
                 }
                 match stream_interaction_counts_without_zaps(
@@ -193,7 +193,7 @@ pub fn Polls() -> Element {
                 .await
                 {
                     Ok(handle) => {
-                        if list_gen.is_stale(gen) {
+                        if list_gen.is_stale(generation) {
                             handle.unsubscribe().await;
                             return;
                         }
@@ -215,7 +215,7 @@ pub fn Polls() -> Element {
                 match fetch_zap_poll_votes_batch(&zap_polls_to_tally, Duration::from_secs(10)).await
                 {
                     Ok(reports) => {
-                        if list_gen.is_stale(gen) {
+                        if list_gen.is_stale(generation) {
                             return;
                         }
                         zap_poll_tally_error.set(false);
@@ -223,7 +223,7 @@ pub fn Polls() -> Element {
                     }
                     Err(e) => {
                         log::warn!("Failed to fetch zap poll tallies: {e}");
-                        if !list_gen.is_stale(gen) {
+                        if !list_gen.is_stale(generation) {
                             zap_poll_tally_error.set(true);
                         }
                     }

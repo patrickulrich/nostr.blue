@@ -65,11 +65,10 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
                     if let Err(e) = nostr_client::mute_post(event_id).await {
                         log::warn!("Reported post, but failed to add to mute list: {}", e);
                     }
-                    if block_author {
-                        if let Err(e) = nostr_client::block_user(author_pubkey).await {
+                    if block_author
+                        && let Err(e) = nostr_client::block_user(author_pubkey).await {
                             log::warn!("Reported post, but failed to block author: {}", e);
                         }
-                    }
                     log::info!("Post reported successfully");
                     success.set(true);
                     loading.set(false);

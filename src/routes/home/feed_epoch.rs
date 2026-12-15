@@ -112,8 +112,8 @@ pub(super) fn buffer_live_event(
 ) {
     if let Some(feed_item) = classify_event(event, rules) {
         buffer_new_item(feed_item, pending_posts, feed_state);
-    } else if let Some(original_ref) = crate::utils::repost::repost_original_ref(event) {
-        if crate::feeds::repost_hydration::hydration_eligible(&original_ref) {
+    } else if let Some(original_ref) = crate::utils::repost::repost_original_ref(event)
+        && crate::feeds::repost_hydration::hydration_eligible(&original_ref) {
             spawn_repost_hydration_buffer(
                 event.clone(),
                 original_ref,
@@ -123,7 +123,6 @@ pub(super) fn buffer_live_event(
                 token,
             );
         }
-    }
 }
 
 /// Buffer items into the pending-posts banner ("Show N new posts"),

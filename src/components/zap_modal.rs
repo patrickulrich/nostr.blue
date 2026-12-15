@@ -33,15 +33,14 @@ async fn collect_zap_relays(relay_hints: Option<&Vec<String>>) -> Vec<RelayUrl> 
         }
     }
 
-    if relays.is_empty() {
-        if let Some(client) = get_client() {
+    if relays.is_empty()
+        && let Some(client) = get_client() {
             for relay in client.relays().await.into_keys() {
                 if relays.iter().all(|existing| existing != &relay) {
                     relays.push(relay);
                 }
             }
         }
-    }
 
     relays.truncate(MAX_RELAYS);
     relays
@@ -103,11 +102,10 @@ async fn zap_with_nwc(
 pub(crate) fn clamp_zap_amount(requested: u64, min: Option<u64>, max: Option<u64>) -> u64 {
     let floor = min.unwrap_or(1).max(1);
     let mut amt = requested.max(floor);
-    if let Some(ceiling) = max {
-        if ceiling >= floor {
+    if let Some(ceiling) = max
+        && ceiling >= floor {
             amt = amt.min(ceiling);
         }
-    }
     amt
 }
 
@@ -120,16 +118,14 @@ pub(crate) fn validate_zap_amount(
     if amount == 0 {
         return Err("Zap amount must be at least 1 sat".to_string());
     }
-    if let Some(floor) = min {
-        if amount < floor {
+    if let Some(floor) = min
+        && amount < floor {
             return Err(format!("Amount must be at least {floor} sats"));
         }
-    }
-    if let Some(ceiling) = max {
-        if amount > ceiling {
+    if let Some(ceiling) = max
+        && amount > ceiling {
             return Err(format!("Amount must be at most {ceiling} sats"));
         }
-    }
     Ok(())
 }
 
@@ -274,8 +270,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         let lightning_only = props.lightning_only;
         // NIP-A3: when the profile declares a lightning payment target and
         // no kind-0 lightning address exists, zap the declared target.
-        if lud16.is_none() && lud06.is_none() {
-            if let Some(target) = payto_targets
+        if lud16.is_none() && lud06.is_none()
+            && let Some(target) = payto_targets
                 .read()
                 .iter()
                 .find(|t| crate::utils::nips::nipa3::render_kind_for(t)
@@ -283,7 +279,6 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             {
                 lud16 = Some(target.address.clone());
             }
-        }
         let amount = *zap_amount.read();
         if let Err(err) = validate_zap_amount(amount, min_amount, max_amount) {
             error_msg.set(Some(err));
@@ -358,14 +353,12 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             return Err(format!("{label}: no Lightning address"));
                         }
                         let mut target_relays = relays_base;
-                        if let Some(ref hint) = alloc.split.relay_hint {
-                            if let Ok(r) = RelayUrl::parse(hint) {
-                                if !target_relays.contains(&r) {
+                        if let Some(ref hint) = alloc.split.relay_hint
+                            && let Ok(r) = RelayUrl::parse(hint)
+                                && !target_relays.contains(&r) {
                                     target_relays.insert(0, r);
                                     target_relays.truncate(MAX_RELAYS);
                                 }
-                            }
-                        }
                         let (pay_info, amount_msats) = lnurl::prepare_zap(
                             s_lud16.as_deref(),
                             s_lud06.as_deref(),

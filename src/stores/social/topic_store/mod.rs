@@ -447,22 +447,18 @@ pub fn extract_topic_name(event: &NostrEvent) -> Option<String> {
             uppercase: true,
             ..
         }) = Nip22Tag::try_from(tag)
-        {
-            if let Some(name) = url_to_topic(url.as_str()) {
+            && let Some(name) = url_to_topic(url.as_str()) {
                 return Some(name);
             }
-        }
     }
     for tag in event.tags.iter() {
         if let Ok(Nip22Tag::ExternalContent {
             content: ExternalContentId::Url(url),
             ..
         }) = Nip22Tag::try_from(tag)
-        {
-            if let Some(name) = url_to_topic(url.as_str()) {
+            && let Some(name) = url_to_topic(url.as_str()) {
                 return Some(name);
             }
-        }
     }
     None
 }

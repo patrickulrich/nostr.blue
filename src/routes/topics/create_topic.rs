@@ -195,19 +195,17 @@ pub fn TopicCreate() -> Element {
                                 submitting.set(true);
                                 error.set(None);
                                 spawn(async move {
-                                    if !desc.is_empty() || !rul.is_empty() {
-                                        if let Err(e) = create_topic_metadata(&topic, &desc, &rul).await {
+                                    if (!desc.is_empty() || !rul.is_empty())
+                                        && let Err(e) = create_topic_metadata(&topic, &desc, &rul).await {
                                             log::warn!("Failed to publish metadata: {}", e);
                                         }
-                                    }
                                     let _ = subscribe_to_topic(&topic).await;
-                                    if !fp.is_empty() {
-                                        if let Err(e) = create_topic_post(&topic, &fp).await {
+                                    if !fp.is_empty()
+                                        && let Err(e) = create_topic_post(&topic, &fp).await {
                                             error.set(Some(format!("Post failed: {}", e)));
                                             submitting.set(false);
                                             return;
                                         }
-                                    }
                                     unsaved.mark_saved(*content_hash.peek());
                                     submitting.set(false);
                                     nav.push(Route::TopicFeed { topic });

@@ -68,11 +68,10 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
     for event in &info_events {
         let pk = event.pubkey.to_hex();
         let existing = by_pubkey.get(&pk).map(|(ts, _)| *ts).unwrap_or(0);
-        if event.created_at.as_secs() as i64 > existing {
-            if let Some(info) = MostroNodeInfo::from_event(event) {
+        if event.created_at.as_secs() as i64 > existing
+            && let Some(info) = MostroNodeInfo::from_event(event) {
                 by_pubkey.insert(pk, (event.created_at.as_secs() as i64, info));
             }
-        }
     }
 
     let mut daemons: Vec<DiscoveredDaemon> = by_pubkey

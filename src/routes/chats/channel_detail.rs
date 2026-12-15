@@ -65,12 +65,11 @@ pub fn ChatDetail(channel_id: String) -> Element {
                             if is_stale() {
                                 return;
                             }
-                            if let Some(event) = events.first() {
-                                if let Some(ch) = parse_channel_creation(event) {
+                            if let Some(event) = events.first()
+                                && let Some(ch) = parse_channel_creation(event) {
                                     cache_channel(ch.clone());
                                     channel_info.set(Some(ch));
                                 }
-                            }
                         }
                         Err(e) => log::error!("Failed to fetch channel: {}", e),
                     }
@@ -89,11 +88,10 @@ pub fn ChatDetail(channel_id: String) -> Element {
                             if is_stale() {
                                 return;
                             }
-                            if let Some(event) = events.first() {
-                                if let Some(meta) = parse_channel_metadata(event, &ch_pubkey) {
+                            if let Some(event) = events.first()
+                                && let Some(meta) = parse_channel_metadata(event, &ch_pubkey) {
                                     cache_channel_metadata(meta);
                                 }
-                            }
                         }
                         Err(e) => log::warn!("Failed to fetch channel metadata: {}", e),
                     }

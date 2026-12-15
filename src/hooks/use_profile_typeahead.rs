@@ -220,11 +220,10 @@ pub fn use_profile_typeahead(
                     let snapshot = q.clone();
                     let result = search_profiles(&snapshot, 1, false).await;
                     if query.read().as_str() == snapshot.as_str() {
-                        if let Ok(results) = result {
-                            if !results.is_empty() {
+                        if let Ok(results) = result
+                            && !results.is_empty() {
                                 override_sig.set(Some(results));
                             }
-                        }
                         searching_sig.set(false);
                     }
                 });

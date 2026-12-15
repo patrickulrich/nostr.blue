@@ -611,11 +611,10 @@ pub async fn fetch_daemon_pow(node_pubkey: PublicKey, relays: &[String]) -> Opti
     .ok()?;
     let event = events.iter().max_by_key(|e| e.created_at)?;
     for tag in event.tags.iter() {
-        if tag.kind() == "pow" {
-            if let Some(val) = tag.content() {
+        if tag.kind() == "pow"
+            && let Some(val) = tag.content() {
                 return val.parse().ok();
             }
-        }
     }
     Some(0)
 }
@@ -707,21 +706,19 @@ pub fn build_trade_key_map() -> std::collections::HashMap<PublicKey, (u32, Strin
     for trade in super::trade_store::active_trades_for_daemon() {
         // Preferred path: use the persisted trade pubkey (works for both
         // privacy-mode and normal-mode trades, doesn't require derivation).
-        if let Some(pk_hex) = trade.my_trade_pubkey.as_ref() {
-            if let Ok(pk) = super::helpers::parse_node_pubkey(pk_hex) {
+        if let Some(pk_hex) = trade.my_trade_pubkey.as_ref()
+            && let Ok(pk) = super::helpers::parse_node_pubkey(pk_hex) {
                 let idx = trade.trade_index.unwrap_or(0);
                 map.insert(pk, (idx, trade.order_id.clone()));
                 continue;
             }
-        }
         // Fallback: derive from trade_index. Required for restored trades
         // where `my_trade_pubkey` isn't populated yet (Phase 3.3 will fix
         // the restore path to populate it).
-        if let Some(idx) = trade.trade_index {
-            if let Ok(tk) = keys.get_trade_key_by_index(idx) {
+        if let Some(idx) = trade.trade_index
+            && let Ok(tk) = keys.get_trade_key_by_index(idx) {
                 map.insert(tk.public_key(), (idx, trade.order_id.clone()));
             }
-        }
     }
     map
 }
@@ -882,8 +879,8 @@ pub fn apply_mostro_action_from(
         A::WaitingSellerToPay => Some(S::WaitingSellerToPay),
         A::WaitingBuyerInvoice => Some(S::WaitingBuyerInvoice),
         A::HoldInvoicePaymentAccepted => {
-            if let P::Order(order) = kind {
-                if trade.counterparty_pubkey.is_none() {
+            if let P::Order(order) = kind
+                && trade.counterparty_pubkey.is_none() {
                     let candidates = [
                         order.buyer_trade_pubkey.as_deref(),
                         order.seller_trade_pubkey.as_deref(),
@@ -895,17 +892,14 @@ pub fn apply_mostro_action_from(
                         }
                     }
                 }
-            }
             Some(S::Active)
         }
         A::BuyerTookOrder => {
-            if let P::Order(order) = kind {
-                if let Some(buyer_pk) = &order.buyer_trade_pubkey {
-                    if trade.counterparty_pubkey.is_none() {
+            if let P::Order(order) = kind
+                && let Some(buyer_pk) = &order.buyer_trade_pubkey
+                    && trade.counterparty_pubkey.is_none() {
                         trade.counterparty_pubkey = Some(buyer_pk.clone());
                     }
-                }
-            }
             Some(S::Active)
         }
         A::FiatSentOk => {
@@ -1093,11 +1087,10 @@ pub fn apply_mostro_action_from(
             None
         }
         A::NewOrder => {
-            if let P::Order(order) = kind {
-                if let Some(real_id) = order.id {
+            if let P::Order(order) = kind
+                && let Some(real_id) = order.id {
                     trade.order_id = real_id.to_string();
                 }
-            }
             None
         }
         // Phase 2.3 (M4): surface the daemon's refusal to the user via the
@@ -1209,11 +1202,10 @@ pub fn apply_mostro_action_from(
             None
         }
         A::TradePubkey => {
-            if let P::Peer(peer) = kind {
-                if trade.counterparty_pubkey.is_none() {
+            if let P::Peer(peer) = kind
+                && trade.counterparty_pubkey.is_none() {
                     trade.counterparty_pubkey = Some(peer.pubkey.clone());
                 }
-            }
             None
         }
         // C5: handle `Action::Orders(Payload::Orders(Vec<SmallOrder>))`
@@ -1536,8 +1528,8 @@ pub async fn start_background_trade_monitor() {
                 // change. The mapper checks p2p_settings::should_notify
                 // per-category toggles and returns None for actions that
                 // don't warrant a notification.
-                if crate::stores::ui::p2p_settings::should_notify(&action_for_notify) {
-                    if let Some((title, body)) =
+                if crate::stores::ui::p2p_settings::should_notify(&action_for_notify)
+                    && let Some((title, body)) =
                         super::notifications::map_action_to_notification(
                             action_for_notify.clone(),
                             &trade,
@@ -1546,7 +1538,6 @@ pub async fn start_background_trade_monitor() {
                     {
                         super::notifications::show_notification(&title, &body);
                     }
-                }
 
                 if trade.status.is_terminal() {
                     super::waiter::prune_waiters_for_order(&trade.order_id);
@@ -1559,15 +1550,14 @@ pub async fn start_background_trade_monitor() {
             // actions that carry useful context but don't transition the
             // trade FSM. Respects the same `should_notify` per-category
             // toggle as the OS-level notification above.
-            if crate::stores::ui::p2p_settings::should_notify(&action_for_notify) {
-                if let Some(n) = super::notifications::build_notification(
+            if crate::stores::ui::p2p_settings::should_notify(&action_for_notify)
+                && let Some(n) = super::notifications::build_notification(
                     action_for_notify,
                     &trade,
                     payload_for_notify.as_ref(),
                 ) {
                     super::notification_store::push(n);
                 }
-            }
         }
     });
 

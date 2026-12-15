@@ -525,9 +525,9 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
                 if let Some(address) = slice.get(1) {
                     if address.starts_with("30067:") {
                         board_addresses.push(address.to_string());
-                    } else if address.starts_with("naddr1") {
-                        if let Ok(coord) = Coordinate::from_bech32(address) {
-                            if coord.kind.as_u16() == KIND_PINBOARD {
+                    } else if address.starts_with("naddr1")
+                        && let Ok(coord) = Coordinate::from_bech32(address)
+                            && coord.kind.as_u16() == KIND_PINBOARD {
                                 let a_tag = format!(
                                     "{}:{}:{}",
                                     coord.kind.as_u16(),
@@ -536,8 +536,6 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
                                 );
                                 board_addresses.push(a_tag);
                             }
-                        }
-                    }
                 }
             }
             Some("a") => {

@@ -79,13 +79,11 @@ pub async fn upload_backup(
     if result_js.is_null() || result_js.is_undefined() {
         return Ok(());
     }
-    if let Some(s) = result_js.as_string() {
-        if let Ok(v) = serde_json::from_str::<Value>(&s) {
-            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+    if let Some(s) = result_js.as_string()
+        && let Ok(v) = serde_json::from_str::<Value>(&s)
+            && let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                 return Err(format!("Upload error: {}", err));
             }
-        }
-    }
     Ok(())
 }
 
@@ -97,11 +95,10 @@ pub async fn download_backup(access_token: &str, file_id: &str) -> Result<String
         .as_string()
         .ok_or_else(|| js_error("Download returned non-string", &result_js))?;
 
-    if let Ok(v) = serde_json::from_str::<Value>(&result_str) {
-        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+    if let Ok(v) = serde_json::from_str::<Value>(&result_str)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str()) {
             return Err(format!("Download error: {}", err));
         }
-    }
 
     Ok(result_str)
 }
@@ -112,13 +109,11 @@ pub async fn delete_backup(access_token: &str, file_id: &str) -> Result<(), Stri
     if result_js.is_null() || result_js.is_undefined() {
         return Ok(());
     }
-    if let Some(s) = result_js.as_string() {
-        if let Ok(v) = serde_json::from_str::<Value>(&s) {
-            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+    if let Some(s) = result_js.as_string()
+        && let Ok(v) = serde_json::from_str::<Value>(&s)
+            && let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                 return Err(format!("Delete error: {}", err));
             }
-        }
-    }
     Ok(())
 }
 

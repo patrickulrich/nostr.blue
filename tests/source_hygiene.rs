@@ -85,8 +85,8 @@ fn source(root: &Path) -> Vec<(String, String)> {
     // When scanning the real `src/` root, also include workspace member crates
     // under sibling `crates/*/src/` so rules cannot be bypassed by moving code
     // into a workspace subcrate.
-    if root.file_name().and_then(|n| n.to_str()) == Some("src") {
-        if let Some(workspace_root) = root.parent() {
+    if root.file_name().and_then(|n| n.to_str()) == Some("src")
+        && let Some(workspace_root) = root.parent() {
             let crates_dir = workspace_root.join("crates");
             if let Ok(entries) = std::fs::read_dir(&crates_dir) {
                 let mut crate_dirs: Vec<PathBuf> = entries
@@ -114,7 +114,6 @@ fn source(root: &Path) -> Vec<(String, String)> {
                 }
             }
         }
-    }
     out
 }
 
@@ -581,13 +580,12 @@ fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
                 continue;
             };
             let args = delimited(text, open);
-            if let Some(literal) = first_string_literal(args) {
-                if has_placeholder(literal)
+            if let Some(literal) = first_string_literal(args)
+                && has_placeholder(literal)
                     && BROWSER_GLOBALS.iter().any(|g| literal.contains(g))
                 {
                     note(line_of(text, at));
                 }
-            }
         }
         if let Some(line) = first_hit {
             found.push(Violation::new(path, line, REASON));
@@ -910,11 +908,10 @@ fn spells_std_clock(code: &str) -> Option<&'static str> {
     if code.contains("std::time::Instant") || code.contains("std::time::SystemTime") {
         return Some("std::time::Instant/SystemTime");
     }
-    if let Some(rest) = code.trim_start().strip_prefix("use std::time::") {
-        if rest.contains("Instant") || rest.contains("SystemTime") {
+    if let Some(rest) = code.trim_start().strip_prefix("use std::time::")
+        && (rest.contains("Instant") || rest.contains("SystemTime")) {
             return Some("use std::time::…Instant/SystemTime");
         }
-    }
     None
 }
 

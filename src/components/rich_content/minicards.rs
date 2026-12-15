@@ -590,13 +590,12 @@ pub(super) fn render_radio_station_minicard(station: &RadioStation, naddr: &str)
     let station_id = station.coordinate.clone();
     let handle_play = move |_: MouseEvent| {
         let player_state = MUSIC_PLAYER.read();
-        if let Some(ref current) = player_state.current_track {
-            if current.id == station_id && player_state.is_playing {
+        if let Some(ref current) = player_state.current_track
+            && current.id == station_id && player_state.is_playing {
                 drop(player_state);
                 music_player::toggle_play();
                 return;
             }
-        }
         drop(player_state);
         let ranked_streams = get_ranked_stream_urls(&station_for_play.streams);
         if ranked_streams.is_empty() {

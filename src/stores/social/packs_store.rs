@@ -307,12 +307,10 @@ pub async fn fetch_pack_by_naddr(naddr: &str) -> StdResult<Option<StarterPack>, 
     if let Some(event) = events
         .iter()
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
-    {
-        if let Some(pack) = StarterPack::from_event(event) {
+        && let Some(pack) = StarterPack::from_event(event) {
             cache_pack(&pack);
             return Ok(Some(pack));
         }
-    }
 
     Ok(None)
 }
@@ -402,19 +400,16 @@ pub async fn publish_starter_pack(
         Tag::custom("alt", vec!["Starter pack"]),
     ];
 
-    if let Some(desc) = description {
-        if !desc.is_empty() {
+    if let Some(desc) = description
+        && !desc.is_empty() {
             tags.push(Tag::custom("description", vec![desc]));
         }
-    }
 
-    if let Some(img) = image_url {
-        if !img.is_empty() {
-            if let Ok(url) = Url::parse(img) {
+    if let Some(img) = image_url
+        && !img.is_empty()
+            && let Ok(url) = Url::parse(img) {
                 tags.push(Tag::custom("image", vec![url.to_string()]));
             }
-        }
-    }
 
     for member in members {
         let pk = PublicKey::from_hex(&member.pubkey)

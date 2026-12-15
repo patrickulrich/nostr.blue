@@ -367,15 +367,14 @@ fn extract_tag_content(html: &str, open_tag: &str, close_tag: &str) -> Option<St
     let html_lower = html.to_ascii_lowercase();
     let open_tag_lower = open_tag.to_ascii_lowercase();
     let close_tag_lower = close_tag.to_ascii_lowercase();
-    if let Some(start_pos) = html_lower.find(&open_tag_lower) {
-        if let Some(tag_end) = html_lower[start_pos..].find('>') {
+    if let Some(start_pos) = html_lower.find(&open_tag_lower)
+        && let Some(tag_end) = html_lower[start_pos..].find('>') {
             let content_start = start_pos + tag_end + 1;
             if let Some(close_pos) = html_lower[content_start..].find(&close_tag_lower) {
                 let content = &html[content_start..content_start + close_pos];
                 return Some(content.to_string());
             }
         }
-    }
     None
 }
 /// Clean text by decoding HTML entities and trimming whitespace
@@ -418,12 +417,11 @@ fn clean_text(text: &str) -> String {
                 } else {
                     num_str.parse::<u32>().ok()
                 };
-                if let Some(cp) = code_point {
-                    if let Some(decoded_char) = char::from_u32(cp) {
+                if let Some(cp) = code_point
+                    && let Some(decoded_char) = char::from_u32(cp) {
                         decoded.push(decoded_char);
                         continue;
                     }
-                }
             }
             decoded.push('&');
             decoded.push(hash_ch);

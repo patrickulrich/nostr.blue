@@ -554,11 +554,10 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
         return UserRole::Moderator;
     }
     let approved_members = APPROVED_MEMBERS_CACHE.read();
-    if let Some(members) = approved_members.get(&community.a_tag) {
-        if members.contains(user_pubkey) {
+    if let Some(members) = approved_members.get(&community.a_tag)
+        && members.contains(user_pubkey) {
             return UserRole::ApprovedMember;
         }
-    }
     UserRole::Visitor
 }
 
@@ -619,35 +618,31 @@ pub fn get_membership_status(user_pubkey: &str, community: &Community) -> Member
         return MembershipStatus::Moderator;
     }
     let approved_members = APPROVED_MEMBERS_CACHE.read();
-    if let Some(members) = approved_members.get(&community.a_tag) {
-        if members.contains(user_pubkey) {
+    if let Some(members) = approved_members.get(&community.a_tag)
+        && members.contains(user_pubkey) {
             return MembershipStatus::Member;
         }
-    }
     drop(approved_members);
     let banned_members = BANNED_MEMBERS_CACHE.read();
-    if let Some(banned) = banned_members.get(&community.a_tag) {
-        if banned.contains(user_pubkey) {
+    if let Some(banned) = banned_members.get(&community.a_tag)
+        && banned.contains(user_pubkey) {
             return MembershipStatus::Banned { reason: None };
         }
-    }
     drop(banned_members);
     let declined_members = DECLINED_MEMBERS_CACHE.read();
-    if let Some(declined) = declined_members.get(&community.a_tag) {
-        if declined.contains(user_pubkey) {
+    if let Some(declined) = declined_members.get(&community.a_tag)
+        && declined.contains(user_pubkey) {
             return MembershipStatus::Declined { reason: None };
         }
-    }
     drop(declined_members);
     let user_pending = USER_PENDING_REQUESTS.read();
-    if let Some(request) = user_pending.get(&community.a_tag) {
-        if request.user_pubkey == user_pubkey {
+    if let Some(request) = user_pending.get(&community.a_tag)
+        && request.user_pubkey == user_pubkey {
             return MembershipStatus::Pending {
                 request_id: request.id.clone(),
                 requested_at: request.created_at,
             };
         }
-    }
     MembershipStatus::None
 }
 

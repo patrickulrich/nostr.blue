@@ -27,12 +27,12 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
             log::info!("CodeRepo: Waiting for client initialization...");
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         repo_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_repository(&naddr_val).await;
-            if request_gen.current() != gen {
+            if request_gen.current() != generation {
                 return;
             }
             repo_result.set(Some(result));

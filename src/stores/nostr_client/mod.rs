@@ -333,8 +333,8 @@ async fn vfs_delete_db(filename: &str, context: &str) -> bool {
             Err(e) => log::warn!("[db-recovery] OPFS delete of {filename} failed: {e}"),
         }
     }
-    if !deleted_main {
-        if let Some(util) = idb_util.as_ref() {
+    if !deleted_main
+        && let Some(util) = idb_util.as_ref() {
             match util.delete_db(filename) {
                 Ok(wait) => match wait.await {
                     Ok(()) => {
@@ -348,7 +348,6 @@ async fn vfs_delete_db(filename: &str, context: &str) -> bool {
                 Err(e) => log::warn!("[db-recovery] relaxed-IDB delete of {filename} failed: {e}"),
             }
         }
-    }
     // Best-effort WAL/SHM sidecar cleanup: SAHPool's `delete_file` removes
     // only the exact name, so a stale `-wal` left behind after the main
     // file is recreated could resurrect the corruption on reopen.
@@ -357,11 +356,10 @@ async fn vfs_delete_db(filename: &str, context: &str) -> bool {
         if let Some(util) = opfs_util.as_ref() {
             let _ = util.delete_db(&sidecar);
         }
-        if let Some(util) = idb_util.as_ref() {
-            if let Ok(wait) = util.delete_db(&sidecar) {
+        if let Some(util) = idb_util.as_ref()
+            && let Ok(wait) = util.delete_db(&sidecar) {
                 let _ = wait.await;
             }
-        }
     }
     deleted_main
 }
@@ -1136,11 +1134,10 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
             log::info!("Background relay connections completed (success={})", success);
         });
         spawn_forever(async move {
-            if let Some(success) = rx.recv().await {
-                if success && !*RELAY_CONNECTED.peek() {
+            if let Some(success) = rx.recv().await
+                && success && !*RELAY_CONNECTED.peek() {
                     *RELAY_CONNECTED.write() = true;
                 }
-            }
         });
     }
     set_nostr_client(Some(client.clone()));
@@ -1161,11 +1158,10 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
                     };
                     if !ids.is_empty() {
                         let _ = ids.process_queued_events().await;
-                        if ids.ready_to_send() {
-                            if let Some(c) = crate::stores::nostr_client::get_client() {
+                        if ids.ready_to_send()
+                            && let Some(c) = crate::stores::nostr_client::get_client() {
                                 let _ = ids.send_and_clear(&c).await;
                             }
-                        }
                     }
                     {
                         let mut guard = crate::stores::ndb::unknown_ids::UNKNOWN_IDS.lock().unwrap_or_else(|e| e.into_inner());

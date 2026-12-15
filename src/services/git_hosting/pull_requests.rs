@@ -445,11 +445,10 @@ pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, Str
                 if let Some(f) = tag.content() {
                     file_path = Some(f.to_string());
                 }
-            } else if kind == "line" {
-                if let Some(l) = tag.content() {
+            } else if kind == "line"
+                && let Some(l) = tag.content() {
                     line_number = l.parse::<usize>().ok();
                 }
-            }
         }
         // Only include comments that have both file and line tags
         if let (Some(fp), Some(ln)) = (file_path, line_number) {

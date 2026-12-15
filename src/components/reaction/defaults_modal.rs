@@ -165,8 +165,8 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                         },
                         ondrop: move |e| {
                             e.prevent_default();
-                            if let Some(from_str) = e.data_transfer().get_data("text/plain") {
-                                if let Ok(from_idx) = from_str.parse::<usize>() {
+                            if let Some(from_str) = e.data_transfer().get_data("text/plain")
+                                && let Ok(from_idx) = from_str.parse::<usize>() {
                                     local_reactions
                                         .with_mut(|list| {
                                             if from_idx != index && from_idx < list.len()
@@ -183,7 +183,6 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                             }
                                         });
                                 }
-                            }
                             drag_over_index.set(None);
                         },
                         ontouchstart: move |_| {
@@ -201,15 +200,15 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                 let coords = touch.client_coordinates();
                                 let x = coords.x;
                                 let y = coords.y;
-                                if let Some(window) = web_sys::window() {
-                                    if let Some(document) = window.document() {
-                                        if let Some(element) = document
+                                if let Some(window) = web_sys::window()
+                                    && let Some(document) = window.document()
+                                        && let Some(element) = document
                                             .element_from_point(x as f32, y as f32)
                                         {
                                             let mut current = Some(element);
                                             while let Some(el) = current {
-                                                if let Some(id) = el.get_attribute("id") {
-                                                    if id.starts_with("reaction-item-") {
+                                                if let Some(id) = el.get_attribute("id")
+                                                    && id.starts_with("reaction-item-") {
                                                         if let Ok(target_idx) = id
                                                             .replace("reaction-item-", "")
                                                             .parse::<usize>()
@@ -218,12 +217,9 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                                         }
                                                         break;
                                                     }
-                                                }
                                                 current = el.parent_element();
                                             }
                                         }
-                                    }
-                                }
                             }
                         },
                         ontouchend: move |_| {
@@ -233,8 +229,8 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                             if let (Some(from_idx), Some(to_idx)) = (
                                 *touch_dragging_index.read(),
                                 *touch_over_index.read(),
-                            ) {
-                                if from_idx != to_idx {
+                            )
+                                && from_idx != to_idx {
                                     local_reactions
                                         .with_mut(|list| {
                                             if from_idx < list.len() && to_idx < list.len() {
@@ -249,7 +245,6 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                             }
                                         });
                                 }
-                            }
                             touch_dragging_index.set(None);
                             touch_over_index.set(None);
                             is_touch_dragging.set(false);

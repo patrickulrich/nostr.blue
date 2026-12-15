@@ -28,7 +28,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
     let mut repo_signal = use_signal(|| None::<Repository>);
     let mut is_directory = use_signal(|| false);
     let filename = path_str.rsplit('/').next().unwrap_or(&path_str).to_string();
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path_str),
         move |(naddr, git_ref, path_str)| {
@@ -40,13 +40,13 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             repo_signal.set(None);
             content.set(String::new());
             branches.set(Vec::new());
-            let current_gen = gen.bump();
+            let current_gen = stale_gen.bump();
             loading.set(true);
             error.set(None);
             spawn(async move {
                 if !is_safe_path(&path_str) {
                     log::warn!("Path traversal attempt blocked: {}", path_str);
-                    if gen.current() != current_gen {
+                    if stale_gen.current() != current_gen {
                         return;
                     }
                     error.set(Some("Invalid path".to_string()));
@@ -56,7 +56,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to load repository: {}", e)));
@@ -64,21 +64,20 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 };
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
-                if !git_service::GitService::is_initialized() {
-                    if let Err(e) = git_service::GitService::init().await {
-                        if gen.current() != current_gen {
+                if !git_service::GitService::is_initialized()
+                    && let Err(e) = git_service::GitService::init().await {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to initialize git: {}", e)));
                         loading.set(false);
                         return;
                     }
-                }
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 match git_service()
@@ -86,13 +85,13 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                     .await
                 {
                     Ok(file_content) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         content.set(file_content);
                     }
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         if is_tree_error(&e) {
@@ -102,11 +101,11 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         }
                     }
                 }
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 let branch_result = git_service().get_branches(&repo).await;
-                if gen.current() != current_gen {
+                if stale_gen.current() != current_gen {
                     return;
                 }
                 if let Ok(branch_list) = branch_result {

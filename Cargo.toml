@@ -16,7 +16,7 @@ exclude = [
 [package]
 name = "nostrblue"
 version = "0.8.24"
-edition = "2021"
+edition = "2024"
 rust-version = "1.95"
 authors = ["Patrick Ulrich"]
 description = "A decentralized social network client built on the Nostr protocol using Rust and Dioxus"

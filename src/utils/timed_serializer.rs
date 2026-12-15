@@ -65,13 +65,13 @@ impl Debouncer {
     where
         F: FnOnce() + 'static,
     {
-        let gen = self.generation.get().wrapping_add(1);
-        self.generation.set(gen);
+        let current_gen = self.generation.get().wrapping_add(1);
+        self.generation.set(current_gen);
         let generation = Rc::clone(&self.generation);
         let delay_ms = self.delay_ms;
         dioxus::prelude::spawn(async move {
             crate::platform::timer::sleep_ms(delay_ms).await;
-            if generation.get() == gen {
+            if generation.get() == current_gen {
                 callback();
             }
         });

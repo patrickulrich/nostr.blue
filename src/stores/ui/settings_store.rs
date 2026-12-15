@@ -517,14 +517,13 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(ref spec) = cleaned {
-        if crate::stores::nostr_client::parse_proxy_config(spec).is_none() {
+    if let Some(ref spec) = cleaned
+        && crate::stores::nostr_client::parse_proxy_config(spec).is_none() {
             return Err(
                 "Invalid proxy address. Use host:port, socks5h://127.0.0.1:9050, or onion://127.0.0.1:9050."
                     .to_string(),
             );
         }
-    }
     crate::platform::http::set_http_proxy(cleaned.as_deref())?;
     crate::stores::nostr_client::set_proxy_mirror(cleaned.clone());
     update_and_publish("the proxy setting", |settings| {

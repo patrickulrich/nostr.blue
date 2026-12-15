@@ -281,8 +281,8 @@ fn CustomBoostInput(props: CustomBoostInputProps) -> Element {
         let vb = props.value_block.clone();
         let on_send = props.on_send;
         move |_| {
-            if let Ok(amt) = amount.read().parse::<u64>() {
-                if amt > 0 {
+            if let Ok(amt) = amount.read().parse::<u64>()
+                && amt > 0 {
                     let vb = vb.clone();
                     let on_send = on_send;
                     error.set(None);
@@ -317,7 +317,6 @@ fn CustomBoostInput(props: CustomBoostInputProps) -> Element {
                         is_sending.set(false);
                     });
                 }
-            }
         }
     };
     rsx! {

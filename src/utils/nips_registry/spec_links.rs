@@ -105,11 +105,10 @@ fn parse_spec_file(href: &str, source: SpecType) -> Option<(SpecType, String)> {
         ("nkbip_", SpecType::Nkbip),
         ("dip_", SpecType::Dip),
     ] {
-        if let Some(num) = stem.strip_prefix(prefix) {
-            if is_spec_number(num) {
+        if let Some(num) = stem.strip_prefix(prefix)
+            && is_spec_number(num) {
                 return Some((spec_type, num.to_string()));
             }
-        }
     }
     // Bare number -> source family.
     if is_spec_number(stem) {

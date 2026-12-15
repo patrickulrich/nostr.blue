@@ -1031,12 +1031,12 @@ fn LightningInvoiceDisplay(
             div { class: "bg-muted/50 rounded-lg p-3",
                 p { class: "text-xs font-mono break-all text-muted-foreground",
                     {
-                        let display_invoice = if invoice.len() > 60 {
+                        
+                        if invoice.len() > 60 {
                             format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
                         } else {
                             invoice.clone()
-                        };
-                        display_invoice
+                        }
                     }
                 }
             }
@@ -1210,12 +1210,12 @@ fn MultiMerchantPaymentDisplay(
                         div { class: "bg-muted/50 rounded-lg p-3",
                             p { class: "text-xs font-mono break-all text-muted-foreground",
                                 {
-                                    let display_invoice = if invoice.len() > 60 {
+                                    
+                                    if invoice.len() > 60 {
                                         format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
                                     } else {
                                         invoice.clone()
-                                    };
-                                    display_invoice
+                                    }
                                 }
                             }
                         }
@@ -1297,11 +1297,10 @@ fn ShippingStep(
             shipping_loading.set(true);
             let mut opts_map = HashMap::new();
             for item in items {
-                if !item.product.shipping_options.is_empty() {
-                    if let Ok(opts) = fetch_shipping_options(&item.product.shipping_options).await {
+                if !item.product.shipping_options.is_empty()
+                    && let Ok(opts) = fetch_shipping_options(&item.product.shipping_options).await {
                         opts_map.insert(item.product.naddr.clone(), opts);
                     }
-                }
             }
             shipping_options_map.set(opts_map);
             shipping_loading.set(false);

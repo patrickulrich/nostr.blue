@@ -42,11 +42,10 @@ pub fn CashuWallet() -> Element {
             spawn(async move {
                 match cashu::check_terms_accepted().await {
                     Ok(accepted) => {
-                        if accepted {
-                            if let Err(e) = cashu::init_wallet().await {
+                        if accepted
+                            && let Err(e) = cashu::init_wallet().await {
                                 log::error!("Failed to initialize wallet: {}", e);
                             }
-                        }
                     }
                     Err(e) => log::error!("Failed to check terms: {}", e),
                 }
@@ -283,11 +282,10 @@ pub fn CashuWallet() -> Element {
                                                         // Re-add any mints the wallet
                                                         // does not have yet.
                                                         for mint in mints {
-                                                            if !cashu::mint_mgmt::get_mints().contains(&mint) {
-                                                                if let Err(e) = cashu::mint_mgmt::add_mint(&mint).await {
+                                                            if !cashu::mint_mgmt::get_mints().contains(&mint)
+                                                                && let Err(e) = cashu::mint_mgmt::add_mint(&mint).await {
                                                                     log::warn!("re-add {mint}: {e}");
                                                                 }
-                                                            }
                                                         }
                                                         if let Err(e) = cashu::refresh_wallet().await {
                                                             log::warn!("refresh after restore: {e}");

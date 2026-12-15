@@ -24,10 +24,10 @@ pub fn WeatherHome() -> Element {
             return;
         }
 
-        let gen = fetch_gen.bump();
+        let generation = fetch_gen.bump();
         spawn(async move {
             let result = weather_store::fetch_weather_for_current_location().await;
-            if fetch_gen.current() != gen {
+            if fetch_gen.current() != generation {
                 return;
             }
             if let Err(e) = result {

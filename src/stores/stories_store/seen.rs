@@ -47,11 +47,10 @@ pub fn mark_seen(id: &str) {
         }
         seen.clone()
     };
-    if let Ok(raw) = serde_json::to_string(&next) {
-        if let Err(e) = crate::platform::storage::set_string(STORAGE_KEY, &raw) {
+    if let Ok(raw) = serde_json::to_string(&next)
+        && let Err(e) = crate::platform::storage::set_string(STORAGE_KEY, &raw) {
             log::warn!("Stories: failed to persist seen list: {e}");
         }
-    }
 }
 
 /// Bumps [`STORIES_TICK`] once a minute so expiry-driven UI (rings that must

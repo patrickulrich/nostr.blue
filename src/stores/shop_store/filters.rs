@@ -50,33 +50,29 @@ pub fn filter_products(products: &[Product], filters: &ShopFilterState) -> Vec<P
         .iter()
         .filter(|product| {
             if let Some(price_sats) = product.price.to_sats() {
-                if let Some(min) = filters.min_price_sats {
-                    if price_sats < min {
+                if let Some(min) = filters.min_price_sats
+                    && price_sats < min {
                         return false;
                     }
-                }
-                if let Some(max) = filters.max_price_sats {
-                    if price_sats > max {
+                if let Some(max) = filters.max_price_sats
+                    && price_sats > max {
                         return false;
                     }
-                }
             } else if filters.min_price_sats.is_some() || filters.max_price_sats.is_some() {
                 return false;
             }
-            if let Some(category) = &filters.category {
-                if !product
+            if let Some(category) = &filters.category
+                && !product
                     .categories
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(category))
                 {
                     return false;
                 }
-            }
-            if let Some(format) = &filters.format {
-                if &product.format != format {
+            if let Some(format) = &filters.format
+                && &product.format != format {
                     return false;
                 }
-            }
             if let Some(visibility) = &filters.visibility {
                 if &product.visibility != visibility {
                     return false;
@@ -84,16 +80,14 @@ pub fn filter_products(products: &[Product], filters: &ShopFilterState) -> Vec<P
             } else if !product.is_visible() {
                 return false;
             }
-            if let Some(pubkey) = &filters.merchant_pubkey {
-                if &product.pubkey != pubkey {
+            if let Some(pubkey) = &filters.merchant_pubkey
+                && &product.pubkey != pubkey {
                     return false;
                 }
-            }
-            if let Some(collection) = &filters.collection {
-                if !product.collections.contains(collection) {
+            if let Some(collection) = &filters.collection
+                && !product.collections.contains(collection) {
                     return false;
                 }
-            }
             if filters.in_stock_only && !product.is_in_stock() {
                 return false;
             }

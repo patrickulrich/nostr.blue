@@ -173,12 +173,11 @@ where
         let Ok(event) = result else {
             continue;
         };
-        if let Some(ref authors) = author_set {
-            if !authors.contains(&event.pubkey) {
+        if let Some(ref authors) = author_set
+            && !authors.contains(&event.pubkey) {
                 filtered_count += 1;
                 continue;
             }
-        }
         batch.push(event);
         accepted_count += 1;
         if batch.len() >= batch_size {
@@ -267,12 +266,11 @@ where
         let Ok(event) = result else {
             continue;
         };
-        if let Some(ref authors) = author_set {
-            if !authors.contains(&event.pubkey) {
+        if let Some(ref authors) = author_set
+            && !authors.contains(&event.pubkey) {
                 filtered_count += 1;
                 continue;
             }
-        }
         batch.push(event);
         accepted_count += 1;
         if batch.len() >= batch_size {
@@ -432,11 +430,10 @@ where
         let Ok(event) = result else {
             continue;
         };
-        if let Some(ref authors) = author_set {
-            if !authors.contains(&event.pubkey) {
+        if let Some(ref authors) = author_set
+            && !authors.contains(&event.pubkey) {
                 continue;
             }
-        }
         on_event(&url, event);
         count += 1;
     }
@@ -547,11 +544,10 @@ where
                             // 0.45: items are `(RelayUrl, Result<Event, Error>)`;
                             // per-relay errors are skipped.
                             while let Some((_url, result)) = stream.next().await {
-                                if let Ok(event) = result {
-                                    if tx.send(event).await.is_err() {
+                                if let Ok(event) = result
+                                    && tx.send(event).await.is_err() {
                                         break;
                                     }
-                                }
                             }
                         }
                         Err(e) => log::warn!("Connected-relays stream failed: {}", e),
@@ -571,11 +567,10 @@ where
             match client.stream_events(filter).timeout(timeout).await {
                 Ok(mut stream) => {
                     while let Some((_url, result)) = stream.next().await {
-                        if let Ok(event) = result {
-                            if tx.send(event).await.is_err() {
+                        if let Ok(event) = result
+                            && tx.send(event).await.is_err() {
                                 break;
                             }
-                        }
                     }
                 }
                 Err(e) => log::warn!("Gossip stream failed: {}", e),
@@ -610,11 +605,10 @@ where
             match client.stream_events(targets).timeout(timeout).await {
                 Ok(mut stream) => {
                     while let Some((_url, result)) = stream.next().await {
-                        if let Ok(event) = result {
-                            if tx.send(event).await.is_err() {
+                        if let Ok(event) = result
+                            && tx.send(event).await.is_err() {
                                 break;
                             }
-                        }
                     }
                 }
                 Err(e) => log::warn!("Outbox stream failed: {}", e),
@@ -629,11 +623,10 @@ where
     let mut seen: std::collections::HashSet<nostr::event::EventId> = std::collections::HashSet::new();
     let mut count = 0;
     while let Some(event) = rx.recv().await {
-        if let Some(ref authors) = author_set {
-            if !authors.contains(&event.pubkey) {
+        if let Some(ref authors) = author_set
+            && !authors.contains(&event.pubkey) {
                 continue;
             }
-        }
         if seen.insert(event.id) {
             on_event(event);
             count += 1;

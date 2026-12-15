@@ -367,13 +367,12 @@ pub fn get_chapter_highlight_stats() -> ChapterHighlightStats {
     let mut stats = ChapterHighlightStats::default();
     for h in highlights.iter() {
         stats.total += 1;
-        if let Some(reference) = get_highlight_reference(h) {
-            if let Some((start, end)) = extract_verses_from_reference(reference) {
+        if let Some(reference) = get_highlight_reference(h)
+            && let Some((start, end)) = extract_verses_from_reference(reference) {
                 for verse in start..=end {
                     *stats.verse_counts.entry(verse).or_insert(0) += 1;
                 }
             }
-        }
     }
     stats
 }

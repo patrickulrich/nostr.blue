@@ -268,8 +268,8 @@ impl RadioStation {
                 Some(RadioStream::new(url, format_str, quality, is_primary))
             })
             .collect();
-        if streams.is_empty() {
-            if let Ok(content) = serde_json::from_str::<StationContent>(&event.content) {
+        if streams.is_empty()
+            && let Ok(content) = serde_json::from_str::<StationContent>(&event.content) {
                 streams = content
                     .streams
                     .into_iter()
@@ -281,7 +281,6 @@ impl RadioStation {
                     name
                 );
             }
-        }
         // SPEC.md: the streams array requires "at least one". A kind-31237
         // event with no playable stream is not a station (Discogs entries,
         // test events) — reject instead of rendering a dead card.
@@ -780,14 +779,13 @@ fn parse_genre_tags(tags: &Tags) -> Vec<String> {
             (slice.first().map(|s| s.as_str()), slice.get(2).map(|s| s.as_str())),
             (Some("c"), Some("genre")) | (Some("t"), _)
         );
-        if is_genre_tag {
-            if let Some(genre) = slice.get(1) {
+        if is_genre_tag
+            && let Some(genre) = slice.get(1) {
                 let genre = genre.trim().to_lowercase();
                 if !genre.is_empty() && !genres.contains(&genre) {
                     genres.push(genre);
                 }
             }
-        }
     }
     genres
 }

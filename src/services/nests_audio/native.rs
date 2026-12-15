@@ -985,11 +985,10 @@ impl Engine {
                         }
                         return;
                     }
-                    if pacer.on_frame_written() {
-                        if let Some(mut g) = current_group.take() {
+                    if pacer.on_frame_written()
+                        && let Some(mut g) = current_group.take() {
                             let _ = g.finish();
                         }
-                    }
                 }
                 if read_pos > 0 {
                     pcm_buffer.drain(..read_pos);

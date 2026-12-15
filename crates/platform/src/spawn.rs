@@ -42,11 +42,10 @@ fn log_caught_panic(name: &str, panic: Box<dyn std::any::Any>) {
         let js_val: wasm_bindgen::JsValue = full.clone().into();
         web_sys::console::error_1(&js_val);
         web_sys::console::log_1(&full.as_str().into());
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
+        if let Some(window) = web_sys::window()
+            && let Ok(Some(storage)) = window.local_storage() {
                 let _ = storage.set_item("__rust_panic__", &full);
             }
-        }
     }
     #[cfg(not(feature = "web"))]
     {

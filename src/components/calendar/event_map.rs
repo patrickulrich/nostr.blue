@@ -195,8 +195,8 @@ pub fn EventMap(props: EventMapProps) -> Element {
                             return;
                         }
                     }
-                    if let Some(geohash) = event.geohash() {
-                        if let Some((lat, lon)) = geohash_to_coords(geohash) {
+                    if let Some(geohash) = event.geohash()
+                        && let Some((lat, lon)) = geohash_to_coords(geohash) {
                             results.push(GeocodedEvent {
                                 event: event.clone(),
                                 location: GeoLocation {
@@ -212,7 +212,6 @@ pub fn EventMap(props: EventMapProps) -> Element {
                             });
                             continue;
                         }
-                    }
                     if let Some(location_str) = event.location() {
                         if crate::utils::nips::nip52::is_online_location(location_str) {
                             continue;

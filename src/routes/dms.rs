@@ -160,11 +160,10 @@ pub fn DMs() -> Element {
             if !user_relays_applied {
                 return;
             }
-            if let Some(pk) = auth_store::get_pubkey() {
-                if dms::DM_LAST_READ.peek().is_empty() {
+            if let Some(pk) = auth_store::get_pubkey()
+                && dms::DM_LAST_READ.peek().is_empty() {
                     dms::load_read_state(&pk);
                 }
-            }
             spawn(async move {
                 crate::stores::social::wot_store::refresh_local_wot_from_db().await;
             });

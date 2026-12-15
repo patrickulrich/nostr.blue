@@ -151,13 +151,11 @@ pub fn NestChat(props: NestChatProps) -> Element {
                 crate::platform::timer::sleep_ms(50).await;
                 #[cfg(feature = "web")]
                 {
-                    if let Some(window) = web_sys::window() {
-                        if let Some(doc) = window.document() {
-                            if let Some(el) = doc.get_element_by_id(&container_id) {
+                    if let Some(window) = web_sys::window()
+                        && let Some(doc) = window.document()
+                            && let Some(el) = doc.get_element_by_id(&container_id) {
                                 el.set_scroll_top(el.scroll_height());
                             }
-                        }
-                    }
                 }
                 #[cfg(not(feature = "web"))]
                 {

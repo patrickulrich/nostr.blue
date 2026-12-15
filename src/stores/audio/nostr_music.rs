@@ -368,8 +368,8 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         if slice.first().map(|s| s.as_str()) != Some("a") {
             continue;
         }
-        if let Some(coord) = slice.get(1).map(|s| s.as_str()) {
-            if coord.starts_with(&format!("{}:", KIND_MUSIC_TRACK)) {
+        if let Some(coord) = slice.get(1).map(|s| s.as_str())
+            && coord.starts_with(&format!("{}:", KIND_MUSIC_TRACK)) {
                 track_refs.push(coord.to_string());
                 if let Some(hint) = slice.get(2).map(|s| s.to_string()) {
                     track_hints
@@ -378,7 +378,6 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
                         .push(hint);
                 }
             }
-        }
     }
     let categories: Vec<String> = event
         .tags
@@ -643,11 +642,9 @@ pub async fn fetch_track_zap_totals(
         if let Some((at, totals)) = cache
             .as_ref()
             .and_then(|map| map.get(&cache_key))
-        {
-            if at.elapsed() < ZAP_TOTALS_TTL {
+            && at.elapsed() < ZAP_TOTALS_TTL {
                 return Ok(totals.clone());
             }
-        }
     }
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filter = Filter::new().kind(Kind::ZapReceipt);
@@ -736,16 +733,14 @@ pub async fn search_nostr_tracks(query: &str, limit: usize) -> Result<Vec<NostrT
             return true;
         }
         if let Some(profile) = profiles_map.get(&track.pubkey) {
-            if let Some(name) = &profile.display_name {
-                if name.to_lowercase().contains(&query_lower) {
+            if let Some(name) = &profile.display_name
+                && name.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
-            if let Some(name) = &profile.name {
-                if name.to_lowercase().contains(&query_lower) {
+            if let Some(name) = &profile.name
+                && name.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
         }
         false
     });
@@ -938,11 +933,10 @@ pub async fn resolve_playlist_tracks(playlist: &NostrPlaylist) -> Result<Vec<Nos
                 .collect()
                 .await;
         for (ref_key, track_opt) in &mut tracks {
-            if track_opt.is_none() {
-                if let Some(resolved) = fetched.get(ref_key) {
+            if track_opt.is_none()
+                && let Some(resolved) = fetched.get(ref_key) {
                     *track_opt = resolved.clone();
                 }
-            }
         }
     }
     Ok(tracks

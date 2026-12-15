@@ -500,11 +500,10 @@ async fn fetch_parents_db(parent_ids: &[EventId]) -> Vec<NostrEvent> {
     {
         let found_ids: HashSet<EventId> = db_parents.iter().map(|e| e.id).collect();
         for id in parent_ids {
-            if !found_ids.contains(id) {
-                if let Some(event) = crate::stores::ndb::get_cached_event(&id.to_bytes()) {
+            if !found_ids.contains(id)
+                && let Some(event) = crate::stores::ndb::get_cached_event(&id.to_bytes()) {
                     db_parents.push(event);
                 }
-            }
         }
     }
 
@@ -799,8 +798,8 @@ async fn fetch_replies_phase2(
                 let filter = Filter::new()
                     .authors(chunk_pks)
                     .kind(Kind::RelayList);
-                if let Some(c) = nostr_client::get_client() {
-                    if let Ok(events) = nostr_client::fetch_with_client(
+                if let Some(c) = nostr_client::get_client()
+                    && let Ok(events) = nostr_client::fetch_with_client(
                         &c,
                         nostr_client::FetchTarget::Auto(vec![filter]),
                         nostr_client::FetchProfile::Ui,
@@ -811,7 +810,6 @@ async fn fetch_replies_phase2(
                             relay::coverage::record_relay_list_from_event(&event);
                         }
                     }
-                }
             }
         });
     }
@@ -1278,11 +1276,11 @@ pub fn NoteViewer(
         let replies_early = replies;
         let reply_ids_early = reply_ids;
         let lg = load_generation;
-        let gen = this_generation;
+        let generation = this_generation;
 
         spawn(async move {
             if let Ok(db_replies) = fetch_replies_db(event_id).await {
-                if lg.current() != gen { return; }
+                if lg.current() != generation { return; }
                 let db_count = db_replies.len();
                 merge_new_replies(db_replies, replies_early, reply_ids_early, event_id);
                 log::info!("Phase 0: loaded {} replies from DB cache", db_count);
@@ -1315,11 +1313,10 @@ pub fn NoteViewer(
                     {
                         parent_ids.push(parent);
                     }
-                    if let Some(root) = crate::utils::thread_tree::resolve_thread_root_id(event) {
-                        if root != event.id && !parent_ids.contains(&root) {
+                    if let Some(root) = crate::utils::thread_tree::resolve_thread_root_id(event)
+                        && root != event.id && !parent_ids.contains(&root) {
                             parent_ids.push(root);
                         }
-                    }
                     parent_ids
                 }
                 Err(e) => {
@@ -1373,14 +1370,14 @@ pub fn NoteViewer(
                 if !missing.is_empty() {
                     let pe = parent_events;
                     let lg = load_generation;
-                    let gen = this_generation;
+                    let generation = this_generation;
                     let root_for_retry = thread_root_id;
                     spawn(async move {
                         retry_missing_parents(
                             missing,
                             root_for_retry,
                             lg,
-                            gen,
+                            generation,
                             pe,
                         )
                         .await;
@@ -1696,13 +1693,13 @@ pub fn NoteViewer(
     // `Some(saved_y)` for a Back navigation (restore prior position).
     use_effect(move || {
         let has_note = note_data.read().is_some();
-        let gen = load_generation.current();
+        let generation = load_generation.current();
         if has_note {
             spawn(async move {
                 // Yield one frame so DB-parent writes (set a few lines after
                 // `note_data` in the main load effect) land before the reset.
                 crate::platform::timer::sleep_ms(16).await;
-                if load_generation.current() != gen {
+                if load_generation.current() != generation {
                     return;
                 }
                 // Apply only when a target is actually pending. This effect

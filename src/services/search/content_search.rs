@@ -76,12 +76,11 @@ pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
                 .as_ref()
                 .map(|d| d.to_lowercase().contains(&needle))
                 .unwrap_or(false);
-            if name_match || display_match {
-                if let Ok(pk) = PublicKey::from_hex(pubkey_str) {
+            if (name_match || display_match)
+                && let Ok(pk) = PublicKey::from_hex(pubkey_str) {
                     hit = Some(pk);
                     break;
                 }
-            }
         }
         match hit {
             Some(pk) => resolved.push(pk),

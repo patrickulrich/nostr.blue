@@ -146,8 +146,8 @@ pub fn parse_recipe(markdown: &str) -> Result<ParsedRecipe, ValidationError> {
 fn parse_details(content: &str, details: &mut RecipeDetails) -> Result<(), ValidationError> {
     for line in content.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("- ") {
-            if let Some((key, value)) = rest.split_once(": ") {
+        if let Some(rest) = line.strip_prefix("- ")
+            && let Some((key, value)) = rest.split_once(": ") {
                 let value = value.trim();
                 match key {
                     "Prep time" | "Prep Time" => {
@@ -171,7 +171,6 @@ fn parse_details(content: &str, details: &mut RecipeDetails) -> Result<(), Valid
                     _ => {}
                 }
             }
-        }
     }
     Ok(())
 }

@@ -117,16 +117,13 @@ fn parse_content_sats(content: &str) -> Option<u64> {
         return None;
     }
     for rx in [&*SATS_NEAR, &*SATS_ANY] {
-        if let Some(m) = rx.captures(content) {
-            if let Some(v) = m
+        if let Some(m) = rx.captures(content)
+            && let Some(v) = m
                 .get(1)
                 .and_then(|d| d.as_str().replace(',', "").parse::<u64>().ok())
-            {
-                if v > 0 {
+                && v > 0 {
                     return Some(v);
                 }
-            }
-        }
     }
     None
 }
@@ -147,30 +144,27 @@ pub fn classify_boost(event: &Event) -> Option<BoostRecord> {
                         if !guid.is_empty() {
                             item_guid = Some(guid.to_string());
                         }
-                    } else if let Some(guid) = v.strip_prefix(I_TAG_FEED_PREFIX) {
-                        if !guid.is_empty() {
+                    } else if let Some(guid) = v.strip_prefix(I_TAG_FEED_PREFIX)
+                        && !guid.is_empty() {
                             podcast_guid = Some(guid.to_string());
                         }
-                    }
                 }
             }
             Some("t") => {
-                if let Some(v) = tag_value(tag, 1) {
-                    if BOOST_TOPIC_TAGS.contains(&v.to_lowercase().as_str()) {
+                if let Some(v) = tag_value(tag, 1)
+                    && BOOST_TOPIC_TAGS.contains(&v.to_lowercase().as_str()) {
                         topic_boost = true;
                     }
-                }
             }
             Some("amount") => {
                 if let Some(v) = tag_value(tag, 1) {
                     // Amount tags carry millisats as a bare integer; tolerate a
                     // trailing unit word by taking the leading digits.
                     let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(msats) = digits.parse::<u64>() {
-                        if msats > 0 {
+                    if let Ok(msats) = digits.parse::<u64>()
+                        && msats > 0 {
                             amount_msats = Some(msats);
                         }
-                    }
                 }
             }
             _ => {}
@@ -287,11 +281,10 @@ static SCAN_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 pub async fn cached_boosts() -> Result<Vec<BoostRecord>, String> {
     {
         let guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, records)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
+        if let Some((at, records)) = guard.as_ref()
+            && at.elapsed() < CACHE_TTL {
                 return Ok(records.clone());
             }
-        }
     }
     let _scan_guard = SCAN_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
@@ -302,11 +295,10 @@ pub async fn cached_boosts() -> Result<Vec<BoostRecord>, String> {
         // have) refreshed the entry by the time we hold the lock — re-check
         // so exactly one scan runs per cold visit.
         let guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, records)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
+        if let Some((at, records)) = guard.as_ref()
+            && at.elapsed() < CACHE_TTL {
                 return Ok(records.clone());
             }
-        }
     }
     let records = scan().await?;
     let mut guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());

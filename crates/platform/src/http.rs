@@ -200,13 +200,12 @@ pub async fn read_response_bytes_bounded(
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64 {
             return Err(format!(
                 "Response exceeds maximum allowed size ({len} > {max_bytes} bytes)"
             ));
         }
-    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut out = Vec::new();

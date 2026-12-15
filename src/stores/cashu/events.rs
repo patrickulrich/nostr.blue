@@ -481,11 +481,10 @@ pub async fn fetch_tokens() -> Result<(), String> {
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
             let save_localstore = SHARED_LOCALSTORE.read().clone();
-            if let Some(ref localstore) = save_localstore {
-                if let Err(e) = localstore.save_sync_state(&new_sync_state).await {
+            if let Some(ref localstore) = save_localstore
+                && let Err(e) = localstore.save_sync_state(&new_sync_state).await {
                     log::warn!("Failed to persist sync state to IndexedDB: {}", e);
                 }
-            }
             rebuild_proof_event_map();
             Ok(())
         }

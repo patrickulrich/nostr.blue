@@ -453,21 +453,19 @@ fn HighlightedText(props: HighlightedTextProps) -> Element {
             .get(lower_end.saturating_sub(1))
             .copied()
             .unwrap_or(props.text.len());
-        if orig_start > last_orig_end {
-            if let Some(slice) = props.text.get(last_orig_end..orig_start) {
+        if orig_start > last_orig_end
+            && let Some(slice) = props.text.get(last_orig_end..orig_start) {
                 parts.push((slice.to_string(), false));
             }
-        }
         if let Some(slice) = props.text.get(orig_start..orig_end) {
             parts.push((slice.to_string(), true));
         }
         last_orig_end = orig_end;
     }
-    if last_orig_end < props.text.len() {
-        if let Some(slice) = props.text.get(last_orig_end..) {
+    if last_orig_end < props.text.len()
+        && let Some(slice) = props.text.get(last_orig_end..) {
             parts.push((slice.to_string(), false));
         }
-    }
     if parts.is_empty() {
         parts.push((props.text.clone(), false));
     }
@@ -581,8 +579,8 @@ fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
     struct JsonTranscript {
         segments: Option<Vec<JsonSegment>>,
     }
-    if let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content) {
-        if let Some(segments) = transcript.segments {
+    if let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content)
+        && let Some(segments) = transcript.segments {
             return segments
                 .into_iter()
                 .filter_map(|s| {
@@ -595,7 +593,6 @@ fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
                 })
                 .collect();
         }
-    }
     Vec::new()
 }
 /// Parse plain text (one line = one cue, no timing)
@@ -614,14 +611,13 @@ fn parse_plain_text(content: &str) -> Vec<TranscriptCue> {
 }
 /// Extract speaker name from VTT voice tag or "Speaker: " prefix
 fn extract_speaker(text: &str) -> (Option<String>, String) {
-    if text.starts_with("<v ") {
-        if let Some(end_tag) = text.find('>') {
+    if text.starts_with("<v ")
+        && let Some(end_tag) = text.find('>') {
             let speaker = text[3..end_tag].to_string();
             let rest = &text[end_tag + 1..];
             let clean = rest.replace("</v>", "").trim().to_string();
             return (Some(speaker), clean);
         }
-    }
     if let Some(colon_pos) = text.find(": ") {
         let potential_speaker = &text[..colon_pos];
         let word_count = potential_speaker.split_whitespace().count();

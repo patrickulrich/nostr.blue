@@ -44,8 +44,8 @@ pub fn note_route_id_with_kind(
         },
     };
 
-    if let Some(author_hex) = author_pubkey {
-        if let Ok(author) = PublicKey::from_hex(author_hex) {
+    if let Some(author_hex) = author_pubkey
+        && let Ok(author) = PublicKey::from_hex(author_hex) {
             let relay_urls: Vec<RelayUrl> = crate::stores::relay::coverage::get_known_user_relays(
                 author_hex,
             )
@@ -62,7 +62,6 @@ pub fn note_route_id_with_kind(
                 return bech32;
             }
         }
-    }
 
     id.to_bech32().unwrap_or_else(|_| id.to_hex())
 }

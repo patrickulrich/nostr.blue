@@ -161,12 +161,11 @@ pub fn take_imeta_tags_for(content: &str) -> Vec<Vec<String>> {
     let mut tags = Vec::with_capacity(used.len());
     let mut map = IMETA_ATTACHMENTS.write();
     for url in used {
-        if let Some(attachment) = map.remove(&url) {
-            if let Some(mut tag) = build_imeta_tag(&attachment) {
+        if let Some(attachment) = map.remove(&url)
+            && let Some(mut tag) = build_imeta_tag(&attachment) {
                 tag.insert(0, "imeta".to_string());
                 tags.push(tag);
             }
-        }
     }
     tags
 }

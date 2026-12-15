@@ -246,15 +246,13 @@ pub async fn search_channels(
         crate::stores::nostr_client::FetchProfile::Search,
     )
     .await
-    {
-        if !events.is_empty() {
+        && !events.is_empty() {
             let channels: Vec<Channel> = events.iter().filter_map(parse_channel_creation).collect();
             for ch in &channels {
                 cache_channel(ch.clone());
             }
             return Ok(channels);
         }
-    }
 
     // Step 2: Fallback to client-side filtering
     let fallback_filter = Filter::new().kind(Kind::ChannelCreation).limit(500);
@@ -331,11 +329,10 @@ pub async fn get_channel_relay_url(relay_hints: &[RelayUrl]) -> RelayUrl {
     if let Some(url) = relay_hints.first() {
         return url.clone();
     }
-    if let Some(client) = get_client() {
-        if let Some((url, _)) = client.relays().await.into_iter().next() {
+    if let Some(client) = get_client()
+        && let Some((url, _)) = client.relays().await.into_iter().next() {
             return url;
         }
-    }
     RelayUrl::parse("wss://relay.damus.io").unwrap()
 }
 

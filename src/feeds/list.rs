@@ -115,13 +115,10 @@ impl FeedList {
                     repost_timestamp,
                     ..
                 } = item
-                {
-                    if let Some(existing) = self.items.iter_mut().find(|e| e.event().id == id) {
-                        if existing.merge_repost(reposted_by, repost_timestamp) {
+                    && let Some(existing) = self.items.iter_mut().find(|e| e.event().id == id)
+                        && existing.merge_repost(reposted_by, repost_timestamp) {
                             existing_mutated = true;
                         }
-                    }
-                }
                 continue;
             }
             if let Some(&idx) = batch_index.get(&id) {

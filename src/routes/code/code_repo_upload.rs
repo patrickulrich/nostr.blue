@@ -609,29 +609,23 @@ async fn read_files_from_input(_input_id: &str) -> Result<Vec<SelectedFile>, Str
 /// Programmatically click a file input element
 #[cfg(feature = "web")]
 fn trigger_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(input_id) {
-                if let Ok(html_element) = element.dyn_into::<HtmlElement>() {
+    if let Some(window) = web_sys::window()
+        && let Some(document) = window.document()
+            && let Some(element) = document.get_element_by_id(input_id)
+                && let Ok(html_element) = element.dyn_into::<HtmlElement>() {
                     html_element.click();
                 }
-            }
-        }
-    }
 }
 
 /// Clear a file input element's value
 #[cfg(feature = "web")]
 fn clear_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(input_id) {
-                if let Ok(input) = element.dyn_into::<HtmlInputElement>() {
+    if let Some(window) = web_sys::window()
+        && let Some(document) = window.document()
+            && let Some(element) = document.get_element_by_id(input_id)
+                && let Ok(input) = element.dyn_into::<HtmlInputElement>() {
                     input.set_value("");
                 }
-            }
-        }
-    }
 }
 
 #[cfg(not(feature = "web"))]

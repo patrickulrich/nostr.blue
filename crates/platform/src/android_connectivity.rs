@@ -111,7 +111,7 @@ fn sanitize_internal_route(raw: &str) -> Option<String> {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNetworkStateChanged(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
@@ -127,7 +127,7 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNetworkStateChang
     let _ = NETWORK_WATCH.0.send(next);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyAppForegroundChanged(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
@@ -136,7 +136,7 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyAppForegroundChan
     let _ = FOREGROUND_WATCH.0.send(in_foreground != 0);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNotificationRoute(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,

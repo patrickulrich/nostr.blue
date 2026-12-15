@@ -266,11 +266,10 @@ pub fn ArticleNew() -> Element {
                     if let Some(event) = result.event {
                         feed_cache::push_optimistic_feed_item(FeedItem::OriginalPost(event));
                     }
-                    if let Some(ref id) = draft_id {
-                        if let Err(e) = delete_draft(id).await {
+                    if let Some(ref id) = draft_id
+                        && let Err(e) = delete_draft(id).await {
                             log::warn!("Failed to delete draft after publish: {}", e);
                         }
-                    }
                     if config.promote_to_feed {
                         let naddr_str = {
                             use nostr::prelude::*;

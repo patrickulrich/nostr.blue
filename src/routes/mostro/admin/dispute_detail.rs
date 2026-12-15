@@ -120,11 +120,10 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                 if solver_info.read().is_some() || *taking.read() {
                     return;
                 }
-                if let Some(existing) = dispute_store::find_by_id(&did) {
-                    if existing.status != dispute_store::DisputeStatus::Initiated {
+                if let Some(existing) = dispute_store::find_by_id(&did)
+                    && existing.status != dispute_store::DisputeStatus::Initiated {
                         return;
                     }
-                }
                 *taking.write() = true;
                 let dispute_uuid = match uuid::Uuid::parse_str(&did) {
                     Ok(u) => u,

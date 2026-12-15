@@ -21,14 +21,13 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
     original
         .verify()
         .map_err(|e| format!("Embedded reposted event failed signature verification: {}", e))?;
-    if let Some(expected_id) = repost_original_ref(repost) {
-        if original.id != expected_id {
+    if let Some(expected_id) = repost_original_ref(repost)
+        && original.id != expected_id {
             return Err(format!(
                 "Embedded reposted event id {} does not match repost e-tag {}",
                 original.id, expected_id
             ));
         }
-    }
     if repost.kind == Kind::Repost && original.kind != Kind::TextNote {
         return Err(format!(
             "Kind 6 repost embedded non-text-note kind {}",
@@ -52,17 +51,14 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
             .iter()
             .find(|t| t.kind() == "k")
             .and_then(|t| t.content())
-        {
-            if let Ok(expected_kind) = k_str.parse::<u16>() {
-                if original.kind.as_u16() != expected_kind {
+            && let Ok(expected_kind) = k_str.parse::<u16>()
+                && original.kind.as_u16() != expected_kind {
                     return Err(format!(
                         "Kind 16 repost k-tag ({}) does not match embedded kind ({})",
                         expected_kind,
                         original.kind.as_u16()
                     ));
                 }
-            }
-        }
     }
     Ok(original)
 }

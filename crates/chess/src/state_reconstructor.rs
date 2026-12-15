@@ -118,8 +118,8 @@ pub fn reconstruct(
             }
             move_history.push(san.clone());
         }
-        if desynced {
-            if let Some(ref fen) = content.fen {
+        if desynced
+            && let Some(ref fen) = content.fen {
                 match GameState::from_fen(Some(fen)) {
                     Ok(recovered) => {
                         log::info!("Recovered from FEN: played {}/{} moves", move_history.len(), content.history.len());
@@ -131,7 +131,6 @@ pub fn reconstruct(
                     }
                 }
             }
-        }
         result = content.result;
         termination = content.termination;
     }

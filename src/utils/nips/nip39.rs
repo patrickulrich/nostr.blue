@@ -31,13 +31,12 @@ impl ExternalIdentityInfo {
     }
 
     pub fn display_name(&self) -> String {
-        if self.platform == "mastodon" {
-            if let Some(pos) = self.ident.find("/@") {
+        if self.platform == "mastodon"
+            && let Some(pos) = self.ident.find("/@") {
                 let domain = &self.ident[..pos];
                 let username = &self.ident[pos + 2..];
                 return format!("{}@{}", username, domain);
             }
-        }
         self.ident.clone()
     }
 }

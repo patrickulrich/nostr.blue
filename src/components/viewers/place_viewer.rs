@@ -89,15 +89,13 @@ pub fn PlaceViewer(naddr: String) -> Element {
                             && pl.phone.is_none()
                             && pl.website.is_none()
                             && pl.opening_hours.is_none();
-                        if let Some(ref osm_ref) = pl.osm_ref {
-                            if is_sparse {
-                                if let Some(enrichment) =
+                        if let Some(ref osm_ref) = pl.osm_ref
+                            && is_sparse
+                                && let Some(enrichment) =
                                     places::fetch_osm_enrichment(osm_ref).await
                                 {
                                     merge_osm_enrichment(&mut pl, &enrichment);
                                 }
-                            }
-                        }
                         place.set(Some(pl));
                         let _ = profiles::fetch_profile(pk).await;
                     } else {

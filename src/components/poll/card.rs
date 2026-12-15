@@ -147,12 +147,11 @@ pub fn PollCard(
         use_relay_subscription(vote_filter, move |event: &nostr::event::Event| {
             let already_exists = votes.read().iter().any(|e| e.id == event.id);
             if !already_exists {
-                if let Ok(current_user_pk) = nostr_client::get_cached_pubkey() {
-                    if event.pubkey == current_user_pk {
+                if let Ok(current_user_pk) = nostr_client::get_cached_pubkey()
+                    && event.pubkey == current_user_pk {
                         user_vote.set(Some(event.clone()));
                         show_results.set(true);
                     }
-                }
                 votes.with_mut(|current| {
                     current.push(event.clone());
                     let deduped = deduplicate_votes(std::mem::take(current));

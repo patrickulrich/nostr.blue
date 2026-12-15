@@ -73,17 +73,15 @@ fn use_track_card(track: &MusicTrack, playlist: Option<Arc<Vec<MusicTrack>>>) ->
         move |(_, track_artist, pubkey_opt, is_unnamed)| {
             artist_name.set(track_artist.clone());
             let stamp = lookup.bump();
-            if let Some(pubkey) = pubkey_opt.clone() {
-                if is_unnamed {
+            if let Some(pubkey) = pubkey_opt.clone()
+                && is_unnamed {
                     spawn(async move {
-                        if let Ok(profile) = profiles::fetch_profile(pubkey).await {
-                            if !lookup.is_stale(stamp) {
+                        if let Ok(profile) = profiles::fetch_profile(pubkey).await
+                            && !lookup.is_stale(stamp) {
                                 artist_name.set(profile.get_display_name());
                             }
-                        }
                     });
                 }
-            }
         },
     ));
 

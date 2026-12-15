@@ -121,11 +121,10 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                         if let Some(ref pt) = prep_time {
                             meta_parts.push(format!("⏲️ {}", pt));
                         }
-                        if let Some(ref ct) = cook_time {
-                            if prep_time.is_none() {
+                        if let Some(ref ct) = cook_time
+                            && prep_time.is_none() {
                                 meta_parts.push(format!("⏱️ {}", ct));
                             }
-                        }
                         if let Some(ref srv) = servings {
                             meta_parts.push(format!("🍽️ {}", srv));
                         }

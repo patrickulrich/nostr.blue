@@ -243,11 +243,10 @@ fn apply_mutation(
             tags.push(tag.clone());
         }
     }
-    if base.is_none() {
-        if let Some(d) = d_tag {
+    if base.is_none()
+        && let Some(d) = d_tag {
             tags.insert(0, Tag::identifier(d));
         }
-    }
     let content = base.map(|event| event.content.clone()).unwrap_or_default();
     let changed = tags != original;
     (tags, content, changed)
@@ -568,11 +567,10 @@ pub async fn publish_verified_replaceable(
         .await
         .ok()
         .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
-    if let Some(published) = last_published(&key) {
-        if database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
+    if let Some(published) = last_published(&key)
+        && database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
             database = Some(published);
         }
-    }
     let pending_in_queue = database.as_ref().is_some_and(|db| {
         still_queued(
             &publish_queue::PUBLISH_QUEUE.resolve().events().read(),
@@ -603,8 +601,8 @@ pub async fn publish_verified_replaceable(
     };
 
     let (tags, content, changed) = apply_mutation(base_event.as_ref(), &mutation, d_tag.as_deref());
-    if !changed {
-        if let Some(event) = &base_event {
+    if !changed
+        && let Some(event) = &base_event {
             log::info!("Replaceable event {} already in the requested state", event.id);
             return Ok(Published {
                 event_id: event.id,
@@ -613,7 +611,6 @@ pub async fn publish_verified_replaceable(
                 tags,
             });
         }
-    }
     if rebased {
         let mut added: Vec<Tag> = mutation.add.clone();
         added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
@@ -684,11 +681,10 @@ pub(crate) fn apply_private_list_mutation(
             private_tags.push(tag.clone());
         }
     }
-    if !has_base {
-        if let Some(d) = d_tag {
+    if !has_base
+        && let Some(d) = d_tag {
             public_tags.insert(0, Tag::identifier(d));
         }
-    }
     let changed = public_tags != original_public || private_tags != original_private;
     (public_tags, private_tags, changed)
 }
@@ -730,11 +726,10 @@ pub async fn publish_verified_private_list_mutation(
         .await
         .ok()
         .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
-    if let Some(published) = last_published(&key) {
-        if database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
+    if let Some(published) = last_published(&key)
+        && database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
             database = Some(published);
         }
-    }
     let pending_in_queue = database.as_ref().is_some_and(|db| {
         still_queued(
             &publish_queue::PUBLISH_QUEUE.resolve().events().read(),
@@ -786,8 +781,8 @@ pub async fn publish_verified_private_list_mutation(
         d_tag.as_deref(),
         base_event.is_some(),
     );
-    if !changed {
-        if let Some(event) = &base_event {
+    if !changed
+        && let Some(event) = &base_event {
             log::info!(
                 "Private replaceable event {} already in the requested state",
                 event.id
@@ -799,7 +794,6 @@ pub async fn publish_verified_private_list_mutation(
                 tags: public_tags,
             });
         }
-    }
     if rebased {
         let mut added: Vec<Tag> = mutation.add.clone();
         added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));

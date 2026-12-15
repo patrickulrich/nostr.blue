@@ -345,11 +345,10 @@ pub fn is_known_or_trusted(pubkey_hex: &str) -> bool {
 /// inside a Dioxus reactive scope.
 pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
     let key = event_id_hex.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some() {
-        if let Some(reports) = WOT_EVENT_REPORTS.resolve().get_tracked(&key) {
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(reports) = WOT_EVENT_REPORTS.resolve().get_tracked(&key) {
             return reports;
         }
-    }
     index()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -364,11 +363,10 @@ pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
 /// inside a Dioxus reactive scope.
 pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
     let key = pubkey_hex.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some() {
-        if let Some(reports) = WOT_PUBKEY_REPORTS.resolve().get_tracked(&key) {
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(reports) = WOT_PUBKEY_REPORTS.resolve().get_tracked(&key) {
             return reports;
         }
-    }
     index()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -402,8 +400,8 @@ pub async fn refresh_local_wot_from_db() {
         .author(my_pk)
         .kind(Kind::ContactList)
         .limit(1);
-    if let Ok(events) = db.query(own_contacts_filter).await {
-        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+    if let Ok(events) = db.query(own_contacts_filter).await
+        && let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
             for pk in latest.tags.public_keys() {
                 let hex = pk.to_hex();
                 if hex != my_hex && follows.insert(hex) {
@@ -411,18 +409,15 @@ pub async fn refresh_local_wot_from_db() {
                 }
             }
         }
-    }
-    if follows.is_empty() {
-        if let Ok(fetched) = nostr_client::fetch_contacts(my_hex.clone()).await {
+    if follows.is_empty()
+        && let Ok(fetched) = nostr_client::fetch_contacts(my_hex.clone()).await {
             for hex in fetched {
-                if hex != my_hex && follows.insert(hex.clone()) {
-                    if let Ok(pk) = PublicKey::parse(&hex) {
+                if hex != my_hex && follows.insert(hex.clone())
+                    && let Ok(pk) = PublicKey::parse(&hex) {
                         follow_pks.push(pk);
                     }
-                }
             }
         }
-    }
 
     // 2. Load 2nd-hop kind-3 lists & kind-1984 reports authored by direct follows (local DB only).
     let mut second_hop_events = Vec::new();
@@ -454,19 +449,15 @@ pub async fn refresh_local_wot_from_db() {
         .author(my_pk)
         .kind(Kind::Custom(KIND_TRUSTED_PROVIDERS))
         .limit(1);
-    if let Ok(events) = db.query(f_providers.clone()).await {
-        if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+    if let Ok(events) = db.query(f_providers.clone()).await
+        && let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
             providers = nip85::parse_trusted_providers(latest.tags.as_slice());
         }
-    }
-    if providers.is_empty() {
-        if let Ok(events) = nostr_client::fetch(f_providers, nostr_client::FetchProfile::Fast).await
-        {
-            if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+    if providers.is_empty()
+        && let Ok(events) = nostr_client::fetch(f_providers, nostr_client::FetchProfile::Fast).await
+            && let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
                 providers = nip85::parse_trusted_providers(latest.tags.as_slice());
             }
-        }
-    }
     let mut user_assertions = Vec::new();
     let provider_pks: Vec<PublicKey> = providers
         .iter()
@@ -481,13 +472,12 @@ pub async fn refresh_local_wot_from_db() {
         if let Ok(events) = db.query(f_assertions.clone()).await {
             user_assertions.extend(events);
         }
-        if user_assertions.is_empty() {
-            if let Ok(events) =
+        if user_assertions.is_empty()
+            && let Ok(events) =
                 nostr_client::fetch(f_assertions, nostr_client::FetchProfile::Ui).await
             {
                 user_assertions.extend(events);
             }
-        }
     }
 
     let mut next = WotIndex {

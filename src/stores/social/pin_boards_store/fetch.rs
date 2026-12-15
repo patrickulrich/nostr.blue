@@ -11,8 +11,8 @@ pub async fn fetch_pin_content_type(pin: &Pin) -> PinContentType {
         } else {
             Coordinate::parse(address).ok()
         };
-        if let Some(coord) = coord_opt {
-            if coord.kind.as_u16() == 30023 {
+        if let Some(coord) = coord_opt
+            && coord.kind.as_u16() == 30023 {
                 let filter = Filter::new()
                     .kind(coord.kind)
                     .author(coord.public_key)
@@ -20,8 +20,7 @@ pub async fn fetch_pin_content_type(pin: &Pin) -> PinContentType {
                     .limit(1);
                 if let Ok(events) =
                     nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                {
-                    if let Some(event) = events.first() {
+                    && let Some(event) = events.first() {
                         if event
                             .tags
                             .hashtags()
@@ -31,9 +30,7 @@ pub async fn fetch_pin_content_type(pin: &Pin) -> PinContentType {
                         }
                         return PinContentType::Article;
                     }
-                }
             }
-        }
     }
     pin.content_type()
 }
@@ -49,11 +46,10 @@ pub async fn enrich_pins_content_types(pins: &[Pin]) -> Vec<(String, PinContentT
                 if address.starts_with("30023:") {
                     return true;
                 }
-                if address.starts_with("naddr1") {
-                    if let Ok(coord) = Coordinate::from_bech32(address) {
+                if address.starts_with("naddr1")
+                    && let Ok(coord) = Coordinate::from_bech32(address) {
                         return coord.kind.as_u16() == 30023;
                     }
-                }
                 false
             } else {
                 false
@@ -88,11 +84,9 @@ pub async fn fetch_pin_metadata(pin: &Pin) -> PinMetadata {
                     .limit(1);
                 if let Ok(events) =
                     nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                {
-                    if let Some(event) = events.first() {
+                    && let Some(event) = events.first() {
                         return extract_event_metadata(event, coord.kind.as_u16());
                     }
-                }
             }
             PinMetadata::default()
         }
@@ -101,11 +95,9 @@ pub async fn fetch_pin_metadata(pin: &Pin) -> PinMetadata {
                 let filter = Filter::new().id(event_id).limit(1);
                 if let Ok(events) =
                     nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                {
-                    if let Some(event) = events.first() {
+                    && let Some(event) = events.first() {
                         return extract_event_metadata(event, event.kind.as_u16());
                     }
-                }
             }
             PinMetadata::default()
         }
@@ -244,12 +236,11 @@ pub async fn fetch_pinboard_by_naddr(naddr: &str) -> std::result::Result<Option<
         parsed.relay_hints,
     )
     .await?;
-    if let Some(event) = event {
-        if let Some(board) = parse_pinboard_event(&event, current_user.as_deref()) {
+    if let Some(event) = event
+        && let Some(board) = parse_pinboard_event(&event, current_user.as_deref()) {
             cache_pinboard(board.clone());
             return Ok(Some(board));
         }
-    }
     Ok(None)
 }
 
@@ -498,17 +489,13 @@ pub async fn has_user_reacted_to_pinboard(a_tag: &str) -> std::result::Result<bo
 /// Extract comment from zap receipt
 fn extract_zap_comment(event: &NostrEvent) -> Option<String> {
     for tag in event.tags.iter() {
-        if tag.kind() == "description" {
-            if let Some(desc) = tag.content() {
-                if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(desc) {
-                    if let Some(content) = zap_request.get("content").and_then(|c| c.as_str()) {
-                        if !content.is_empty() {
+        if tag.kind() == "description"
+            && let Some(desc) = tag.content()
+                && let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(desc)
+                    && let Some(content) = zap_request.get("content").and_then(|c| c.as_str())
+                        && !content.is_empty() {
                             return Some(content.to_string());
                         }
-                    }
-                }
-            }
-        }
     }
     None
 }

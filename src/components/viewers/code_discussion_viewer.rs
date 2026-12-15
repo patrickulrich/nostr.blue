@@ -30,12 +30,12 @@ pub fn CodeDiscussionViewer(note_id: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         discussion_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_discussion(&note_id).await;
-            if request_gen.current() != gen {
+            if request_gen.current() != generation {
                 return;
             }
             discussion_result.set(Some(result));
@@ -90,14 +90,14 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
     let mut repo_data = use_signal(|| None::<Repository>);
     let repo_gen = use_stale_guard();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.bump();
+        let generation = repo_gen.bump();
         repo_data.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             if let Ok(repo) = fetch_repository(&naddr).await {
-                if repo_gen.current() != gen {
+                if repo_gen.current() != generation {
                     return;
                 }
                 repo_data.set(Some(repo));

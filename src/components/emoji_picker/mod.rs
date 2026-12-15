@@ -609,9 +609,9 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                         #[cfg(feature = "web")]
                         {
                             let btn_id = button_id.read().clone();
-                            if let Some(window) = web_sys::window() {
-                                if let Some(document) = window.document() {
-                                    if let Some(element) = document.get_element_by_id(&btn_id) {
+                            if let Some(window) = web_sys::window()
+                                && let Some(document) = window.document()
+                                    && let Some(element) = document.get_element_by_id(&btn_id) {
                                         let rect = element.get_bounding_client_rect();
                                         let viewport_width = window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(1024.0);
                                         let viewport_height = window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(800.0);
@@ -633,8 +633,6 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                             }
                                         }
                                     }
-                                }
-                            }
                         }
                         #[cfg(not(feature = "web"))]
                         {

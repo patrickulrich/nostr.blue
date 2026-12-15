@@ -879,13 +879,12 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
         e.stop_propagation();
         if let Some(ref episode) = *display_episode.read() {
             let player_state = music_player::MUSIC_PLAYER.read();
-            if let Some(ref current) = player_state.current_track {
-                if current.id == episode.id && player_state.is_playing {
+            if let Some(ref current) = player_state.current_track
+                && current.id == episode.id && player_state.is_playing {
                     drop(player_state);
                     music_player::toggle_play();
                     return;
                 }
-            }
             drop(player_state);
             let track = episode.to_music_track();
             if !is_valid_http_url(&track.media_url) {

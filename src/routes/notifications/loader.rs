@@ -216,11 +216,10 @@ pub(super) async fn prefetch_notification_authors(notifications: &[NotificationT
                 matches!(dip03::classify_anon(&req), dip03::AnonKind::None).then_some(req.pubkey)
             }),
         };
-        if let Some(pk) = pk {
-            if seen.insert(pk) {
+        if let Some(pk) = pk
+            && seen.insert(pk) {
                 pubkeys.push(pk);
             }
-        }
     }
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
@@ -248,11 +247,10 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
                     .and_then(|c| nostr::event::EventId::from_hex(c).ok()),
                 _ => None,
             };
-            if let Some(event_id) = referenced_id {
-                if seen.insert(event_id) {
+            if let Some(event_id) = referenced_id
+                && seen.insert(event_id) {
                     event_ids.push(event_id);
                 }
-            }
         }
     }
     if event_ids.is_empty() {

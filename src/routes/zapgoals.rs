@@ -199,15 +199,13 @@ pub fn ZapGoalsHome() -> Element {
                 }
 
                 if let Some(profile) = profiles::get_cached_profile(&goal_clone.goal.author_pubkey)
-                {
-                    if profile.lud16.is_some() || profile.lud06.is_some() {
+                    && (profile.lud16.is_some() || profile.lud06.is_some()) {
                         if *open_goal_request.peek() != request_token {
                             return;
                         }
                         selected_goal.set(Some(goal_clone));
                         return;
                     }
-                }
 
                 match profiles::fetch_profile(goal_clone.goal.author_pubkey.clone()).await {
                     Ok(profile) => {

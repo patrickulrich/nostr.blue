@@ -32,8 +32,8 @@ pub fn note_playback_position(track_id: &str, position: f64, duration: Option<f6
         return;
     }
     // Skip (and clear) positions that are effectively "finished".
-    if let Some(dur) = duration {
-        if dur.is_finite() && dur > 0.0 && position >= dur - FINISHED_MARGIN_SECS {
+    if let Some(dur) = duration
+        && dur.is_finite() && dur > 0.0 && position >= dur - FINISHED_MARGIN_SECS {
             THROTTLE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -54,7 +54,6 @@ pub fn note_playback_position(track_id: &str, position: f64, duration: Option<f6
             }
             return;
         }
-    }
     let quantized = (position as u64).saturating_sub((position as u64) % 5) as f64;
     {
         let mut guard = THROTTLE.lock().unwrap_or_else(|e| e.into_inner());

@@ -49,8 +49,8 @@ pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
                 error_msg.set(None);
                 let mut all_members = Vec::new();
                 for tag in list_event.tags.iter() {
-                    if tag.kind() == "p" {
-                        if let Some(pk_str) = tag.content() {
+                    if tag.kind() == "p"
+                        && let Some(pk_str) = tag.content() {
                             let display_name = get_member_display_name(pk_str);
                             all_members.push(ListMember {
                                 pubkey: pk_str.to_string(),
@@ -58,14 +58,13 @@ pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
                                 is_private: false,
                             });
                         }
-                    }
                 }
                 match decrypt_private_tags(&list_event).await {
                     Ok(private_tags) => {
                         for tag in private_tags {
-                            if tag.kind() == "p" {
-                                if let Some(pk_str) = tag.content() {
-                                    if !all_members.iter().any(|m| m.pubkey == pk_str) {
+                            if tag.kind() == "p"
+                                && let Some(pk_str) = tag.content()
+                                    && !all_members.iter().any(|m| m.pubkey == pk_str) {
                                         let display_name = get_member_display_name(pk_str);
                                         all_members.push(ListMember {
                                             pubkey: pk_str.to_string(),
@@ -73,8 +72,6 @@ pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
                                             is_private: true,
                                         });
                                     }
-                                }
-                            }
                         }
                     }
                     Err(e) => {

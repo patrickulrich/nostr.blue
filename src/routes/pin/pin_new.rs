@@ -288,11 +288,10 @@ pub fn PinNew() -> Element {
             };
             match result {
                 Ok(meta) => {
-                    if title.read().is_empty() {
-                        if let Some(ref t) = meta.title {
+                    if title.read().is_empty()
+                        && let Some(ref t) = meta.title {
                             title.set(t.clone());
                         }
-                    }
                     fetched_metadata.set(meta);
                     fetch_state.set(FetchState::Success);
                 }

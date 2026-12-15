@@ -460,8 +460,8 @@ pub async fn run_eviction_if_needed() -> Result<usize, String> {
     if evicted > 0 {
         db.delete_feed_items(&evicted_ids).await?;
     }
-    if !evicted_ids.is_empty() {
-        if let Ok(all_metadata) = db.get_all_feed_metadata().await {
+    if !evicted_ids.is_empty()
+        && let Ok(all_metadata) = db.get_all_feed_metadata().await {
             for (feed_key, mut metadata) in all_metadata {
                 let original_len = metadata.event_ids.len();
                 metadata.event_ids.retain(|id| !evicted_ids.contains(id));
@@ -470,7 +470,6 @@ pub async fn run_eviction_if_needed() -> Result<usize, String> {
                 }
             }
         }
-    }
     log::info!("Evicted {} items from feed cache", evicted);
     Ok(evicted)
 }

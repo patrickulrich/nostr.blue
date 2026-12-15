@@ -71,8 +71,8 @@ impl Activity {
             let v = t.as_slice();
             if v.len() >= 2 && v[0] == "a" {
                 let parts: Vec<&str> = v[1].split(':').collect();
-                if parts.len() >= 3 && parts[0] == "30617" {
-                    if let Ok(pk) = PublicKey::from_hex(parts[1]) {
+                if parts.len() >= 3 && parts[0] == "30617"
+                    && let Ok(pk) = PublicKey::from_hex(parts[1]) {
                         let coordinate =
                             Coordinate::new(Kind::GitRepoAnnouncement, pk).identifier(parts[2]);
                         return Nip19Coordinate::new(coordinate, vec![])
@@ -80,7 +80,6 @@ impl Activity {
                             .ok()
                             .filter(|s| !s.is_empty());
                     }
-                }
             }
             None
         });

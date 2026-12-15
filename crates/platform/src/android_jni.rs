@@ -67,11 +67,10 @@ pub fn app_context() -> JObject<'static> {
 /// checkJNI). Every error path must clear before it returns.
 pub fn clear_pending_exception(env: &jni::JNIEnv<'_>) -> bool {
     let pending = env.exception_check().unwrap_or(false);
-    if pending {
-        if let Err(e) = env.exception_clear() {
+    if pending
+        && let Err(e) = env.exception_clear() {
             log::error!("JNI: exception_clear failed: {}", e);
         }
-    }
     pending
 }
 

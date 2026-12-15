@@ -90,15 +90,14 @@ pub fn NestsHome() -> Element {
             // the DB half here makes every refresh instant and the relay
             // half purely additive. (The reference client renders from its
             // local cache the same way — no skeleton swaps on refresh.)
-            if let Ok(db_events) = nostr_client::query_nest_db_cache(filter.clone()).await {
-                if !db_events.is_empty() {
+            if let Ok(db_events) = nostr_client::query_nest_db_cache(filter.clone()).await
+                && !db_events.is_empty() {
                     let now = crate::platform::timestamp::now_secs();
                     let parsed = parse_and_gate_feed_events(db_events, now);
                     if !parsed.is_empty() {
                         spaces.set(dedup_by_coordinate(parsed));
                     }
                 }
-            }
 
             // Phase 2 — full refresh (DB ∪ relays, id-deduped inside
             // `fetch_nest_events`; on relay failure it still returns the DB
@@ -162,11 +161,10 @@ pub fn NestsHome() -> Element {
             // historical re-delivery that overlaps the initial backfill.
             {
                 let current = spaces.read();
-                if let Some(existing) = current.iter().find(|s| s.coordinate == space.coordinate) {
-                    if existing.created_at >= space.created_at {
+                if let Some(existing) = current.iter().find(|s| s.coordinate == space.coordinate)
+                    && existing.created_at >= space.created_at {
                         return;
                     }
-                }
             }
             let mut current = spaces.write();
             if let Some(existing) =

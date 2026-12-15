@@ -290,8 +290,8 @@ pub fn CodeFileForm(
         }
         file_loading.set(true);
         spawn(async move {
-            if !git_service::GitService::is_initialized() {
-                if let Err(e) = git_service::GitService::init().await {
+            if !git_service::GitService::is_initialized()
+                && let Err(e) = git_service::GitService::init().await {
                     if read.is_stale(stamp) {
                         return;
                     }
@@ -299,7 +299,6 @@ pub fn CodeFileForm(
                     file_loading.set(false);
                     return;
                 }
-            }
             if read.is_stale(stamp) {
                 return;
             }

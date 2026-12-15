@@ -276,13 +276,12 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     current_sorted.sort();
                     let mut original_sorted = original_identities.read().clone();
                     original_sorted.sort();
-                    if current_sorted != original_sorted {
-                        if let Err(e) =
+                    if current_sorted != original_sorted
+                        && let Err(e) =
                             nip39::publish_external_identities(identities_to_publish).await
                         {
                             identity_errors.push(e);
                         }
-                    }
                     // Payment targets (NIP-A3 kind 10133): validate rows,
                     // skip fully-empty ones, and publish on change.
                     let mut payto_targets: Vec<PayToTarget> = Vec::new();
@@ -307,15 +306,13 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                         if let Some(method) =
                             crate::utils::nips::nipa3::method_for(&payto_type)
-                        {
-                            if !method.validate(&address) {
+                            && !method.validate(&address) {
                                 identity_errors.push(format!(
                                     "Invalid {} address",
                                     method.label
                                 ));
                                 continue;
                             }
-                        }
                         let target = PayToTarget { payto_type, address };
                         if !payto_targets.contains(&target) {
                             payto_targets.push(target);

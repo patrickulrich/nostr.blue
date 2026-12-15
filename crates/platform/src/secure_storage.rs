@@ -144,14 +144,13 @@ pub async fn get_blob(key: &str) -> Option<String> {
         }
     }
     // One-time transparent migration from legacy `get_secret(key)`.
-    if let Some(legacy) = get_secret(key) {
-        if !legacy.is_empty() {
+    if let Some(legacy) = get_secret(key)
+        && !legacy.is_empty() {
             if set_blob(key, &legacy).await.is_ok() {
                 let _ = delete_secret(key);
             }
             return Some(legacy);
         }
-    }
     None
 }
 
@@ -288,15 +287,14 @@ mod backend {
                 // If the fallback file doesn't exist AND the OS keyring had a
                 // transient error (other than NoEntry), fail closed instead of
                 // returning an empty map so callers don't regenerate keys.
-                if let Some(kr_err) = keyring_error {
-                    if cfg!(not(test)) {
+                if let Some(kr_err) = keyring_error
+                    && cfg!(not(test)) {
                         // Headless environments with no secret service at all
                         // return NoStorageAccess / PlatformFailure and legitimately
                         // use the 0600 fallback file on first write; only fail
                         // closed if a prior vault marker or ambiguous error exists.
                         log::debug!("Keyring unavailable ({kr_err}) and no fallback vault yet");
                     }
-                }
                 Ok(BTreeMap::new())
             }
             Err(e) => Err(format!("failed to read fallback vault file: {e}")),

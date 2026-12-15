@@ -50,8 +50,8 @@ pub fn CodeKeyboardShortcuts() -> Element {
 
             let closure = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
                 // Check if target is input/textarea/select - skip shortcuts if so
-                if let Some(target) = event.target() {
-                    if let Some(element) = target.dyn_ref::<web_sys::HtmlElement>() {
+                if let Some(target) = event.target()
+                    && let Some(element) = target.dyn_ref::<web_sys::HtmlElement>() {
                         let tag = element.tag_name().to_lowercase();
                         if tag == "input" || tag == "textarea" || tag == "select" {
                             return;
@@ -61,7 +61,6 @@ pub fn CodeKeyboardShortcuts() -> Element {
                             return;
                         }
                     }
-                }
 
                 let key = event.key();
 
@@ -178,12 +177,11 @@ pub fn CodeKeyboardShortcuts() -> Element {
     use_drop(move || {
         // Remove the keydown listener and drop the Closure AFTER JS releases
         // its reference, preventing an externref slot leak.
-        if let Some(closure) = key_closure.write().take() {
-            if let Some(window) = web_sys::window() {
+        if let Some(closure) = key_closure.write().take()
+            && let Some(window) = web_sys::window() {
                 let _ = window
                     .remove_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
             }
-        }
         if let Some(window) = web_sys::window() {
             if let Some(id) = *timeout_id.peek() {
                 window.clear_timeout_with_handle(id);

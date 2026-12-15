@@ -610,14 +610,13 @@ pub fn parse_workout(event: &Event) -> Result<WorkoutRecord, String> {
                 record.completed = values.get(1).and_then(|s| s.parse::<bool>().ok());
             }
             "template" => {
-                if let Some(reference) = values.get(1) {
-                    if is_coordinate(reference) {
+                if let Some(reference) = values.get(1)
+                    && is_coordinate(reference) {
                         let relay = values
                             .get(2)
                             .and_then(|r| if r.is_empty() { None } else { Some(r.clone()) });
                         record.template = Some((reference.clone(), relay));
                     }
-                }
             }
             "client" => {
                 record.client = values.get(1).filter(|s| !s.is_empty()).cloned();

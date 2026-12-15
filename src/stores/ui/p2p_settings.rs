@@ -109,13 +109,12 @@ pub static MOSTRO_SETTINGS_STATE: GlobalSignal<Nip78LoadState> =
 /// Load from local cache synchronously. Call at app startup (alongside
 /// the other NIP-78 first-loaders) for instant availability.
 pub fn init_from_cache() {
-    if let Ok(json) = storage::get::<String>(P2P_SETTINGS_STORAGE_KEY) {
-        if let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json) {
+    if let Ok(json) = storage::get::<String>(P2P_SETTINGS_STORAGE_KEY)
+        && let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json) {
             *MOSTRO_SETTINGS.write() = parsed;
             *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
             return;
         }
-    }
     *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Pending;
 }
 

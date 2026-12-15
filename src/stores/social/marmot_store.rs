@@ -135,9 +135,9 @@ fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(String, Strin
 }
 
 async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<(), String> {
-    let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let _write_guard = state_write_mutex().lock().await;
-    if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
+    if STATE_SAVE_GEN.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
     secure_storage::set_blob(&key, &snapshot)
@@ -146,10 +146,10 @@ async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<()
 }
 
 fn spawn_persist_engine_snapshot(key: String, snapshot: String) {
-    let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     platform_spawn::spawn_detached(async move {
         let _write_guard = state_write_mutex().lock().await;
-        if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
+        if STATE_SAVE_GEN.load(Ordering::SeqCst) != generation {
             return;
         }
         if let Err(e) = secure_storage::set_blob(&key, &snapshot).await {
@@ -169,9 +169,9 @@ async fn persist_messages_now() {
     let Some((key, json)) = capture_messages_snapshot() else {
         return;
     };
-    let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let _write_guard = messages_write_mutex().lock().await;
-    if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
+    if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != generation {
         return;
     }
     if let Err(e) = secure_storage::set_blob(&key, &json).await {
@@ -183,10 +183,10 @@ fn spawn_persist_messages() {
     let Some((key, json)) = capture_messages_snapshot() else {
         return;
     };
-    let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     platform_spawn::spawn_detached(async move {
         let _write_guard = messages_write_mutex().lock().await;
-        if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
+        if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != generation {
             return;
         }
         if let Err(e) = secure_storage::set_blob(&key, &json).await {
@@ -510,8 +510,8 @@ async fn resolve_peer_key_package_relays(
         .unwrap_or_default();
 
     let indexer_urls = relay::nip65::get_indexer_relay_urls();
-    if !indexer_urls.is_empty() {
-        if let Ok(fetched) = relay::connection::fetch_events_from_relays(
+    if !indexer_urls.is_empty()
+        && let Ok(fetched) = relay::connection::fetch_events_from_relays(
             client,
             filter,
             indexer_urls,
@@ -521,7 +521,6 @@ async fn resolve_peer_key_package_relays(
         {
             relay_list_events.extend(fetched);
         }
-    }
 
     // Extract newest kind-10002 write relays
     if let Some(newest_10002) = relay_list_events
@@ -533,13 +532,11 @@ async fn resolve_peer_key_package_relays(
             let slice = tag.as_slice();
             if slice.first().map(String::as_str) == Some("r") {
                 let marker = slice.get(2).map(String::as_str);
-                if matches!(marker, None | Some("write")) {
-                    if let Some(u) = slice.get(1) {
-                        if !u.is_empty() && !urls.contains(u) {
+                if matches!(marker, None | Some("write"))
+                    && let Some(u) = slice.get(1)
+                        && !u.is_empty() && !urls.contains(u) {
                             urls.push(u.clone());
                         }
-                    }
-                }
             }
         }
     }
@@ -552,13 +549,11 @@ async fn resolve_peer_key_package_relays(
     {
         for tag in newest_10051.tags.iter() {
             let slice = tag.as_slice();
-            if slice.first().map(String::as_str) == Some("relay") {
-                if let Some(u) = slice.get(1) {
-                    if !u.is_empty() && !urls.contains(u) {
+            if slice.first().map(String::as_str) == Some("relay")
+                && let Some(u) = slice.get(1)
+                    && !u.is_empty() && !urls.contains(u) {
                         urls.push(u.clone());
                     }
-                }
-            }
         }
     }
 
@@ -600,8 +595,8 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         .limit(20);
     let peer_kp_relays = resolve_peer_key_package_relays(&client, peer_pk).await;
     let mut kp_events: Vec<Event> = Vec::new();
-    if !peer_kp_relays.is_empty() {
-        if let Ok(targeted) = relay::connection::fetch_events_from_relays(
+    if !peer_kp_relays.is_empty()
+        && let Ok(targeted) = relay::connection::fetch_events_from_relays(
             &client,
             kp_filter.clone(),
             peer_kp_relays,
@@ -611,14 +606,12 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         {
             kp_events.extend(targeted);
         }
-    }
-    if kp_events.is_empty() {
-        if let Ok(pool_events) =
+    if kp_events.is_empty()
+        && let Ok(pool_events) =
             nostr_client::fetch(kp_filter, nostr_client::FetchProfile::Std).await
         {
             kp_events.extend(pool_events);
         }
-    }
 
     let now = timestamp::now_secs();
     // Deduplicate by event ID, drop expired (>30d) packages, and prefer modern kind 30443.
@@ -690,11 +683,10 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     }
     let commit_accepted = publish_res.as_ref().is_ok_and(|r| r.is_success());
     if !commit_accepted {
-        if let Ok(mut guard) = engine_lock().lock() {
-            if let Some(engine) = guard.as_mut() {
+        if let Ok(mut guard) = engine_lock().lock()
+            && let Some(engine) = guard.as_mut() {
                 let _ = engine.abort_pending_commit(mls_group_id_hex);
             }
-        }
         let detail = match publish_res {
             Err(e) => e,
             Ok(r) => format!(
@@ -1013,11 +1005,10 @@ async fn publish_and_commit_staged(
     let res = nostr_client::send_presigned_event_confirmed(commit_event, group_relays).await;
     let accepted = res.as_ref().is_ok_and(|r| r.is_success());
     if !accepted {
-        if let Ok(mut guard) = engine_lock().lock() {
-            if let Some(engine) = guard.as_mut() {
+        if let Ok(mut guard) = engine_lock().lock()
+            && let Some(engine) = guard.as_mut() {
                 let _ = engine.abort_pending_commit(mls_group_id_hex);
             }
-        }
         let detail = match res {
             Err(e) => e,
             Ok(r) => format!(
@@ -1274,11 +1265,10 @@ pub fn ingest_unwrapped_welcome(
     wrap_event_id: String,
     unwrapped: &nostr::nips::nip59::UnwrappedGift,
 ) -> bool {
-    if let Ok(mut seen) = seen_events_lock().lock() {
-        if !seen.insert(wrap_event_id.clone()) {
+    if let Ok(mut seen) = seen_events_lock().lock()
+        && !seen.insert(wrap_event_id.clone()) {
             return false;
         }
-    }
     if unwrapped.rumor.kind.as_u16() != KIND_WELCOME_RUMOR {
         return false;
     }
@@ -1451,8 +1441,8 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
                 }
                 Err(e) => {
                     // Buffer future-epoch / undecryptable outer events up to 64 per group.
-                    if let Ok(h_tag) = validate_kind_445_tags(&event) {
-                        if let Ok(mut pending_map) = pending_future_lock().lock() {
+                    if let Ok(h_tag) = validate_kind_445_tags(&event)
+                        && let Ok(mut pending_map) = pending_future_lock().lock() {
                             let buf = pending_map.entry(h_tag).or_default();
                             if !buf.iter().any(|existing| existing.id == event.id) {
                                 buf.push(event);
@@ -1462,7 +1452,6 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
                                 }
                             }
                         }
-                    }
                     log::debug!("Buffered/skipped kind-445 event {eid}: {e}");
                 }
             }
@@ -1519,11 +1508,10 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
                         }
                     }
                 }
-                if !still_pending.is_empty() {
-                    if let Ok(mut map) = pending_future_lock().lock() {
+                if !still_pending.is_empty()
+                    && let Ok(mut map) = pending_future_lock().lock() {
                         map.insert(h_tag, still_pending);
                     }
-                }
             }
         }
 

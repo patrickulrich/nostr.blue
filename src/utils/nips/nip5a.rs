@@ -98,11 +98,10 @@ pub fn parse_manifest(event: &Event) -> SiteManifest {
             if let Some(s) = tag.content() {
                 servers.push(s.to_string());
             }
-        } else if kind == "source" {
-            if let Some(s) = tag.content() {
+        } else if kind == "source"
+            && let Some(s) = tag.content() {
                 source = Some(s.to_string());
             }
-        }
     }
 
     SiteManifest {

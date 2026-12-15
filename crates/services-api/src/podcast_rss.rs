@@ -338,22 +338,20 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "podcast:value" => {
                         in_value = false;
                         if in_item {
-                            if let Some(vb) = current_episode_value.take() {
-                                if let Some(ref mut ep) = current_episode {
+                            if let Some(vb) = current_episode_value.take()
+                                && let Some(ref mut ep) = current_episode {
                                     ep.value = Some(vb);
                                 }
-                            }
                         } else if let Some(vb) = current_channel_value.take() {
                             podcast.value = Some(vb);
                         }
                     }
                     "item" => {
                         in_item = false;
-                        if let Some(ep) = current_episode.take() {
-                            if !ep.enclosure_url.is_empty() {
+                        if let Some(ep) = current_episode.take()
+                            && !ep.enclosure_url.is_empty() {
                                 podcast.episodes.push(ep);
                             }
-                        }
                     }
                     _ => {}
                 }
@@ -417,12 +415,11 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
             Ok(Event::CData(ref e)) => {
                 let text = String::from_utf8_lossy(e.as_ref()).to_string();
                 if in_item {
-                    if let Some(ref mut ep) = current_episode {
-                        if current_element == "description" || current_element == "content:encoded"
+                    if let Some(ref mut ep) = current_episode
+                        && (current_element == "description" || current_element == "content:encoded")
                         {
                             ep.description = Some(text);
                         }
-                    }
                 } else if in_channel
                     && (current_element == "description" || current_element == "content:encoded")
                 {

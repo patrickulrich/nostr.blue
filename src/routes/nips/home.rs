@@ -543,9 +543,9 @@ pub fn NipNew() -> Element {
                 Ok(_event_id) => {
                     unsaved.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
-                    if let Some(pubkey_str) = auth_store::get_pubkey() {
-                        if let Ok(pubkey) = nostr::key::PublicKey::from_hex(&pubkey_str) {
-                            if let Ok(naddr) = nostr_client::generate_custom_nip_naddr(
+                    if let Some(pubkey_str) = auth_store::get_pubkey()
+                        && let Ok(pubkey) = nostr::key::PublicKey::from_hex(&pubkey_str)
+                            && let Ok(naddr) = nostr_client::generate_custom_nip_naddr(
                                 &pubkey,
                                 &identifier_val,
                                 vec![],
@@ -553,8 +553,6 @@ pub fn NipNew() -> Element {
                                 navigator.push(crate::routes::Route::AddressViewer { address: naddr });
                                 return;
                             }
-                        }
-                    }
                     navigator.push(crate::routes::Route::NipsHome {});
                 }
                 Err(e) => {

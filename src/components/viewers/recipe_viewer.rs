@@ -23,11 +23,10 @@ pub fn RecipeViewer(naddr: String) -> Element {
     });
     let recipe_state = recipe.state();
     let is_owner = use_memo(move || {
-        if let NostrResourceState::Loaded(ref r) = &*recipe_state.read() {
-            if let Some(pubkey) = auth_store::get_pubkey() {
+        if let NostrResourceState::Loaded(r) = &*recipe_state.read()
+            && let Some(pubkey) = auth_store::get_pubkey() {
                 return r.event.pubkey.to_hex() == pubkey;
             }
-        }
         false
     });
     let mut show_zap_modal = use_signal(|| false);

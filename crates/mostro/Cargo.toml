@@ -1,7 +1,7 @@
 [package]
 name = "nostrblue-mostro"
 version = "0.8.24"
-edition = "2021"
+edition = "2024"
 rust-version = "1.95"
 authors = ["Patrick Ulrich"]
 description = "Headless Mostro P2P protocol v2 chat crypto, encrypted attachments, source-tag parser, and helpers for nostr.blue"

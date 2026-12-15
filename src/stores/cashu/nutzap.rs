@@ -301,22 +301,20 @@ pub async fn restore_nutzap_state() {
     // Local DB first: the 10019 may already be ingested from a prior
     // session's publish-queue echo or subscription — instant + offline.
     let mut info: Option<NutzapInfo> = None;
-    if let Some(client) = nostr_client::get_client() {
-        if let Ok(pubkey_parsed) = PublicKey::parse(&pubkey) {
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(pubkey_parsed) = PublicKey::parse(&pubkey) {
             let filter = Filter::new()
                 .author(pubkey_parsed)
                 .kind(Kind::from(10019))
                 .limit(5);
-            if let Ok(events) = client.database().query(filter).await {
-                if let Some(event) = events.into_iter().max_by_key(|e| e.created_at) {
+            if let Ok(events) = client.database().query(filter).await
+                && let Some(event) = events.into_iter().max_by_key(|e| e.created_at) {
                     match parse_nutzap_info_event(&event, &pubkey) {
                         Ok(parsed) => info = Some(parsed),
                         Err(e) => log::debug!("Boot 10019 DB parse failed: {e}"),
                     }
                 }
-            }
         }
-    }
 
     if info.is_none() {
         match fetch_nutzap_info(&pubkey).await {
@@ -513,8 +511,8 @@ pub async fn send_nutzap(
     let recipient_nostr_pubkey = PublicKey::parse(recipient_pubkey)
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
     tags.push(Tag::public_key(recipient_nostr_pubkey));
-    if let Some(target_id) = target_event_id {
-        if let Ok(event_id) = EventId::from_hex(target_id) {
+    if let Some(target_id) = target_event_id
+        && let Ok(event_id) = EventId::from_hex(target_id) {
             tags.push(Tag::event(event_id));
             if let Some(kind) = target_kind {
                 tags.push(Tag::custom("k",
@@ -522,7 +520,6 @@ pub async fn send_nutzap(
                 ));
             }
         }
-    }
     let content = comment.unwrap_or("");
     let builder = nostr::event::EventBuilder::new(Kind::from(9321), content).tags(tags.clone());
     let signed_event = match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
@@ -543,7 +540,7 @@ pub async fn send_nutzap(
                     .unwrap_or(cdk::nuts::CurrencyUnit::Sat);
                     cdk::nuts::Token::new(url, send_proofs.clone(), None, unit).to_string()
                 });
-            if let (Some(pk), Some(ref tok)) = (auth_store::get_pubkey(), &recovery_token) {
+            if let (Some(pk), Some(tok)) = (auth_store::get_pubkey(), &recovery_token) {
                 let key = format!("nostr_blue_unsent_nutzaps_{pk}");
                 let mut saved: Vec<serde_json::Value> =
                     crate::platform::storage::get(&key).unwrap_or_default();
@@ -724,11 +721,10 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
         }
         log::info!("Nutzap subscription started: {:?}", sub_id);
         while let Some(event) = events.recv().await {
-            if event.kind == Kind::from(9321) {
-                if let Err(e) = process_nutzap_event(&event).await {
+            if event.kind == Kind::from(9321)
+                && let Err(e) = process_nutzap_event(&event).await {
                     log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
                 }
-            }
         }
     });
     Ok(())
@@ -802,11 +798,10 @@ pub async fn process_nutzap_event(event: &nostr::event::Event) -> Result<bool, S
     }
     let mut amount = 0u64;
     for proof_json in &proofs_json {
-        if let Ok(proof) = serde_json::from_str::<serde_json::Value>(proof_json) {
-            if let Some(amt) = proof.get("amount").and_then(|a| a.as_u64()) {
+        if let Ok(proof) = serde_json::from_str::<serde_json::Value>(proof_json)
+            && let Some(amt) = proof.get("amount").and_then(|a| a.as_u64()) {
                 amount = amount.saturating_add(amt);
             }
-        }
     }
     let my_p2pk = get_nutzap_p2pk_pubkey()?;
     validate_nutzap_p2pk(&proofs_json, &my_p2pk)?;
@@ -1155,8 +1150,8 @@ async fn update_local_state_after_nutzap_send(
             }
             return Err(format!("Failed to update wallet tokens: {}", e));
         }
-        if !event_ids_to_delete.is_empty() {
-            if let Err(e) =
+        if !event_ids_to_delete.is_empty()
+            && let Err(e) =
                 super::events::publish_token_deletion(event_ids_to_delete, "Nutzap exact spend")
                     .await
             {
@@ -1165,7 +1160,6 @@ async fn update_local_state_after_nutzap_send(
                     e
                 );
             }
-        }
         return Ok(());
     }
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());

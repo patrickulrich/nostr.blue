@@ -79,11 +79,10 @@ impl UploadedFileMetadata {
                 "m" => metadata.mime_type = Some(tag[1].clone()),
                 "size" => metadata.size = tag[1].parse().ok(),
                 "dim" => {
-                    if let Some((w, h)) = tag[1].split_once('x') {
-                        if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
+                    if let Some((w, h)) = tag[1].split_once('x')
+                        && let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
                             metadata.dimensions = Some((width, height));
                         }
-                    }
                 }
                 "blurhash" => metadata.blurhash = Some(tag[1].clone()),
                 "thumb" => metadata.thumbnail = Some(tag[1].clone()),
@@ -244,17 +243,15 @@ async fn upload_with_fetch(
     if !response.ok() {
         let status = response.status();
         let status_text = response.status_text();
-        if let Ok(text_promise) = response.text() {
-            if let Ok(body_js) = JsFuture::from(text_promise).await {
-                if let Some(body) = body_js.as_string() {
+        if let Ok(text_promise) = response.text()
+            && let Ok(body_js) = JsFuture::from(text_promise).await
+                && let Some(body) = body_js.as_string() {
                     log::error!("Upload failed: {} {} - body: {}", status, status_text, body);
                     return Err(format!(
                         "Upload failed: {} {} - {}",
                         status, status_text, body
                     ));
                 }
-            }
-        }
         return Err(format!("Upload failed: {} {}", status, status_text));
     }
     let json_value = JsFuture::from(

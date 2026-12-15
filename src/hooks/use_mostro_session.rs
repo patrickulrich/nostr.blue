@@ -60,11 +60,10 @@ pub fn use_mostro_session() {
     // build_trade_key_map reads TRADES, subscribing Layout to trade changes.
     let key_map = build_trade_key_map();
     let mut all_pks: Vec<PublicKey> = key_map.keys().cloned().collect();
-    if let Some(ipk) = identity_pk {
-        if !all_pks.contains(&ipk) {
+    if let Some(ipk) = identity_pk
+        && !all_pks.contains(&ipk) {
             all_pks.push(ipk);
         }
-    }
 
     // R9: the filter stays `None` while `relay_urls` is empty.
     // `use_relay_subscription_to` treats an empty `relay_urls` as "Auto" (a

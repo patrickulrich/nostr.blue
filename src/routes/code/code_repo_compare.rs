@@ -26,7 +26,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         compare_gen.bump();
         repo_result.set(None);
         diff_content.set(String::new());
@@ -36,7 +36,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
         head_branch.set(String::new());
         spawn(async move {
             let result = fetch_repository(&naddr).await;
-            if request_gen.current() == gen {
+            if request_gen.current() == generation {
                 repo_result.set(Some(result));
             }
         });
@@ -65,7 +65,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
         loading.set(true);
         error.set(None);
         has_compared.set(true);
-        let gen = compare_gen.bump();
+        let generation = compare_gen.bump();
         spawn(async move {
             // Try universal git_service compare first, falls back to GitHub API internally
             if git_service::GitService::is_initialized()
@@ -76,7 +76,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                     .await
                 {
                     Ok(diff) => {
-                        if compare_gen.current() != gen {
+                        if compare_gen.current() != generation {
                             return;
                         }
                         diff_content.set(diff);
@@ -84,7 +84,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                         return;
                     }
                     Err(e) => {
-                        if compare_gen.current() != gen {
+                        if compare_gen.current() != generation {
                             return;
                         }
                         error.set(Some(e));
@@ -92,13 +92,13 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                     }
                 }
             } else {
-                if compare_gen.current() != gen {
+                if compare_gen.current() != generation {
                     return;
                 }
                 error.set(Some("Failed to initialize git service".to_string()));
                 diff_content.set(String::new());
             }
-            if compare_gen.current() != gen {
+            if compare_gen.current() != generation {
                 return;
             }
             loading.set(false);

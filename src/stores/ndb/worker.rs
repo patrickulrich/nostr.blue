@@ -240,12 +240,11 @@ fn handle_request(
             let _ = reply.send(result);
         }
         NdbRequest::Unsubscribe { key } => {
-            if let Some(sub) = subscriptions.remove(&key) {
-                if let Some(ndb) = get_ndb() {
+            if let Some(sub) = subscriptions.remove(&key)
+                && let Some(ndb) = get_ndb() {
                     let mut ndb_inner = (*ndb).clone();
                     let _ = ndb_inner.unsubscribe(sub);
                 }
-            }
         }
     }
     Flow::Continue

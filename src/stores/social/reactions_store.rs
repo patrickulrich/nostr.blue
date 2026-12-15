@@ -146,8 +146,8 @@ fn cache_reactions(pubkey: Option<&str>, data: &ReactionsData) {
 /// Call this during app init BEFORE async client initialization
 pub fn init_reactions_from_cache() {
     let pk = auth_store::AUTH_STATE.peek().pubkey.clone();
-    if let Some(cached) = load_cached_reactions(pk.as_deref()) {
-        if !cached.reactions.is_empty() {
+    if let Some(cached) = load_cached_reactions(pk.as_deref())
+        && !cached.reactions.is_empty() {
             log::info!(
                 "Initialized {} reactions from localStorage",
                 cached.reactions.len()
@@ -156,7 +156,6 @@ pub fn init_reactions_from_cache() {
                 cached.reactions.into_iter().take(MAX_REACTIONS).collect();
             *PREFERRED_REACTIONS.write() = reactions;
         }
-    }
 }
 /// Load preferred reactions from Nostr relays (NIP-78)
 /// Uses a 3-step loading strategy for reliability:
@@ -176,9 +175,9 @@ pub async fn load_preferred_reactions() {
     log::info!("Loading preferred reactions...");
     let mut loaded_from_cache = false;
     let unified_ts = *crate::stores::user_prefs::USER_PREFS_CREATED_AT.peek();
-    if unified_ts.is_none() {
-        if let Some(cached) = load_cached_reactions(pubkey_str.as_deref()) {
-            if !cached.reactions.is_empty() {
+    if unified_ts.is_none()
+        && let Some(cached) = load_cached_reactions(pubkey_str.as_deref())
+            && !cached.reactions.is_empty() {
                 log::info!(
                     "Loaded {} reactions from localStorage",
                     cached.reactions.len()
@@ -188,8 +187,6 @@ pub async fn load_preferred_reactions() {
                 *PREFERRED_REACTIONS.write() = reactions;
                 loaded_from_cache = true;
             }
-        }
-    }
     if !auth_store::is_authenticated() {
         log::info!(
             "Not authenticated, using {} reactions",
@@ -251,11 +248,11 @@ pub async fn load_preferred_reactions() {
             return;
         }
         let unified_ts = *crate::stores::user_prefs::USER_PREFS_CREATED_AT.peek();
-        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
-            if unified_ts.is_none_or(|uts| event.created_at.as_secs() > uts) {
+        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at)
+            && unified_ts.is_none_or(|uts| event.created_at.as_secs() > uts) {
                 log::info!("Found reactions preference in local database: {}", event.id);
-                if let Ok(data) = serde_json::from_str::<ReactionsData>(&event.content) {
-                    if !data.reactions.is_empty() {
+                if let Ok(data) = serde_json::from_str::<ReactionsData>(&event.content)
+                    && !data.reactions.is_empty() {
                         let reactions: Vec<PreferredReaction> = data
                             .reactions
                             .clone()
@@ -266,9 +263,7 @@ pub async fn load_preferred_reactions() {
                         cache_reactions(pubkey_str.as_deref(), &data);
                         loaded_from_cache = true;
                     }
-                }
             }
-        }
     }
     // Gate: ensure the user's NIP-65 outbox relays are in the pool before
     // fetching, so we query the right relays (not the bootstrap set).

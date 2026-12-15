@@ -49,8 +49,8 @@ pub fn WebBookmarkModal(
     });
     let unsaved = use_unsaved_changes(content_hash);
     use_effect(move || {
-        if mode == BookmarkModalMode::Edit {
-            if let Some(ref evt) = event {
+        if mode == BookmarkModalMode::Edit
+            && let Some(ref evt) = event {
                 if let Some(url) = get_url(evt) {
                     url_input.set(url);
                 }
@@ -92,7 +92,6 @@ pub fn WebBookmarkModal(
                 ]);
                 unsaved.mark_saved(hydrated_hash);
             }
-        }
     });
     let handle_fetch_metadata = move |_| {
         let url = url_input.read().trim().to_string();
@@ -106,21 +105,18 @@ pub fn WebBookmarkModal(
             match fetch_url_metadata(url).await {
                 Ok(metadata) => {
                     log::info!("Fetched metadata successfully");
-                    if title_input.read().is_empty() {
-                        if let Some(title) = metadata.title {
+                    if title_input.read().is_empty()
+                        && let Some(title) = metadata.title {
                             title_input.set(title);
                         }
-                    }
-                    if description_input.read().is_empty() {
-                        if let Some(desc) = metadata.description {
+                    if description_input.read().is_empty()
+                        && let Some(desc) = metadata.description {
                             description_input.set(desc);
                         }
-                    }
-                    if image_input.read().is_empty() {
-                        if let Some(img) = metadata.image {
+                    if image_input.read().is_empty()
+                        && let Some(img) = metadata.image {
                             image_input.set(img);
                         }
-                    }
                     auto_fetched.set(true);
                     is_fetching_metadata.set(false);
                 }

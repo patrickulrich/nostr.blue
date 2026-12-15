@@ -152,8 +152,8 @@ pub async fn load_user_stars() -> Result<(), NostrBlueError> {
             continue;
         }
         for tag in event.tags.iter() {
-            if let Ok(Nip01Tag::Coordinate { coordinate, .. }) = Nip01Tag::try_from(tag) {
-                if coordinate.kind == Kind::GitRepoAnnouncement {
+            if let Ok(Nip01Tag::Coordinate { coordinate, .. }) = Nip01Tag::try_from(tag)
+                && coordinate.kind == Kind::GitRepoAnnouncement {
                     let coord_str = format!(
                         "{}:{}:{}",
                         coordinate.kind.as_u16(),
@@ -162,7 +162,6 @@ pub async fn load_user_stars() -> Result<(), NostrBlueError> {
                     );
                     starred.insert(coord_str);
                 }
-            }
         }
     }
     Ok(())

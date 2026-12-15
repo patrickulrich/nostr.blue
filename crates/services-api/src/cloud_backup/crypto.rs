@@ -198,8 +198,8 @@ pub fn parse_envelope(payload: &str) -> Result<BackupEnvelope, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.trim())
         .map_err(|e| format!("Backup file is not valid base64: {e}"))?;
-    if bytes.first() == Some(&b'{') {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+    if bytes.first() == Some(&b'{')
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             let declared = value.get("v").and_then(serde_json::Value::as_u64);
             if declared != Some(u64::from(BACKUP_FORMAT_VERSION)) {
                 return Err(match declared {
@@ -213,7 +213,6 @@ pub fn parse_envelope(payload: &str) -> Result<BackupEnvelope, String> {
                 .map(BackupEnvelope::V2)
                 .map_err(|e| format!("Backup file is malformed: {e}"));
         }
-    }
     Ok(BackupEnvelope::LegacyV1 { ciphertext: bytes })
 }
 
@@ -274,8 +273,7 @@ pub fn generate_mnemonic_and_keys() -> Result<(ZeroizeString, Keys), String> {
 }
 
 pub fn generate_auto_password() -> String {
-    use rand::Rng;
-    let bytes: [u8; 32] = rand::thread_rng().gen();
+    let bytes: [u8; 32] = rand::random();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 

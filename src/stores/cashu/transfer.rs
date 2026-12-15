@@ -227,11 +227,10 @@ pub async fn transfer_between_mints(
             .iter()
             .filter_map(|id| EventId::parse(id).ok())
             .collect();
-        if !deleted.is_empty() {
-            if let Err(queue_err) = super::events::publish_deletion_request(&deleted, "").await {
+        if !deleted.is_empty()
+            && let Err(queue_err) = super::events::publish_deletion_request(&deleted, "").await {
                 log::warn!("Failed to queue transfer source deletion event: {}", queue_err);
             }
-        }
     }
     {
         let store = WALLET_TOKENS.resolve();

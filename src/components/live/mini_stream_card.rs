@@ -71,11 +71,10 @@ pub fn MiniLiveStreamCard(event: NostrEvent) -> Element {
             if let Some(display_name) = &profile.display_name {
                 metadata = metadata.display_name(display_name);
             }
-            if let Some(picture) = &profile.picture {
-                if let Ok(url) = nostr::types::url::Url::parse(picture) {
+            if let Some(picture) = &profile.picture
+                && let Ok(url) = nostr::types::url::Url::parse(picture) {
                     metadata = metadata.picture(url);
                 }
-            }
             metadata
         })
     };

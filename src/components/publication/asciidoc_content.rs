@@ -145,7 +145,7 @@ pub fn AsciiDocContent(
     };
     let citation_metadata_for_effect = citation_metadata.clone();
     use_effect(use_reactive!(|citation_metadata_for_effect| {
-        if let (Some(ref handler), Some(ref metadata)) =
+        if let (Some(handler), Some(metadata)) =
             (&on_citations_loaded, &citation_metadata_for_effect)
         {
             let should_notify = last_notified_metadata.peek().as_ref() != Some(metadata);

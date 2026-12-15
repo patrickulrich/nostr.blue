@@ -311,12 +311,11 @@ pub async fn fetch_citation_by_naddr(naddr: &str) -> StdResult<Option<CachedCita
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.first() {
-                if let Some(citation) = parse_citation_event(event) {
+            if let Some(event) = events.first()
+                && let Some(citation) = parse_citation_event(event) {
                     cache_citation(citation.clone());
                     return Ok(Some(citation));
                 }
-            }
             Ok(None)
         }
         Err(e) => Err(e),
@@ -403,30 +402,26 @@ enum CitationLookup {
 }
 /// Parse a NIP-19 identifier into lookup information
 fn parse_citation_identifier(identifier: &str) -> Option<CitationLookup> {
-    if identifier.starts_with("nevent") {
-        if let Ok(nip19) = Nip19Event::from_bech32(identifier) {
+    if identifier.starts_with("nevent")
+        && let Ok(nip19) = Nip19Event::from_bech32(identifier) {
             return Some(CitationLookup::EventId(nip19.event_id));
         }
-    }
-    if identifier.starts_with("note") {
-        if let Ok(Nip19::EventId(event_id)) = Nip19::from_bech32(identifier) {
+    if identifier.starts_with("note")
+        && let Ok(Nip19::EventId(event_id)) = Nip19::from_bech32(identifier) {
             return Some(CitationLookup::EventId(event_id));
         }
-    }
-    if identifier.starts_with("naddr") {
-        if let Ok(coord) = Coordinate::from_bech32(identifier) {
+    if identifier.starts_with("naddr")
+        && let Ok(coord) = Coordinate::from_bech32(identifier) {
             return Some(CitationLookup::Coordinate {
                 pubkey: coord.public_key,
                 kind: coord.kind.as_u16(),
                 d_tag: coord.identifier,
             });
         }
-    }
-    if identifier.len() == 64 && identifier.chars().all(|c| c.is_ascii_hexdigit()) {
-        if let Ok(event_id) = EventId::from_hex(identifier) {
+    if identifier.len() == 64 && identifier.chars().all(|c| c.is_ascii_hexdigit())
+        && let Ok(event_id) = EventId::from_hex(identifier) {
             return Some(CitationLookup::EventId(event_id));
         }
-    }
     None
 }
 /// Fetch a citation by event ID
@@ -441,12 +436,11 @@ async fn fetch_citation_by_event_id(
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.first() {
-                if let Some(citation) = parse_citation_event(event) {
+            if let Some(event) = events.first()
+                && let Some(citation) = parse_citation_event(event) {
                     cache_citation(citation.clone());
                     return Ok(Some(citation));
                 }
-            }
             Ok(None)
         }
         Err(e) => Err(e),

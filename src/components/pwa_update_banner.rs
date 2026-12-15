@@ -35,15 +35,14 @@ pub fn PwaUpdateBanner() -> Element {
             sw_closure.set(Some(callback));
         });
         use_drop(move || {
-            if let Some(callback) = sw_closure.write().take() {
-                if let Some(window) = web_sys::window() {
+            if let Some(callback) = sw_closure.write().take()
+                && let Some(window) = web_sys::window() {
                     let _ = window.remove_event_listener_with_callback(
                         "sw-update-available",
                         callback.as_ref().unchecked_ref(),
                     );
                 }
                 // callback drops here AFTER removeEventListener — slot safe to reclaim
-            }
         });
     }
 

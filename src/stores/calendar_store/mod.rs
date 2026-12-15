@@ -104,11 +104,10 @@ pub fn cache_event(event: CalendarEvent) {
         // Remove from old date bucket if event moved dates
         if let Some(existing) = CALENDAR_EVENTS_CACHE.read().peek(&event.coordinate) {
             let old_date_key = get_date_key(&existing.start);
-            if old_date_key != new_date_key {
-                if let Some(old_vec) = by_date.get_mut(&old_date_key) {
+            if old_date_key != new_date_key
+                && let Some(old_vec) = by_date.get_mut(&old_date_key) {
                     old_vec.retain(|c| c != &event.coordinate);
                 }
-            }
         }
         let entry = by_date.entry(new_date_key).or_default();
         if !entry.contains(&event.coordinate) {

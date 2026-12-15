@@ -62,11 +62,10 @@ async fn fetch_all_bounties() -> Result<Vec<BountyListing>, String> {
         match nostr_client::fetch_events_aggregated(issue_filter, FETCH_TIMEOUT).await {
             Ok(issue_events) => {
                 for event in &issue_events {
-                    if let Some(issue) = Issue::from_event(event) {
-                        if let Ok(eid) = EventId::from_hex(&issue.event_id) {
+                    if let Some(issue) = Issue::from_event(event)
+                        && let Ok(eid) = EventId::from_hex(&issue.event_id) {
                             issue_map.insert(eid, issue);
                         }
-                    }
                 }
             }
             Err(e) => {
@@ -112,29 +111,29 @@ pub fn CodeBounties() -> Element {
     let mut search_query = use_signal(String::new);
 
     // Fetch all bounties
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.bump();
+        let current_gen = stale_gen.bump();
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_all_bounties().await {
                 Ok(b) => {
-                    if gen.current() == current_gen {
+                    if stale_gen.current() == current_gen {
                         bounties.set(b);
                     }
                 }
                 Err(e) => {
-                    if gen.current() == current_gen {
+                    if stale_gen.current() == current_gen {
                         error.set(Some(e));
                     }
                 }
             }
-            if gen.current() == current_gen {
+            if stale_gen.current() == current_gen {
                 loading.set(false);
             }
         });

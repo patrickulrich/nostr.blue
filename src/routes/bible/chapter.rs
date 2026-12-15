@@ -123,11 +123,10 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                     let chapter_highlights =
                         bible_store::fetch_chapter_highlights(&translation, &book, chapter);
                     let user_highlights = async {
-                        if auth_store::is_authenticated() {
-                            if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
+                        if auth_store::is_authenticated()
+                            && let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
                                 let _ = bible_store::fetch_user_highlights(&pubkey).await;
                             }
-                        }
                     };
                     let _ = futures::join!(chapter_highlights, user_highlights);
                 }
@@ -640,8 +639,8 @@ fn spawn_prefetch_bible_audio(
         match crate::platform::http::get_with_timeout(&url, "prefetch the next chapter").await {
             Ok(resp) => match resp.json::<crate::services::bible_api::ChapterResponse>().await {
                 Ok(data) => {
-                    if let Some(ref audio_links) = data.this_chapter_audio_links {
-                        if let Some(mp3_url) = audio_links.get(&reader) {
+                    if let Some(ref audio_links) = data.this_chapter_audio_links
+                        && let Some(mp3_url) = audio_links.get(&reader) {
                             let track = build_bible_track(
                                 &translation,
                                 &data.book.id,
@@ -660,7 +659,6 @@ fn spawn_prefetch_bible_audio(
                                 );
                             }
                         }
-                    }
                 }
                 Err(e) => log::warn!("Failed to parse prefetched chapter: {}", e),
             },

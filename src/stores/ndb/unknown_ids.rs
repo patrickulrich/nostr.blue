@@ -279,8 +279,8 @@ impl UnknownIds {
         // then fall back to the pool facade for any remaining unhinted ids.
         if !pending.note_ids.is_empty() {
             let mut fetched_ids: HashSet<[u8; 32]> = HashSet::new();
-            if !pending.note_hints.is_empty() {
-                if let Some(client) = crate::stores::nostr_client::get_client() {
+            if !pending.note_hints.is_empty()
+                && let Some(client) = crate::stores::nostr_client::get_client() {
                     let mut by_relay: HashMap<String, Vec<nostr::event::EventId>> = HashMap::new();
                     for (note_bytes, hints) in &pending.note_hints {
                         let ev_id = nostr::event::EventId::from_byte_array(*note_bytes);
@@ -322,8 +322,8 @@ impl UnknownIds {
                                 ));
                             }
                         }
-                        if !targets.is_empty() {
-                            if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+                        if !targets.is_empty()
+                            && let Ok(events) = crate::stores::nostr_client::fetch_with_client(
                                 &client,
                                 crate::stores::nostr_client::FetchTarget::Targeted(targets),
                                 crate::stores::nostr_client::FetchProfile::Fast,
@@ -334,7 +334,6 @@ impl UnknownIds {
                                     fetched_ids.insert(ev.id.to_bytes());
                                 }
                             }
-                        }
                         crate::stores::relay::coverage::cleanup_ephemeral_relays(
                             &client,
                             &ephemeral.newly_added,
@@ -342,7 +341,6 @@ impl UnknownIds {
                         .await;
                     }
                 }
-            }
 
             let remaining: Vec<nostr::event::EventId> = pending
                 .note_ids

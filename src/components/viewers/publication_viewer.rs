@@ -62,11 +62,10 @@ pub fn PublicationViewer(naddr: String) -> Element {
             .read()
             .as_ref()
             .and_then(|t| t.sections.get(&address).cloned());
-        if let Some(section) = section_opt {
-            if section.is_index && !section.child_addresses.is_empty() {
+        if let Some(section) = section_opt
+            && section.is_index && !section.child_addresses.is_empty() {
                 current_toc_parent.set(Some(section));
             }
-        }
         selected_section.set(Some(address));
     };
     let mut dynamic_sections = use_signal(|| {
@@ -320,8 +319,8 @@ pub fn PublicationViewer(naddr: String) -> Element {
     });
     let handle_toc_back = move |_| {
         let current_parent = current_toc_parent.read().clone();
-        if let Some(parent) = current_parent {
-            if let Some(ref t) = *tree.read() {
+        if let Some(parent) = current_parent
+            && let Some(ref t) = *tree.read() {
                 let parent_a_tag_lower = parent.a_tag.to_lowercase();
                 let is_direct_child_of_root = t
                     .root
@@ -355,7 +354,6 @@ pub fn PublicationViewer(naddr: String) -> Element {
                     }
                 }
             }
-        }
     };
     let nav_sections = use_memo(move || {
         let sel = selected_section.read().clone();

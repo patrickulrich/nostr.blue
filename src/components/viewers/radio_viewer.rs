@@ -300,13 +300,12 @@ pub fn RadioViewer(naddr: String) -> Element {
                                     let stream_idx = *selected_stream_idx.read();
                                     move |_| {
                                         let player_state = MUSIC_PLAYER.read();
-                                        if let Some(ref current) = player_state.current_track {
-                                            if current.id == play_station.coordinate && player_state.is_playing {
+                                        if let Some(ref current) = player_state.current_track
+                                            && current.id == play_station.coordinate && player_state.is_playing {
                                                 drop(player_state);
                                                 music_player::toggle_play();
                                                 return;
                                             }
-                                        }
                                         drop(player_state);
                                         let ranked_streams = get_ranked_stream_urls(&play_station.streams);
                                         if ranked_streams.is_empty() {

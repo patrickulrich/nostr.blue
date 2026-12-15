@@ -34,11 +34,10 @@ pub async fn fetch_groups_from_relay(
     .map_err(|e| format!("Failed to fetch groups: {}", e))?;
     let mut newest_by_id: HashMap<String, NostrEvent> = HashMap::new();
     for event in events {
-        if let Some(expected_pk) = relay_pk {
-            if event.pubkey != expected_pk {
+        if let Some(expected_pk) = relay_pk
+            && event.pubkey != expected_pk {
                 continue;
             }
-        }
         if let Some(d_tag) = event.tags.identifier() {
             let replace = newest_by_id
                 .get(&d_tag)

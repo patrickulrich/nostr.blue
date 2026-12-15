@@ -111,11 +111,10 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
         // participate in the priority chain below; last match wins,
         // mirroring the last-unmarked convention above (the
         // last-parent-wins rule for replies).
-        if is_comment {
-            if let Some(id) = nip22_parent_e_tag_id(tag) {
+        if is_comment
+            && let Some(id) = nip22_parent_e_tag_id(tag) {
                 nip22_parent_id = Some(id);
             }
-        }
     }
 
     if reply_marker_id.is_some() {
@@ -133,13 +132,11 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
 
     if is_comment {
         let upper_e_tags: Vec<_> = event.tags.iter().filter(|tag| tag.kind() == "E").collect();
-        if let Some(first_tag) = upper_e_tags.first() {
-            if let Some(id) = first_tag.as_slice().get(1) {
-                if let Ok(event_id) = EventId::from_hex(id) {
+        if let Some(first_tag) = upper_e_tags.first()
+            && let Some(id) = first_tag.as_slice().get(1)
+                && let Ok(event_id) = EventId::from_hex(id) {
                     return Some(event_id);
                 }
-            }
-        }
     }
     None
 }
@@ -196,13 +193,11 @@ pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
 
     if event.kind == nostr::event::Kind::Comment {
         for tag in event.tags.iter() {
-            if tag.kind() == "E" {
-                if let Some(id) = tag.as_slice().get(1) {
-                    if let Ok(event_id) = EventId::from_hex(id) {
+            if tag.kind() == "E"
+                && let Some(id) = tag.as_slice().get(1)
+                    && let Ok(event_id) = EventId::from_hex(id) {
                         return Some(event_id);
                     }
-                }
-            }
         }
     }
 
@@ -272,11 +267,10 @@ impl ThreadTreeCache {
 
     /// Get cached thread tree if it exists, matches `fingerprint`, and is still valid
     fn get(&mut self, root_event_id: &str, fingerprint: u64) -> Option<Vec<ThreadNode>> {
-        if let Some(cached) = self.cache.get(root_event_id) {
-            if cached.fingerprint == fingerprint && cached.is_valid(self.ttl) {
+        if let Some(cached) = self.cache.get(root_event_id)
+            && cached.fingerprint == fingerprint && cached.is_valid(self.ttl) {
                 return Some(cached.tree.clone());
             }
-        }
         None
     }
 
@@ -373,14 +367,13 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
     // O(N) children index keyed by parent EventId.
     let mut children_by_parent: HashMap<EventId, Vec<EventId>> = HashMap::new();
     for reply in &replies {
-        if let Some(parent_id) = parent_of.get(&reply.id).copied().flatten() {
-            if parent_id != reply.id {
+        if let Some(parent_id) = parent_of.get(&reply.id).copied().flatten()
+            && parent_id != reply.id {
                 children_by_parent
                     .entry(parent_id)
                     .or_default()
                     .push(reply.id);
             }
-        }
     }
 
     let mut node_map: HashMap<EventId, ThreadNode> = replies
@@ -394,11 +387,10 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
             None => true,
             Some(parent_id) => parent_id == reply.id || parent_id == *root_event_id,
         };
-        if is_top_level {
-            if let Some(node) = node_map.remove(&reply.id) {
+        if is_top_level
+            && let Some(node) = node_map.remove(&reply.id) {
                 root_replies.push(node);
             }
-        }
     }
 
     fn attach_children(
@@ -513,11 +505,10 @@ pub fn filter_replies_to_descendants(
         if excluded_kinds.contains(&e.kind) {
             continue;
         }
-        if let Some(parent_id) = get_parent_id(e) {
-            if parent_id != e.id {
+        if let Some(parent_id) = get_parent_id(e)
+            && parent_id != e.id {
                 children_map.entry(parent_id).or_default().push(e.id);
             }
-        }
     }
 
     // BFS from active_id over the children map. `reachable.insert`

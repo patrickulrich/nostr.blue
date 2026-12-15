@@ -91,11 +91,10 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
             req.order.order_id
         ));
     }
-    if let Some(ref inv) = req.buyer_invoice {
-        if let Err(e) = flow::validate_invoice(inv) {
+    if let Some(ref inv) = req.buyer_invoice
+        && let Err(e) = flow::validate_invoice(inv) {
             return Err(format!("Invalid buyer invoice: {e}"));
         }
-    }
 
     // Bug #5 fix: if YADIO_RATES is empty (cold start / offline), attempt a
     // sync refresh before checking. If still empty after refresh, warn but

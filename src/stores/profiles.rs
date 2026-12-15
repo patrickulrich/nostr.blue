@@ -89,16 +89,14 @@ impl Profile {
     }
     /// Get the display name, falling back to name or truncated pubkey
     pub fn get_display_name(&self) -> String {
-        if let Some(display_name) = &self.display_name {
-            if !display_name.trim().is_empty() {
+        if let Some(display_name) = &self.display_name
+            && !display_name.trim().is_empty() {
                 return display_name.clone();
             }
-        }
-        if let Some(name) = &self.name {
-            if !name.trim().is_empty() {
+        if let Some(name) = &self.name
+            && !name.trim().is_empty() {
                 return name.clone();
             }
-        }
         truncate_pubkey(&self.pubkey)
     }
     /// Whether this profile should be revalidated against indexers/outbox
@@ -140,15 +138,14 @@ impl Profile {
     }
     /// Get the avatar URL, with Dicebear fallback
     pub fn get_avatar_url(&self) -> String {
-        if let Some(picture) = &self.picture {
-            if !picture.trim().is_empty() {
+        if let Some(picture) = &self.picture
+            && !picture.trim().is_empty() {
                 if picture.starts_with("https://") {
                     return picture.clone();
                 } else if let Some(stripped) = picture.strip_prefix("http://") {
                     return format!("https://{}", stripped);
                 }
             }
-        }
         nostrblue_protocol::identicon::identicon_data_url(&self.pubkey)
     }
 }
@@ -277,13 +274,12 @@ pub fn bump_queue_version() {
 /// Returns true if a pubkey is within its exhaustion cooldown (too many
 /// failed indexer fetches recently) and should not be re-queued.
 pub fn is_profile_exhausted(pubkey: &str) -> bool {
-    if let Some((attempts, last)) = PROFILE_EXHAUSTED.peek().get(pubkey) {
-        if *attempts >= PROFILE_EXHAUSTED_MAX_ATTEMPTS
+    if let Some((attempts, last)) = PROFILE_EXHAUSTED.peek().get(pubkey)
+        && *attempts >= PROFILE_EXHAUSTED_MAX_ATTEMPTS
             && last.elapsed() < PROFILE_EXHAUSTED_COOLDOWN
         {
             return true;
         }
-    }
     false
 }
 /// Bump the exhaustion counter for pubkeys whose metadata was not returned by
@@ -423,21 +419,18 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
     if let Some(about) = &profile.about {
         metadata = metadata.about(about);
     }
-    if let Some(picture) = &profile.picture {
-        if let Ok(url) = nostr::types::url::Url::parse(picture) {
+    if let Some(picture) = &profile.picture
+        && let Ok(url) = nostr::types::url::Url::parse(picture) {
             metadata = metadata.picture(url);
         }
-    }
-    if let Some(banner) = &profile.banner {
-        if let Ok(url) = nostr::types::url::Url::parse(banner) {
+    if let Some(banner) = &profile.banner
+        && let Ok(url) = nostr::types::url::Url::parse(banner) {
             metadata = metadata.banner(url);
         }
-    }
-    if let Some(website) = &profile.website {
-        if let Ok(url) = nostr::types::url::Url::parse(website) {
+    if let Some(website) = &profile.website
+        && let Ok(url) = nostr::types::url::Url::parse(website) {
             metadata = metadata.website(url);
         }
-    }
     if let Some(nip05) = &profile.nip05 {
         metadata = metadata.nip05(nip05);
     }
@@ -528,8 +521,8 @@ pub async fn fetch_profile_from_relays(pubkey: &str) -> Result<Profile, String> 
                 let newest = newest_metadata_by_author(db_events.into_iter().collect())
                     .into_iter()
                     .next();
-                if let Some(event) = newest {
-                    if let Ok(profile) = parse_profile_event(&event) {
+                if let Some(event) = newest
+                    && let Ok(profile) = parse_profile_event(&event) {
                         let winner = upsert_profile_newest_wins(&profile);
                         bump_cache_version();
                         if snapshot_settles(&winner) {
@@ -537,7 +530,6 @@ pub async fn fetch_profile_from_relays(pubkey: &str) -> Result<Profile, String> 
                         }
                         db_fallback = Some(winner);
                     }
-                }
             }
             Err(e) => {
                 log::warn!("Database query failed for profile {}: {}", pubkey, e);
@@ -1294,8 +1286,8 @@ pub async fn fetch_profiles_batch_native(
                 PROFILE_FETCH_TIMEOUT,
             )
             .await;
-            if let Err(e) = &attempt {
-                if e.as_str() == crate::stores::relay::nip65::INDEXERS_NOT_CONNECTED_ERR {
+            if let Err(e) = &attempt
+                && e.as_str() == crate::stores::relay::nip65::INDEXERS_NOT_CONNECTED_ERR {
                     // Cold start: indexers still handshaking. Instead of
                     // dropping the whole chunk on the floor, wait briefly
                     // for one to connect and retry once. On a second failure
@@ -1316,7 +1308,6 @@ pub async fn fetch_profiles_batch_native(
                         .await;
                     }
                 }
-            }
             match attempt {
                 Ok(events) => {
                     // Indexers may return multiple versions per author;

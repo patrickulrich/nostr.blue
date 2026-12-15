@@ -63,11 +63,10 @@ impl RelayResolveLedger {
         if self.in_flight.contains(pubkey) {
             return false;
         }
-        if let Some(last) = self.resolved_at.get(pubkey) {
-            if now.saturating_duration_since(*last) < cooldown {
+        if let Some(last) = self.resolved_at.get(pubkey)
+            && now.saturating_duration_since(*last) < cooldown {
                 return false;
             }
-        }
         self.in_flight.insert(pubkey.to_string());
         true
     }
@@ -313,8 +312,8 @@ pub fn EventMentionRenderer(
     let is_depth_capped_or_cycle = event_id_result.is_some_and(|id| {
         quote_depth >= MAX_QUOTE_DEPTH || ancestor_event_ids.iter().any(|a| a == &id.to_hex())
     });
-    if is_depth_capped_or_cycle {
-        if let Some(event_id) = event_id_result {
+    if is_depth_capped_or_cycle
+        && let Some(event_id) = event_id_result {
             return rsx! {
                 CollapsedEventMentionLink {
                     event_id,
@@ -323,7 +322,6 @@ pub fn EventMentionRenderer(
                 }
             };
         }
-    }
     rsx! {
         EventMentionLoader {
             mention,
@@ -825,7 +823,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         }
     });
     if let Some(ref coord_ref) = coord_data {
-        let (ref _pubkey, ref _ident, ref kind, ref _relays) = coord_ref;
+        let (_pubkey, _ident, kind, _relays) = coord_ref;
         let kind = *kind;
         let naddr_for_link = identifier.to_string();
         let event_clone = article_event.read().clone();
@@ -1163,7 +1161,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         } else {
             let fallback_class =
                 "text-foreground hover:text-foreground/70 font-medium hover:underline";
-            let (ref pubkey_hex, ref ident, ..) = coord_ref;
+            let (pubkey_hex, ident, ..) = coord_ref;
             let route = if let Ok(pk) = nostr::key::PublicKey::from_hex(pubkey_hex) {
                 crate::utils::route_for_kind::route_for_naddr(
                     kind,
@@ -1287,13 +1285,12 @@ pub fn TextLinkMention(mention: String) -> Element {
         let eid = event_id;
         use_effect(move || {
             spawn(async move {
-                if let Some(client) = nostr_client::get_client() {
-                    if let Ok(Some(event)) = client.database().event_by_id(&eid).await {
+                if let Some(client) = nostr_client::get_client()
+                    && let Ok(Some(event)) = client.database().event_by_id(&eid).await {
                         let route = crate::utils::route_for_kind::route_for_event(&event);
                         let label = crate::utils::route_for_kind::content_label_for_event(&event);
                         resolved.set(Some((route, label)));
                     }
-                }
             });
         });
     }

@@ -113,14 +113,12 @@ fn nut27_backup_keys(wallet_seed: &[u8; 64]) -> Result<Keys, String> {
 pub async fn backup_mnemonic_words() -> Result<Vec<String>, String> {
     if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
         >= crate::stores::onboarding::FUNDS_SCHEMA_V2
-    {
-        if let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
+        && let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
             return Ok(funds_mnemonic
                 .split_whitespace()
                 .map(str::to_string)
                 .collect());
         }
-    }
     let wallet_seed = super::internal::derive_wallet_seed().await?;
     Ok(nut27_mnemonic(&wallet_seed)?
         .words()
@@ -225,11 +223,10 @@ pub async fn restore_mint_backup() -> Result<Option<Vec<String>>, String> {
     let is_v2 = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
         >= crate::stores::onboarding::FUNDS_SCHEMA_V2
         && crate::stores::onboarding::load_funds_mnemonic().is_some();
-    if is_v2 {
-        if let Ok(k) = derive_backup_keys(&wallet_seed) {
+    if is_v2
+        && let Ok(k) = derive_backup_keys(&wallet_seed) {
             push_unique(k);
         }
-    }
     if let Ok(k) = nut27_backup_keys(&wallet_seed) {
         push_unique(k);
     }

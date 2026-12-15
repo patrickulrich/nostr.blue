@@ -34,7 +34,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
     use_effect(use_reactive!(|naddr| {
         let naddr_str = naddr.clone();
-        let gen = load_generation.bump();
+        let generation = load_generation.bump();
 
         article.set(None);
         loading.set(true);
@@ -65,14 +65,14 @@ pub fn ArticleViewer(naddr: String) -> Element {
                     .await
                     {
                         Ok(Some(event)) => {
-                            if lg.current() != gen {
+                            if lg.current() != generation {
                                 return;
                             }
                             article.set(Some(event.clone()));
                             loading.set(false);
 
                             let lg2 = lg;
-                            let gen2 = gen;
+                            let gen2 = generation;
                             let event_for_meta = event.clone();
                             let author_pk = author_pubkey_for_meta.clone();
                             spawn(async move {
@@ -94,11 +94,10 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                     if let Some(about) = profile.about {
                                         metadata = metadata.about(about);
                                     }
-                                    if let Some(picture) = profile.picture {
-                                        if let Ok(url) = nostr::types::url::Url::parse(&picture) {
+                                    if let Some(picture) = profile.picture
+                                        && let Ok(url) = nostr::types::url::Url::parse(&picture) {
                                             metadata = metadata.picture(url);
                                         }
-                                    }
                                     author_metadata.set(Some(metadata));
                                 }
                             });
@@ -106,7 +105,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                             let event_id = event.id;
                             let article_coord = event.coordinate().map(|c| c.to_string());
                             let lg3 = lg;
-                            let gen3 = gen;
+                            let gen3 = generation;
                             spawn(async move {
                                 loading_comments.set(true);
                                 let mut filters = vec![
@@ -184,7 +183,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 .as_ref()
                                 .map(|info| info.public_key.clone());
                             let lg4 = lg;
-                            let gen4 = gen;
+                            let gen4 = generation;
                             spawn(async move {
                                 let filter = Filter::new()
                                     .kind(Kind::Reaction)
@@ -206,13 +205,12 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                             if reaction.content != "-" {
                                                 likes += 1;
                                             }
-                                            if let Some(ref user_pk) = current_user_pubkey {
-                                                if reaction.pubkey.to_hex() == *user_pk
+                                            if let Some(ref user_pk) = current_user_pubkey
+                                                && reaction.pubkey.to_hex() == *user_pk
                                                     && reaction.content != "-"
                                                 {
                                                     user_has_liked = true;
                                                 }
-                                            }
                                         }
                                         like_count.set(likes);
                                         is_liked.set(user_has_liked);
@@ -229,14 +227,14 @@ pub fn ArticleViewer(naddr: String) -> Element {
                             });
                         }
                         Ok(None) => {
-                            if lg.current() != gen {
+                            if lg.current() != generation {
                                 return;
                             }
                             error.set(Some("Article not found".to_string()));
                             loading.set(false);
                         }
                         Err(e) => {
-                            if lg.current() != gen {
+                            if lg.current() != generation {
                                 return;
                             }
                             error.set(Some(e));
@@ -245,7 +243,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                     }
                 }
                 Err(e) => {
-                    if lg.current() != gen {
+                    if lg.current() != generation {
                         return;
                     }
                     error.set(Some(e));

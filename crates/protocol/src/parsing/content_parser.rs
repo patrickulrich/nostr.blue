@@ -376,8 +376,8 @@ fn is_image_url(url: &str) -> bool {
 /// Supports: https://wavlake.com/track/{id}
 fn extract_wavlake_track_id(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/track/") {
-        if let Some(track_part) = url.split("/track/").nth(1) {
+    if lower.contains("wavlake.com/track/")
+        && let Some(track_part) = url.split("/track/").nth(1) {
             let track_id = track_part
                 .split('?')
                 .next()
@@ -388,15 +388,14 @@ fn extract_wavlake_track_id(url: &str) -> Option<String> {
                 return Some(track_id);
             }
         }
-    }
     None
 }
 /// Extract album ID from Wavlake URLs
 /// Supports: https://wavlake.com/album/{id}
 fn extract_wavlake_album_id(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/album/") {
-        if let Some(album_part) = url.split("/album/").nth(1) {
+    if lower.contains("wavlake.com/album/")
+        && let Some(album_part) = url.split("/album/").nth(1) {
             let album_id = album_part
                 .split('?')
                 .next()
@@ -407,15 +406,14 @@ fn extract_wavlake_album_id(url: &str) -> Option<String> {
                 return Some(album_id);
             }
         }
-    }
     None
 }
 /// Extract artist ID from Wavlake URLs
 /// Supports: https://wavlake.com/artist/{id}
 fn extract_wavlake_artist_id(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/artist/") {
-        if let Some(artist_part) = url.split("/artist/").nth(1) {
+    if lower.contains("wavlake.com/artist/")
+        && let Some(artist_part) = url.split("/artist/").nth(1) {
             let artist_id = artist_part
                 .split('?')
                 .next()
@@ -426,15 +424,14 @@ fn extract_wavlake_artist_id(url: &str) -> Option<String> {
                 return Some(artist_id);
             }
         }
-    }
     None
 }
 /// Extract playlist ID from Wavlake URLs
 /// Supports: https://wavlake.com/playlist/{id}
 fn extract_wavlake_playlist_id(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/playlist/") {
-        if let Some(playlist_part) = url.split("/playlist/").nth(1) {
+    if lower.contains("wavlake.com/playlist/")
+        && let Some(playlist_part) = url.split("/playlist/").nth(1) {
             let playlist_id = playlist_part
                 .split('?')
                 .next()
@@ -445,7 +442,6 @@ fn extract_wavlake_playlist_id(url: &str) -> Option<String> {
                 return Some(playlist_id);
             }
         }
-    }
     None
 }
 /// Check if a URL points to a video file (not YouTube - handled separately)
@@ -472,8 +468,8 @@ fn is_video_url(url: &str) -> bool {
 /// Supports: twitter.com/*/status/{id}, x.com/*/status/{id}, mobile.twitter.com/*/status/{id}
 fn extract_twitter_tweet_id(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if (lower.contains("twitter.com/") || lower.contains("x.com/")) && lower.contains("/status/") {
-        if let Some(status_part) = url.split("/status/").nth(1) {
+    if (lower.contains("twitter.com/") || lower.contains("x.com/")) && lower.contains("/status/")
+        && let Some(status_part) = url.split("/status/").nth(1) {
             let tweet_id = status_part
                 .split('?')
                 .next()
@@ -487,7 +483,6 @@ fn extract_twitter_tweet_id(url: &str) -> Option<String> {
                 return Some(tweet_id);
             }
         }
-    }
     None
 }
 /// Extract channel name from Twitch stream URLs
@@ -498,8 +493,7 @@ fn extract_twitch_channel(url: &str) -> Option<String> {
         && !lower.contains("/videos/")
         && !lower.contains("/clip/")
         && !lower.contains("clips.twitch.tv")
-    {
-        if let Some(channel_part) = url.split("twitch.tv/").nth(1) {
+        && let Some(channel_part) = url.split("twitch.tv/").nth(1) {
             let channel = channel_part
                 .split('?')
                 .next()
@@ -517,15 +511,14 @@ fn extract_twitch_channel(url: &str) -> Option<String> {
                 return Some(channel);
             }
         }
-    }
     None
 }
 /// Extract clip slug from Twitch clip URLs
 /// Supports: clips.twitch.tv/{slug}, twitch.tv/*/clip/{slug}
 fn extract_twitch_clip(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("clips.twitch.tv/") {
-        if let Some(clip_part) = url.split("clips.twitch.tv/").nth(1) {
+    if lower.contains("clips.twitch.tv/")
+        && let Some(clip_part) = url.split("clips.twitch.tv/").nth(1) {
             let clip_slug = clip_part
                 .split('?')
                 .next()
@@ -539,9 +532,8 @@ fn extract_twitch_clip(url: &str) -> Option<String> {
                 return Some(clip_slug);
             }
         }
-    }
-    if lower.contains("twitch.tv/") && lower.contains("/clip/") {
-        if let Some(clip_part) = url.split("/clip/").nth(1) {
+    if lower.contains("twitch.tv/") && lower.contains("/clip/")
+        && let Some(clip_part) = url.split("/clip/").nth(1) {
             let clip_slug = clip_part
                 .split('?')
                 .next()
@@ -555,15 +547,14 @@ fn extract_twitch_clip(url: &str) -> Option<String> {
                 return Some(clip_slug);
             }
         }
-    }
     None
 }
 /// Extract video ID from Twitch VOD URLs
 /// Supports: twitch.tv/videos/{id}
 fn extract_twitch_vod(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
-    if lower.contains("twitch.tv/videos/") {
-        if let Some(vod_part) = url.split("/videos/").nth(1) {
+    if lower.contains("twitch.tv/videos/")
+        && let Some(vod_part) = url.split("/videos/").nth(1) {
             let vod_id = vod_part
                 .split('?')
                 .next()
@@ -577,7 +568,6 @@ fn extract_twitch_vod(url: &str) -> Option<String> {
                 return Some(vod_id);
             }
         }
-    }
     None
 }
 /// The video-id segment of a path: everything up to the first `?`, `#` or `/`.
@@ -681,8 +671,8 @@ fn extract_spotify(url: &str) -> Option<ContentToken> {
                 return Some(ContentToken::SpotifyPlaylist(id));
             }
         }
-    } else if lower.contains("/episode/") {
-        if let Some(episode_part) = url.split("/episode/").nth(1) {
+    } else if lower.contains("/episode/")
+        && let Some(episode_part) = url.split("/episode/").nth(1) {
             let id = episode_part
                 .split('?')
                 .next()?
@@ -693,7 +683,6 @@ fn extract_spotify(url: &str) -> Option<ContentToken> {
                 return Some(ContentToken::SpotifyEpisode(id));
             }
         }
-    }
     None
 }
 /// Check if URL host is a valid SoundCloud domain
@@ -871,8 +860,8 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
     if path.starts_with("/voicemessages/") && !path.starts_with("/voicemessages/new") {
         return extract_id_from_path(path, "/voicemessages/").map(ContentToken::NostrBlueVoice);
     }
-    if path.starts_with("/podcast/rss/episode/") {
-        if let Some(remainder) = path.strip_prefix("/podcast/rss/episode/") {
+    if path.starts_with("/podcast/rss/episode/")
+        && let Some(remainder) = path.strip_prefix("/podcast/rss/episode/") {
             let parts: Vec<&str> = remainder.split('/').collect();
             if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
                 let podcast_id = parts[0].to_string();
@@ -886,7 +875,6 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
                 ));
             }
         }
-    }
     if path.starts_with("/podcast/rss/") && !path.starts_with("/podcast/rss/episode/") {
         return extract_id_from_path(path, "/podcast/rss/")
             .map(ContentToken::NostrBlueRssPodcastShow);
@@ -900,9 +888,9 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
             .map(ContentToken::NostrBluePodcastShow);
     }
     if path.starts_with("/music/rss/album/") {
-        if let Some(fragment) = parsed.fragment() {
-            if let Some(episode_id) = fragment.strip_prefix("track-") {
-                if let Some(feed_id) =
+        if let Some(fragment) = parsed.fragment()
+            && let Some(episode_id) = fragment.strip_prefix("track-")
+                && let Some(feed_id) =
                     extract_id_from_path(path, "/music/rss/album/")
                 {
                     return Some(ContentToken::NostrBlueTrack(format!(
@@ -910,8 +898,6 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
                         feed_id, episode_id
                     )));
                 }
-            }
-        }
         return extract_id_from_path(path, "/music/rss/album/")
             .map(ContentToken::NostrBlueRssMusicAlbum);
     }

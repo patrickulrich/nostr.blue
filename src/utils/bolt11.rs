@@ -105,11 +105,10 @@ pub fn validate_invoice(
     //    goes through `std::time::SystemTime`, which panics in the WASM
     //    build (see `platform::timestamp`). `None` means the timestamp
     //    overflowed, which the crate itself reads as "never expires".
-    if let Some(expires_at) = invoice.expires_at() {
-        if invoice_is_expired(expires_at.as_secs(), crate::platform::timestamp::now_secs()) {
+    if let Some(expires_at) = invoice.expires_at()
+        && invoice_is_expired(expires_at.as_secs(), crate::platform::timestamp::now_secs()) {
             return Err("Invoice has expired".to_string());
         }
-    }
 
     // 4. Amount.
     if let Some(expected_msats) = expected.expected_msats {

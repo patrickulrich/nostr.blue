@@ -248,13 +248,11 @@ impl WavlakeAPI {
         let cache_key = query_string.clone();
         {
             let cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(map) = cache.as_ref() {
-                if let Some((at, tracks)) = map.get(&cache_key) {
-                    if at.elapsed() < RANKINGS_TTL {
+            if let Some(map) = cache.as_ref()
+                && let Some((at, tracks)) = map.get(&cache_key)
+                    && at.elapsed() < RANKINGS_TTL {
                         return Ok(tracks.clone());
                     }
-                }
-            }
         }
         let url = format!("{}/content/rankings?{}", self.base_url, query_string);
         let response = http_client()

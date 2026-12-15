@@ -555,8 +555,8 @@ pub fn extract_live_event_host(event: &Event, live_event: &LiveEvent) -> Option<
         if tag_vec.first().map(|s| s.as_str()) != Some("p") {
             continue;
         }
-        if let Some(marker) = tag_vec.get(3) {
-            if marker.to_lowercase() == "host" {
+        if let Some(marker) = tag_vec.get(3)
+            && marker.to_lowercase() == "host" {
                 let pubkey_str = match tag_vec.get(1) {
                     Some(pk) => pk,
                     None => continue,
@@ -582,7 +582,6 @@ pub fn extract_live_event_host(event: &Event, live_event: &LiveEvent) -> Option<
                     is_verified,
                 });
             }
-        }
     }
     None
 }
@@ -720,13 +719,12 @@ fn rebuild_meeting_space_tags_inner(
         tags.push(Tag::custom("p", vals));
     }
     // If the target wasn't already a participant, append them.
-    if let Some((target, new_role)) = role_override {
-        if !override_applied {
+    if let Some((target, new_role)) = role_override
+        && !override_applied {
             tags.push(Tag::custom("p",
                 vec![target.to_string(), String::new(), new_role.to_string()],
             ));
         }
-    }
     // Optional fields (shared between rebuild and role-flip).
     append_optional_meeting_space_tags(&mut tags, ms);
     tags
@@ -915,11 +913,10 @@ pub fn nest_effective_status(
     if room_status == RoomStatus::Closed {
         return LiveStatus::Ended;
     }
-    if let Some(ts) = last_presence {
-        if now.saturating_sub(ts) < PRESENCE_LIVE_THRESHOLD_SECS {
+    if let Some(ts) = last_presence
+        && now.saturating_sub(ts) < PRESENCE_LIVE_THRESHOLD_SECS {
             return LiveStatus::Live;
         }
-    }
     match room_status {
         RoomStatus::Open | RoomStatus::Private => {
             // Private rooms are live-but-restricted (allowlisted): they are

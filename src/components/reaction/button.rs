@@ -224,9 +224,9 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                     *id
                                 });
                                 let btn_id = button_id.read().clone();
-                                if let Some(window) = web_sys::window() {
-                                    if let Some(document) = window.document() {
-                                        if let Some(element) = document.get_element_by_id(&btn_id) {
+                                if let Some(window) = web_sys::window()
+                                    && let Some(document) = window.document()
+                                        && let Some(element) = document.get_element_by_id(&btn_id) {
                                             let rect = element.get_bounding_client_rect();
                                             let viewport_width = window
                                                 .inner_width()
@@ -258,8 +258,6 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                             position_below.set(is_below);
                                             show_picker.set(true);
                                         }
-                                    }
-                                }
                             }
                             #[cfg(not(feature = "web"))]
                             {

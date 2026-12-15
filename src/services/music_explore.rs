@@ -466,11 +466,10 @@ pub async fn fetch_listening_entries() -> Vec<ListeningEntry> {
             continue;
         }
         // Prune expired entries.
-        if let Some(exp) = event.tags.expiration() {
-            if exp.as_secs() <= now {
+        if let Some(exp) = event.tags.expiration()
+            && exp.as_secs() <= now {
                 continue;
             }
-        }
         let pubkey = event.pubkey.to_hex();
         let created_at = event.created_at.as_secs();
         let coordinate = coordinate_from_event(&event);
@@ -509,13 +508,11 @@ fn coordinate_from_event(event: &nostr::event::Event) -> Option<String> {
     }
     for tag in event.tags.iter() {
         let tag_vec: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
-        if let ["r", reference, ..] = tag_vec.as_slice() {
-            if let Some(naddr) = reference.strip_prefix("nostr:") {
-                if let Some(coord) = coordinate_from_naddr(naddr) {
+        if let ["r", reference, ..] = tag_vec.as_slice()
+            && let Some(naddr) = reference.strip_prefix("nostr:")
+                && let Some(coord) = coordinate_from_naddr(naddr) {
                     return Some(coord);
                 }
-            }
-        }
     }
     None
 }

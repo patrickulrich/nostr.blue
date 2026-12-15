@@ -42,11 +42,10 @@ pub fn TopicPostComposer(
     let is_reply = reply_to.is_some();
     let topic_locked = topic.is_some();
     let mut thread_participants = Vec::new();
-    if let Some(ref parent) = reply_to {
-        if let Ok(pk) = PublicKey::parse(&parent.pubkey) {
+    if let Some(ref parent) = reply_to
+        && let Ok(pk) = PublicKey::parse(&parent.pubkey) {
             thread_participants.push(pk);
         }
-    }
 
     if !has_signer {
         return rsx! {
@@ -58,15 +57,13 @@ pub fn TopicPostComposer(
     }
 
     if !*draft_restored.read() && !is_reply {
-        if let Some(pk) = auth_store::get_pubkey() {
-            if let Some(draft) = topic_draft_store::read_topic_draft(&pk) {
-                if !draft.content.is_empty() && !topic_locked {
+        if let Some(pk) = auth_store::get_pubkey()
+            && let Some(draft) = topic_draft_store::read_topic_draft(&pk)
+                && !draft.content.is_empty() && !topic_locked {
                     topic_input.set(draft.topic);
                     content.set(draft.content);
                     draft_restored_flag.set(true);
                 }
-            }
-        }
         draft_restored.set(true);
     }
 
@@ -76,8 +73,7 @@ pub fn TopicPostComposer(
     if !is_reply
         && !content_for_save.trim().is_empty()
         && now.saturating_sub(*last_draft_save.peek()) >= 2
-    {
-        if let Some(pk) = auth_store::get_pubkey() {
+        && let Some(pk) = auth_store::get_pubkey() {
             last_draft_save.set(now);
             topic_draft_store::save_topic_draft(
                 &pk,
@@ -88,7 +84,6 @@ pub fn TopicPostComposer(
                 },
             );
         }
-    }
 
     rsx! {
         div {
@@ -268,11 +263,10 @@ pub fn TopicPostComposer(
                                     media_urls.write().clear();
                                     unsaved.reset();
                                     show_media_uploader.set(false);
-                                    if !is_reply {
-                                        if let Some(pk) = auth_store::get_pubkey() {
+                                    if !is_reply
+                                        && let Some(pk) = auth_store::get_pubkey() {
                                             topic_draft_store::clear_topic_draft(&pk);
                                         }
-                                    }
                                     draft_restored_flag.set(false);
                                     if let Some(handler) = on_success {
                                         handler.call(event_id);

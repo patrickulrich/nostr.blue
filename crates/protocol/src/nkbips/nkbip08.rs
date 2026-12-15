@@ -167,11 +167,10 @@ impl BookReference {
         if let Some(ref version) = self.version {
             filter = filter.custom_tag(SingleLetterTag::from_char('v').unwrap(), version.clone());
         }
-        if let Some(pubkey) = author_pubkey {
-            if let Ok(pk) = PublicKey::from_hex(pubkey) {
+        if let Some(pubkey) = author_pubkey
+            && let Ok(pk) = PublicKey::from_hex(pubkey) {
                 filter = filter.author(pk);
             }
-        }
         filter
     }
 }
@@ -222,8 +221,8 @@ fn parse_section_range(input: &str) -> Vec<String> {
         let part = part.trim();
         if part.contains('-') {
             let range_parts: Vec<&str> = part.split('-').collect();
-            if range_parts.len() == 2 {
-                if let (Ok(start), Ok(end)) =
+            if range_parts.len() == 2
+                && let (Ok(start), Ok(end)) =
                     (range_parts[0].parse::<u32>(), range_parts[1].parse::<u32>())
                 {
                     // Saturating so a huge span cannot wrap around.
@@ -236,7 +235,6 @@ fn parse_section_range(input: &str) -> Vec<String> {
                         }
                     }
                 }
-            }
         } else if let Ok(_num) = part.parse::<u32>() {
             sections.push(part.to_string());
         }
@@ -340,12 +338,12 @@ fn build_book_macro(
     version: &Option<String>,
 ) -> String {
     let mut parts = Vec::new();
-    if let Some(ref c) = collection {
+    if let Some(c) = collection {
         parts.push(format!("book::{}:{}", c, title));
     } else {
         parts.push(format!("book::{}", title));
     }
-    if let Some(ref ch) = chapter {
+    if let Some(ch) = chapter {
         if !sections.is_empty() {
             parts.push(format!(" {}:{}", ch, sections.join(",")));
         } else {
@@ -354,7 +352,7 @@ fn build_book_macro(
     } else if !sections.is_empty() {
         parts.push(format!(":{}", sections.join(",")));
     }
-    if let Some(ref v) = version {
+    if let Some(v) = version {
         parts.push(format!(" | {}", v));
     }
     parts.concat()

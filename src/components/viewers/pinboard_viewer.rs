@@ -36,11 +36,10 @@ pub fn PinboardViewer(naddr: String) -> Element {
     let mut deleting = use_signal(|| false);
     let mut pin_to_board_request: Signal<Option<PinToBoardRequest>> = use_signal(|| None);
     let is_owner = use_memo(move || {
-        if let Some(ref b) = *board.read() {
-            if let Some(pubkey) = auth_store::get_pubkey() {
+        if let Some(ref b) = *board.read()
+            && let Some(pubkey) = auth_store::get_pubkey() {
                 return b.pubkey == pubkey;
             }
-        }
         false
     });
     use_effect(move || {
@@ -101,11 +100,10 @@ pub fn PinboardViewer(naddr: String) -> Element {
                 if let Ok(total) = fetch_pinboard_zap_total(&a_tag_for_engagement).await {
                     zap_total_msats.set(total);
                 }
-                if *HAS_SIGNER.read() {
-                    if let Ok(reacted) = has_user_reacted_to_pinboard(&a_tag_for_engagement).await {
+                if *HAS_SIGNER.read()
+                    && let Ok(reacted) = has_user_reacted_to_pinboard(&a_tag_for_engagement).await {
                         has_reacted.set(reacted);
                     }
-                }
             });
         }
     });

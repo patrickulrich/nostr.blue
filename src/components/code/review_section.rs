@@ -221,10 +221,10 @@ pub fn PRReviewSection(
     let mut submitting = use_signal(|| false);
 
     // Increment the generation and reset local UI state only when the PR changes.
-    let gen = use_stale_guard();
+    let stale_gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
         let _ = id;
-        gen.bump();
+        stale_gen.bump();
         reviews.set(Vec::new());
         publish_error.set(None);
         fetch_error.set(None);
@@ -241,11 +241,11 @@ pub fn PRReviewSection(
             if !is_ready {
                 return;
             }
-            let current_gen = gen.current();
+            let current_gen = stale_gen.current();
             spawn(async move {
                 match fetch_pr_reviews(&id).await {
                     Ok(persisted) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         // Clear any previous fetch error on success
@@ -277,7 +277,7 @@ pub fn PRReviewSection(
                         reviews.set(sorted);
                     }
                     Err(e) => {
-                        if gen.current() != current_gen {
+                        if stale_gen.current() != current_gen {
                             return;
                         }
                         log::warn!("Failed to fetch PR reviews for {}: {}", id, e);
@@ -357,11 +357,11 @@ pub fn PRReviewSection(
             let saved_pubkey = user_pubkey.clone();
             let author_pk = saved_pr_pubkey.clone();
             let on_review_submitted = on_review_submitted;
-            let submit_gen = gen.current();
+            let submit_gen = stale_gen.current();
             spawn(async move {
                 match publish_review_event(&id, &author_pk, review_state, &saved_content).await {
                     Ok(event_id) => {
-                        if gen.current() != submit_gen {
+                        if stale_gen.current() != submit_gen {
                             return;
                         }
                         let mut current = reviews.write();
@@ -379,7 +379,7 @@ pub fn PRReviewSection(
                         }
                     }
                     Err(e) => {
-                        if gen.current() != submit_gen {
+                        if stale_gen.current() != submit_gen {
                             return;
                         }
                         submitting.set(false);

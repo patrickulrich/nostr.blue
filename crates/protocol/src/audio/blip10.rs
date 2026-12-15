@@ -88,13 +88,12 @@ pub fn build_custom_records(
         tlv_type: BLIP10_TLV_TYPE,
         value: blip_json.to_string(),
     });
-    if let (Some(ck), Some(cv)) = (custom_key, custom_value) {
-        if let Ok(tlv_type) = u64::from_str(ck) {
+    if let (Some(ck), Some(cv)) = (custom_key, custom_value)
+        && let Ok(tlv_type) = u64::from_str(ck) {
             records.push(TlvRecord {
                 tlv_type,
                 value: cv.to_string(),
             });
         }
-    }
     records
 }

@@ -208,8 +208,8 @@ pub fn NestViewer(naddr: String) -> Element {
                             let room_relays = ms.relays.clone();
                             let mut to_ensure = naddr_hint_urls.clone();
                             to_ensure.extend(room_relays.iter().cloned());
-                            if !to_ensure.is_empty() {
-                                if let Some(client) = nostr_client::get_client() {
+                            if !to_ensure.is_empty()
+                                && let Some(client) = nostr_client::get_client() {
                                     let membership =
                                         crate::stores::relay::room_relays::ensure_room_relays(
                                             &client, &to_ensure,
@@ -221,7 +221,6 @@ pub fn NestViewer(naddr: String) -> Element {
                                         );
                                     }
                                 }
-                            }
                             nest_room_store::set_space(Some(ms));
                             if !room_relays.is_empty() {
                                 nest_room_store::set_room_relays(room_relays);
@@ -1738,13 +1737,12 @@ async fn recycle_session(pid: &str) -> Result<(), String> {
         let s = NEST_ROOM.read();
         (s.is_joined, s.is_publishing, s.is_muted)
     };
-    if result.is_ok() && joined && publishing && !muted {
-        if let Err(e) = crate::services::nests_audio::room::unmute(pid).await {
+    if result.is_ok() && joined && publishing && !muted
+        && let Err(e) = crate::services::nests_audio::room::unmute(pid).await {
             log::warn!("Restoring unmuted state after recycle failed: {e}");
             // Keep the UI honest: the engine is muted now.
             nest_room_store::set_muted(true);
         }
-    }
     result
 }
 

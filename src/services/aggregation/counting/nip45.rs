@@ -207,12 +207,11 @@ pub async fn get_counts_with_count_fallback(
             "COUNT incomplete for {}, using full fetch",
             event_id.to_hex()
         );
-        if let Ok(batch_counts) = fetch_interaction_counts_batch(vec![*event_id], timeout).await {
-            if let Some(fetched) = batch_counts.get(&event_id.to_hex()) {
+        if let Ok(batch_counts) = fetch_interaction_counts_batch(vec![*event_id], timeout).await
+            && let Some(fetched) = batch_counts.get(&event_id.to_hex()) {
                 counts = fetched.clone();
                 zap_receipts_materialized = true;
             }
-        }
     }
 
     let needs_zap_details = !zap_receipts_materialized

@@ -497,8 +497,8 @@ pub fn init_player() {
     if let Ok(speed) = storage::get::<f64>(STORAGE_KEY_PLAYBACK_SPEED) {
         state.playback_speed = speed.clamp(0.5, 3.0);
     }
-    if let Some(queue) = super::queue_state::load_queue() {
-        if !queue.playlist.is_empty() {
+    if let Some(queue) = super::queue_state::load_queue()
+        && !queue.playlist.is_empty() {
             let idx = queue.current_index.min(queue.playlist.len() - 1);
             state.playlist = queue.playlist;
             // Swap in local media for restored downloaded tracks (native only).
@@ -522,7 +522,6 @@ pub fn init_player() {
                 state.shuffle_enabled
             );
         }
-    }
     log::info!("Music player initialized");
 }
 /// Publish NIP-38 music status (Kind 30315)
@@ -623,12 +622,11 @@ async fn publish_music_status(track: &MusicTrack) {
         expiration: None,
         reference: Some(track_reference),
     };
-    if let Some(duration) = track.duration {
-        if duration > 0 {
+    if let Some(duration) = track.duration
+        && duration > 0 {
             status.expiration =
                 Some(Timestamp::now() + std::time::Duration::from_secs(duration as u64));
         }
-    }
     let builder = LiveStatusEvent::new(status, content).into_event_builder();
     match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
         Ok(event) => {
@@ -824,12 +822,10 @@ pub fn play_track(
         spawn(async move {
             if let Some(position) =
                 crate::stores::downloads::progress::get_position(&resume_id).await
-            {
-                if position.position_secs > 10.0 {
+                && position.position_secs > 10.0 {
                     crate::platform::timer::sleep_ms(700).await;
                     seek_to(position.position_secs);
                 }
-            }
         });
     }
     mark_queue_dirty();
@@ -1174,12 +1170,12 @@ pub fn set_volume(volume: f64) {
             state.playback_error = Some(format!("Android playback failed: {}", e));
         }
     }
-    let gen = VOLUME_PERSIST_GEN
+    let generation = VOLUME_PERSIST_GEN
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
     crate::platform::spawn::spawn_detached(async move {
         crate::platform::timer::sleep_ms(300).await;
-        if VOLUME_PERSIST_GEN.load(Ordering::SeqCst) != gen {
+        if VOLUME_PERSIST_GEN.load(Ordering::SeqCst) != generation {
             return;
         }
         storage::set(STORAGE_KEY_VOLUME, &clamped).ok();

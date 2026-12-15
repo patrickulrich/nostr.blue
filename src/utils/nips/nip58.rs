@@ -263,13 +263,13 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
     while i < tags.len() {
         let tag = &tags[i];
         let tag_slice = tag.as_slice();
-        if tag_slice.first().map(|s| s.as_str()) == Some("a") {
-            if let Some(coordinate) = tag_slice.get(1) {
-                if i + 1 < tags.len() {
+        if tag_slice.first().map(|s| s.as_str()) == Some("a")
+            && let Some(coordinate) = tag_slice.get(1)
+                && i + 1 < tags.len() {
                     let next_tag = &tags[i + 1];
                     let next_slice = next_tag.as_slice();
-                    if next_slice.first().map(|s| s.as_str()) == Some("e") {
-                        if let Some(event_id) = next_slice.get(1) {
+                    if next_slice.first().map(|s| s.as_str()) == Some("e")
+                        && let Some(event_id) = next_slice.get(1) {
                             entries.push(ProfileBadgeEntry {
                                 definition_coordinate: coordinate.to_string(),
                                 award_event_id: event_id.to_string(),
@@ -277,10 +277,7 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
                             i += 2;
                             continue;
                         }
-                    }
                 }
-            }
-        }
         i += 1;
     }
     Ok(entries)

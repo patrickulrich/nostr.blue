@@ -422,7 +422,7 @@ onclick: move |_| {
                         div { class: "flex justify-between",
                             span { class: "text-muted-foreground", "Mint:" }
                             span { class: "font-mono text-xs truncate max-w-[200px]",
-                                {selected_mint.read().as_str()}
+                                "{selected_mint.read()}"
                             }
                         }
                         div { class: "flex justify-between",

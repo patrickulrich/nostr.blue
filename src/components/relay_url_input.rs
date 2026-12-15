@@ -51,13 +51,11 @@ fn normalize_local_relay_url(input: &str) -> Result<String, String> {
         return Err("Unsupported URL scheme (use ws:// or wss://)".to_string());
     }
     fn is_private_172(host: &str) -> bool {
-        if let Some(rest) = host.strip_prefix("172.") {
-            if let Some(second_octet) = rest.split('.').next() {
-                if let Ok(n) = second_octet.parse::<u8>() {
+        if let Some(rest) = host.strip_prefix("172.")
+            && let Some(second_octet) = rest.split('.').next()
+                && let Ok(n) = second_octet.parse::<u8>() {
                     return (16..=31).contains(&n);
                 }
-            }
-        }
         false
     }
     let is_local = lower.contains("127.0.0.1")

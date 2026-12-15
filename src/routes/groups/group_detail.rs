@@ -128,11 +128,9 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
             move |event| {
                 if let Some(relay_pk) =
                     crate::stores::relay::nip11_info::cached_relay_pubkey(&sub_relay)
-                {
-                    if event.pubkey != relay_pk {
+                    && event.pubkey != relay_pk {
                         return;
                     }
-                }
                 match event.kind.as_u16() {
                     39000 => {
                         if let Some(g) =
@@ -421,13 +419,12 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     notes_list.set(notes);
                 }
 
-                if let Some(ref pk) = user_pubkey {
-                    if let Ok(status) =
+                if let Some(ref pk) = user_pubkey
+                    && let Ok(status) =
                         check_membership_status(&relay_url, &group_id, pk).await
                     {
                         membership.set(status);
                     }
-                }
 
                 loading.set(false);
             });
