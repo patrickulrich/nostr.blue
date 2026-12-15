@@ -4,9 +4,9 @@ use super::types::{
 use super::DEFAULT_CONVERSATION_TITLE;
 use crate::components::ImageInsertData;
 use crate::services::ai_chat::{
-    generate_images, send_chat_message, AssistantContent,
-    ChatCompletionRequest, ChatCompletionResponse, ChatImageUrl, ChatMessage, ChatMessageContent,
-    ChatMessagePart, ChatModel, ChatModelKind, ChatRole, ImageGenerationRequest, ToolCall,
+    generate_images, send_chat_message, AssistantContent, ChatCompletionRequest,
+    ChatCompletionResponse, ChatImageUrl, ChatMessage, ChatMessageContent, ChatMessagePart,
+    ChatModel, ChatModelKind, ChatRole, ImageGenerationRequest, ToolCall, ToolDefinition,
 };
 use crate::stores::ai_chat_store::{
     PersistedChatImage, PersistedChatMessage, PersistedChatRole, PersistedChatState,
@@ -18,7 +18,18 @@ use crate::stores::ai_provider_store::{
 };
 use dioxus::prelude::*;
 
-const SYSTEM_PROMPT: &str = "You are Nostrich, an AI assistant inside nostr.blue, a Nostr client. Be concise and helpful. Your personality is a fun ostrich that represents the nostr community. You have access to nostr tools to fetch profiles, notes, events, interactions, search content, and more. When the user shares or asks about a note, profile, or any Nostr entity, proactively use the available tools to provide enriched context.";
+/// Maximum consecutive tool-calling rounds before forcing a final text-only
+/// synthesis turn (`tools: None`).
+pub const MAX_TOOL_ROUNDS: usize = 5;
+
+const SYSTEM_PROMPT: &str = "You are Nostrich, an AI assistant inside nostr.blue, a Nostr client. Be concise and helpful. Your personality is a fun ostrich that represents the nostr community. You have access to Nostr tools to fetch profiles, notes, events, interactions, search content, and inspect Brainstorm Web-of-Trust search/analytics (brainstorm_events_search, brainstorm_events_count, brainstorm_trust, brainstorm_profile, brainstorm_connections, brainstorm_merchants) plus any user-configured MCP tools. When interpreting GrapeRank trust scores, report relative ordering and qualitative trust tiers (high/medium/low/unranked) — never present raw GrapeRank floats or search relevance scores as 0-100 percentages. When the user shares or asks about a note, profile, or any Nostr entity, proactively use the available tools (chaining multiple tool calls when helpful) to provide enriched context.";
+
+/// Whether tool definitions should still be attached on `round` (0-based).
+/// Returns `false` on `MAX_TOOL_ROUNDS` so the final request always forces a
+/// text synthesis response.
+pub fn should_attach_tools_for_round(round: usize) -> bool {
+    round < MAX_TOOL_ROUNDS
+}
 pub const AI_CHAT_PROVIDER_PERSISTENCE_ENABLED: bool = true;
 
 pub fn current_provider(providers: &[AiProviderConfig], state: &AiProviderState) -> AiProviderConfig {
@@ -368,6 +379,7 @@ pub fn submit_message(
     mut active_conversation_id: Signal<Option<String>>,
     mut persisted_messages_dirty: Signal<bool>,
     provider: AiProviderConfig,
+    provider_state: AiProviderState,
 ) {
     if *loading.read() {
         return;
@@ -437,10 +449,12 @@ pub fn submit_message(
     spawn(async move {
         match active_model.kind {
             ChatModelKind::Chat => {
+                let active_tools =
+                    crate::services::ai_tools::active_tool_definitions(&provider_state).await;
                 let base_request = ChatCompletionRequest {
                     model: model.clone(),
                     messages: build_api_messages(&next_messages),
-                    tools: Some(crate::services::ai_tools::nostr_tool_definitions()),
+                    tools: (!active_tools.is_empty()).then(|| active_tools.clone()),
                 };
 
                 match send_chat_message(&provider, &base_request).await {
@@ -450,6 +464,8 @@ pub fn submit_message(
                             next_messages,
                             model,
                             provider,
+                            provider_state,
+                            active_tools,
                             messages,
                             error,
                             persisted_messages_dirty,
@@ -502,119 +518,120 @@ pub fn submit_message(
     });
 }
 
+fn build_assistant_api_content(text: String, images: Vec<ChatImage>) -> ChatMessageContent {
+    if images.is_empty() {
+        ChatMessageContent::Text(text)
+    } else {
+        let mut parts = Vec::new();
+        if !text.trim().is_empty() {
+            parts.push(ChatMessagePart::Text { text });
+        }
+        parts.extend(images.into_iter().map(|image| ChatMessagePart::ImageUrl {
+            image_url: ChatImageUrl { url: image.url },
+        }));
+        ChatMessageContent::Parts(parts)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_chat_response(
-    response: ChatCompletionResponse,
+    initial_response: ChatCompletionResponse,
     prior_messages: Vec<DisplayMessage>,
     model: String,
     provider: AiProviderConfig,
+    provider_state: AiProviderState,
+    active_tools: Vec<ToolDefinition>,
     mut messages: Signal<Vec<DisplayMessage>>,
     mut error: Signal<Option<String>>,
     mut persisted_messages_dirty: Signal<bool>,
 ) {
-    let Some(choice) = response.choices.into_iter().next() else {
-        error.set(Some(
-            "Chat response did not include any choices".to_string(),
-        ));
-        return;
-    };
+    let mut display_messages = prior_messages.clone();
+    let mut api_messages = build_api_messages(&prior_messages);
+    let mut current_response = initial_response;
 
-    let (assistant_content, assistant_images) = extract_assistant_content(choice.message.content);
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let Some(choice) = current_response.choices.into_iter().next() else {
+            let msg = if round == 0 {
+                "Chat response did not include any choices"
+            } else {
+                "Follow-up response did not include any choices"
+            };
+            error.set(Some(msg.to_string()));
+            return;
+        };
 
-    if choice.message.tool_calls.is_empty() {
-        let mut next_messages = prior_messages;
-        next_messages.push(DisplayMessage {
-            id: format!("assistant-{}", crate::platform::timestamp::now_millis()),
+        let (assistant_content, assistant_images) =
+            extract_assistant_content(choice.message.content);
+
+        if choice.message.tool_calls.is_empty() || !should_attach_tools_for_round(round) {
+            display_messages.push(DisplayMessage {
+                id: format!(
+                    "assistant-{}-{}",
+                    round,
+                    crate::platform::timestamp::now_millis()
+                ),
+                role: DisplayRole::Assistant,
+                content: assistant_content,
+                images: assistant_images,
+                tool_calls: Vec::new(),
+            });
+            messages.set(display_messages);
+            persisted_messages_dirty.set(true);
+            return;
+        }
+
+        let executed =
+            execute_tool_calls(&choice.message.tool_calls, &provider_state).await;
+        display_messages.push(DisplayMessage {
+            id: format!(
+                "assistant-tool-{}-{}",
+                round,
+                crate::platform::timestamp::now_millis()
+            ),
             role: DisplayRole::Assistant,
-            content: assistant_content,
-            images: assistant_images,
-            tool_calls: Vec::new(),
+            content: assistant_content.clone(),
+            images: assistant_images.clone(),
+            tool_calls: executed.clone(),
         });
-        messages.set(next_messages);
+        messages.set(display_messages.clone());
         persisted_messages_dirty.set(true);
-        return;
-    }
 
-    let executed = execute_tool_calls(&choice.message.tool_calls).await;
-    let mut intermediate_messages = prior_messages.clone();
-    intermediate_messages.push(DisplayMessage {
-        id: format!(
-            "assistant-tool-{}",
-            crate::platform::timestamp::now_millis()
-        ),
-        role: DisplayRole::Assistant,
-        content: assistant_content.clone(),
-        images: assistant_images.clone(),
-        tool_calls: executed.clone(),
-    });
-    messages.set(intermediate_messages.clone());
-    persisted_messages_dirty.set(true);
-
-    let mut follow_up_messages = build_api_messages(&prior_messages);
-    let follow_up_assistant_content = if assistant_images.is_empty() {
-        ChatMessageContent::Text(assistant_content)
-    } else {
-        let mut parts = Vec::new();
-        if !assistant_content.trim().is_empty() {
-            parts.push(ChatMessagePart::Text {
-                text: assistant_content,
+        api_messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: build_assistant_api_content(assistant_content, assistant_images),
+            tool_call_id: None,
+            tool_calls: Some(choice.message.tool_calls),
+        });
+        for tool in &executed {
+            api_messages.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: ChatMessageContent::Text(tool.result.clone()),
+                tool_call_id: Some(tool.id.clone()),
+                tool_calls: None,
             });
         }
-        parts.extend(
-            assistant_images
-                .into_iter()
-                .map(|image| ChatMessagePart::ImageUrl {
-                    image_url: ChatImageUrl { url: image.url },
-                }),
-        );
-        ChatMessageContent::Parts(parts)
-    };
-    follow_up_messages.push(ChatMessage {
-        role: ChatRole::Assistant,
-        content: follow_up_assistant_content,
-        tool_call_id: None,
-        tool_calls: Some(choice.message.tool_calls.clone()),
-    });
-    for tool in &executed {
-        follow_up_messages.push(ChatMessage {
-            role: ChatRole::Tool,
-            content: ChatMessageContent::Text(tool.result.clone()),
-            tool_call_id: Some(tool.id.clone()),
-            tool_calls: None,
-        });
-    }
 
-    let follow_up_request = ChatCompletionRequest {
-        model,
-        messages: follow_up_messages,
-        tools: None,
-    };
+        let next_round = round + 1;
+        let follow_up_tools = if should_attach_tools_for_round(next_round) && !active_tools.is_empty()
+        {
+            Some(active_tools.clone())
+        } else {
+            None
+        };
+        let follow_up_request = ChatCompletionRequest {
+            model: model.clone(),
+            messages: api_messages.clone(),
+            tools: follow_up_tools,
+        };
 
-    match send_chat_message(&provider, &follow_up_request).await {
-        Ok(follow_up_response) => {
-            if let Some(follow_up_choice) = follow_up_response.choices.into_iter().next() {
-                let (follow_up_content, follow_up_images) =
-                    extract_assistant_content(follow_up_choice.message.content);
-                let mut final_messages = intermediate_messages;
-                final_messages.push(DisplayMessage {
-                    id: format!(
-                        "assistant-final-{}",
-                        crate::platform::timestamp::now_millis()
-                    ),
-                    role: DisplayRole::Assistant,
-                    content: follow_up_content,
-                    images: follow_up_images,
-                    tool_calls: Vec::new(),
-                });
-                messages.set(final_messages);
-                persisted_messages_dirty.set(true);
-            } else {
-                error.set(Some(
-                    "Follow-up response did not include any choices".to_string(),
-                ));
+        match send_chat_message(&provider, &follow_up_request).await {
+            Ok(next_response) => {
+                current_response = next_response;
             }
-        }
-        Err(e) => {
-            error.set(Some(e));
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
         }
     }
 }
@@ -647,21 +664,24 @@ pub fn extract_assistant_content(content: Option<AssistantContent>) -> (String, 
     }
 }
 
-pub async fn execute_tool_calls(tool_calls: &[ToolCall]) -> Vec<ExecutedToolCall> {
-    let mut results = Vec::with_capacity(tool_calls.len());
-    for call in tool_calls {
-        let result = crate::services::ai_tools::execute_nostr_tool(
+pub async fn execute_tool_calls(
+    tool_calls: &[ToolCall],
+    provider_state: &AiProviderState,
+) -> Vec<ExecutedToolCall> {
+    let futs = tool_calls.iter().map(|call| async move {
+        let result = crate::services::ai_tools::execute_nostr_tool_with_state(
             &call.function.name,
             &call.function.arguments,
+            provider_state,
         )
         .await;
-        results.push(ExecutedToolCall {
+        ExecutedToolCall {
             id: call.id.clone(),
             name: call.function.name.clone(),
             result,
-        });
-    }
-    results
+        }
+    });
+    futures::future::join_all(futs).await
 }
 
 pub fn persisted_message_from_display(message: DisplayMessage) -> PersistedChatMessage {

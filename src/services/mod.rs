@@ -23,7 +23,7 @@ pub use nostrblue_services_api::{
 #[cfg(feature = "scripture")]
 pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
 #[cfg(feature = "ai_chat")]
-pub use nostrblue_services_api::{ppq, routstr};
+pub use nostrblue_services_api::{mcp_client, ppq, routstr};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub use nostrblue_services_api::cloud_backup;
 #[cfg(all(any(feature = "desktop", feature = "mobile_platform"), feature = "code_hosting"))]

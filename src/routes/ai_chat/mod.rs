@@ -1131,6 +1131,7 @@ pub fn AIChat() -> Element {
                                         active_conversation_id,
                                         persisted_messages_dirty,
                                         provider_for_keydown.clone(),
+                                        provider_state.read().clone(),
                                     );
                                 }
                             },
@@ -1179,6 +1180,7 @@ pub fn AIChat() -> Element {
                                         active_conversation_id,
                                         persisted_messages_dirty,
                                         provider_for_click.clone(),
+                                        provider_state.read().clone(),
                                     )
                                 },
                                 SendIcon { class: "w-4 h-4".to_string() }

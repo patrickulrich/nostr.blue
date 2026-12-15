@@ -135,6 +135,8 @@ fn reset_account_signals() {
     crate::stores::social::wot_store::clear_wot_state();
     crate::services::brainstorm::clear_caches();
     crate::services::search::brainstorm_observer::clear_observer_cache();
+    #[cfg(feature = "ai_chat")]
+    crate::services::ai_tools::clear_mcp_cache();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
     // failed deltas.

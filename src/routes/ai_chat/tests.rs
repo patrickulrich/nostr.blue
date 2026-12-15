@@ -383,3 +383,14 @@ fn build_api_messages_keeps_assistant_images_as_parts() {
         other => panic!("expected multipart assistant message, got {other:?}"),
     }
 }
+
+#[test]
+fn multi_round_tool_loop_bounds_tool_attachment_at_max_rounds() {
+    use super::logic::{should_attach_tools_for_round, MAX_TOOL_ROUNDS};
+    assert_eq!(MAX_TOOL_ROUNDS, 5);
+    for round in 0..MAX_TOOL_ROUNDS {
+        assert!(should_attach_tools_for_round(round));
+    }
+    assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS));
+    assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS + 1));
+}

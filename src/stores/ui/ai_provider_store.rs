@@ -97,9 +97,40 @@ impl std::fmt::Debug for PpqAccountState {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// User-configured Streamable HTTP MCP server for AI Chat tool discovery.
+///
+/// Manual `Debug`: `bearer_token` prints as `[REDACTED]` so secrets never reach
+/// logs or persisted panic payloads.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomMcpServer {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for CustomMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomMcpServer")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field("bearer_token", &Redacted)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
 /// Manual `Debug`: every nested secret (`custom_providers[].api_key`,
-/// `ppq_account` keys, `routstr_api_key`) prints as `[REDACTED]` through
-/// the redacted impls on the nested types.
+/// `ppq_account` keys, `routstr_api_key`, `custom_mcp_servers[].bearer_token`)
+/// prints as `[REDACTED]` through the redacted impls on the nested types.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiProviderState {
     pub selected_provider_id: String,
@@ -111,6 +142,13 @@ pub struct AiProviderState {
     pub ppq_account: Option<PpqAccountState>,
     #[serde(default)]
     pub routstr_api_key: Option<String>,
+    /// Enable Brainstorm Web-of-Trust & Search MCP tools (`search.brainstorm.world/mcp/<npub>`
+    /// + ORE trust tools via `api.brainstorm.world`).
+    #[serde(default = "default_true")]
+    pub enable_brainstorm_mcp: bool,
+    /// Optional user-configured Streamable HTTP MCP servers.
+    #[serde(default)]
+    pub custom_mcp_servers: Vec<CustomMcpServer>,
 }
 
 impl std::fmt::Debug for AiProviderState {
@@ -121,6 +159,8 @@ impl std::fmt::Debug for AiProviderState {
             .field("custom_providers", &self.custom_providers)
             .field("ppq_account", &self.ppq_account)
             .field("routstr_api_key", &Redacted)
+            .field("enable_brainstorm_mcp", &self.enable_brainstorm_mcp)
+            .field("custom_mcp_servers", &self.custom_mcp_servers)
             .finish()
     }
 }
@@ -140,6 +180,8 @@ impl Default for AiProviderState {
             custom_providers: Vec::new(),
             ppq_account: None,
             routstr_api_key: None,
+            enable_brainstorm_mcp: true,
+            custom_mcp_servers: Vec::new(),
         }
     }
 }
@@ -653,11 +695,12 @@ mod tests {
     /// is the last line of defense for keys held in these structs.
     #[test]
     fn redacted_debug_hides_secrets() {
-        const SECRETS: [&str; 4] = [
+        const SECRETS: [&str; 5] = [
             "sk-custom-secret",
             "sk-ppq-secret",
             "sk-ppq-managed",
             "sk-routstr-secret",
+            "mcp-bearer-secret",
         ];
 
         let custom = CustomAiProvider {
@@ -679,6 +722,14 @@ mod tests {
                 active_api_key_id: Some("key-1".to_string()),
             }),
             routstr_api_key: Some(SECRETS[3].to_string()),
+            enable_brainstorm_mcp: true,
+            custom_mcp_servers: vec![CustomMcpServer {
+                id: "my-mcp".to_string(),
+                name: "My MCP".to_string(),
+                endpoint: "https://mcp.example.com".to_string(),
+                bearer_token: Some(SECRETS[4].to_string()),
+                enabled: true,
+            }],
         };
 
         // Every type that can be Debug-printed, directly or nested.
@@ -763,6 +814,7 @@ mod tests {
             custom_providers: vec![],
             ppq_account: None,
             routstr_api_key: Some("sk-routstr".to_string()),
+            ..Default::default()
         };
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("sk-routstr"), "serde must still carry the key");
@@ -790,6 +842,7 @@ mod tests {
                 active_api_key_id: Some("key-1".to_string()),
             }),
             routstr_api_key: None,
+            ..Default::default()
         };
 
         let providers = resolve_providers(&state);
@@ -823,6 +876,7 @@ mod tests {
             }],
             ppq_account: None,
             routstr_api_key: None,
+            ..Default::default()
         };
 
         let providers = resolve_providers(&state);
@@ -877,6 +931,7 @@ mod tests {
             custom_providers: vec![],
             ppq_account: None,
             routstr_api_key: None,
+            ..Default::default()
         });
         assert_eq!(migrated.selected_provider_id, PPQ_PROVIDER_ID);
     }
@@ -886,6 +941,8 @@ mod tests {
         let json = r#"{"selected_provider_id":"shakespeare","custom_providers":[]}"#;
         let state: AiProviderState = serde_json::from_str(json).unwrap();
         assert!(state.selected_model_by_provider.is_empty());
+        assert!(state.enable_brainstorm_mcp);
+        assert!(state.custom_mcp_servers.is_empty());
         assert_eq!(
             migrate_legacy_state(state).selected_provider_id,
             PPQ_PROVIDER_ID

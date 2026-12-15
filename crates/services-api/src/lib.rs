@@ -11,6 +11,7 @@ pub mod git_native;
 pub mod git_types;
 pub mod github_import;
 pub mod http_json;
+pub mod mcp_client;
 pub mod mempool;
 pub mod milestones;
 pub mod openlibrary;
