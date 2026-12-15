@@ -112,6 +112,27 @@ impl Default for AppSettings {
 const APP_DATA_KIND: u16 = 30078;
 /// D tag identifier for nostr.blue settings
 const SETTINGS_D_TAG: &str = "nostr.blue/settings";
+/// Dedicated device-local storage key for the native SOCKS5/Tor proxy URL.
+/// Never synced to relays via NIP-78 and never cleared on account logout.
+const DEVICE_PROXY_URL_KEY: &str = "nostr_blue_device_proxy_url";
+
+/// Load the device-local native SOCKS5/Tor proxy URL from local storage.
+pub fn load_device_proxy_url() -> Option<String> {
+    storage::get_string(DEVICE_PROXY_URL_KEY)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_device_proxy_url(proxy_url: Option<&str>) {
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            let _ = storage::set_string(DEVICE_PROXY_URL_KEY, spec);
+        }
+        None => {
+            let _ = storage::delete(DEVICE_PROXY_URL_KEY);
+        }
+    }
+}
 /// Global settings state
 pub static SETTINGS: GlobalSignal<AppSettings> = Signal::global(AppSettings::default);
 pub static SETTINGS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
@@ -170,16 +191,35 @@ async fn drain_publish_client_tag_queue() {
 /// Initialize settings from localStorage cache (synchronous, for instant UI)
 /// Call this during app init BEFORE async client initialization
 pub fn init_settings_from_cache() {
+    let mut device_proxy = load_device_proxy_url();
     match load_cached_settings() {
-        Some(cached) => {
+        Some(mut cached) => {
             log::info!("Initialized settings from localStorage cache");
-            let _ = crate::platform::http::set_http_proxy(cached.proxy_url.as_deref());
-            crate::stores::nostr_client::set_proxy_mirror(cached.proxy_url.clone());
+            // One-time migration: promote legacy proxy_url stored inside the
+            // account settings blob into the dedicated device-local key.
+            if device_proxy.is_none()
+                && let Some(legacy_proxy) = cached
+                    .proxy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                save_device_proxy_url(Some(legacy_proxy));
+                device_proxy = Some(legacy_proxy.to_string());
+            }
+            cached.proxy_url = device_proxy.clone();
+            let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
+            crate::stores::nostr_client::set_proxy_mirror(device_proxy);
             *SETTINGS.write() = cached;
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         }
         None => {
             log::debug!("No settings cache found or failed to parse");
+            if device_proxy.is_some() {
+                let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
+                crate::stores::nostr_client::set_proxy_mirror(device_proxy.clone());
+                SETTINGS.write().proxy_url = device_proxy;
+            }
             *SETTINGS_STATE.write() = Nip78LoadState::Pending;
         }
     }
@@ -244,7 +284,10 @@ pub async fn load_settings() -> Result<(), String> {
         Ok(Some(event)) => {
             log::info!("Found settings event: {}", event.id);
             match serde_json::from_str::<AppSettings>(&event.content) {
-                Ok(settings) => {
+                Ok(mut settings) => {
+                    // Proxy configuration is strictly device-local; never let a
+                    // synced NIP-78 settings event overwrite or clear it.
+                    settings.proxy_url = load_device_proxy_url();
                     log::info!("Loaded settings from Nostr: {:?}", settings);
                     let theme = match settings.theme.as_str() {
                         "light" => theme_store::Theme::Light,
@@ -500,7 +543,6 @@ pub async fn update_link_preview_policy(policy: LinkPreviewPolicy) {
 
 /// Return the configured native SOCKS5/Tor proxy URL (untracked peek).
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(feature = "cashu"), allow(dead_code))]
 pub fn get_proxy_url() -> Option<String> {
     SETTINGS
         .peek()
@@ -508,29 +550,36 @@ pub fn get_proxy_url() -> Option<String> {
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(load_device_proxy_url)
 }
 
-/// Update the native SOCKS5/Tor proxy URL, applying it to both HTTP requests
-/// and the Nostr relay pool. Pass `None` or an empty string to disable.
+/// Update the device-local native SOCKS5/Tor proxy URL, applying it to HTTP
+/// clients, the Nostr relay pool, NWC, NIP-46 remote signers, and Cashu mints.
+/// Pass `None` or an empty string to disable. Never published to Nostr relays.
 pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     let cleaned = proxy_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ref spec) = cleaned
-        && crate::stores::nostr_client::parse_proxy_config(spec).is_none() {
-            return Err(
-                "Invalid proxy address. Use host:port, socks5h://127.0.0.1:9050, or onion://127.0.0.1:9050."
-                    .to_string(),
-            );
-        }
+        && crate::stores::nostr_client::parse_proxy_config(spec).is_none()
+    {
+        return Err(
+            "Invalid proxy address. Use host:port, socks5h://127.0.0.1:9050, or onion://127.0.0.1:9050."
+                .to_string(),
+        );
+    }
     crate::platform::http::set_http_proxy(cleaned.as_deref())?;
     crate::stores::nostr_client::set_proxy_mirror(cleaned.clone());
-    update_and_publish("the proxy setting", |settings| {
-        settings.proxy_url = cleaned.clone();
-    })
-    .await;
+    save_device_proxy_url(cleaned.as_deref());
+    SETTINGS.write().proxy_url = cleaned;
     crate::stores::nostr_client::apply_proxy_change().await?;
+    if let Err(e) = crate::stores::nwc_store::reapply_proxy().await {
+        log::warn!("Failed to reapply proxy to NWC wallet transport: {e}");
+    }
+    if let Err(e) = crate::stores::auth_store::reapply_proxy_to_remote_signer().await {
+        log::warn!("Failed to reapply proxy to NIP-46 remote signer: {e}");
+    }
     #[cfg(all(feature = "cashu", not(target_arch = "wasm32")))]
     if let Err(e) = crate::stores::cashu_cdk_bridge::reapply_proxy().await {
         log::warn!("Failed to apply updated proxy to Cashu wallet repository: {e}");

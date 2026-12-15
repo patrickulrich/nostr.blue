@@ -65,6 +65,11 @@ pub async fn fetch_profile_stats(pubkey: &str) -> Result<ProfileStats, String> {
 
 #[cfg(not(feature = "web"))]
 pub async fn fetch_profile_stats(pubkey: &str) -> Result<ProfileStats, String> {
+    if nostrblue_platform::http::is_full_proxy_active() {
+        return Err(
+            "Third-party profile stats API disabled while Tor/SOCKS5 proxy is active".to_string(),
+        );
+    }
     let url = format!(
         "{}/v1/social/{}?followers_limit=0&follows_limit=0",
         NOSTR_ARCHIVES_API, pubkey

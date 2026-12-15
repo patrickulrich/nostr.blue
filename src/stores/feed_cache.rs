@@ -43,6 +43,149 @@ pub fn clear_optimistic_feed_items() {
     OPTIMISTIC_FEED_INSERTS.write().clear();
 }
 
+/// Synchronously remove matching NIP-09 deleted events from optimistic feed inserts
+/// (author-verified so forged deletions cannot hide another author's posts).
+pub fn purge_deleted_optimistic(
+    event_ids: &[nostr::event::EventId],
+    author_pubkey: &nostr::key::PublicKey,
+) {
+    if event_ids.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let id_set: HashSet<nostr::event::EventId> = event_ids.iter().copied().collect();
+    let has_match = OPTIMISTIC_FEED_INSERTS.peek().iter().any(|item| {
+        let ev = item.event();
+        ev.pubkey == *author_pubkey && id_set.contains(&ev.id)
+    });
+    if has_match {
+        OPTIMISTIC_FEED_INSERTS.write().retain(|item| {
+            let ev = item.event();
+            !(ev.pubkey == *author_pubkey && id_set.contains(&ev.id))
+        });
+    }
+}
+
+/// Synchronously remove a vanished author's events (`created_at <= vanished_at_secs`)
+/// from optimistic feed inserts (NIP-62).
+pub fn purge_author_optimistic(author_pubkey: &nostr::key::PublicKey, vanished_at_secs: u64) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let has_match = OPTIMISTIC_FEED_INSERTS.peek().iter().any(|item| {
+        let ev = item.event();
+        ev.pubkey == *author_pubkey && ev.created_at.as_secs() <= vanished_at_secs
+    });
+    if has_match {
+        OPTIMISTIC_FEED_INSERTS.write().retain(|item| {
+            let ev = item.event();
+            !(ev.pubkey == *author_pubkey && ev.created_at.as_secs() <= vanished_at_secs)
+        });
+    }
+}
+
+/// Purge author-verified NIP-09 deleted events from the persistent IndexedDB
+/// feed cache on Web so they can never resurrect on reload.
+#[cfg(feature = "web")]
+pub async fn purge_deleted_events_for_author_db(
+    event_ids: Vec<nostr::event::EventId>,
+    author_pubkey: nostr::key::PublicKey,
+) {
+    let Some(db) = get_db() else {
+        return;
+    };
+    if event_ids.is_empty() {
+        return;
+    }
+    let target_hexes: HashSet<String> = event_ids.iter().map(|id| id.to_hex()).collect();
+    let all_metadata = db.get_all_feed_metadata().await.unwrap_or_default();
+    let mut candidate_keys: HashSet<String> = target_hexes.clone();
+    for (_, metadata) in &all_metadata {
+        for key in &metadata.event_ids {
+            if target_hexes.contains(key)
+                || target_hexes
+                    .iter()
+                    .any(|hex| key.starts_with(&format!("repost:{hex}:")))
+            {
+                candidate_keys.insert(key.clone());
+            }
+        }
+    }
+    let candidate_vec: Vec<String> = candidate_keys.into_iter().collect();
+    let Ok(found) = db.get_feed_items_with_ids_by_ids(&candidate_vec).await else {
+        return;
+    };
+    let verified_keys: Vec<String> = found
+        .into_iter()
+        .filter_map(|(key, cached)| {
+            let ev = serde_json::from_str::<Event>(&cached.event_json).ok()?;
+            if ev.pubkey == author_pubkey && target_hexes.contains(&ev.id.to_hex()) {
+                Some(key)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if verified_keys.is_empty() {
+        return;
+    }
+    let _ = db.delete_feed_items(&verified_keys).await;
+    let verified_set: HashSet<&String> = verified_keys.iter().collect();
+    for (feed_key, mut metadata) in all_metadata {
+        let orig_len = metadata.event_ids.len();
+        metadata.event_ids.retain(|id| !verified_set.contains(id));
+        if metadata.event_ids.len() != orig_len {
+            let _ = db.put_feed_metadata(&feed_key, &metadata).await;
+        }
+    }
+}
+
+/// Purge all cached feed items authored by `author_pubkey` with
+/// `created_at <= vanished_at_secs` from the persistent IndexedDB feed cache
+/// on Web (NIP-62 global vanish).
+#[cfg(feature = "web")]
+pub async fn purge_author_db(author_pubkey: nostr::key::PublicKey, vanished_at_secs: u64) {
+    let Some(db) = get_db() else {
+        return;
+    };
+    let all_metadata = db.get_all_feed_metadata().await.unwrap_or_default();
+    let mut all_keys: HashSet<String> = HashSet::new();
+    for (_, metadata) in &all_metadata {
+        for key in &metadata.event_ids {
+            all_keys.insert(key.clone());
+        }
+    }
+    if all_keys.is_empty() {
+        return;
+    }
+    let key_vec: Vec<String> = all_keys.into_iter().collect();
+    let Ok(found) = db.get_feed_items_with_ids_by_ids(&key_vec).await else {
+        return;
+    };
+    let to_delete: Vec<String> = found
+        .into_iter()
+        .filter_map(|(key, cached)| {
+            let ev = serde_json::from_str::<Event>(&cached.event_json).ok()?;
+            if ev.pubkey == author_pubkey && ev.created_at.as_secs() <= vanished_at_secs {
+                Some(key)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if to_delete.is_empty() {
+        return;
+    }
+    let _ = db.delete_feed_items(&to_delete).await;
+    let delete_set: HashSet<&String> = to_delete.iter().collect();
+    for (feed_key, mut metadata) in all_metadata {
+        let orig_len = metadata.event_ids.len();
+        metadata.event_ids.retain(|id| !delete_set.contains(id));
+        if metadata.event_ids.len() != orig_len {
+            let _ = db.put_feed_metadata(&feed_key, &metadata).await;
+        }
+    }
+}
+
 /// Atomically remove and return only the optimistic items matching `pred`.
 /// Items that don't match remain queued for other consumers, letting each
 /// feed drain only the kinds it renders (e.g. the notes home feed skips
@@ -193,9 +336,26 @@ pub async fn get_event_by_id(event_id: &nostr::event::EventId) -> Option<nostr::
     {
         let db = get_db()?;
         let id_hex = event_id.to_hex();
-        let result = db.get_feed_items_by_ids(&[id_hex]).await.ok()?;
+        let result = db
+            .get_feed_items_by_ids(std::slice::from_ref(&id_hex))
+            .await
+            .ok()?;
         let cached = result.items.into_iter().next()?;
-        serde_json::from_str::<nostr::event::Event>(&cached.event_json).ok()
+        let event = serde_json::from_str::<nostr::event::Event>(&cached.event_json).ok()?;
+        let now = nostr::types::Timestamp::from(crate::platform::timestamp::now_secs());
+        let is_deleted = if let Some(client) = crate::stores::nostr_client::get_client() {
+            matches!(
+                client.database().check_id(&event.id).await,
+                Ok(nostr_database::DatabaseEventStatus::Deleted)
+            )
+        } else {
+            false
+        };
+        if event.is_expired_at(now) || is_deleted {
+            let _ = db.delete_feed_items(&[id_hex]).await;
+            return None;
+        }
+        Some(event)
     }
     #[cfg(not(feature = "web"))]
     {
@@ -237,6 +397,9 @@ pub async fn load_cached_feed(key: &FeedCacheKey, limit: usize) -> Result<Vec<Fe
         }
     }
     let mut feed_items = Vec::new();
+    let mut stale_keys: Vec<String> = Vec::new();
+    let now_ts = nostr::types::Timestamp::from(crate::platform::timestamp::now_secs());
+    let sdk_client = crate::stores::nostr_client::get_client();
     for cached in cached_result.items {
         let event = match serde_json::from_str::<Event>(&cached.event_json) {
             Ok(e) => e,
@@ -266,7 +429,33 @@ pub async fn load_cached_feed(key: &FeedCacheKey, limit: usize) -> Result<Vec<Fe
                 }
             }
         };
+        // Never resurrect NIP-40 expired or NIP-09/NIP-62 deleted events from
+        // the IndexedDB feed cache; prune them lazily on read.
+        let ev = feed_item.event();
+        let expired = ev.is_expired_at(now_ts);
+        let deleted = if !expired && let Some(ref client) = sdk_client {
+            matches!(
+                client.database().check_id(&ev.id).await,
+                Ok(nostr_database::DatabaseEventStatus::Deleted)
+            )
+        } else {
+            false
+        };
+        if expired || deleted {
+            stale_keys.push(feed_item_cache_id(&feed_item));
+            continue;
+        }
         feed_items.push(feed_item);
+    }
+    if !stale_keys.is_empty() {
+        let _ = db.delete_feed_items(&stale_keys).await;
+        if let Ok(Some(mut updated_metadata)) = db.get_feed_metadata(&feed_key).await {
+            let stale_set: HashSet<&String> = stale_keys.iter().collect();
+            updated_metadata
+                .event_ids
+                .retain(|id| !stale_set.contains(id));
+            let _ = db.put_feed_metadata(&feed_key, &updated_metadata).await;
+        }
     }
     feed_items.sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
     // One transaction for the whole page's LRU touches. This used to be a

@@ -525,6 +525,11 @@ pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
 /// [`LNURL_PUBKEY_RETRY`]; bumps [`LNURL_PUBKEY_VERSION`] when a key
 /// becomes known so reactive display paths can re-evaluate their receipts.
 pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
+    // Under full Tor/SOCKS5 privacy mode, avoid silent background HTTP probing
+    // of arbitrary LNURL domains during passive feed scrolling.
+    if crate::platform::http::is_full_proxy_active() {
+        return;
+    }
     if !resolution_due(recipient) {
         return;
     }

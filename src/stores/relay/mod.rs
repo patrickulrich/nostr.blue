@@ -29,6 +29,7 @@
 //! }
 //! ```
 #![allow(unused_imports)]
+pub mod auth_coordinator;
 pub mod connection;
 pub mod coverage;
 pub mod display;

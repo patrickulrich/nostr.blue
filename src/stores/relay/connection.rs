@@ -573,11 +573,11 @@ pub async fn fetch_event_by_coordinate_with_relays(
     let author = PublicKey::from_hex(pubkey)
         .or_else(|_| PublicKey::parse(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::from(kind))
-        .author(author)
-        .identifier(identifier.to_string())
-        .limit(1);
+    let parsed_kind = Kind::from(kind);
+    let mut filter = Filter::new().kind(parsed_kind).author(author).limit(1);
+    if parsed_kind.is_addressable() {
+        filter = filter.identifier(identifier.to_string());
+    }
 
     // Phase 1: DB check (instant)
     if let Ok(db_events) = client.database().query(filter.clone()).await

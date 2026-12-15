@@ -49,6 +49,16 @@ pub fn get_nip05_status(pubkey: &str, nip05: &str) -> Nip05Status {
 }
 
 pub fn verify_nip05(pubkey: &str, nip05: &str) {
+    // Under full Tor/SOCKS5 privacy mode, skip silent automatic background
+    // NIP-05 domain probing on every viewed profile/note to avoid third-party
+    // domain metadata leaks. Manual retries (`retry_nip05`) still run over the proxy.
+    if crate::platform::http::is_full_proxy_active() {
+        return;
+    }
+    verify_nip05_inner(pubkey, nip05);
+}
+
+fn verify_nip05_inner(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
     {
         let cache = NIP05_CACHE.peek();
@@ -178,5 +188,5 @@ async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
 pub fn retry_nip05(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
     NIP05_CACHE.write().pop(&key);
-    verify_nip05(pubkey, nip05);
+    verify_nip05_inner(pubkey, nip05);
 }

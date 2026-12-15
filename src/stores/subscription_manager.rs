@@ -184,17 +184,23 @@ pub async fn subscribe_target_with_id(
                         .all()
                         .await
                         .keys()
-                        .map(|u| u.as_str().to_string())
+                        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
                         .collect();
                     let member_urls: Vec<RelayUrl> = targets
                         .iter()
                         .map(|(u, _)| u.clone())
-                        .filter(|u| members.contains(u.as_str()))
+                        .filter(|u| {
+                            members.contains(&crate::utils::relay::normalize_known_relay_url(
+                                u.as_str(),
+                            ))
+                        })
                         .collect();
                     let dropped: Vec<&str> = targets
                         .iter()
                         .map(|(u, _)| u.as_str())
-                        .filter(|u| !members.contains(*u))
+                        .filter(|u| {
+                            !members.contains(&crate::utils::relay::normalize_known_relay_url(u))
+                        })
                         .collect();
                     if !dropped.is_empty() {
                         log::warn!(

@@ -451,6 +451,7 @@ pub fn SettingsRelays() -> Element {
                     relays: general,
                     dm_relays: dm,
                     updated_at: now_secs,
+                    dm_relays_updated_at: now_secs,
                 });
             }
             *relay::SEARCH_RELAYS.write() = search;

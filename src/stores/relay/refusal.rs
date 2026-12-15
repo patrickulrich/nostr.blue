@@ -60,13 +60,14 @@ pub fn is_refusal_message(message: &str) -> bool {
     m.starts_with("error:")
         || m.starts_with("auth-required")
         || m.starts_with("blocked:")
+        || m.starts_with("restricted:")
         || m.contains("too many subscriptions")
 }
 
 /// Structural refusals (R2 review): the relay genuinely will not serve
-/// us (paywall/auth gate, pubkey/IP block) — a single CLOSED is proof,
-/// so these stamp the skip-list immediately. Everything else (generic
-/// `error:*`, "too many subscriptions") is TRANSIENT and frequently
+/// us (paywall/auth gate, pubkey/IP block, restricted access) — a single
+/// CLOSED is proof, so these stamp the skip-list immediately. Everything else
+/// (generic `error:*`, "too many subscriptions") is TRANSIENT and frequently
 /// reflects client-side concurrency (this app itself runs realtime
 /// subs + per-relay pagination pages + count backfills against the
 /// same relays simultaneously) — those require
@@ -75,7 +76,9 @@ pub fn is_refusal_message(message: &str) -> bool {
 /// threshold-of-2 refusal rule).
 pub fn is_structural_refusal(message: &str) -> bool {
     let m = message.trim().to_lowercase();
-    m.starts_with("auth-required") || m.starts_with("blocked:")
+    m.starts_with("auth-required")
+        || m.starts_with("blocked:")
+        || m.starts_with("restricted:")
 }
 
 /// R9: is this the NIP-42 gate specifically (`auth-required: ...`)? The one
@@ -114,8 +117,13 @@ pub fn set_auth_available(available: bool) {
     AUTH_CAPABLE.store(available, Ordering::SeqCst);
 }
 
-fn auth_available() -> bool {
+/// Runtime-free read of whether a signer (NIP-42 authenticator) is attached.
+pub fn is_auth_available() -> bool {
     AUTH_CAPABLE.load(Ordering::SeqCst)
+}
+
+fn auth_available() -> bool {
+    is_auth_available()
 }
 
 /// Relays with a NIP-42 authentication in flight: relay → mark expiry (ms).

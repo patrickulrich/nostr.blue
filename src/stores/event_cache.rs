@@ -132,10 +132,117 @@ pub fn drain_ingested_events() -> usize {
 }
 
 /// Ingest a verified event directly into [`NOTES`], [`ADDRESSABLES`], and
-/// specialized entity projections (`profiles`, `wot_store`). No-op if called
-/// outside a Dioxus runtime.
+/// specialized entity projections (`profiles`, `wot_store`, `feed_cache`),
+/// enforcing NIP-40 expiration, NIP-09 author-verified deletions, and NIP-62
+/// global (`ALL_RELAYS`) vanish purges. No-op if called outside a Dioxus runtime.
 pub fn ingest_event(event: &Event) {
     if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+
+    // NIP-40: never admit expired events into the reactive cache.
+    let now = nostr::types::Timestamp::from(crate::platform::timestamp::now_secs());
+    if event.is_expired_at(now) {
+        return;
+    }
+
+    // NIP-09: propagate author-verified deletions across NOTES, ADDRESSABLES,
+    // and feed_cache so deleted posts disappear without waiting for a reload.
+    if event.kind == Kind::EventDeletion {
+        let notes_store = NOTES.resolve();
+        let addr_store = ADDRESSABLES.resolve();
+        let mut deleted_ids: Vec<EventId> = Vec::new();
+        for tag in event.tags.iter() {
+            match tag.kind() {
+                "e" => {
+                    if let Some(target_id) = tag.content().and_then(|s| EventId::from_hex(s).ok()) {
+                        deleted_ids.push(target_id);
+                        if let Some(existing) = notes_store.peek_entry(&target_id)
+                            && existing.event.pubkey == event.pubkey
+                        {
+                            notes_store.remove_entry(&target_id);
+                        }
+                    }
+                }
+                "a" => {
+                    if let Some(coord) = tag
+                        .content()
+                        .and_then(|s| nostr::nips::nip01::Coordinate::from_kpi_format(s).ok())
+                        && coord.public_key == event.pubkey
+                    {
+                        let coord_key = format!(
+                            "{}:{}:{}",
+                            coord.kind.as_u16(),
+                            coord.public_key.to_hex(),
+                            coord.identifier
+                        );
+                        if let Some(existing) = addr_store.peek_entry(&coord_key)
+                            && existing.event.created_at <= event.created_at
+                        {
+                            let old_id = existing.event.id;
+                            addr_store.remove_entry(&coord_key);
+                            if notes_store
+                                .peek_entry(&old_id)
+                                .is_some_and(|e| e.event.pubkey == event.pubkey)
+                            {
+                                notes_store.remove_entry(&old_id);
+                            }
+                            deleted_ids.push(old_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !deleted_ids.is_empty() {
+            crate::stores::feed_cache::purge_deleted_optimistic(&deleted_ids, &event.pubkey);
+            #[cfg(feature = "web")]
+            {
+                let author = event.pubkey;
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "feed_cache_purge_deleted",
+                    async move {
+                        crate::stores::feed_cache::purge_deleted_events_for_author_db(
+                            deleted_ids,
+                            author,
+                        )
+                        .await;
+                    },
+                );
+            }
+        }
+        return;
+    }
+
+    // NIP-62: global Request to Vanish (`["relay", "ALL_RELAYS"]`) purges the
+    // author's cached notes, addressables, profile, and feed cache entries.
+    if event.kind.as_u16() == 62 {
+        if nostr::nips::nip62::is_valid_vanish_request_for_relay(event.tags.as_slice(), None) {
+            let author = event.pubkey;
+            let vanished_at = event.created_at;
+            NOTES.resolve().retain_entries(|_, v| {
+                !(v.event.pubkey == author
+                    && v.event.kind.as_u16() != 62
+                    && v.event.created_at <= vanished_at)
+            });
+            ADDRESSABLES.resolve().retain_entries(|_, v| {
+                !(v.event.pubkey == author
+                    && v.event.kind.as_u16() != 62
+                    && v.event.created_at <= vanished_at)
+            });
+            crate::stores::profiles::evict_profile(&author.to_hex());
+            crate::stores::feed_cache::purge_author_optimistic(&author, vanished_at.as_secs());
+            #[cfg(feature = "web")]
+            {
+                let vanished_secs = vanished_at.as_secs();
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "feed_cache_purge_vanished",
+                    async move {
+                        crate::stores::feed_cache::purge_author_db(author, vanished_secs).await;
+                    },
+                );
+            }
+        }
         return;
     }
 
@@ -274,5 +381,79 @@ mod tests {
         let len = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
         assert_eq!(len, INGEST_QUEUE_CAP);
         clear_event_cache();
+    }
+
+    #[test]
+    fn ingest_enforces_nip09_nip40_and_nip62_purges() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            clear_event_cache();
+            let alice = Keys::generate();
+            let mallory = Keys::generate();
+            let now = crate::platform::timestamp::now_secs();
+
+            // NIP-40 expired event is dropped on ingest.
+            let expired = EventBuilder::new(Kind::TextNote, "expired")
+                .tag(Tag::expiration(Timestamp::from(1_000)))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&expired);
+            assert!(peek_note(&expired.id).is_none());
+
+            // Valid note + profile inserted.
+            let note = EventBuilder::new(Kind::TextNote, "hello")
+                .custom_created_at(Timestamp::from(now.saturating_sub(20)))
+                .finalize(&alice)
+                .unwrap();
+            let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Alice"}"#)
+                .custom_created_at(Timestamp::from(now.saturating_sub(20)))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&note);
+            ingest_event(&profile);
+            assert!(peek_note(&note.id).is_some());
+            assert!(crate::stores::profiles::get_profile(&alice.public_key().to_hex()).is_some());
+
+            // Forged cross-author NIP-09 deletion must NOT purge Alice's note.
+            let forged_del = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(note.id))
+                .finalize(&mallory)
+                .unwrap();
+            ingest_event(&forged_del);
+            assert!(peek_note(&note.id).is_some());
+
+            // Author-verified NIP-09 deletion purges Alice's note.
+            let real_del = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(note.id))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&real_del);
+            assert!(peek_note(&note.id).is_none());
+
+            // Single-relay NIP-62 vanish must NOT purge Alice's profile/events.
+            let note2 = EventBuilder::new(Kind::TextNote, "stay")
+                .custom_created_at(Timestamp::from(now.saturating_sub(10)))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&note2);
+            let single_vanish = EventBuilder::new(Kind::Custom(62), "")
+                .tag(Tag::custom("relay", ["wss://one.example.com"]))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&single_vanish);
+            assert!(peek_note(&note2.id).is_some());
+
+            // Global NIP-62 ALL_RELAYS vanish purges Alice's notes AND profile.
+            let global_vanish = EventBuilder::new(Kind::Custom(62), "")
+                .tag(Tag::custom("relay", ["ALL_RELAYS"]))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&global_vanish);
+            assert!(peek_note(&note2.id).is_none());
+            assert!(crate::stores::profiles::get_profile(&alice.public_key().to_hex()).is_none());
+            clear_event_cache();
+        });
     }
 }

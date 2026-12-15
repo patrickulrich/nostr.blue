@@ -48,21 +48,28 @@ async fn add_specialty_relay(
         log::debug!("E2E mode: skipping external specialty relay {}", url);
         return Ok(false);
     }
+    let max_latency = if crate::stores::nostr_client::is_native_proxy_configured() {
+        None
+    } else {
+        Some(Duration::from_secs(5))
+    };
     let builder = client
         .add_relay(url)
-        .max_avg_latency(Some(Duration::from_secs(5)))
+        .max_avg_latency(max_latency)
         .verify_subscriptions(true)
         .ban_relay_on_mismatch(false)
         .adjust_retry_interval(true)
         .reconnect(true);
-    match caps {
-        Some(c) => builder.capabilities(c).await,
-        None => builder.await,
-    }
+    // Specialty relays MUST NOT carry WRITE capability by default (otherwise
+    // untargeted user broadcasts leak onto video/GIF/radio specialty relays).
+    let effective_caps =
+        caps.unwrap_or(RelayCapabilities::READ | RelayCapabilities::GOSSIP);
+    builder.capabilities(effective_caps).await
 }
 
 /// Add a P2P daemon relay using granular `AddRelay` options (preserving proxy
 /// and disabling idle sleep so persistent GiftWrap subscriptions stay live).
+/// Uses `GOSSIP` capability so public READ/WRITE broadcasts never touch P2P relays.
 async fn add_p2p_relay(
     client: &Client,
     url: RelayUrl,
@@ -71,9 +78,15 @@ async fn add_p2p_relay(
         log::debug!("E2E mode: skipping external P2P relay {}", url);
         return Ok(false);
     }
+    let max_latency = if crate::stores::nostr_client::is_native_proxy_configured() {
+        None
+    } else {
+        Some(Duration::from_secs(5))
+    };
     client
         .add_relay(url)
-        .max_avg_latency(Some(Duration::from_secs(5)))
+        .capabilities(RelayCapabilities::GOSSIP)
+        .max_avg_latency(max_latency)
         .verify_subscriptions(true)
         .ban_relay_on_mismatch(false)
         .adjust_retry_interval(true)
@@ -82,10 +95,8 @@ async fn add_p2p_relay(
         .await
 }
 /// Add relays temporarily, returning which ones were newly added.
-/// Uses SDK's add_relay() which returns `Result<bool, Error>`:
-/// - `Ok(true)`  → newly added
-/// - `Ok(false)` → already existed in the pool
-/// - `Err(_)`    → real failure (invalid URL, pool error, etc.)
+/// Uses `GOSSIP` capability so temporary poll/event relays never receive
+/// untargeted global READ/WRITE traffic.
 pub async fn add_relays(client: &Client, relay_urls: &[RelayUrl]) -> Vec<RelayUrl> {
     let mut added = Vec::new();
     for relay_url in relay_urls {
@@ -93,7 +104,11 @@ pub async fn add_relays(client: &Client, relay_urls: &[RelayUrl]) -> Vec<RelayUr
             log::debug!("E2E mode: skipping temporary external relay {}", relay_url);
             continue;
         }
-        match client.add_relay(relay_url.clone()).await {
+        match client
+            .add_relay(relay_url.clone())
+            .capabilities(RelayCapabilities::GOSSIP)
+            .await
+        {
             Ok(true) => {
                 log::debug!("Added temporary relay: {}", relay_url);
                 added.push(relay_url.clone());

@@ -258,27 +258,36 @@ pub fn active_room_relay_urls() -> HashSet<String> {
 /// ([`active_room_relay_urls`]); every other view registers here. Both exist
 /// for one reason: `coverage::cleanup_gossip_relays` must not sweep a
 /// GOSSIP-only relay a live subscription still targets.
-static VIEW_RELAYS_IN_USE: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+static VIEW_RELAYS_IN_USE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Exempt `urls` from the dormant-relay sweep until the matching
-/// [`release_view_relays`]. Register only relays the caller itself added
-/// (`RoomRelayMembership::newly_added`).
+/// [`release_view_relays`]. Reference-counted so two concurrent views sharing
+/// a relay do not clear each other's protection when one unmounts.
 pub fn retain_view_relays(urls: &[String]) {
     let mut held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.extend(normalize_relay_url_set(urls));
+    for url in normalize_relay_url_set(urls) {
+        *held.entry(url).or_insert(0) += 1;
+    }
 }
 
-/// Drop the exemption taken by [`retain_view_relays`]. Call once the relays
-/// were removed or the view no longer subscribes to them.
+/// Drop one exemption taken by [`retain_view_relays`]. Removes the relay only
+/// when its last retaining view releases it.
 pub fn release_view_relays(urls: &[String]) {
     let mut held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     for url in normalize_relay_url_set(urls) {
-        held.remove(&url);
+        if let Some(count) = held.get_mut(&url) {
+            if *count <= 1 {
+                held.remove(&url);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -290,7 +299,7 @@ pub fn active_view_relay_urls() -> HashSet<String> {
     let held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set.extend(held.iter().cloned());
+    set.extend(held.keys().cloned());
     set
 }
 

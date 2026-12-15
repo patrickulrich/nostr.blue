@@ -2008,12 +2008,45 @@ class MainActivity : WryActivity() {
         private const val NEST_CHANNEL_ID = "nostr_blue_nests"
         private const val NEST_NOTIFICATION_ID = 4102
 
-        private val driveHttpClient: okhttp3.OkHttpClient by lazy {
-            okhttp3.OkHttpClient.Builder()
+        @Volatile
+        private var driveHttpClient: okhttp3.OkHttpClient = buildDriveHttpClient(null)
+
+        private fun buildDriveHttpClient(proxy: java.net.Proxy?): okhttp3.OkHttpClient {
+            val builder = okhttp3.OkHttpClient.Builder()
                 .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                 .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                 .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
+            if (proxy != null) {
+                builder.proxy(proxy)
+            }
+            return builder.build()
+        }
+
+        private fun parseJavaProxy(spec: String?): java.net.Proxy? {
+            val trimmed = spec?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.startsWith("onion://")) {
+                return null
+            }
+            val (proxyType, hostPort) = when {
+                trimmed.startsWith("http://") -> java.net.Proxy.Type.HTTP to trimmed.removePrefix("http://")
+                trimmed.startsWith("socks5h://") -> java.net.Proxy.Type.SOCKS to trimmed.removePrefix("socks5h://")
+                trimmed.startsWith("socks5://") -> java.net.Proxy.Type.SOCKS to trimmed.removePrefix("socks5://")
+                else -> java.net.Proxy.Type.SOCKS to trimmed
+            }
+            val clean = hostPort.trimEnd('/')
+            val colon = clean.lastIndexOf(':')
+            if (colon <= 0) return null
+            val host = clean.substring(0, colon).trim('[', ']')
+            val port = clean.substring(colon + 1).toIntOrNull() ?: return null
+            if (port !in 1..65535 || host.isEmpty()) return null
+            return java.net.Proxy(proxyType, java.net.InetSocketAddress.createUnresolved(host, port))
+        }
+
+        @JvmStatic
+        fun setOkHttpProxy(spec: String?) {
+            val proxy = parseJavaProxy(spec)
+            driveHttpClient = buildDriveHttpClient(proxy)
+            WavlakeClient.setProxy(proxy)
         }
 
         private fun jsonError(msg: String?): String =

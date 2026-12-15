@@ -233,12 +233,16 @@ impl NotificationDispatcher {
                                             }
                                         }
                                         // NIP-42: track the relay's auth
-                                        // handshake so an auth-required refusal
-                                        // is not stamped while the SDK is
-                                        // mid-authentication.
+                                        // handshake ONLY for auto-approved
+                                        // relays so an unapproved relay's AUTH
+                                        // challenge never suppresses refusal
+                                        // tracking. Interactive approvals mark
+                                        // auth-in-flight upon user approval.
                                         match message.as_ref() {
                                             RelayMessage::Auth { .. } => {
-                                                crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                                if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
+                                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                                }
                                             }
                                             RelayMessage::Ok { status: true, .. } => {
                                                 if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
@@ -250,15 +254,21 @@ impl NotificationDispatcher {
                                                 status: false,
                                                 message,
                                                 ..
-                                            } if message
-                                                .trim()
-                                                .to_ascii_lowercase()
-                                                .starts_with("rate-limited:") =>
-                                            {
-                                                crate::stores::relay::refusal::record_rate_limit(
-                                                    &relay_url,
-                                                    crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
-                                                );
+                                            } => {
+                                                let lower = message.trim().to_ascii_lowercase();
+                                                if lower.starts_with("rate-limited:") {
+                                                    crate::stores::relay::refusal::record_rate_limit(
+                                                        &relay_url,
+                                                        crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                                    );
+                                                }
+                                                if lower.contains("auth")
+                                                    || lower.starts_with("restricted:")
+                                                    || lower.starts_with("blocked:")
+                                                    || lower.starts_with("invalid:")
+                                                {
+                                                    let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -460,7 +470,9 @@ impl NotificationDispatcher {
                             // NIP-42 auth handshake tracking (see the native loop).
                             match message.as_ref() {
                                 RelayMessage::Auth { .. } => {
-                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                    if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
+                                        crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                    }
                                 }
                                 RelayMessage::Ok { status: true, .. } => {
                                     if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
@@ -472,15 +484,21 @@ impl NotificationDispatcher {
                                     status: false,
                                     message,
                                     ..
-                                } if message
-                                    .trim()
-                                    .to_ascii_lowercase()
-                                    .starts_with("rate-limited:") =>
-                                {
-                                    crate::stores::relay::refusal::record_rate_limit(
-                                        &relay_url,
-                                        crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
-                                    );
+                                } => {
+                                    let lower = message.trim().to_ascii_lowercase();
+                                    if lower.starts_with("rate-limited:") {
+                                        crate::stores::relay::refusal::record_rate_limit(
+                                            &relay_url,
+                                            crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                        );
+                                    }
+                                    if lower.contains("auth")
+                                        || lower.starts_with("restricted:")
+                                        || lower.starts_with("blocked:")
+                                        || lower.starts_with("invalid:")
+                                    {
+                                        let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                    }
                                 }
                                 _ => {}
                             }

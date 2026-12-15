@@ -82,6 +82,8 @@ pub mod nwc_setup_modal;
 pub mod offline_download_indicator;
 pub mod offline_banner;
 pub use offline_banner::OfflineBanner;
+pub mod relay_auth_banner;
+pub use relay_auth_banner::RelayAuthBanner;
 pub mod feed_type_dropdown;
 pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;

@@ -112,12 +112,35 @@ fn inbox_relays_from(
     nip17::extract_relay_list(&newest).collect()
 }
 
-/// The recipient's DM inbox relays (NIP-17 kind 10050), newest list first
-/// from the local database, then the general pool, then the indexers — the
-/// only path that reaches DISCOVERY-only relays. Empty when the recipient
-/// has published no inbox list: NIP-17 says such a user is not ready to
-/// receive messages and clients must not try.
-async fn recipient_inbox_relays(
+/// How long a recipient's cached kind-10050 DM inbox relay list is considered
+/// fresh before triggering a background refresh from relays/indexers.
+const RECIPIENT_INBOX_REFRESH_TTL: Duration = Duration::from_secs(15 * 60);
+
+static RECIPIENT_INBOX_REFRESHED: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PublicKey, instant::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn recipient_inbox_needs_refresh(pk: &PublicKey) -> bool {
+    let map = RECIPIENT_INBOX_REFRESHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.get(pk) {
+        Some(ts) => ts.elapsed() >= RECIPIENT_INBOX_REFRESH_TTL,
+        None => true,
+    }
+}
+
+fn mark_recipient_inbox_refreshed(pk: PublicKey) {
+    let mut map = RECIPIENT_INBOX_REFRESHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1_024 {
+        map.retain(|_, ts| ts.elapsed() < RECIPIENT_INBOX_REFRESH_TTL);
+    }
+    map.insert(pk, instant::Instant::now());
+}
+
+async fn fetch_recipient_inbox_relays_network(
     client: &nostr_sdk::client::Client,
     recipient_pk: PublicKey,
 ) -> Vec<nostr::types::url::RelayUrl> {
@@ -125,20 +148,9 @@ async fn recipient_inbox_relays(
         .author(recipient_pk)
         .kind(Kind::InboxRelays)
         .limit(1);
-
-    let cached_events = client
-        .database()
-        .query(filter.clone())
-        .await
-        .unwrap_or_default();
-    let cached = inbox_relays_from(cached_events);
-    if !cached.is_empty() {
-        return cached;
-    }
-
-    match nostr_client::fetch_with_client(
+    let relays = match nostr_client::fetch_with_client(
         client,
-        nostr_client::FetchTarget::Auto(vec![filter.clone()]),
+        nostr_client::FetchTarget::Auto(vec![filter]),
         nostr_client::FetchProfile::Fast,
     )
     .await
@@ -152,7 +164,47 @@ async fn recipient_inbox_relays(
             }
         }
         _ => recipient_inbox_relays_from_indexers(client, recipient_pk).await,
+    };
+    mark_recipient_inbox_refreshed(recipient_pk);
+    relays
+}
+
+/// The recipient's DM inbox relays (NIP-17 kind 10050), newest list first
+/// from the local database (with a 15-minute TTL background refresh so updated
+/// kind-10050 lists are picked up), then the general pool, then the indexers —
+/// the only path that reaches DISCOVERY-only relays. Empty when the recipient
+/// has published no inbox list: NIP-17 says such a user is not ready to
+/// receive messages and clients must not try.
+async fn recipient_inbox_relays(
+    client: &nostr_sdk::client::Client,
+    recipient_pk: PublicKey,
+) -> Vec<nostr::types::url::RelayUrl> {
+    let filter = Filter::new()
+        .author(recipient_pk)
+        .kind(Kind::InboxRelays)
+        .limit(1);
+
+    let cached_events = client
+        .database()
+        .query(filter)
+        .await
+        .unwrap_or_default();
+    let cached = inbox_relays_from(cached_events);
+    if !cached.is_empty() {
+        if recipient_inbox_needs_refresh(&recipient_pk) {
+            mark_recipient_inbox_refreshed(recipient_pk);
+            let client_bg = client.clone();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "dm_recipient_inbox_refresh",
+                async move {
+                    let _ = fetch_recipient_inbox_relays_network(&client_bg, recipient_pk).await;
+                },
+            );
+        }
+        return cached;
     }
+
+    fetch_recipient_inbox_relays_network(client, recipient_pk).await
 }
 
 async fn recipient_inbox_relays_from_indexers(

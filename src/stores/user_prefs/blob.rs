@@ -211,7 +211,9 @@ impl PrefsBlob for UserPrefsBlob {
 
     /// Snapshot current GlobalSignals into a [`UserPrefsBlob`].
     fn snapshot() -> Self {
-        let settings = crate::stores::settings_store::SETTINGS.read().clone();
+        let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
+        // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
+        settings.proxy_url = None;
         let sidebar = SidebarPreferencesData {
             items_order: crate::stores::sidebar_store::SIDEBAR_ITEMS.read().clone(),
             items_per_page: *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.read(),
@@ -260,8 +262,10 @@ impl PrefsBlob for UserPrefsBlob {
     /// sub-field writes to the corresponding signal + handles side effects
     /// (theme apply, cache write, etc.).
     fn apply(&self, source: BlobSource) {
-        // Settings + side effects.
-        let settings = self.settings.clone();
+        // Settings + side effects. Preserve device-local proxy_url so a synced
+        // blob from another device never overwrites or disables Tor/SOCKS5.
+        let mut settings = self.settings.clone();
+        settings.proxy_url = crate::stores::settings_store::load_device_proxy_url();
         let theme = match settings.theme.as_str() {
             "light" => crate::stores::theme_store::Theme::Light,
             "dark" => crate::stores::theme_store::Theme::Dark,

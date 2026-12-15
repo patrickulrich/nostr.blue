@@ -35,6 +35,8 @@ pub struct RelayListMetadata {
     pub dm_relays: Vec<String>,
     #[serde(default)]
     pub updated_at: u64,
+    #[serde(default)]
+    pub dm_relays_updated_at: u64,
 }
 /// Current user's relay metadata
 pub static USER_RELAY_METADATA: GlobalSignal<Option<RelayListMetadata>> = Signal::global(|| None);
@@ -152,6 +154,7 @@ pub fn reset_general_relays_to_default() {
                 relays: default_relays(),
                 dm_relays: default_dm_relays(),
                 updated_at: 0,
+                dm_relays_updated_at: 0,
             });
         }
     }
@@ -166,6 +169,7 @@ pub fn reset_dm_relays_to_default() {
                 relays: default_relays(),
                 dm_relays: default_dm_relays(),
                 updated_at: 0,
+                dm_relays_updated_at: 0,
             });
         }
     }
@@ -300,11 +304,15 @@ pub async fn fetch_relay_list(
     let mut relays = Vec::new();
     let mut dm_relays = Vec::new();
     let mut updated_at = 0u64;
+    let mut dm_relays_updated_at = 0u64;
     match result_10002 {
         Ok(events) => {
             let event_count = events.len();
             log::info!("Received {} kind 10002 events", event_count);
-            if let Some(event) = events.into_iter().next() {
+            if let Some(event) = events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            {
                 log::info!("Parsing kind 10002 event with {} tags", event.tags.len());
                 relays = parse_relay_list_event(&event);
                 updated_at = event.created_at.as_secs();
@@ -329,10 +337,13 @@ pub async fn fetch_relay_list(
         Ok(events) => {
             let event_count = events.len();
             log::info!("Received {} kind 10050 events", event_count);
-            if let Some(event) = events.into_iter().next() {
+            if let Some(event) = events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            {
                 log::info!("Parsing kind 10050 event with {} tags", event.tags.len());
                 dm_relays = parse_dm_relay_list(&event);
-                updated_at = updated_at.max(event.created_at.as_secs());
+                dm_relays_updated_at = event.created_at.as_secs();
                 log::info!("Parsed {} DM relays from kind 10050", dm_relays.len());
                 for relay in &dm_relays {
                     log::debug!("  - {}", relay);
@@ -352,6 +363,7 @@ pub async fn fetch_relay_list(
         relays,
         dm_relays,
         updated_at,
+        dm_relays_updated_at,
     })
 }
 /// Publish relay list (kind 10002) using rust-nostr's EventBuilder
@@ -597,6 +609,7 @@ async fn apply_metadata_relays_to_pool(client: &Client, metadata: &RelayListMeta
 /// client (e.g. after a native SOCKS5/Tor proxy change) and restart the live
 /// relay-list subscription on the new client.
 pub async fn reapply_cached_relays_to_client(client: Arc<Client>) {
+    crate::services::admission_policy::refresh_relay_mirrors();
     let cached_metadata = USER_RELAY_METADATA.peek().clone();
     if let Some(metadata) = cached_metadata {
         apply_metadata_relays_to_pool(&client, &metadata).await;
@@ -625,15 +638,15 @@ async fn init_relay_lists_for_pubkey(
                 metadata.relays.len(),
                 metadata.dm_relays.len()
             );
-            apply_metadata_relays_to_pool(&client, &metadata).await;
-
-            // v3 tripwire: if this write ever panics with AlreadyBorrowed
-            // again, the PANIC CONTEXT open-span set names this site.
+            // Update the signal and AUTH mirror BEFORE adding/connecting the
+            // newly discovered user relays so early NIP-42 AUTH challenges on
+            // newly added relays immediately see Tier 1 approval.
             {
                 let _span = crate::platform::perf::begin("sigwrite:USER_RELAY_METADATA_apply");
-                *USER_RELAY_METADATA.write() = Some(metadata);
+                *USER_RELAY_METADATA.write() = Some(metadata.clone());
             }
             crate::services::admission_policy::refresh_relay_mirrors();
+            apply_metadata_relays_to_pool(&client, &metadata).await;
             crate::services::search_relays::invalidate_search_relay_cache().await;
             log::debug!("Invalidated search relay cache after NIP-65 update");
             Ok(())
@@ -666,6 +679,7 @@ async fn init_relay_lists_for_pubkey(
                 relays: default_relays(),
                 dm_relays: default_dm_relays(),
                 updated_at: 0,
+                dm_relays_updated_at: 0,
             };
             // v3 tripwire (see the Ok arm above).
             {
@@ -1400,58 +1414,71 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
         .iter()
         .partition(|e| matches!(e.kind.as_u16(), 10002 | 10050));
     apply_own_nip51_lists(private_events.into_iter().cloned().collect()).await;
-    let mut found_relay_list = false;
-    let mut found_inbox = false;
-    let mut updated_metadata: Option<RelayListMetadata> = None;
+    let mut best_10002: Option<&nostr::event::Event> = None;
+    let mut best_10050: Option<&nostr::event::Event> = None;
     for event in public_events {
-        match event.kind.as_u16() {
-            10002 if !found_relay_list => {
-                found_relay_list = true;
-                let parsed = parse_relay_list_event(event);
-                if !parsed.is_empty() {
-                    let current = USER_RELAY_METADATA.read().clone();
-                    match current {
-                        Some(ref m)
-                            if m.updated_at
-                                >= event.created_at.as_secs() =>
-                        {}
-                        _ => {
-                            let mut metadata = current.unwrap_or_default();
-                            metadata.relays = parsed;
-                            metadata.updated_at = event.created_at.as_secs();
-                            updated_metadata = Some(metadata.clone());
-                            *USER_RELAY_METADATA.write() = Some(metadata);
-                            log::info!(
-                                "Updated relay list from indexer backup"
-                            );
-                        }
-                    }
-                }
+        let slot = match event.kind.as_u16() {
+            10002 => &mut best_10002,
+            10050 => &mut best_10050,
+            _ => continue,
+        };
+        let replace = match slot {
+            None => true,
+            Some(prev) => {
+                event.created_at > prev.created_at
+                    || (event.created_at == prev.created_at && event.id < prev.id)
             }
-            10050 if !found_inbox => {
-                found_inbox = true;
-                // Same parser as the primary path: NIP-17 `relay` tags plus
-                // legacy `r` tags. The backup previously filtered on `"r"`
-                // only, so every current-format inbox list was skipped here.
-                let dm_relays = parse_dm_relay_list(event);
-                if !dm_relays.is_empty() {
-                    let current_dm = get_dm_relays_10050_only();
-                    if current_dm.is_empty() {
-                        let mut metadata =
-                            USER_RELAY_METADATA.read().clone().unwrap_or_default();
-                        metadata.dm_relays = dm_relays;
-                        updated_metadata = Some(metadata.clone());
-                        *USER_RELAY_METADATA.write() = Some(metadata);
-                        log::info!(
-                            "Updated DM relays from indexer backup"
-                        );
-                    }
-                }
+        };
+        if replace {
+            *slot = Some(event);
+        }
+    }
+    let found_relay_list = best_10002.is_some();
+    let found_inbox = best_10050.is_some();
+    let mut updated_metadata: Option<RelayListMetadata> = None;
+    if let Some(event) = best_10002 {
+        let parsed = parse_relay_list_event(event);
+        if !parsed.is_empty() {
+            let current = USER_RELAY_METADATA.read().clone();
+            let event_ts = event.created_at.as_secs();
+            let current_ts = current.as_ref().map(|m| m.updated_at).unwrap_or(0);
+            if event_ts > current_ts {
+                let mut metadata = current.unwrap_or_default();
+                metadata.relays = parsed;
+                metadata.updated_at = event_ts;
+                updated_metadata = Some(metadata.clone());
+                *USER_RELAY_METADATA.write() = Some(metadata);
+                log::info!("Updated relay list from indexer backup");
             }
-            _ => {}
+        }
+    }
+    if let Some(event) = best_10050 {
+        // Same parser as the primary path: NIP-17 `relay` tags plus legacy `r`
+        // tags, gated on its own `dm_relays_updated_at` timestamp.
+        let dm_relays = parse_dm_relay_list(event);
+        if !dm_relays.is_empty() {
+            let current = USER_RELAY_METADATA.read().clone();
+            let event_ts = event.created_at.as_secs();
+            let current_dm_ts = current
+                .as_ref()
+                .map(|m| m.dm_relays_updated_at)
+                .unwrap_or(0);
+            let current_dm_empty = current
+                .as_ref()
+                .map(|m| m.dm_relays.is_empty())
+                .unwrap_or(true);
+            if current_dm_empty || event_ts > current_dm_ts {
+                let mut metadata = current.unwrap_or_default();
+                metadata.dm_relays = dm_relays;
+                metadata.dm_relays_updated_at = event_ts;
+                updated_metadata = Some(metadata.clone());
+                *USER_RELAY_METADATA.write() = Some(metadata);
+                log::info!("Updated DM relays from indexer backup");
+            }
         }
     }
     if let Some(ref metadata) = updated_metadata {
+        crate::services::admission_policy::refresh_relay_mirrors();
         apply_metadata_relays_to_pool(&client, metadata).await;
         client.connect().await;
     }
@@ -1889,6 +1916,7 @@ pub async fn start_relay_list_subscription() {
                     *USER_RELAY_METADATA.write() = Some(metadata);
                 }
                 crate::services::admission_policy::refresh_relay_mirrors();
+                client.connect().await;
                 super::persistence::persist_public_relay_lists();
                 crate::services::search_relays::invalidate_search_relay_cache().await;
                 log::info!("Invalidated search relay cache after NIP-65 update");

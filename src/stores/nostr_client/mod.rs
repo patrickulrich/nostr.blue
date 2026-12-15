@@ -58,6 +58,7 @@ mod custom_nips;
 pub mod compat;
 pub mod edits;
 mod error;
+mod expiration_db;
 pub mod eose;
 pub mod ephemeral;
 pub mod facade;
@@ -667,42 +668,54 @@ async fn open_shared_database() -> Result<Arc<dyn NostrDatabase>, String> {
             log::info!("[db-recovery] boot probes passed (read + write + full sweep)");
         }
 
-        Ok(Arc::new(db))
+        Ok(Arc::new(expiration_db::ExpirationFilterDatabase::new(db)))
     }
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
     {
-        let db_path = crate::platform::storage::data_dir().join("nostr-blue-ndb");
-        std::fs::create_dir_all(&db_path)
-            .map_err(|e| format!("Failed to create NDB dir: {}", e))?;
-        let db_path_str = db_path.to_string_lossy().to_string();
+        let data_dir = crate::platform::storage::data_dir();
+        let db_path = data_dir.join("nostr-blue-ndb");
+        let policy_path = data_dir.join("nostr-blue-ndb-policy.sqlite3");
 
-        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
-        let wake_tx = std::sync::Mutex::new(wake_tx);
+        let (policy_db, raw_db, wake_rx) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            crate::stores::ndb::policy_db::PolicyNdbDatabase::<NdbDatabase>::apply_pending_wipe_before_open(
+                &db_path,
+                &policy_path,
+            );
+            std::fs::create_dir_all(&db_path)
+                .map_err(|e| format!("Failed to create NDB dir: {}", e))?;
+            let db_path_str = db_path.to_string_lossy().to_string();
 
-        // Mapsize is a virtual-address reservation, not committed RAM.
-        // On Android the full 1 TiB reservation can fail (the
-        // "mdb_env_open failed, error 12" lines) — nostrdb's Ndb::new
-        // then halves the mapsize and retries down to a 512 MiB floor
-        // (nostrdb-0.9.0 src/ndb.rs), so a smaller-but-workable map is
-        // expected there. Do not gate ndb off mobile for this.
-        let config = nostrdb::Config::new()
-            .set_ingester_threads(2)
-            .set_mapsize(1024usize * 1024 * 1024 * 1024)
-            .set_sub_callback(move |_sub_id: u64| {
-                let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
-            });
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+            let wake_tx = std::sync::Mutex::new(wake_tx);
 
-        let ndb = nostrdb::Ndb::new(&db_path_str, &config)
-            .map_err(|e| format!("Failed to open NDB: {}", e))?;
-        let database = NdbDatabase::from(ndb);
+            // Mapsize is a virtual-address reservation, not committed RAM.
+            // On Android the full 1 TiB reservation can fail (the
+            // "mdb_env_open failed, error 12" lines) — nostrdb's Ndb::new
+            // then halves the mapsize and retries down to a 512 MiB floor
+            // (nostrdb-0.9.0 src/ndb.rs), so a smaller-but-workable map is
+            // expected there. Do not gate ndb off mobile for this.
+            let config = nostrdb::Config::new()
+                .set_ingester_threads(2)
+                .set_mapsize(1024usize * 1024 * 1024 * 1024)
+                .set_sub_callback(move |_sub_id: u64| {
+                    let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                });
 
-        let raw_db = database.clone();
+            let ndb = nostrdb::Ndb::new(&db_path_str, &config)
+                .map_err(|e| format!("Failed to open NDB: {}", e))?;
+            let database = NdbDatabase::from(ndb);
+            let raw_db = database.clone();
+            let policy_db =
+                crate::stores::ndb::policy_db::PolicyNdbDatabase::open(database, &policy_path);
+            Ok((policy_db, raw_db, wake_rx))
+        })
+        .await
+        .map_err(|e| format!("NDB open task panicked: {e}"))??;
+
         crate::stores::ndb::set_ndb(raw_db)
             .map_err(|_| "NDB already initialized".to_string())?;
         crate::stores::ndb::worker::set_wake_receiver(wake_rx);
 
-        let policy_path = crate::platform::storage::data_dir().join("nostr-blue-ndb-policy.sqlite3");
-        let policy_db = crate::stores::ndb::policy_db::PolicyNdbDatabase::open(database, &policy_path);
         Ok(Arc::new(policy_db))
     }
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "native")))]
@@ -845,13 +858,74 @@ pub fn is_native_proxy_configured() -> bool {
     }
 }
 
+/// Maximum average relay latency budget: disabled (`None`) while a native
+/// SOCKS5/Tor proxy is active so `.onion` relays (commonly 2-8s over Tor
+/// circuits) are never dropped by the 2s clearnet cap.
+pub fn active_max_avg_latency() -> Option<Duration> {
+    if is_native_proxy_configured() {
+        None
+    } else {
+        Some(Duration::from_secs(2))
+    }
+}
+
+/// Build [`nostr_sdk::relay::RelayOptions`] carrying the active native
+/// SOCKS5/Tor proxy (when configured) and proxy-aware latency limits.
+/// Used by standalone transports (`NostrConnect`, `NostrWalletConnect`).
+pub fn active_relay_options_with_proxy() -> nostr_sdk::relay::RelayOptions {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut opts = nostr_sdk::relay::RelayOptions::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((addr, onion_only)) = PROXY_URL_MIRROR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .and_then(parse_proxy_config)
+    {
+        let proxy = if onion_only {
+            nostr_sdk::proxy::Proxy::onion(addr)
+        } else {
+            nostr_sdk::proxy::Proxy::all(addr)
+        };
+        opts = opts.proxy(proxy).max_avg_latency(None);
+    }
+    opts
+}
+
+/// Attach the active native SOCKS5/Tor proxy (if configured) to a
+/// [`nostr_sdk::client::ClientBuilder`]. Shared by `base_client_builder` and
+/// `ephemeral_client`.
+pub(crate) fn apply_proxy_to_client_builder(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    mut builder: nostr_sdk::client::ClientBuilder,
+) -> nostr_sdk::client::ClientBuilder {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((addr, onion_only)) = PROXY_URL_MIRROR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .and_then(parse_proxy_config)
+    {
+        let proxy = if onion_only {
+            nostr_sdk::proxy::Proxy::onion(addr)
+        } else {
+            nostr_sdk::proxy::Proxy::all(addr)
+        };
+        builder = builder.proxy(proxy);
+    }
+    builder
+}
+
 /// Rebuild the active Nostr client so a changed native SOCKS5/Tor proxy takes
 /// effect immediately while preserving any attached signer.
 pub async fn apply_proxy_change() -> std::result::Result<(), String> {
     if get_client().is_none() {
         return Ok(());
     }
-    let authenticator = get_signer().map(|s| crate::stores::signer::BlueAuthenticator(s.as_nostr_signer()));
+    let cached_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok());
+    let authenticator = get_signer()
+        .map(|s| crate::stores::signer::BlueAuthenticator::new(s.as_nostr_signer(), cached_pk));
     let new_client = rebuild_client(authenticator).await?;
     crate::stores::relay::nip65::reapply_cached_relays_to_client(new_client).await;
     Ok(())
@@ -897,27 +971,24 @@ fn base_client_builder(
         // (the SDK's match includes `since`, so stored-event delivery on
         // `since`-bearing live subs bans the relay terminally).
         .ban_relay_on_mismatch(false)
-        .max_avg_latency(Duration::from_secs(2))
         .sleep_when_idle(SleepWhenIdle::Enabled {
             timeout: Duration::from_secs(30),
         })
         .monitor(shared.monitor.clone())
         .relay_limits(crate::services::admission_policy::relay_limits())
         .admit_policy(NostrBlueAdmissionPolicy);
+    if let Some(max_latency) = active_max_avg_latency() {
+        builder = builder.max_avg_latency(max_latency);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((addr, onion_only)) = native_proxy_cfg {
-        let proxy = if onion_only {
-            nostr_sdk::proxy::Proxy::onion(addr)
-        } else {
-            nostr_sdk::proxy::Proxy::all(addr)
-        };
         log::info!(
             "Configuring native relay SOCKS5 proxy: {} (onion_only={})",
             addr,
             onion_only
         );
-        builder = builder.proxy(proxy);
     }
+    builder = apply_proxy_to_client_builder(builder);
     // Cap the pool at 100 relays on WASM. The browser WebSocket limit
     // is ~200/tab; 100 leaves headroom for other consumers (HLS audio,
     // nests, service worker). SleepWhenIdle(30s) closes idle relay
@@ -946,7 +1017,7 @@ async fn bootstrap_relay_pool(client: &Client) {
         log::info!("E2E mode active: routing all bootstrap + discovery traffic to {e2e_url}");
         let status = match client
             .add_relay(&e2e_url)
-            .max_avg_latency(Some(Duration::from_secs(2)))
+            .max_avg_latency(active_max_avg_latency())
             .verify_subscriptions(true)
             .ban_relay_on_mismatch(false)
             .adjust_retry_interval(true)
@@ -979,7 +1050,7 @@ async fn bootstrap_relay_pool(client: &Client) {
                 async move {
                     match client
                         .add_relay(url)
-                        .max_avg_latency(Some(Duration::from_secs(2)))
+                        .max_avg_latency(active_max_avg_latency())
                         .verify_subscriptions(true)
                         .ban_relay_on_mismatch(false)
                         .adjust_retry_interval(true)
@@ -1203,10 +1274,36 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     crate::stores::relay::refusal::reset_for_session(true);
     log::info!("Setting signer: {}", signer.backend_name());
     get_client().ok_or("Client not initialized")?;
-    let nostr_signer = signer.as_nostr_signer();
-    rebuild_client(Some(crate::stores::signer::BlueAuthenticator(nostr_signer))).await?;
+
+    // Set signer signals, load persisted per-account AUTH decisions, and sync
+    // the admission policy's AUTH mirror BEFORE rebuilding the client so early
+    // NIP-42 AUTH challenges during `bootstrap_relay_pool` / `connect` never
+    // race a stale logged-out mirror.
+    let prev_has_signer = *HAS_SIGNER.peek();
+    let prev_signer = CURRENT_SIGNER.peek().clone();
+    let cached_pubkey_hex = crate::stores::auth_store::get_pubkey();
+    let cached_pk = cached_pubkey_hex
+        .as_deref()
+        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
+    if let Some(ref pk_hex) = cached_pubkey_hex {
+        crate::stores::relay::auth_coordinator::load_for_account(pk_hex);
+    }
     *HAS_SIGNER.write() = true;
     *CURRENT_SIGNER.write() = Some(signer.clone());
+    crate::services::admission_policy::refresh_relay_mirrors();
+
+    let nostr_signer = signer.as_nostr_signer();
+    if let Err(e) = rebuild_client(Some(crate::stores::signer::BlueAuthenticator::new(
+        nostr_signer,
+        cached_pk,
+    )))
+    .await
+    {
+        *HAS_SIGNER.write() = prev_has_signer;
+        *CURRENT_SIGNER.write() = prev_signer;
+        crate::services::admission_policy::refresh_relay_mirrors();
+        return Err(e);
+    }
     // Relay setup (connect, NIP-65 fetch, add user relays) and pinned-notes
     // loading are handled sequentially in `run_post_login_init` — NOT here.
     spawn_forever(async move {
@@ -1220,6 +1317,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
 /// Switch to read-only mode (removes signer)
 pub async fn set_read_only() -> std::result::Result<(), String> {
     log::info!("Switching to read-only mode");
+    crate::stores::relay::auth_coordinator::reset_for_logout();
     crate::stores::relay::refusal::reset_for_session(false);
     get_client().ok_or("Client not initialized")?;
     // Deliver the publish queue while the signer's relay pool still exists:

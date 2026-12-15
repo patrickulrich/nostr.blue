@@ -84,8 +84,11 @@ pub async fn publish_vanish_request_scoped(
     let event_id = event.id.to_hex();
 
     // Record locally first so native PolicyNdbDatabase / web SQLite suppresses
-    // the vanished author's cached events immediately.
+    // the vanished author's cached events immediately, and propagate through
+    // event_cache so in-memory caches (`NOTES`, `ADDRESSABLES`, `profiles`,
+    // `feed_cache`) purge matching entries without waiting for a reload.
     let _ = client.database().save_event(&event).await;
+    crate::stores::event_cache::enqueue_ingested_event(event.clone());
 
     // Ensure every target relay is added and connected, then send directly so
     // the caller sees real relay OK/rejection compliance before logging out.
@@ -97,7 +100,13 @@ pub async fn publish_vanish_request_scoped(
         let ev_clone = event.clone();
         futs.push(async move {
             let url_str = url.to_string();
-            let _ = client_clone.add_relay(url.clone()).await;
+            let _ = client_clone
+                .add_relay(url.clone())
+                .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+                .await;
+            let _ = client_clone
+                .try_connect_relay(url.clone(), std::time::Duration::from_secs(5))
+                .await;
             #[allow(clippy::disallowed_methods)]
             // NIP-62 compliance check requires per-relay OK acknowledgment before wiping local state.
             match client_clone

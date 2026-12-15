@@ -20,10 +20,9 @@
 use super::eose;
 use super::error::Error;
 use super::fetching::fetch_event_targeted;
+use super::signals::get_client;
 use crate::utils::nips::nip19::parse_event_id;
-use super::signals::NOSTR_CLIENT;
 use crate::stores::relay;
-use dioxus::prelude::ReadableExt;
 use nostr::filter::{Filter, MatchEventOptions};
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::Nip19;
@@ -218,7 +217,7 @@ pub async fn fetch(
     // relays are applied fire against an incomplete pool. No-op when logged
     // out. (See AGENTS.md "Signer & Relay Readiness Gating".)
     relay::wait_for_user_relays(USER_RELAYS_GATE_TIMEOUT, "nostr_client::facade::fetch").await;
-    let client: std::sync::Arc<Client> = NOSTR_CLIENT.peek().clone().ok_or(Error::NotInitialized)?;
+    let client: std::sync::Arc<Client> = get_client().ok_or(Error::NotInitialized)?;
     fetch_with_client(&client, target.into(), profile).await
 }
 
@@ -332,14 +331,17 @@ pub async fn fetch_event_by_id(
             // no validation of their own and relays are untrusted: kind,
             // author AND `d` must all match, else a relay can satisfy any
             // lookup with an arbitrary event carrying the same `d` value.
+            let requested_kind = Kind::from(kind);
             let event = event.filter(|ev| {
-                ev.kind.as_u16() == kind
+                ev.kind == requested_kind
                     && author.is_ok_and(|a| ev.pubkey == a)
-                    && match identifier.as_str() {
-                        // Replaceable kinds carry no `d`: an absent
-                        // identifier still matches an empty request.
-                        "" => true,
-                        d => ev.tags.identifier().map(|v| v.as_str() == d).unwrap_or(false),
+                    && if requested_kind.is_addressable() {
+                        // Addressable kinds (30000..40000): `d` tag must match
+                        // verbatim, including when `identifier` is empty.
+                        ev.tags.identifier().as_deref().unwrap_or("")
+                            == identifier.as_str()
+                    } else {
+                        true
                     }
             });
             Ok(event.map(|event| LocatedEvent {

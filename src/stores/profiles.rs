@@ -803,6 +803,27 @@ pub fn cache_profile(pubkey: &str, metadata: &Metadata, event_created_at: Option
     bump_cache_version();
 }
 
+/// Evict a single profile from `PROFILE_CACHE` and `PROFILE_REGISTRY` (e.g., on
+/// NIP-62 request-to-vanish). No-op if called outside a Dioxus runtime.
+pub fn evict_profile(pubkey: &str) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let removed = if PROFILE_CACHE.peek().peek(pubkey).is_some() {
+        PROFILE_CACHE.write().pop(pubkey).is_some()
+    } else {
+        false
+    };
+    {
+        use crate::stores::entity_store::EntityStoreExt;
+        let key = pubkey.to_string();
+        PROFILE_REGISTRY.resolve().remove_entry(&key);
+    }
+    if removed {
+        bump_cache_version();
+    }
+}
+
 /// Ingest a kind-0 metadata event directly into `PROFILE_CACHE` and
 /// `PROFILE_REGISTRY` (newest-wins by `event_created_at`). Called by the
 /// central `event_cache::ingest_event` funnel on the Dioxus runtime.

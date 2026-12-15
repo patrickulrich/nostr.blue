@@ -94,8 +94,10 @@ pub async fn connect_nwc(
     })?;
     // Use a 60-second NWC request timeout so multi-hop Lightning routes and
     // Mostro hold invoices don't spuriously time out at the 10-second default.
+    // Route NWC relay traffic through the active native SOCKS5/Tor proxy when set.
     let nwc = NostrWalletConnect::builder(uri)
         .timeout(std::time::Duration::from_secs(60))
+        .relay(crate::stores::nostr_client::active_relay_options_with_proxy())
         .build();
     match nwc.get_info().await {
         Ok(info) => {
@@ -129,6 +131,18 @@ pub async fn connect_nwc(
         }
     }
 }
+/// Reconnect the active NWC wallet transport after a native SOCKS5/Tor proxy
+/// change so subsequent wallet RPCs use the updated proxy.
+pub async fn reapply_proxy() -> std::result::Result<(), String> {
+    if NWC_CLIENT.peek().is_none() {
+        return Ok(());
+    }
+    let Some(uri) = current_nwc_uri() else {
+        return Ok(());
+    };
+    connect_nwc(&uri, true).await
+}
+
 /// Disconnect from NWC
 /// If preserve_storage is true, the stored URI is kept for reconnection
 pub fn disconnect_nwc(preserve_storage: bool) {

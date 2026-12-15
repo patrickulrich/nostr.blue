@@ -26,6 +26,10 @@ use nostr_database::{
 };
 
 const KIND_REQUEST_TO_VANISH: u16 = 62;
+const MAX_DELETED_IDS: usize = 50_000;
+const MAX_DELETED_COORDS: usize = 10_000;
+const MAX_VANISHED_PUBKEYS: usize = 10_000;
+const MAX_WIPED_IDS: usize = 100_000;
 
 static ACTIVE_POLICY_STATE: OnceLock<RwLock<Option<Arc<RwLock<PolicyState>>>>> = OnceLock::new();
 
@@ -67,6 +71,56 @@ struct PolicyState {
 }
 
 impl PolicyState {
+    fn insert_deleted_id(&mut self, id: EventId, author: PublicKey) {
+        if !self.deleted_ids.contains_key(&id)
+            && self.deleted_ids.len() >= MAX_DELETED_IDS
+            && let Some(victim) = self.deleted_ids.keys().next().copied()
+        {
+            self.deleted_ids.remove(&victim);
+        }
+        self.deleted_ids.entry(id).or_default().insert(author);
+    }
+
+    fn insert_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {
+        if !self.deleted_coords.contains_key(&key)
+            && self.deleted_coords.len() >= MAX_DELETED_COORDS
+            && let Some(victim) = self
+                .deleted_coords
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone())
+        {
+            self.deleted_coords.remove(&victim);
+        }
+        let entry = self.deleted_coords.entry(key).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+
+    fn insert_vanished_pubkey(&mut self, author: PublicKey, ts: u64) {
+        if !self.vanished_pubkeys.contains_key(&author)
+            && self.vanished_pubkeys.len() >= MAX_VANISHED_PUBKEYS
+            && let Some(victim) = self
+                .vanished_pubkeys
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| *k)
+        {
+            self.vanished_pubkeys.remove(&victim);
+        }
+        let entry = self.vanished_pubkeys.entry(author).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+
+    fn insert_wiped_id(&mut self, id: EventId) {
+        if !self.wiped_ids.contains(&id)
+            && self.wiped_ids.len() >= MAX_WIPED_IDS
+            && let Some(victim) = self.wiped_ids.iter().next().copied()
+        {
+            self.wiped_ids.remove(&victim);
+        }
+        self.wiped_ids.insert(id);
+    }
+
     fn is_event_suppressed(&self, event: &Event, now: Timestamp) -> Option<RejectedReason> {
         if event.is_expired_at(now) {
             return Some(RejectedReason::Expired);
@@ -133,6 +187,46 @@ pub struct PolicyNdbDatabase<D: NostrDatabase> {
 }
 
 impl<D: NostrDatabase> PolicyNdbDatabase<D> {
+    /// If a prior session called [`NostrDatabase::wipe`], delete the on-disk
+    /// `nostrdb` directory BEFORE opening LMDB so wiped data is reclaimed from
+    /// disk rather than only suppressed in memory, then clear the pending flag.
+    pub fn apply_pending_wipe_before_open(ndb_dir: &Path, sidecar_path: &Path) {
+        if !sidecar_path.exists() {
+            return;
+        }
+        let Ok(conn) = rusqlite::Connection::open(sidecar_path) else {
+            return;
+        };
+        let pending: i64 = conn
+            .query_row(
+                "SELECT val FROM meta WHERE key = 'wipe_pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if pending != 1 {
+            return;
+        }
+        let removed = match std::fs::remove_dir_all(ndb_dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                log::warn!(
+                    "PolicyNdbDatabase: failed to delete NDB dir during pending wipe ({e}); keeping persisted wiped_ids"
+                );
+                false
+            }
+        };
+        if removed {
+            let _ = conn.execute_batch(
+                "DELETE FROM wiped_ids;
+                 INSERT INTO meta (key, val) VALUES ('wipe_pending', 0)
+                 ON CONFLICT(key) DO UPDATE SET val = 0;",
+            );
+            log::info!("PolicyNdbDatabase: completed pending on-disk NDB wipe");
+        }
+    }
+
     /// Open a policy wrapper backed by an on-disk SQLite sidecar at `sidecar_path`.
     /// Falls back to in-memory policy enforcement if SQLite cannot be opened.
     pub fn open(inner: D, sidecar_path: &Path) -> Self {
@@ -173,7 +267,9 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         }
         let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS deleted_ids (
+            "PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS deleted_ids (
                 event_id TEXT PRIMARY KEY,
                 author_pubkey TEXT NOT NULL
             );
@@ -195,6 +291,9 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 author_pubkey TEXT PRIMARY KEY,
                 vanished_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS wiped_ids (
+                event_id TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 val INTEGER NOT NULL
@@ -203,48 +302,59 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Ok(mut stmt) = conn.prepare("SELECT event_id, author_pubkey FROM deleted_ids_v2")
-            && let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    if let (Ok(id), Ok(pk)) =
-                        (EventId::from_hex(&row.0), PublicKey::from_hex(&row.1))
-                    {
-                        state.deleted_ids.entry(id).or_default().insert(pk);
-                    }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT event_id, author_pubkey FROM deleted_ids_v2 ORDER BY rowid DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map([MAX_DELETED_IDS as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if let (Ok(id), Ok(pk)) =
+                    (EventId::from_hex(&row.0), PublicKey::from_hex(&row.1))
+                {
+                    state.insert_deleted_id(id, pk);
                 }
             }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT kind, author_pubkey, d_tag, deleted_at FROM deleted_coords ORDER BY deleted_at DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map([MAX_DELETED_COORDS as i64], |row| {
+            Ok((
+                row.get::<_, u16>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?.max(0) as u64,
+            ))
+        }) {
+            for row in rows.flatten() {
+                if let Ok(pk) = PublicKey::from_hex(&row.1) {
+                    state.insert_deleted_coord((row.0, pk, row.2), row.3);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT author_pubkey, vanished_at FROM vanished_pubkeys ORDER BY vanished_at DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map([MAX_VANISHED_PUBKEYS as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        }) {
+            for row in rows.flatten() {
+                if let Ok(pk) = PublicKey::from_hex(&row.0) {
+                    state.insert_vanished_pubkey(pk, row.1);
+                }
+            }
+        }
         if let Ok(mut stmt) =
-            conn.prepare("SELECT kind, author_pubkey, d_tag, deleted_at FROM deleted_coords")
-            && let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, u16>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?.max(0) as u64,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    if let Ok(pk) = PublicKey::from_hex(&row.1) {
-                        state.deleted_coords.insert((row.0, pk, row.2), row.3);
-                    }
+            conn.prepare("SELECT event_id FROM wiped_ids ORDER BY rowid DESC LIMIT ?1")
+            && let Ok(rows) = stmt.query_map([MAX_WIPED_IDS as i64], |row| row.get::<_, String>(0))
+        {
+            for row in rows.flatten() {
+                if let Ok(id) = EventId::from_hex(&row) {
+                    state.insert_wiped_id(id);
                 }
             }
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT author_pubkey, vanished_at FROM vanished_pubkeys")
-            && let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?.max(0) as u64,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    if let Ok(pk) = PublicKey::from_hex(&row.0) {
-                        state.vanished_pubkeys.insert(pk, row.1);
-                    }
-                }
-            }
+        }
         Ok(conn)
     }
 
@@ -256,13 +366,16 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
             return;
         }
         tokio::task::spawn_blocking(move || {
-            if let Ok(conn) = db.lock() {
+            if let Ok(mut conn) = db.lock()
+                && let Ok(tx) = conn.transaction()
+            {
                 for (id, author) in pairs {
-                    let _ = conn.execute(
+                    let _ = tx.execute(
                         "INSERT OR IGNORE INTO deleted_ids_v2 (event_id, author_pubkey) VALUES (?1, ?2)",
                         rusqlite::params![id.to_hex(), author.to_hex()],
                     );
                 }
+                let _ = tx.commit();
             }
         });
     }
@@ -275,13 +388,19 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
             return;
         }
         tokio::task::spawn_blocking(move || {
-            if let Ok(conn) = db.lock() {
+            if let Ok(mut conn) = db.lock()
+                && let Ok(tx) = conn.transaction()
+            {
                 for (kind, author, d_tag) in coords {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO deleted_coords (kind, author_pubkey, d_tag, deleted_at) VALUES (?1, ?2, ?3, ?4)",
+                    let _ = tx.execute(
+                        "INSERT INTO deleted_coords (kind, author_pubkey, d_tag, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(kind, author_pubkey, d_tag)
+                         DO UPDATE SET deleted_at = MAX(deleted_coords.deleted_at, excluded.deleted_at)",
                         rusqlite::params![kind, author.to_hex(), d_tag, deleted_at as i64],
                     );
                 }
+                let _ = tx.commit();
             }
         });
     }
@@ -293,8 +412,25 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         tokio::task::spawn_blocking(move || {
             if let Ok(conn) = db.lock() {
                 let _ = conn.execute(
-                    "INSERT OR REPLACE INTO vanished_pubkeys (author_pubkey, vanished_at) VALUES (?1, ?2)",
+                    "INSERT INTO vanished_pubkeys (author_pubkey, vanished_at)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(author_pubkey)
+                     DO UPDATE SET vanished_at = MAX(vanished_pubkeys.vanished_at, excluded.vanished_at)",
                     rusqlite::params![author.to_hex(), vanished_at as i64],
+                );
+            }
+        });
+    }
+
+    fn remove_wiped_id_bg(&self, id: EventId) {
+        let Some(db) = self.sidecar.clone() else {
+            return;
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "DELETE FROM wiped_ids WHERE event_id = ?1",
+                    rusqlite::params![id.to_hex()],
                 );
             }
         });
@@ -332,11 +468,10 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 let ts = event.created_at.as_secs();
                 if let Ok(mut st) = self.state.write() {
                     for id in &new_ids {
-                        st.deleted_ids.entry(*id).or_default().insert(event.pubkey);
+                        st.insert_deleted_id(*id, event.pubkey);
                     }
                     for (k, pk, d) in &new_coords {
-                        let entry = st.deleted_coords.entry((*k, *pk, d.clone())).or_insert(0);
-                        *entry = (*entry).max(ts);
+                        st.insert_deleted_coord((*k, *pk, d.clone()), ts);
                     }
                 }
                 let id_pairs: Vec<(EventId, PublicKey)> =
@@ -345,10 +480,15 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 self.persist_deleted_coords_bg(new_coords, ts);
             }
         } else if event.kind.as_u16() == KIND_REQUEST_TO_VANISH {
+            // NIP-62: only global vanish requests (`["relay", "ALL_RELAYS"]`)
+            // suppress an author's events in the local client database; single-relay
+            // vanish requests apply only to the specifically named relay(s).
+            if !nostr::nips::nip62::is_valid_vanish_request_for_relay(event.tags.as_slice(), None) {
+                return;
+            }
             let ts = event.created_at.as_secs();
             if let Ok(mut st) = self.state.write() {
-                let entry = st.vanished_pubkeys.entry(event.pubkey).or_insert(0);
-                *entry = (*entry).max(ts);
+                st.insert_vanished_pubkey(event.pubkey, ts);
             }
             self.persist_vanish_bg(event.pubkey, ts);
         }
@@ -373,12 +513,16 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
     ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
             let now = Timestamp::now();
+            let mut removed_from_wiped = false;
             if let Ok(mut st) = self.state.write() {
                 if let Some(reason) = st.is_event_rejected_for_save(event, now) {
                     return Ok(SaveEventStatus::Rejected(reason));
                 }
                 // An explicit post-wipe save re-admits this event ID cleanly.
-                st.wiped_ids.remove(&event.id);
+                removed_from_wiped = st.wiped_ids.remove(&event.id);
+            }
+            if removed_from_wiped {
+                self.remove_wiped_id_bg(event.id);
             }
             self.record_policy_event(event);
             self.inner.save_event(event).await
@@ -437,24 +581,48 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
         filter: Filter,
     ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DbError>> + Send + '_>> {
         Box::pin(async move {
-            let requested_limit = filter.limit;
-            let mut inner_filter = filter;
-            if requested_limit.is_some() {
-                // Fetch without premature limit truncation so suppressed rows
-                // do not starve valid results, then truncate to `requested_limit`
-                // after filtering (`Event` orders newest-first in `BTreeSet`).
-                inner_filter.limit = None;
-            }
-            let mut events = self.inner.query(inner_filter).await?;
             let now = Timestamp::now();
-            if let Ok(st) = self.state.read() {
-                events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
-            }
-            if let Some(limit) = requested_limit
-                && events.len() > limit {
-                    events = events.into_iter().take(limit).collect();
+            let Some(limit) = filter.limit else {
+                let mut events = self.inner.query(filter).await?;
+                if let Ok(st) = self.state.read() {
+                    events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
                 }
-            Ok(events)
+                return Ok(events);
+            };
+            if limit == 0 {
+                return Ok(BTreeSet::new());
+            }
+
+            // Adaptive over-fetch ladder: avoid stripping `limit` outright
+            // (which forces nostrdb to materialize up to 10,000+ rows on every
+            // bounded query) while escalating smoothly when suppressed newest
+            // rows reduce the filtered batch below `limit`.
+            const MAX_ADAPTIVE_ROUNDS: usize = 3;
+            let mut fetch_limit = limit.saturating_mul(2).max(limit.saturating_add(32));
+            for round in 0..=MAX_ADAPTIVE_ROUNDS {
+                let mut inner_filter = filter.clone();
+                inner_filter.limit = if round < MAX_ADAPTIVE_ROUNDS {
+                    Some(fetch_limit)
+                } else {
+                    None
+                };
+                let mut events = self.inner.query(inner_filter).await?;
+                let raw_count = events.len();
+                if let Ok(st) = self.state.read() {
+                    events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
+                }
+                if events.len() >= limit
+                    || round == MAX_ADAPTIVE_ROUNDS
+                    || raw_count < fetch_limit
+                {
+                    if events.len() > limit {
+                        events = events.into_iter().take(limit).collect();
+                    }
+                    return Ok(events);
+                }
+                fetch_limit = fetch_limit.saturating_mul(4);
+            }
+            Ok(BTreeSet::new())
         })
     }
 
@@ -469,7 +637,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
             if !pairs.is_empty() {
                 if let Ok(mut st) = self.state.write() {
                     for &(id, pk) in &pairs {
-                        st.deleted_ids.entry(id).or_default().insert(pk);
+                        st.insert_deleted_id(id, pk);
                     }
                 }
                 self.persist_deleted_ids_bg(pairs);
@@ -484,9 +652,9 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
     fn wipe(&self) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
         Box::pin(async move {
             // Snapshot currently-present event IDs to suppress them if the
-            // underlying backend (`NdbDatabase`) ignores `wipe()`, without
-            // setting a `created_at` watermark that would permanently blackhole
-            // historical events fetched from relays later.
+            // underlying backend (`NdbDatabase`) ignores `wipe()`, AND set the
+            // persistent `wipe_pending` flag in SQLite so the next cold start
+            // deletes the on-disk `nostr-blue-ndb/` LMDB directory cleanly.
             let existing_ids: Vec<EventId> = self
                 .inner
                 .query(Filter::new())
@@ -494,7 +662,31 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                 .map(|set| set.into_iter().map(|e| e.id).collect())
                 .unwrap_or_default();
             if let Ok(mut st) = self.state.write() {
-                st.wiped_ids.extend(existing_ids);
+                for &id in &existing_ids {
+                    st.insert_wiped_id(id);
+                }
+            }
+            if let Some(db) = self.sidecar.clone() {
+                let ids_to_persist = existing_ids;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut conn) = db.lock()
+                        && let Ok(tx) = conn.transaction()
+                    {
+                        let _ = tx.execute(
+                            "INSERT INTO meta (key, val) VALUES ('wipe_pending', 1)
+                             ON CONFLICT(key) DO UPDATE SET val = 1",
+                            [],
+                        );
+                        for id in ids_to_persist.iter().take(MAX_WIPED_IDS) {
+                            let _ = tx.execute(
+                                "INSERT OR IGNORE INTO wiped_ids (event_id) VALUES (?1)",
+                                rusqlite::params![id.to_hex()],
+                            );
+                        }
+                        let _ = tx.commit();
+                    }
+                })
+                .await;
             }
             let _ = self.inner.wipe().await;
             Ok(())
@@ -672,5 +864,63 @@ mod tests {
         assert_eq!(res.len(), 2);
         assert!(res.iter().any(|e| e.id == n1.id));
         assert!(res.iter().any(|e| e.id == n2.id));
+    }
+
+    #[tokio::test]
+    async fn single_relay_nip62_vanish_does_not_suppress_locally() {
+        let db = PolicyNdbDatabase::in_memory(MemoryDatabase::unbounded());
+        let alice = Keys::generate();
+
+        let past_ts = Timestamp::now().as_secs().saturating_sub(10);
+        let note = EventBuilder::new(Kind::TextNote, "keep me")
+            .custom_created_at(Timestamp::from(past_ts))
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&note).await.unwrap().is_success());
+
+        // Single-relay vanish does NOT carry `["relay", "ALL_RELAYS"]`.
+        let single_relay_vanish =
+            EventBuilder::new(Kind::Custom(KIND_REQUEST_TO_VANISH), "leaving one relay")
+                .tag(Tag::custom("relay", ["wss://one-relay.example.com"]))
+                .finalize(&alice)
+                .unwrap();
+        let _ = db.save_event(&single_relay_vanish).await.unwrap();
+        assert!(
+            db.event_by_id(&note.id).await.unwrap().is_some(),
+            "single-relay NIP-62 vanish must not wipe local cache globally"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_overfetch_escalates_past_large_deleted_prefix() {
+        let db = PolicyNdbDatabase::in_memory(MemoryDatabase::unbounded());
+        let alice = Keys::generate();
+
+        // Save 80 notes; delete the newest 75 so the first adaptive window (34)
+        // returns 0 valid rows and must escalate to reach the oldest 5.
+        let mut ids = Vec::new();
+        for i in 0..80u64 {
+            let note = EventBuilder::new(Kind::TextNote, format!("n{i}"))
+                .custom_created_at(Timestamp::from(1_000 + i))
+                .finalize(&alice)
+                .unwrap();
+            db.save_event(&note).await.unwrap();
+            ids.push(note.id);
+        }
+        let del_tags: Vec<Tag> = ids[5..].iter().map(|id| Tag::event(*id)).collect();
+        let del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(del_tags)
+            .finalize(&alice)
+            .unwrap();
+        db.save_event(&del).await.unwrap();
+
+        let res = db
+            .query(Filter::new().author(alice.public_key()).kind(Kind::TextNote).limit(5))
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 5);
+        for id in &ids[..5] {
+            assert!(res.iter().any(|e| &e.id == id));
+        }
     }
 }

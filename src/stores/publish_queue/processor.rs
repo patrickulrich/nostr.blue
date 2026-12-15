@@ -472,6 +472,13 @@ pub async fn process_once() -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
+    if *crate::stores::nostr_client::HAS_SIGNER.peek() {
+        crate::stores::relay::wait_for_user_relays(
+            std::time::Duration::from_secs(8),
+            "publish_queue::process_once",
+        )
+        .await;
+    }
     log::info!("Processing {} pending publish queue events", pending.len());
     let client = crate::stores::nostr_client::get_client()
         .ok_or("Client not initialized for publish queue")?;
@@ -550,12 +557,12 @@ pub async fn process_once() -> Result<(), String> {
                 // relay was attempted at all (0/0), which must never be
                 // recorded as a successful publish.
                 if success_count == 0 {
-                    let mut all_duplicate = !output.failed.is_empty();
+                    let mut any_duplicate = false;
                     let mut any_transient = false;
                     for (relay, err) in &output.failed {
                         let kind = classify_publish_error(err);
-                        if kind != PublishFailureKind::Duplicate {
-                            all_duplicate = false;
+                        if kind == PublishFailureKind::Duplicate {
+                            any_duplicate = true;
                         }
                         if kind == PublishFailureKind::RateLimited {
                             crate::stores::relay::refusal::record_rate_limit(
@@ -573,9 +580,9 @@ pub async fn process_once() -> Result<(), String> {
                             err
                         );
                     }
-                    if all_duplicate {
+                    if any_duplicate {
                         log::info!(
-                            "Event {} already stored on relays (duplicate OK)",
+                            "Event {} already stored on at least one relay (duplicate OK)",
                             event.event_id
                         );
                         crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
@@ -611,15 +618,20 @@ pub async fn process_once() -> Result<(), String> {
                         );
                     }
 
-                    let has_p_tags = event_obj.tags.public_keys().next().is_some();
-                    let needs_gossip = has_p_tags && event.target_relays.is_none();
+                    let succeeded_write_relays: std::collections::HashSet<String> = output
+                        .success
+                        .keys()
+                        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
+                        .collect();
+                    let needs_gossip =
+                        event.target_relays.is_none() && should_gossip_propagate(&event_obj);
 
                     set_status(&event.id, QueueEventStatus::Success).await;
                     crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
 
                     if needs_gossip {
                         log::info!(
-                            "[PQ] Event {} has p-tags, scheduling background gossip propagation",
+                            "[PQ] Event {} qualifies for background gossip propagation",
                             event.event_id
                         );
                         set_metadata(&event.id, "gossip_propagation", "pending").await;
@@ -630,7 +642,7 @@ pub async fn process_once() -> Result<(), String> {
                             &auto_remove_ts.to_string(),
                         )
                         .await;
-                        spawn_gossip_task(event_obj, event.id.clone());
+                        spawn_gossip_task(event_obj, event.id.clone(), succeeded_write_relays);
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
                         schedule_auto_remove(&event.id, 30);
@@ -677,18 +689,51 @@ async fn recover_stuck_publishing() {
     }
 }
 
+/// Kind-aware gossip routing predicate: determines whether an event carrying
+/// `p` tags should be gossip-propagated to tagged users' NIP-65 inbox relays.
+///
+/// Personal lists, preferences, drafts, wallet/private events, and NIP-29
+/// group-scoped (`h`-tag) events MUST NEVER be broadcast to tagged users'
+/// inbox relays.
+fn should_gossip_propagate(event: &nostr::event::Event) -> bool {
+    if event.tags.public_keys().next().is_none() {
+        return false;
+    }
+    // NIP-29 group-scoped events belong only on their host group relay.
+    if event.tags.iter().any(|t| t.kind() == "h") {
+        return false;
+    }
+    match event.kind.as_u16() {
+        // Contacts, mute lists, pin lists, relay lists, bookmarks, private storage
+        3 | 10_000 | 10_001 | 10_002 | 10_003 | 10_004 | 10_005 | 10_006 | 10_007 | 10_009
+        | 10_012 | 10_013 | 10_015 | 10_019 | 10_030 | 10_050 | 10_063 | 10_086 | 10_087
+        | 10_088 | 10_089 | 30_000..=30_005 | 30_078 | 31_234 => false,
+        // Private DMs / gift wraps / seals / Cashu wallet & tokens / MLS
+        4 | 13 | 443 | 445 | 1_059 | 7_375 | 7_376 | 17_375 => false,
+        _ => true,
+    }
+}
+
 /// One task on every platform, and one that outlives the scope that
 /// queued the event and reports a panic instead of losing it.
-fn spawn_gossip_task(event_obj: nostr::event::Event, queue_id: String) {
+fn spawn_gossip_task(
+    event_obj: nostr::event::Event,
+    queue_id: String,
+    already_succeeded: std::collections::HashSet<String>,
+) {
     crate::platform::spawn::spawn_forever_catch_unwind(
         "publish queue gossip propagation",
         async move {
-            propagate_via_gossip(&event_obj, &queue_id).await;
+            propagate_via_gossip(&event_obj, &queue_id, &already_succeeded).await;
         },
     );
 }
 
-async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
+async fn propagate_via_gossip(
+    event_obj: &nostr::event::Event,
+    queue_id: &str,
+    already_succeeded: &std::collections::HashSet<String>,
+) {
     let client = match crate::stores::nostr_client::get_client() {
         Some(c) => c,
         None => {
@@ -708,57 +753,68 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
         event_obj.id.to_hex()
     );
 
-    // Combine explicit outbox/hint targets (`plan_publish_relays`) with SDK
-    // gossip propagation so tagged recipients and parent-event hint relays are
-    // reached reliably.
-    let planned_urls = crate::stores::relay::hints::plan_publish_relays(&client, event_obj).await;
-    let ephemeral = if !planned_urls.is_empty() {
-        Some(
-            crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
-                &client,
-                &planned_urls,
-            )
-            .await,
-        )
-    } else {
-        None
-    };
+    // Combine explicit outbox/hint targets (`plan_publish_relays`) while
+    // excluding relays that already accepted the event during the primary write pass.
+    let planned_urls: Vec<String> =
+        crate::stores::relay::hints::plan_publish_relays(&client, event_obj)
+            .await
+            .into_iter()
+            .filter(|u| {
+                let norm = crate::utils::relay::normalize_known_relay_url(u);
+                !already_succeeded.contains(&norm)
+            })
+            .collect();
+    if planned_urls.is_empty() {
+        log::debug!(
+            "[PQ] Gossip propagation for {}: all planned relays already succeeded",
+            event_obj.id.to_hex()
+        );
+        set_metadata(queue_id, "gossip_propagation", "done").await;
+        schedule_auto_remove(queue_id, 30);
+        return;
+    }
+    let ephemeral =
+        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &planned_urls)
+            .await;
     let propagated = crate::platform::future::with_timeout_ms(
         async {
-            if let Some(ref eph) = ephemeral {
-                let all_relays = client.relays().all().await;
-                let targets: Vec<nostr::types::url::RelayUrl> = eph
-                    .connected
-                    .iter()
-                    .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
-                    .filter(|u| !crate::stores::relay::refusal::is_rate_limited(u))
-                    .filter(|u| {
-                        all_relays
-                            .get(u)
-                            .is_some_and(|r| r.capabilities().load().can_write())
-                    })
-                    .collect();
-                if !targets.is_empty() {
-                    return client
-                        .send_event(event_obj)
-                        .to(targets)
-                        .save_into_database(false)
-                        .await;
-                }
+            let all_relays = client.relays().all().await;
+            let targets: Vec<nostr::types::url::RelayUrl> = ephemeral
+                .connected
+                .iter()
+                .filter(|u| {
+                    let norm = crate::utils::relay::normalize_known_relay_url(u);
+                    !already_succeeded.contains(&norm)
+                })
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .filter(|u| !crate::stores::relay::refusal::is_rate_limited(u))
+                .filter(|u| {
+                    all_relays
+                        .get(u)
+                        .is_some_and(|r| r.capabilities().load().can_write())
+                })
+                .collect();
+            if targets.is_empty() {
+                return Ok(None);
             }
             client
                 .send_event(event_obj)
+                .to(targets)
                 .save_into_database(false)
                 .await
+                .map(Some)
         },
         (GOSSIP_PROPAGATION_TIMEOUT_SECS * 1000) as u32,
     )
     .await;
-    if let Some(eph) = ephemeral {
-        eph.cleanup().await;
-    }
+    ephemeral.cleanup().await;
     let output = match propagated {
-        Ok(Ok(output)) => output,
+        Ok(Ok(Some(output))) => output,
+        Ok(Ok(None)) => {
+            set_metadata(queue_id, "gossip_propagation", "done").await;
+            schedule_auto_remove(queue_id, 30);
+            return;
+        }
         Ok(Err(e)) => {
             log::warn!(
                 "[PQ] Gossip propagation failed for {}: {}",
@@ -804,7 +860,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
 }
 
 pub fn resume_gossip_propagation() {
-    spawn(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_resume_gossip", async move {
         let events: Vec<QueuedEvent> = {
             let queue = PUBLISH_QUEUE.resolve();
             queue
@@ -840,12 +896,16 @@ pub fn resume_gossip_propagation() {
                             }
                         };
 
-                    if event_obj.tags.public_keys().next().is_some() {
+                    if should_gossip_propagate(&event_obj) {
                         log::info!(
                             "[PQ] Resuming gossip propagation for event {}",
                             event.event_id
                         );
-                        spawn_gossip_task(event_obj, event.id.clone());
+                        spawn_gossip_task(
+                            event_obj,
+                            event.id.clone(),
+                            std::collections::HashSet::new(),
+                        );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
                         schedule_auto_remove(&event.id, 30);
@@ -1004,13 +1064,16 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
             );
             let updated = event.clone();
             drop(events_guard);
-            spawn(async move {
-                let _ = persistence::update_queued_event(&updated).await;
-            });
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "publish_queue_auto_remove_persist",
+                async move {
+                    let _ = persistence::update_queued_event(&updated).await;
+                },
+            );
         }
     }
 
-    dioxus_core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_auto_remove", async move {
         crate::platform::timer::sleep_ms((delay_secs * 1000) as u32).await;
         deque(&id).await;
     });

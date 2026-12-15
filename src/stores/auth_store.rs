@@ -1109,7 +1109,8 @@ async fn restore_nostr_connect(
     let app_keys =
         Keys::parse(app_keys_str).map_err(|e| format!("Invalid stored app keys: {}", e))?;
     let timeout = Duration::from_secs(120);
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, None)
+    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)
         .map_err(|e| format!("Failed to reconnect: {}", e))?;
     nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     use nostr::key::AsyncGetPublicKey;
@@ -1685,7 +1686,8 @@ pub fn start_nostr_connect_qr_pairing(
         secret,
     };
     let uri_string = uri.to_string();
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, Duration::from_secs(180), None)
+    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, Duration::from_secs(180), relay_opts)
         .map_err(|e| format!("Failed to initialize NIP-46 client pairing: {e}"))?;
     nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     Ok((uri_string, nostr_connect))
@@ -1768,10 +1770,29 @@ pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
     // Fresh transport keypair per pairing (never reuse across accounts/pairings).
     let app_keys = Keys::generate();
     let timeout = Duration::from_secs(120);
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, None)
+    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)
         .map_err(|e| format!("Failed to create connection: {}", e))?;
     nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     complete_nostr_connect_pairing(nostr_connect).await
+}
+
+/// Rebuild the active NIP-46 remote signer transport so an updated native
+/// SOCKS5/Tor proxy takes effect immediately on the bunker relay connection.
+pub async fn reapply_proxy_to_remote_signer() -> Result<(), String> {
+    if AUTH_STATE.peek().login_method != Some(LoginMethod::RemoteSigner) {
+        return Ok(());
+    }
+    let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
+        .map_err(|e| format!("Missing stored bunker URI: {e}"))?;
+    let app_keys_str = crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
+        .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())
+        .ok_or_else(|| "Missing stored NIP-46 app keys".to_string())?;
+    let (nostr_connect, public_key) = restore_nostr_connect(&bunker_uri, &app_keys_str).await?;
+    let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
+    set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+    nostr_client::set_signer(signer_type).await?;
+    Ok(())
 }
 /// Generate new keypair
 pub fn generate_keys() -> Keys {

@@ -17,6 +17,12 @@ pub async fn join_room(
     my_pubkey: &str,
     publish: bool,
 ) -> Result<(), String> {
+    if crate::platform::http::is_full_proxy_active() {
+        return Err(
+            "Nests live audio uses direct UDP/WebTransport which bypasses your SOCKS5/Tor proxy and would expose your IP address. Disable the proxy to join audio rooms."
+                .to_string(),
+        );
+    }
     let jwt = crate::services::nests_audio::authenticate_with_nest(auth_url, namespace, publish)
         .await?;
     crate::services::nests_audio::js_init(publisher_id).await?;

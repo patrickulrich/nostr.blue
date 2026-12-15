@@ -609,6 +609,33 @@ pub fn Settings() -> Element {
                         if let Some(status) = proxy_status.read().as_ref() {
                             p { class: "text-xs text-gray-600 dark:text-gray-400", "{status}" }
                         }
+                        if settings_store::SETTINGS.read().proxy_url.is_some() {
+                            div { class: "mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-2",
+                                p { class: "font-medium",
+                                    "WebView media privacy notice"
+                                }
+                                p {
+                                    "Relay WebSockets, HTTP APIs, NWC, NIP-46, Cashu mints, and Git clones are routed through your SOCKS5/Tor proxy (and silent background NIP-05, LNURL, third-party stats, and UDP Nests audio are disabled). However, inline images, audio, and video loaded directly by the system WebView bypass app-level SOCKS5 unless your OS routes all traffic via Tor/Orbot or a VPN."
+                                }
+                                if settings_store::SETTINGS.read().link_preview_policy
+                                    != settings_store::LinkPreviewPolicy::Never
+                                {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium transition",
+                                        onclick: move |_| {
+                                            spawn(async move {
+                                                settings_store::update_link_preview_policy(
+                                                    settings_store::LinkPreviewPolicy::Never,
+                                                )
+                                                .await;
+                                            });
+                                        },
+                                        "Disable Link Previews for Maximum Privacy"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

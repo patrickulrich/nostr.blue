@@ -140,17 +140,24 @@ async fn enqueue_inner(
             let mut stale_ids = Vec::new();
             let mut superseded_by = None;
             for existing in guard.iter() {
+                // Only coalesce against Pending entries — never remove or
+                // supersede an entry that is already Publishing, Success, or Failed.
+                if !matches!(existing.status, QueueEventStatus::Pending) {
+                    continue;
+                }
                 if !replaces(existing, &queued, is_addressable) {
                     continue;
                 }
-                if existing.created_at > created_at {
-                    // A newer version is already on its way: the incoming
-                    // (older) event must not be published after it.
+                // NIP-01 tie-break: higher `created_at` wins; on equal
+                // timestamps the lexicographically lowest `event_id` wins.
+                if existing.created_at > created_at
+                    || (existing.created_at == created_at && existing.event_id < event_id)
+                {
+                    // A newer (or NIP-01 winning) version is already pending:
+                    // the incoming event must not replace it.
                     superseded_by = Some(existing.id.clone());
                     break;
                 }
-                // Older, or same second: the incoming event is the latest
-                // intent and replaces every queued version.
                 stale_ids.push(existing.id.clone());
             }
             match superseded_by {
@@ -200,7 +207,7 @@ async fn enqueue_inner(
 }
 
 fn kick_processor() {
-    spawn(async {
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_kick", async {
         if let Err(e) = processor::process_once_guarded().await {
             log::error!("Immediate publish queue processing failed: {}", e);
         }

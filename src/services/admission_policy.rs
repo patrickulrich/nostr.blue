@@ -159,7 +159,7 @@ static BLOCKED_RELAYS_MIRROR: LazyLock<RwLock<HashSet<String>>> =
 /// the SDK's `RelayUrl` keeps `wss://host/` and `wss://host` distinct, and
 /// both spellings appear in relay lists. Falls back to a trimmed,
 /// slash-stripped, lowercased form for unparsable values.
-fn relay_key(url: &str) -> String {
+pub fn relay_key(url: &str) -> String {
     let normalized = url::Url::parse(url)
         .map(|parsed| parsed.to_string())
         .unwrap_or_else(|_| url.trim().to_string());
@@ -170,13 +170,32 @@ fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether `relay_url` may receive an AUTH answer.
-pub fn auth_approved(relay_url: &RelayUrl) -> bool {
+/// Whether `relay_url` is on the user's NIP-51 blocked relay list.
+pub fn is_blocked_relay(relay_url: &RelayUrl) -> bool {
+    read(&BLOCKED_RELAYS_MIRROR).contains(&relay_key(relay_url.as_str()))
+}
+
+/// Whether `relay_url` is in Tier 1 (user's own configured relay lists, joined
+/// NIP-29 group relays, or default fallback when the user has no list).
+pub fn is_tier1_auto_approved(relay_url: &RelayUrl) -> bool {
     let key = relay_key(relay_url.as_str());
     if read(&BLOCKED_RELAYS_MIRROR).contains(&key) {
         return false;
     }
     read(&AUTH_APPROVED_RELAYS).contains(&key) || read(&DYNAMIC_AUTH_APPROVED).contains(&key)
+}
+
+/// Whether `relay_url` is already auto-approved for NIP-42 AUTH without
+/// requiring an interactive Tier 3 user prompt (Tier 1 or persisted `Always` /
+/// session `Once`, and not blocked / persisted `Never`).
+pub fn is_auto_approved_for_auth(relay_url: &RelayUrl) -> bool {
+    if is_blocked_relay(relay_url)
+        || crate::stores::relay::auth_coordinator::is_user_denied_always(relay_url)
+    {
+        return false;
+    }
+    is_tier1_auto_approved(relay_url)
+        || crate::stores::relay::auth_coordinator::is_user_preapproved(relay_url)
 }
 
 /// Dynamically approve a relay URL for NIP-42 AUTH for the current session
@@ -210,63 +229,63 @@ fn is_blocked(relay_url: &RelayUrl) -> bool {
 ///
 /// Reads Dioxus signals, so it must run on the Dioxus runtime. Called after
 /// the user's relays are applied, after a pool reset, and at logout — the
-/// approved set is the app defaults only while logged out.
+/// approved set falls back to app defaults only when signed out or when the
+/// user has not published their own NIP-65 / indexer relay list.
 pub fn refresh_relay_mirrors() {
     use dioxus::prelude::ReadableExt;
 
-    let mut approved: HashSet<String> = crate::stores::relay::pool::DEFAULT_RELAYS
-        .iter()
-        .map(|url| relay_key(url))
-        .collect();
-    approved.extend(
-        crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
-            .iter()
-            .map(|url| relay_key(url)),
-    );
+    let mut approved: HashSet<String> = HashSet::new();
     // Subscribing reads: inside [`spawn_relay_mirror_sync`] they register the
     // reactive context for every signal consulted here.
     let signed_in = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let user_metadata = crate::stores::relay::nip65::USER_RELAY_METADATA.read();
+    let indexer_relays = crate::stores::relay::nip65::INDEXER_RELAYS.read();
+    let outbox_relays = crate::stores::relay::nip65::OUTBOX_RELAYS.read();
+    let trusted_relays = crate::stores::relay::nip65::TRUSTED_RELAYS.read();
+    let favorite_relays = crate::stores::relay::nip65::FAVORITE_RELAYS.read();
+    let search_relays = crate::stores::relay::nip65::SEARCH_RELAYS.read();
+    let local_relays = crate::stores::relay::nip65::LOCAL_RELAYS.read();
+
     if signed_in {
-        if let Some(metadata) = crate::stores::relay::nip65::USER_RELAY_METADATA.read().as_ref() {
+        let has_user_nip65 = user_metadata
+            .as_ref()
+            .is_some_and(|m| !m.relays.is_empty());
+        if let Some(metadata) = user_metadata.as_ref() {
             approved.extend(metadata.relays.iter().map(|relay| relay_key(&relay.url)));
             approved.extend(metadata.dm_relays.iter().map(|url| relay_key(url)));
         }
-        approved.extend(
-            crate::stores::relay::nip65::INDEXER_RELAYS
-                .read()
-                .iter()
-                .map(|url| relay_key(url)),
-        );
+        if !has_user_nip65 {
+            approved.extend(
+                crate::stores::relay::pool::DEFAULT_RELAYS
+                    .iter()
+                    .map(|url| relay_key(url)),
+            );
+        }
+        if !indexer_relays.is_empty() {
+            approved.extend(indexer_relays.iter().map(|url| relay_key(url)));
+        } else {
+            approved.extend(
+                crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
+                    .iter()
+                    .map(|url| relay_key(url)),
+            );
+        }
         // Kind 10013 private outbox relays (drafts, private storage),
         // Kind 10089 trusted relays, Kind 10012 favorite relays,
         // Kind 10007 search relays, and local user-configured relays.
+        approved.extend(outbox_relays.iter().map(|url| relay_key(url)));
+        approved.extend(trusted_relays.iter().map(|url| relay_key(url)));
+        approved.extend(favorite_relays.iter().map(|url| relay_key(url)));
+        approved.extend(search_relays.iter().map(|url| relay_key(url)));
+        approved.extend(local_relays.iter().map(|url| relay_key(url)));
+    } else {
         approved.extend(
-            crate::stores::relay::nip65::OUTBOX_RELAYS
-                .read()
+            crate::stores::relay::pool::DEFAULT_RELAYS
                 .iter()
                 .map(|url| relay_key(url)),
         );
         approved.extend(
-            crate::stores::relay::nip65::TRUSTED_RELAYS
-                .read()
-                .iter()
-                .map(|url| relay_key(url)),
-        );
-        approved.extend(
-            crate::stores::relay::nip65::FAVORITE_RELAYS
-                .read()
-                .iter()
-                .map(|url| relay_key(url)),
-        );
-        approved.extend(
-            crate::stores::relay::nip65::SEARCH_RELAYS
-                .read()
-                .iter()
-                .map(|url| relay_key(url)),
-        );
-        approved.extend(
-            crate::stores::relay::nip65::LOCAL_RELAYS
-                .read()
+            crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
                 .iter()
                 .map(|url| relay_key(url)),
         );
@@ -413,14 +432,7 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         relay_url: &'a RelayUrl,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
         Box::pin(async move {
-            if auth_approved(relay_url) {
-                Ok(AdmitStatus::success())
-            } else {
-                // Authenticating would disclose the user's pubkey to a relay
-                // they did not choose.
-                log::info!("Refused NIP-42 AUTH to unapproved relay {relay_url}");
-                Ok(AdmitStatus::rejected("Relay is not approved for authentication"))
-            }
+            Ok(crate::stores::relay::auth_coordinator::admit_auth_challenge(relay_url).await)
         })
     }
 }
@@ -590,13 +602,13 @@ mod tests {
         seed_relays_for_tests(&["wss://default.example/"], &["wss://blocked.example"]);
         let policy = policy();
 
-        assert!(auth_approved(&url("wss://default.example")));
+        assert!(is_auto_approved_for_auth(&url("wss://default.example")));
         assert_eq!(
             futures::executor::block_on(policy.admit_auth(&url("wss://default.example"))).unwrap(),
             AdmitStatus::Success
         );
         // A relay reached through an event hint or gossip is not approved.
-        assert!(!auth_approved(&url("wss://hint.example")));
+        assert!(!is_auto_approved_for_auth(&url("wss://hint.example")));
         assert_ne!(
             futures::executor::block_on(policy.admit_auth(&url("wss://hint.example"))).unwrap(),
             AdmitStatus::Success

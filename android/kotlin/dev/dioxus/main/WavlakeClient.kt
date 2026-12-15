@@ -12,10 +12,22 @@ import java.util.concurrent.TimeUnit
 
 object WavlakeClient {
     private const val BASE = "https://wavlake.com/api/v1"
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .build()
+    @Volatile
+    private var client: OkHttpClient = buildClient(null)
+
+    private fun buildClient(proxy: java.net.Proxy?): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+        if (proxy != null) {
+            builder.proxy(proxy)
+        }
+        return builder.build()
+    }
+
+    fun setProxy(proxy: java.net.Proxy?) {
+        client = buildClient(proxy)
+    }
 
     fun search(ctx: Context, term: String, max: Int = 21): List<MediaItem> {
         val url = "$BASE/content/search?term=${URLEncoder.encode(term, "UTF-8")}"

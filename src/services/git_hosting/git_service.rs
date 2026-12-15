@@ -167,6 +167,7 @@ impl GitService {
             }
             log::info!("Cloning {} to {}", redact_url_for_log(&clone_url), dir);
             let dir_clone = native_dir.clone();
+            let active_proxy = crate::stores::ui::settings_store::get_proxy_url();
             tokio::task::spawn_blocking(move || {
                 let path = std::path::Path::new(&dir_clone);
                 if path.join(".git").exists() {
@@ -175,6 +176,27 @@ impl GitService {
                 std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
                 let mut fetch_opts = git2::FetchOptions::new();
                 fetch_opts.depth(1);
+                if let Some(ref spec) = active_proxy {
+                    let trimmed = spec.trim();
+                    let is_onion_target = url::Url::parse(&clone_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                        .is_some_and(|h| h.ends_with(".onion"));
+                    let proxy_url_for_git = if let Some(rest) = trimmed.strip_prefix("onion://") {
+                        is_onion_target.then(|| format!("socks5h://{rest}"))
+                    } else if trimmed.contains("://") {
+                        Some(trimmed.to_string())
+                    } else if !trimmed.is_empty() {
+                        Some(format!("socks5h://{trimmed}"))
+                    } else {
+                        None
+                    };
+                    if let Some(p_url) = proxy_url_for_git {
+                        let mut proxy_opts = git2::ProxyOptions::new();
+                        proxy_opts.url(&p_url);
+                        fetch_opts.proxy_options(proxy_opts);
+                    }
+                }
                 let mut builder = git2::build::RepoBuilder::new();
                 builder.fetch_options(fetch_opts);
                 builder

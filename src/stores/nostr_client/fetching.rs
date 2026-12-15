@@ -8,20 +8,10 @@
 //! - Quorum-EOSE fetches: everything that matches ([`fetch_events_quorum`])
 //!   or the newest version of one replaceable event
 //!   ([`fetch_newest_with_quorum`]) — two exit policies, one cancellation guard
-use super::signals::NOSTR_CLIENT;
+pub use super::signals::get_client;
 use crate::stores::relay;
-use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
-/// Get the current client instance.
-///
-/// Uses `peek()` (non-subscribing read): this is called from async/spawn
-/// contexts where a reactive subscription is at best useless and at worst a
-/// leak. This is the ONE sanctioned client getter — do not read
-/// `NOSTR_CLIENT` directly outside this module.
-pub(crate) fn get_client() -> Option<std::sync::Arc<Client>> {
-    NOSTR_CLIENT.peek().clone()
-}
 /// Wait for at least one relay to be ready before fetching
 pub(crate) async fn ensure_relays_ready(client: &Client) {
     relay::connection::ensure_relays_ready(client).await;
@@ -136,6 +126,22 @@ pub(crate) fn quorum_reachable(target: usize, answered: usize) -> bool {
     target > 0 && answered < target
 }
 
+/// Whether a `CLOSED "auth-required:"` from `relay_url` should be deferred once
+/// (waiting for the SDK's automatic NIP-42 AUTH + resubscribe) instead of
+/// immediately marking the relay as answered. Only auto-approved relays with an
+/// active signer defer; unapproved/prompted relays complete immediately so
+/// feeds never stall waiting for user banner clicks.
+fn should_defer_closed_for_auth(
+    relay_url: &RelayUrl,
+    message: &str,
+    deferred_once: &mut std::collections::HashSet<String>,
+) -> bool {
+    crate::stores::relay::refusal::is_auth_required_refusal(message)
+        && crate::stores::relay::refusal::is_auth_available()
+        && crate::services::admission_policy::is_auto_approved_for_auth(relay_url)
+        && deferred_once.insert(relay_url.to_string())
+}
+
 /// R9: a `CLOSED` notice for our subscription completes the sending relay.
 /// Merged into the answered set (deduped per relay, like EOSE), so a relay
 /// that refuses the REQ — blocked, rate-limited, NIP-42 `auth-required` —
@@ -233,6 +239,8 @@ pub async fn fetch_events_quorum_multi(
         // Relays that answered this REQ: EOSE ∪ CLOSED (deduped by relay URL:
         // NIP-42 re-authentication can emit a second EOSE per relay).
         let mut answered_relays: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut deferred_auth_relays: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let deadline = crate::platform::timer::sleep(timeout);
         tokio::pin!(deadline);
@@ -362,28 +370,38 @@ pub async fn fetch_events_quorum_multi(
                                 RelayMessage::Closed { subscription_id, message }
                                     if **subscription_id == sub_id =>
                                 {
-                                    if closed_completes_relay(&relay_url, &mut answered_relays) {
-                                        log::debug!(
-                                            "fetch_events_quorum: relay {relay_url} refused the REQ (\"{}\") — {}/{} answered",
-                                            message.trim(),
-                                            answered_relays.len(),
-                                            target
-                                        );
-                                    }
-                                    if quorum_break(
-                                        answered_relays.len(),
-                                        target,
-                                        threshold,
-                                        floor_elapsed,
-                                        !events.is_empty(),
-                                        now_ms().saturating_sub(start),
+                                    if should_defer_closed_for_auth(
+                                        &relay_url,
+                                        message,
+                                        &mut deferred_auth_relays,
                                     ) {
                                         log::debug!(
-                                            "fetch_events_quorum: quorum reached after CLOSED ({}/{target}), {} events",
-                                            answered_relays.len(),
-                                            events.len()
+                                            "fetch_events_quorum: deferring auth-required CLOSED on auto-approved relay {relay_url} while NIP-42 handshake completes"
                                         );
-                                        break;
+                                    } else {
+                                        if closed_completes_relay(&relay_url, &mut answered_relays) {
+                                            log::debug!(
+                                                "fetch_events_quorum: relay {relay_url} refused the REQ (\"{}\") — {}/{} answered",
+                                                message.trim(),
+                                                answered_relays.len(),
+                                                target
+                                            );
+                                        }
+                                        if quorum_break(
+                                            answered_relays.len(),
+                                            target,
+                                            threshold,
+                                            floor_elapsed,
+                                            !events.is_empty(),
+                                            now_ms().saturating_sub(start),
+                                        ) {
+                                            log::debug!(
+                                                "fetch_events_quorum: quorum reached after CLOSED ({}/{target}), {} events",
+                                                answered_relays.len(),
+                                                events.len()
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -527,6 +545,8 @@ async fn collect_newest_with_quorum(
     // Dedup per relay: a relay that sends EOSE (or duplicate EOSE/CLOSED
     // frames) is counted once.
     let mut answered: std::collections::HashSet<RelayUrl> = std::collections::HashSet::new();
+    let mut deferred_auth_relays: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let threshold = newest_quorum_threshold(reached);
     let min_quorum = threshold.max(NEWEST_MIN_EOSE_RELAYS);
     // A monotonic clock: the min-collect window is a duration, and a wall
@@ -597,17 +617,29 @@ async fn collect_newest_with_quorum(
                                 }
                             }
                             // A relay that refuses the REQ never EOSEs; count
-                            // it as answered so it does not hold the fetch.
-                            RelayMessage::Closed { subscription_id, .. }
-                                if subscription_id.as_ref() == sub_id
-                                    && answered.insert(relay_url)
+                            // it as answered unless it is an auto-approved
+                            // NIP-42 relay whose first auth-required CLOSED is
+                            // racing its automatic AUTH + resubscribe.
+                            RelayMessage::Closed { subscription_id, message }
+                                if subscription_id.as_ref() == sub_id =>
+                            {
+                                if should_defer_closed_for_auth(
+                                    &relay_url,
+                                    message,
+                                    &mut deferred_auth_relays,
+                                ) {
+                                    log::debug!(
+                                        "fetch_newest_with_quorum: deferring auth-required CLOSED on auto-approved relay {relay_url}"
+                                    );
+                                } else if answered.insert(relay_url)
                                     && newest_quorum_reached(
                                         answered.len(),
                                         reached,
                                         started.elapsed(),
-                                    ) =>
-                            {
-                                break;
+                                    )
+                                {
+                                    break;
+                                }
                             }
                             _ => {}
                         }
@@ -1165,14 +1197,13 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
             if !plan.is_empty() {
                 let mut covered_authors: std::collections::HashSet<PublicKey> =
                     std::collections::HashSet::new();
-                let mut plan_urls: Vec<String> = Vec::with_capacity(plan.len());
-                for (url, pks) in &plan {
-                    plan_urls.push(url.to_string());
-                    covered_authors.extend(pks.iter().copied());
-                }
+                let plan_urls: Vec<String> = plan.iter().map(|(url, _)| url.to_string()).collect();
                 let ephemeral =
-                    crate::stores::relay::coverage::connect_ephemeral_relays(client, &plan_urls)
-                        .await;
+                    crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                        client,
+                        &plan_urls,
+                    )
+                    .await;
                 let connected_norm: std::collections::HashSet<String> = ephemeral
                     .connected
                     .iter()
@@ -1182,6 +1213,10 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                 for (url, pks) in plan {
                     let norm = crate::utils::relay::normalize_known_relay_url(url.as_str());
                     if connected_norm.contains(&norm) && !pks.is_empty() {
+                        // Only mark authors as covered when their planned relay
+                        // actually connected; authors whose planned relays failed
+                        // to connect fall through into `uncovered`.
+                        covered_authors.extend(pks.iter().copied());
                         let mut relay_filter = filter.clone();
                         relay_filter.authors = Some(pks.into_iter().collect());
                         targets.push((url, vec![relay_filter]));
@@ -1194,11 +1229,7 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                     .collect();
                 if !targets.is_empty() {
                     let targeted_res = client.fetch_events(targets).timeout(timeout).await;
-                    crate::stores::relay::coverage::cleanup_ephemeral_relays(
-                        client,
-                        &ephemeral.newly_added,
-                    )
-                    .await;
+                    ephemeral.cleanup().await;
                     let mut merged: std::collections::HashMap<EventId, nostr::event::Event> =
                         std::collections::HashMap::new();
                     if let Ok(events) = targeted_res {
@@ -1229,11 +1260,7 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                         return Ok(merged.into_values().collect());
                     }
                 } else {
-                    crate::stores::relay::coverage::cleanup_ephemeral_relays(
-                        client,
-                        &ephemeral.newly_added,
-                    )
-                    .await;
+                    ephemeral.cleanup().await;
                 }
             }
         }
@@ -1469,7 +1496,10 @@ fn intersect_ranked_with_connected(
 ) -> Vec<String> {
     ranked
         .iter()
-        .filter(|url| connected.contains(url.as_str()))
+        .filter(|url| {
+            let norm = crate::utils::relay::normalize_known_relay_url(url);
+            connected.contains(&norm) || connected.contains(url.as_str())
+        })
         .take(max)
         .cloned()
         .collect()
@@ -1517,7 +1547,7 @@ pub async fn fetch_events_from_author_coverage_relays_with_client(
         .await
         .iter()
         .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
-        .map(|(url, _)| url.as_str().to_string())
+        .map(|(url, _)| crate::utils::relay::normalize_known_relay_url(url.as_str()))
         .collect();
     let candidates = intersect_ranked_with_connected(
         &ranked,

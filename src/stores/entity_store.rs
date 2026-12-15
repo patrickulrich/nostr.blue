@@ -72,6 +72,12 @@ pub trait EntityStoreExt<K, V> {
         K: Borrow<Q>,
         Q: ?Sized + Hash + Eq;
 
+    /// Retain only entries satisfying `keep`, explicitly dirtying every removed
+    /// key's hashed child selector so live subscribers observe removal cleanly.
+    fn retain_entries<F>(&self, keep: F) -> usize
+    where
+        F: FnMut(&K, &V) -> bool;
+
     /// Clear all entries and mark the root selector dirty recursively so every
     /// live subscriber re-renders.
     fn clear_entries(&self);
@@ -151,6 +157,33 @@ where
             (*self.selector()).hash_child_unmapped(&key).mark_dirty();
         }
         removed
+    }
+
+    fn retain_entries<F>(&self, mut keep: F) -> usize
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let removed_keys: Vec<K> = {
+            let mut map = self.selector().write_untracked();
+            let mut to_remove = Vec::new();
+            for (k, v) in &map.entries {
+                if !keep(k, v) {
+                    to_remove.push(k.clone());
+                }
+            }
+            if !to_remove.is_empty() {
+                for k in &to_remove {
+                    map.entries.remove(k);
+                }
+                let remove_set: std::collections::HashSet<&K> = to_remove.iter().collect();
+                map.order.retain(|k| !remove_set.contains(k));
+            }
+            to_remove
+        };
+        for k in &removed_keys {
+            (*self.selector()).hash_child_unmapped(k).mark_dirty();
+        }
+        removed_keys.len()
     }
 
     fn clear_entries(&self) {

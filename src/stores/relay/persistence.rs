@@ -195,6 +195,10 @@ async fn collect_metadata_from_db(client: &Client, pubkey: &PublicKey) -> Option
         .as_ref()
         .map(|event| event.created_at.as_secs())
         .unwrap_or(0);
+    let dm_relays_updated_at = best_10050
+        .as_ref()
+        .map(|event| event.created_at.as_secs())
+        .unwrap_or(0);
     if relays.is_empty() && dm_relays.is_empty() {
         None
     } else {
@@ -202,6 +206,7 @@ async fn collect_metadata_from_db(client: &Client, pubkey: &PublicKey) -> Option
             relays,
             dm_relays,
             updated_at,
+            dm_relays_updated_at,
         })
     }
 }
@@ -429,6 +434,9 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         );
         *BROADCAST_RELAYS.write() = union;
     }
+    // Synchronize the admission policy's AUTH/blocked mirrors immediately so
+    // relays added right after seeding never face a stale logged-out mirror.
+    crate::services::admission_policy::refresh_relay_mirrors();
     metadata_seeded
 }
 
@@ -521,6 +529,7 @@ mod tests {
             relays: vec![],
             dm_relays: vec![],
             updated_at,
+            dm_relays_updated_at: 0,
         }
     }
 

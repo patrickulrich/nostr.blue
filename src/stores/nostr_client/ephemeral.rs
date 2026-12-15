@@ -27,9 +27,11 @@ pub async fn ephemeral_client(
     relay_urls: &[String],
     caps: RelayCapabilities,
 ) -> Result<Client, Error> {
-    let client = Client::builder()
+    let builder = Client::builder()
         .authenticator(SignerAuthenticator::new(keys))
-        .build();
+        .relay_limits(crate::services::admission_policy::relay_limits())
+        .admit_policy(crate::services::admission_policy::NostrBlueAdmissionPolicy);
+    let client = super::apply_proxy_to_client_builder(builder).build();
     let mut added = 0usize;
     for url in relay_urls {
         let Ok(relay_url) = RelayUrl::parse(url.as_str()) else {

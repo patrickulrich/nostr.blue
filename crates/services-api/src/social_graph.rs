@@ -98,6 +98,11 @@ pub async fn fetch_social_graph(
     followers_limit: i64,
     followers_offset: i64,
 ) -> Result<SocialGraphResponse, String> {
+    if nostrblue_platform::http::is_full_proxy_active() {
+        return Err(
+            "Third-party social graph API disabled while Tor/SOCKS5 proxy is active".to_string(),
+        );
+    }
     let url = format!(
         "{}/v1/social/{}?follows_limit={}&follows_offset={}&followers_limit={}&followers_offset={}",
         NOSTR_ARCHIVES_API, pubkey, follows_limit, follows_offset, followers_limit, followers_offset
@@ -169,6 +174,12 @@ pub async fn fetch_profiles_metadata(
 pub async fn fetch_profiles_metadata(
     pubkeys: Vec<String>,
 ) -> Result<Vec<ProfileMetadata>, String> {
+    if nostrblue_platform::http::is_full_proxy_active() {
+        return Err(
+            "Third-party profile metadata API disabled while Tor/SOCKS5 proxy is active"
+                .to_string(),
+        );
+    }
     if pubkeys.is_empty() {
         return Ok(Vec::new());
     }

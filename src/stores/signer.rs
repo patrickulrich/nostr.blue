@@ -192,8 +192,26 @@ fn tweaked_timestamp() -> nostr::types::Timestamp {
 ///
 /// `SignerAuthenticator` is generic over the concrete signer type; this
 /// adapter lets the rebuilt `Client` authenticate with whichever backend is
-/// active behind `Arc<dyn BlueSigner>`.
-pub struct BlueAuthenticator(pub Arc<dyn BlueSigner>);
+/// active behind `Arc<dyn BlueSigner>` while caching the bound [`PublicKey`]
+/// so NIP-07 / NIP-46 / NIP-55 signers do not pay an extra `get_public_key()`
+/// round-trip on every NIP-42 `AUTH` challenge.
+pub struct BlueAuthenticator {
+    signer: Arc<dyn BlueSigner>,
+    cached_pubkey: tokio::sync::OnceCell<PublicKey>,
+}
+
+impl BlueAuthenticator {
+    pub fn new(signer: Arc<dyn BlueSigner>, cached_pubkey: Option<PublicKey>) -> Self {
+        let cell = match cached_pubkey {
+            Some(pk) => tokio::sync::OnceCell::from(pk),
+            None => tokio::sync::OnceCell::new(),
+        };
+        Self {
+            signer,
+            cached_pubkey: cell,
+        }
+    }
+}
 
 impl fmt::Debug for BlueAuthenticator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -210,14 +228,22 @@ impl Authenticator for BlueAuthenticator {
         Box::pin(async move {
             use nostr::event::FinalizeUnsignedEvent;
             use nostr::nips::nip42::ClientAuthentication;
-            let public_key = self
-                .0
-                .get_public_key()
-                .await
-                .map_err(SdkError::other)?;
+            let public_key = *self
+                .cached_pubkey
+                .get_or_try_init(|| async {
+                    self.signer
+                        .get_public_key()
+                        .await
+                        .map_err(SdkError::other)
+                })
+                .await?;
             let unsigned = ClientAuthentication::new(challenge, relay_url.clone())
                 .finalize_unsigned(public_key);
-            let event = self.0.sign_event(unsigned).await.map_err(SdkError::other)?;
+            let event = self
+                .signer
+                .sign_event(unsigned)
+                .await
+                .map_err(SdkError::other)?;
             Ok(event)
         })
     }

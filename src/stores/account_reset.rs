@@ -69,11 +69,11 @@ const LEGACY_NIP78_CACHE_KEYS: [&str; 5] = [
 /// [`reset_all_account_state_async`].
 pub fn reset_all_account_state(pubkey: Option<&str>) {
     reset_account_signals();
-    // The device-local broadcast list survives logout; the account's
-    // kind-10088 portion was dropped by the signal reset above, so re-seed
-    // the signal from the local copy (what `init_local_relays_from_cache`
-    // loads at boot).
+    // The device-local broadcast list and SOCKS5/Tor proxy survive logout;
+    // re-seed both signals from their device-local copies.
     *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
+    crate::stores::settings_store::SETTINGS.write().proxy_url =
+        crate::stores::settings_store::load_device_proxy_url();
     mostro::admin_keys::clear();
     // Storage-backed resets (see the module docs for why these are not in
     // `reset_account_signals`). The Mostro reset drops the monitor-owned
@@ -116,6 +116,7 @@ fn reset_account_signals() {
     crate::hooks::use_global_interaction::clear_global_interactions();
     crate::stores::event_cache::clear_event_cache();
     crate::services::admission_policy::clear_dynamic_auth_relays();
+    relay::auth_coordinator::reset_for_logout();
     crate::stores::social::wot_store::clear_wot_state();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
@@ -1232,6 +1233,7 @@ mod tests {
             }],
             dm_relays: vec!["wss://dm.example".to_string()],
             updated_at: 1,
+            dm_relays_updated_at: 1,
         });
     }
     fn user_relay_metadata_cleared() -> bool {
