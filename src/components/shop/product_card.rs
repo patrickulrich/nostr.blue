@@ -9,6 +9,8 @@ pub struct ProductCardProps {
     pub product: Product,
     #[props(default = true)]
     pub show_add_to_cart: bool,
+    #[props(default = false)]
+    pub is_trusted_seller: bool,
 }
 /// Product card for grid display
 #[component]
@@ -78,6 +80,13 @@ pub fn ProductCard(props: ProductCardProps) -> Element {
                                 "Digital"
                             } else {
                                 "Physical"
+                            }
+                        }
+                        if props.is_trusted_seller {
+                            span {
+                                class: "inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+                                title: "Seller ranked by Brainstorm Web of Trust",
+                                "✓ Trusted"
                             }
                         }
                         if let Some(ref cond) = product.condition {

@@ -133,6 +133,8 @@ fn reset_account_signals() {
     crate::services::admission_policy::clear_dynamic_auth_relays();
     relay::auth_coordinator::reset_for_logout();
     crate::stores::social::wot_store::clear_wot_state();
+    crate::services::brainstorm::clear_caches();
+    crate::services::search::brainstorm_observer::clear_observer_cache();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
     // failed deltas.
@@ -306,6 +308,7 @@ fn reset_relay_list_signals() {
     // The "newest own list applied per kind" guard is account-scoped: left
     // in place it would skip the next account's lists as stale.
     relay::nip65::reset_own_list_guard();
+    relay::set_search_relays_user_configured(false);
 }
 
 /// Delete the persistent caches that are keyed by the account's pubkey: the

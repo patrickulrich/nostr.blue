@@ -3,6 +3,7 @@
 //! `nostrblue-protocol` and `nostrblue-platform`).
 
 pub mod bible_api;
+pub mod brainstorm;
 pub mod cloud_backup;
 pub mod geocoding;
 #[cfg(all(any(feature = "desktop", feature = "mobile_platform"), feature = "code_hosting"))]

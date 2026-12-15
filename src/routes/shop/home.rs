@@ -3,12 +3,16 @@ use crate::components::shop::{CategorySelector, ProductCard, ProductCardSkeleton
 use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::stores::nostr_client::{fetch_contacts, get_cached_pubkey, CLIENT_INITIALIZED};
+use crate::stores::profiles::{get_cached_profile, PROFILE_CACHE_VERSION};
 use crate::stores::shop_store::{
-    fetch_all_products, filter_products, get_cart_count, query_products_db_cache, sort_products,
-    ProductSortBy, ShopFilterState,
+    fetch_all_products, fetch_trusted_merchants, filter_products, get_cart_count,
+    query_products_db_cache, sort_products_with_trust, ProductSortBy, ShopFilterState,
+    TrustedMerchantsSnapshot,
 };
+use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductFormat};
 use dioxus::prelude::*;
+use std::collections::HashMap;
 /// Page size for client-side pagination (matches shopstr/conduit).
 const PAGE_SIZE: usize = 42;
 /// Shop browse page - displays product grid with filters
@@ -32,6 +36,10 @@ pub fn ShopHome() -> Element {
     let mut wot_enabled = use_signal(|| false);
     let mut wot_contacts = use_signal(Vec::<String>::new);
     let mut wot_loading = use_signal(|| false);
+    let mut trusted_only = use_signal(|| false);
+    let mut selected_merchant = use_signal(|| None::<String>);
+    let mut trusted_merchants = use_signal(TrustedMerchantsSnapshot::default);
+    let mut trusted_loading = use_signal(|| false);
     let list_generation = use_stale_guard();
     // Initial load: gate on CLIENT_INITIALIZED so a direct/deep page load waits for the
     // client instead of erroring "Client not initialized". Browse is anonymous-capable
@@ -86,6 +94,57 @@ pub fn ShopHome() -> Element {
             });
         },
     ));
+    // Load Brainstorm trusted merchants (background-safe: respects Tor proxy & setting).
+    use_effect(use_reactive(
+        (&*CLIENT_INITIALIZED.read(),),
+        move |(client_initialized,)| {
+            if !client_initialized
+                || !crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled()
+            {
+                return;
+            }
+            spawn(async move {
+                trusted_loading.set(true);
+                if let Ok(snapshot) = fetch_trusted_merchants(None, 100, false).await {
+                    trusted_merchants.set(snapshot);
+                }
+                trusted_loading.set(false);
+            });
+        },
+    ));
+    // Active trusted sellers that have listings in the loaded catalog (ordered by GrapeRank).
+    let active_trusted_sellers = use_memo(move || {
+        let _ver = *PROFILE_CACHE_VERSION.read();
+        let snapshot = trusted_merchants.read();
+        if snapshot.ordered_pubkeys.is_empty() {
+            return Vec::<(String, usize, String, Option<String>)>::new();
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for p in products.read().iter() {
+            if p.is_visible() {
+                *counts.entry(p.pubkey.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        snapshot
+            .ordered_pubkeys
+            .iter()
+            .filter_map(|pk| {
+                let count = counts.get(pk).copied().unwrap_or(0);
+                if count == 0 {
+                    return None;
+                }
+                let profile = get_cached_profile(pk);
+                let name = profile
+                    .as_ref()
+                    .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| truncate_pubkey(pk));
+                let picture = profile.and_then(|p| p.picture);
+                Some((pk.clone(), count, name, picture))
+            })
+            .take(15)
+            .collect::<Vec<_>>()
+    });
     // Filtered + sorted view (reactive memo over products + filter signals).
     let filtered_products = use_memo(move || {
         let prods = products.read();
@@ -107,6 +166,7 @@ pub fn ShopHome() -> Element {
             } else {
                 None
             },
+            merchant_pubkey: selected_merchant.read().clone(),
             ..Default::default()
         };
         let mut filtered = filter_products(&prods, &filter_state);
@@ -116,7 +176,19 @@ pub fn ShopHome() -> Element {
                 filtered.retain(|p| contacts.contains(&p.pubkey));
             }
         }
-        sort_products(&mut filtered, *sort_by.read());
+        let trusted_snapshot = trusted_merchants.read();
+        if *trusted_only.read() && !trusted_snapshot.rank_by_pubkey.is_empty() {
+            filtered.retain(|p| {
+                trusted_snapshot
+                    .rank_by_pubkey
+                    .contains_key(&p.pubkey.to_ascii_lowercase())
+            });
+        }
+        sort_products_with_trust(
+            &mut filtered,
+            *sort_by.read(),
+            &trusted_snapshot.rank_by_pubkey,
+        );
         filtered
     });
     // Recompute has_more whenever the visible window or the filtered set changes.
@@ -126,21 +198,19 @@ pub fn ShopHome() -> Element {
         has_more.set(vc < total);
     });
     // Reset the visible window when any filter/sort changes so the user sees a fresh first page.
-    use_effect(use_reactive(
-        (
-            &*category_filter.read(),
-            &*digital_only.read(),
-            &*physical_only.read(),
-            &*min_price.read(),
-            &*max_price.read(),
-            &*wot_enabled.read(),
-            &*sort_by.read(),
-        ),
-        move |_| {
-            visible_count.set(PAGE_SIZE);
-            list_generation.bump();
-        },
-    ));
+    use_effect(move || {
+        let _ = category_filter.read();
+        let _ = digital_only.read();
+        let _ = physical_only.read();
+        let _ = min_price.read();
+        let _ = max_price.read();
+        let _ = wot_enabled.read();
+        let _ = trusted_only.read();
+        let _ = selected_merchant.read();
+        let _ = sort_by.read();
+        visible_count.set(PAGE_SIZE);
+        list_generation.bump();
+    });
     let has_filters = !ShopFilterState {
         min_price_sats: *min_price.read(),
         max_price_sats: *max_price.read(),
@@ -156,10 +226,12 @@ pub fn ShopHome() -> Element {
         } else {
             None
         },
+        merchant_pubkey: selected_merchant.read().clone(),
         ..Default::default()
     }
     .is_empty()
-        || *wot_enabled.read();
+        || *wot_enabled.read()
+        || *trusted_only.read();
     let cart_count = get_cart_count();
     // Client-side "load more": just widen the visible window. No relay call.
     // `peek` (non-subscribing) is load-bearing: this closure runs inside the
@@ -232,6 +304,7 @@ pub fn ShopHome() -> Element {
                             div { class: "flex gap-2 flex-wrap",
                                 for option in [
                                     ProductSortBy::Newest,
+                                    ProductSortBy::TrustedSellers,
                                     ProductSortBy::Oldest,
                                     ProductSortBy::PriceLow,
                                     ProductSortBy::PriceHigh,
@@ -392,6 +465,8 @@ pub fn ShopHome() -> Element {
                                     digital_only.set(false);
                                     physical_only.set(false);
                                     wot_enabled.set(false);
+                                    trusted_only.set(false);
+                                    selected_merchant.set(None);
                                 },
                                 "Clear all filters"
                             }
@@ -454,22 +529,142 @@ pub fn ShopHome() -> Element {
                                 digital_only.set(false);
                                 physical_only.set(false);
                                 wot_enabled.set(false);
+                                trusted_only.set(false);
+                                selected_merchant.set(None);
                             },
                             "Clear Filters"
                         }
                     }
                 } else {
-                    div { class: "flex items-center justify-between mb-4",
-                        p { class: "text-sm text-muted-foreground",
-                            "{filtered_total} products"
+                    if crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled() {
+                        div { class: "mb-4 space-y-3",
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    button {
+                                        r#type: "button",
+                                        class: if *trusted_only.read() {
+                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-600 text-white transition"
+                                        } else {
+                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-foreground transition"
+                                        },
+                                        onclick: move |_| {
+                                            let next = !*trusted_only.read();
+                                            trusted_only.set(next);
+                                            if next && trusted_merchants.read().ordered_pubkeys.is_empty() {
+                                                spawn(async move {
+                                                    trusted_loading.set(true);
+                                                    if let Ok(snapshot) =
+                                                        fetch_trusted_merchants(None, 100, true).await
+                                                    {
+                                                        trusted_merchants.set(snapshot);
+                                                    }
+                                                    trusted_loading.set(false);
+                                                });
+                                            }
+                                        },
+                                        "✓ Trusted Sellers"
+                                        if *trusted_loading.read() {
+                                            span { class: "animate-pulse", "…" }
+                                        }
+                                    }
+                                    if let Some(ref merchant_pk) = *selected_merchant.read() {
+                                        {
+                                            let label = get_cached_profile(merchant_pk)
+                                                .and_then(|p| p.display_name.or(p.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| truncate_pubkey(merchant_pk));
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25 transition",
+                                                    onclick: move |_| selected_merchant.set(None),
+                                                    "Seller: {label} ×"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                p { class: "text-sm text-muted-foreground",
+                                    "{filtered_total} products"
+                                }
+                            }
+                            if !active_trusted_sellers.read().is_empty() {
+                                div { class: "space-y-1.5",
+                                    div { class: "flex items-center justify-between",
+                                        span { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                            "Trusted Sellers"
+                                        }
+                                        span { class: "text-[11px] text-muted-foreground",
+                                            if trusted_merchants.read().personalized {
+                                                "Your Web of Trust"
+                                            } else {
+                                                "Brainstorm Web of Trust"
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex gap-2 overflow-x-auto pb-1 scrollbar-hide",
+                                        for (pk, count, name, picture) in active_trusted_sellers.read().iter() {
+                                            {
+                                                let pk_click = pk.clone();
+                                                let is_selected = selected_merchant.read().as_deref() == Some(pk.as_str());
+                                                rsx! {
+                                                    button {
+                                                        key: "{pk}",
+                                                        r#type: "button",
+                                                        class: if is_selected {
+                                                            "shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full border border-blue-500 bg-blue-500/10 text-sm transition"
+                                                        } else {
+                                                            "shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full border border-border bg-card hover:border-ring text-sm transition"
+                                                        },
+                                                        onclick: move |_| {
+                                                            let currently = selected_merchant.read().clone();
+                                                            if currently.as_deref() == Some(pk_click.as_str()) {
+                                                                selected_merchant.set(None);
+                                                            } else {
+                                                                selected_merchant.set(Some(pk_click.clone()));
+                                                            }
+                                                        },
+                                                        if let Some(pic) = picture {
+                                                            img {
+                                                                src: "{pic}",
+                                                                alt: "{name}",
+                                                                class: "w-5 h-5 rounded-full object-cover shrink-0",
+                                                                loading: "lazy",
+                                                            }
+                                                        } else {
+                                                            div { class: "w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold flex items-center justify-center shrink-0",
+                                                                {name.chars().next().unwrap_or('S').to_string()}
+                                                            }
+                                                        }
+                                                        span { class: "font-medium truncate max-w-28", "{name}" }
+                                                        span { class: "text-xs text-muted-foreground", "({count})" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "flex items-center justify-between mb-4",
+                            p { class: "text-sm text-muted-foreground",
+                                "{filtered_total} products"
+                            }
                         }
                     }
-                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                        for product in displayed.iter() {
-                            ProductCard {
-                                key: "{product.naddr}",
-                                product: product.clone(),
-                                show_add_to_cart: true,
+                    {
+                        let trusted_map = trusted_merchants.read().rank_by_pubkey.clone();
+                        rsx! {
+                            div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
+                                for product in displayed.iter() {
+                                    ProductCard {
+                                        key: "{product.naddr}",
+                                        product: product.clone(),
+                                        show_add_to_cart: true,
+                                        is_trusted_seller: trusted_map.contains_key(&product.pubkey.to_ascii_lowercase()),
+                                    }
+                                }
                             }
                         }
                     }

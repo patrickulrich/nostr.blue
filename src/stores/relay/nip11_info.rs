@@ -35,6 +35,10 @@ pub struct Nip11RowInfo {
     pub min_pow_difficulty: Option<u8>,
     /// Advertised `supported_nips` list, when the relay publishes one.
     pub supported_nips: Option<Vec<u16>>,
+    /// Advertised NIP-50 extension tokens (e.g. `"ext observer"`, `"ext sort"`,
+    /// `"query negate"`, `"query exact-phrase-match"`), parsed from the raw
+    /// NIP-11 JSON `"nip50"` array.
+    pub nip50_extensions: Vec<String>,
     /// Relay's NIP-11 public key (lowercase hex), used e.g. to verify NIP-29
     /// relay-signed group metadata/admin/member/role events (`39000`–`39003`).
     pub pubkey: Option<String>,
@@ -63,6 +67,7 @@ impl Nip11RowInfo {
                 .and_then(|l| l.min_pow_difficulty)
                 .and_then(|v| u8::try_from(v).ok()),
             supported_nips: doc.supported_nips.clone(),
+            nip50_extensions: Vec::new(),
             pubkey: doc.pubkey.as_ref().map(|pk| pk.to_hex()),
             fetched_at: now_secs_safe(),
         }
@@ -105,6 +110,41 @@ pub struct Nip11Cache {
 /// Runtime-free negative cache for relays that reject NIP-77 negentropy sync.
 static NIP77_UNSUPPORTED: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Runtime-free mirror of normalized relay URLs whose NIP-11 `"nip50"` array
+/// advertises `"ext observer"` (usable from raw tokio threads such as
+/// `auth_coordinator` without a Dioxus runtime).
+static WOT_OBSERVER_RELAYS: std::sync::LazyLock<std::sync::RwLock<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashSet::new()));
+
+/// Whether `relay_url` supports NIP-50 `observer:<hex>` Web-of-Trust lenses
+/// (either known default `search.brainstorm.world` or advertised via NIP-11
+/// `"nip50": ["ext observer", ...]`). Runtime-free and safe from any thread.
+pub fn supports_wot_observer(relay_url: &str) -> bool {
+    let normalized = normalize_known_relay_url(relay_url);
+    if normalized == normalize_known_relay_url(crate::services::brainstorm::DEFAULT_SEARCH_RELAY) {
+        return true;
+    }
+    WOT_OBSERVER_RELAYS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&normalized)
+}
+
+fn parse_nip50_extensions(body: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    val.get("nip50")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Record that `relay_url` rejected NIP-77 negentropy sync.
 pub fn mark_nip77_unsupported(relay_url: &str) {
@@ -152,8 +192,11 @@ static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// fallback so a single malformed field (e.g. a non-URL `icon` or stringified
 /// `supported_nips`) does not discard the rest of the relay metadata.
 fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
+    let nip50_extensions = parse_nip50_extensions(body);
     if let Ok(doc) = RelayInformationDocument::from_json(body) {
-        return Ok(Nip11RowInfo::from_document(&doc));
+        let mut info = Nip11RowInfo::from_document(&doc);
+        info.nip50_extensions = nip50_extensions;
+        return Ok(info);
     }
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("Failed to parse relay metadata: {}", e))?;
@@ -221,6 +264,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         max_limit,
         min_pow_difficulty,
         supported_nips,
+        nip50_extensions,
         fetched_at: now_secs_safe(),
     })
 }
@@ -362,6 +406,16 @@ fn record_outcome(url: String, outcome: Result<Nip11RowInfo, String>) {
     let now = now_secs_safe();
     match outcome {
         Ok(info) => {
+            if info
+                .nip50_extensions
+                .iter()
+                .any(|ext| ext == "ext observer")
+            {
+                WOT_OBSERVER_RELAYS
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(url.clone());
+            }
             cache.failed.remove(&url);
             cache.docs.insert(url, info);
         }
@@ -508,5 +562,25 @@ mod tests {
             |_| false,
         );
         assert_eq!(pending, vec!["wss://flaky.relay/".to_string()]);
+    }
+
+    #[test]
+    fn row_info_parses_nip50_extensions_and_wot_observer_support() {
+        let body = r#"{
+            "name": "Brainstorm Search Relay",
+            "pubkey": "be7bf5de068c1d842ed34a7c270507ec940f5ea51671cfd062a95e9d09420d0a",
+            "supported_nips": [1, 11, 42, 45, 50],
+            "nip50": ["ext observer", "ext include:spam", "ext sort", "ext filter:rank", "query negate", "query exact-phrase-match"]
+        }"#;
+        let info = parse_row_info(body).expect("should parse brainstorm nip11");
+        assert_eq!(
+            info.pubkey.as_deref(),
+            Some("be7bf5de068c1d842ed34a7c270507ec940f5ea51671cfd062a95e9d09420d0a")
+        );
+        assert!(info.nip50_extensions.iter().any(|e| e == "ext observer"));
+        assert!(info.nip50_extensions.iter().any(|e| e == "query negate"));
+        assert!(supports_wot_observer("wss://search.brainstorm.world"));
+        assert!(supports_wot_observer("wss://search.brainstorm.world/"));
+        assert!(!supports_wot_observer("wss://relay.ditto.pub"));
     }
 }

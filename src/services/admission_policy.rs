@@ -286,11 +286,18 @@ pub fn refresh_relay_mirrors() {
         }
         // Kind 10013 private outbox relays (drafts, private storage),
         // Kind 10089 trusted relays, Kind 10012 favorite relays,
-        // Kind 10007 search relays, and local user-configured relays.
+        // Kind 10007 search relays (excluding observer-capable WoT relays, which
+        // accept explicit `observer:<hex>` lenses without needing NIP-42 AUTH),
+        // and local user-configured relays.
         approved.extend(outbox_relays.iter().map(|url| relay_key(url)));
         approved.extend(trusted_relays.iter().map(|url| relay_key(url)));
         approved.extend(favorite_relays.iter().map(|url| relay_key(url)));
-        approved.extend(search_relays.iter().map(|url| relay_key(url)));
+        approved.extend(
+            search_relays
+                .iter()
+                .filter(|url| !crate::stores::relay::nip11_info::supports_wot_observer(url))
+                .map(|url| relay_key(url)),
+        );
         approved.extend(local_relays.iter().map(|url| relay_key(url)));
     } else {
         approved.extend(

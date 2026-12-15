@@ -71,6 +71,7 @@ pub use hints::{get_write_relay_hints, make_naddr_with_hints, plan_publish_relay
 pub use nip65::{
     add_indexer_relays_to_client, apply_local_relays_to_client, default_dm_relays,
     default_favorite_relays, default_indexer_relays, default_relays, default_search_relays,
+    is_search_relays_user_configured, set_search_relays_user_configured,
     fetch_events_from_indexers, fetch_own_lists_from_indexers,
     fetch_relay_list,
     get_indexer_relay_urls, get_read_relays, get_write_relays, init_local_relays_from_cache,

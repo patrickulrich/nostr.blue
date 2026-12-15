@@ -231,6 +231,18 @@ async fn admit_auth_challenge_with_timeout(
         return AdmitStatus::success();
     }
 
+    // Observer-capable WoT search relays (e.g. wss://search.brainstorm.world/)
+    // emit an unsolicited AUTH challenge immediately upon connect even though
+    // every REQ passes an explicit `observer:<hex>` lens. Decline silently so
+    // users never get unexpected Tier-3 banners or NIP-07/NIP-46 signing prompts
+    // unless they explicitly persisted AllowAlways / AllowOnce.
+    if crate::stores::relay::nip11_info::supports_wot_observer(relay_url.as_str()) {
+        log::debug!(
+            "Silently declining unsolicited NIP-42 AUTH on observer-capable search relay {relay_url}"
+        );
+        return AdmitStatus::rejected("Observer-capable search relay uses explicit observer lens");
+    }
+
     // Check session-level dismiss/deny so we do not re-spam after dismissal.
     {
         let state = STATE.read().unwrap_or_else(|p| p.into_inner());
@@ -423,6 +435,9 @@ pub fn resolve_auth_request(key_or_url: &str, decision: RelayAuthDecision) {
 /// Disconnect and reconnect `relay_url` so it issues a fresh NIP-42 `AUTH`
 /// challenge now that the user approved it.
 fn reconnect_relay_for_auth(relay_url: RelayUrl) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
     crate::platform::spawn::spawn_forever_catch_unwind("nip42_late_approval_reconnect", async move {
         let Some(client) = crate::stores::nostr_client::get_client() else {
             return;
@@ -539,6 +554,32 @@ mod tests {
         let list = pending_requests();
         assert_eq!(list.len(), 1);
         assert!(list[0].timed_out);
+
+        reset_for_logout();
+        set_interactive_mode(false);
+    }
+
+    #[tokio::test]
+    async fn observer_search_relay_skips_unsolicited_auth_without_prompt() {
+        let _guard = test_lock().await;
+        reset_for_logout();
+        seed_relays_for_tests(&[], &[]);
+        set_interactive_mode(true);
+
+        let relay = url("wss://search.brainstorm.world/");
+        let res = admit_auth_challenge_with_timeout(&relay, Duration::from_secs(5)).await;
+        assert_ne!(res, AdmitStatus::Success);
+        assert!(
+            pending_requests().is_empty(),
+            "observer-capable search relay must not pop a Tier-3 banner"
+        );
+
+        // An explicit AllowOnce / AllowAlways decision still overrides the skip.
+        resolve_auth_request("wss://search.brainstorm.world", RelayAuthDecision::AllowOnce);
+        assert_eq!(
+            admit_auth_challenge_with_timeout(&relay, Duration::from_millis(50)).await,
+            AdmitStatus::Success
+        );
 
         reset_for_logout();
         set_interactive_mode(false);

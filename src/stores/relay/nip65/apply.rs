@@ -366,9 +366,13 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
             // the defaults below (the app cannot search/browse with zero
             // relays — "never empty" accessor semantics).
             10007 => {
+                let has_explicit = !urls.is_empty();
                 let written = write_own_list(&SEARCH_RELAYS, urls, complete);
                 if SEARCH_RELAYS.peek().is_empty() {
                     *SEARCH_RELAYS.write() = default_search_relays();
+                    set_search_relays_user_configured(false);
+                } else if written && has_explicit {
+                    set_search_relays_user_configured(true);
                 }
                 written
             }

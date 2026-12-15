@@ -2,7 +2,8 @@
 use crate::components::shop::{ProductCard, ProductCardSkeleton};
 use crate::routes::Route;
 use crate::stores::shop_store::{
-    filter_products, search_products, sort_products, ProductSortBy, ShopFilterState, CART_ITEMS,
+    fetch_trusted_merchants, filter_products, search_products, sort_products_with_trust,
+    ProductSortBy, ShopFilterState, TrustedMerchantsSnapshot, CART_ITEMS,
 };
 use crate::utils::nip99::{Product, ProductFormat};
 use dioxus::prelude::*;
@@ -21,6 +22,8 @@ pub fn ShopSearch(q: String) -> Element {
     let mut physical_only = use_signal(|| false);
     let mut show_filters = use_signal(|| false);
     let mut sort_by = use_signal(|| ProductSortBy::Newest);
+    let mut trusted_only = use_signal(|| false);
+    let mut trusted_merchants = use_signal(TrustedMerchantsSnapshot::default);
     let initial_query = q.clone();
     use_effect(move || {
         if !initial_query.is_empty() {
@@ -28,11 +31,23 @@ pub fn ShopSearch(q: String) -> Element {
             spawn(async move {
                 loading.set(true);
                 search_error.set(None);
-                match search_products(&q, 50).await {
+                let (prod_res, trust_res) = futures::future::join(
+                    search_products(&q, 50),
+                    fetch_trusted_merchants(Some(&q), 100, true),
+                )
+                .await;
+                match prod_res {
                     Ok(p) => products.set(p),
                     Err(e) => {
                         log::error!("Search failed: {}", e);
                         search_error.set(Some(format!("Search failed: {}", e)));
+                    }
+                }
+                if let Ok(snap) = trust_res {
+                    if !snap.ordered_pubkeys.is_empty() {
+                        trusted_merchants.set(snap);
+                    } else if let Ok(global_snap) = fetch_trusted_merchants(None, 100, true).await {
+                        trusted_merchants.set(global_snap);
                     }
                 }
                 loading.set(false);
@@ -64,8 +79,16 @@ pub fn ShopSearch(q: String) -> Element {
     let filtered_products = {
         let prods = products.read();
         let sort = *sort_by.read();
+        let trusted_snap = trusted_merchants.read();
         let mut filtered = filter_products(&prods, &filter_state);
-        sort_products(&mut filtered, sort);
+        if *trusted_only.read() && !trusted_snap.rank_by_pubkey.is_empty() {
+            filtered.retain(|p| {
+                trusted_snap
+                    .rank_by_pubkey
+                    .contains_key(&p.pubkey.to_ascii_lowercase())
+            });
+        }
+        sort_products_with_trust(&mut filtered, sort, &trusted_snap.rank_by_pubkey);
         filtered
     };
     let cart_count = CART_ITEMS.read().len();
@@ -113,11 +136,25 @@ pub fn ShopSearch(q: String) -> Element {
                                 spawn(async move {
                                     loading.set(true);
                                     search_error.set(None);
-                                    match search_products(&query_val, 50).await {
+                                    let (prod_res, trust_res) = futures::future::join(
+                                        search_products(&query_val, 50),
+                                        fetch_trusted_merchants(Some(&query_val), 100, true),
+                                    )
+                                    .await;
+                                    match prod_res {
                                         Ok(p) => products.set(p),
                                         Err(e) => {
                                             log::error!("Search failed: {}", e);
                                             search_error.set(Some(format!("Search failed: {}", e)));
+                                        }
+                                    }
+                                    if let Ok(snap) = trust_res {
+                                        if !snap.ordered_pubkeys.is_empty() {
+                                            trusted_merchants.set(snap);
+                                        } else if let Ok(global_snap) =
+                                            fetch_trusted_merchants(None, 100, true).await
+                                        {
+                                            trusted_merchants.set(global_snap);
                                         }
                                     }
                                     loading.set(false);
@@ -148,6 +185,7 @@ pub fn ShopSearch(q: String) -> Element {
                             div { class: "flex gap-2 flex-wrap",
                                 for option in [
                                     ProductSortBy::Newest,
+                                    ProductSortBy::TrustedSellers,
                                     ProductSortBy::Oldest,
                                     ProductSortBy::PriceLow,
                                     ProductSortBy::PriceHigh,
@@ -231,9 +269,20 @@ pub fn ShopSearch(q: String) -> Element {
                                 }
                             }
                         }
+                        if crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled() {
+                            label { class: "flex items-center gap-2 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    class: "rounded",
+                                    checked: *trusted_only.read(),
+                                    onchange: move |e| trusted_only.set(e.checked()),
+                                }
+                                span { class: "text-sm", "Trusted Sellers only (Brainstorm WoT)" }
+                            }
+                        }
                         if min_price.read().is_some() || max_price.read().is_some()
                             || !category_filter.read().is_empty() || *digital_only.read()
-                            || *physical_only.read()
+                            || *physical_only.read() || *trusted_only.read()
                         {
                             button {
                                 class: "w-full py-2 text-sm text-blue-500 hover:underline",
@@ -243,6 +292,7 @@ pub fn ShopSearch(q: String) -> Element {
                                     category_filter.set(String::new());
                                     digital_only.set(false);
                                     physical_only.set(false);
+                                    trusted_only.set(false);
                                 },
                                 "Clear all filters"
                             }
@@ -311,12 +361,18 @@ pub fn ShopSearch(q: String) -> Element {
                             "{filtered_products.len()} products found"
                         }
                     }
-                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                        for product in filtered_products.iter() {
-                            ProductCard {
-                                key: "{product.naddr}",
-                                product: product.clone(),
-                                show_add_to_cart: true,
+                    {
+                        let trusted_map = trusted_merchants.read().rank_by_pubkey.clone();
+                        rsx! {
+                            div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
+                                for product in filtered_products.iter() {
+                                    ProductCard {
+                                        key: "{product.naddr}",
+                                        product: product.clone(),
+                                        show_add_to_cart: true,
+                                        is_trusted_seller: trusted_map.contains_key(&product.pubkey.to_ascii_lowercase()),
+                                    }
+                                }
                             }
                         }
                     }

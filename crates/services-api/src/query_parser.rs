@@ -3,7 +3,7 @@ use nostr::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SearchType {
-    FullText(ParsedSearchQuery),
+    FullText(Box<ParsedSearchQuery>),
     ProfileLookup {
         pubkey: PublicKey,
         relays: Vec<String>,
@@ -20,10 +20,36 @@ pub enum SearchType {
     Hashtag(String),
 }
 
+/// Sort mode understood by Web-of-Trust NIP-50 search relays (`sort:rank` / `sort:recent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WotSort {
+    Rank,
+    Recent,
+}
+
+/// Relay-specific NIP-50 query formatting dialect.
+///
+/// Extensions such as `observer:`, `sort:rank`, `filter:rank:gte:`, `include:spam`,
+/// `-exclude`, and `"exact phrase"` are emitted only for relays that advertise
+/// Web-of-Trust NIP-50 support so standard NIP-50 indexes are never poisoned by
+/// unrecognized tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchRelayDialect {
+    BrainstormWot {
+        observer_hex: Option<String>,
+        sort: WotSort,
+        min_rank: Option<u32>,
+        include_spam: bool,
+    },
+    StandardNip50,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedSearchQuery {
     pub raw: String,
     pub text: String,
+    pub free_terms: Vec<String>,
+    pub exact_phrases: Vec<String>,
     pub authors: Vec<PublicKey>,
     pub author_names: Vec<String>,
     pub kinds: Vec<Kind>,
@@ -33,12 +59,16 @@ pub struct ParsedSearchQuery {
     pub exclude_terms: Vec<String>,
     pub language: Option<String>,
     pub domain: Option<String>,
+    pub observer: Option<String>,
+    pub sort: Option<WotSort>,
+    pub min_rank: Option<u32>,
+    pub include_spam: bool,
 }
 
 pub fn detect_search_type(input: &str) -> SearchType {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return SearchType::FullText(ParsedSearchQuery::default());
+        return SearchType::FullText(Box::default());
     }
 
     let normalized = trimmed
@@ -70,7 +100,7 @@ pub fn detect_search_type(input: &str) -> SearchType {
                 coordinate: c.coordinate,
                 relays: c.relays.iter().map(|r| r.to_string()).collect(),
             },
-            _ => SearchType::FullText(parse_query(trimmed)),
+            _ => SearchType::FullText(Box::new(parse_query(trimmed))),
         };
     }
 
@@ -94,7 +124,7 @@ pub fn detect_search_type(input: &str) -> SearchType {
             return SearchType::Hashtag(tag.to_lowercase());
         }
 
-    SearchType::FullText(parse_query(trimmed))
+    SearchType::FullText(Box::new(parse_query(trimmed)))
 }
 
 pub fn parse_query(input: &str) -> ParsedSearchQuery {
@@ -104,19 +134,33 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
     };
 
     let tokens = tokenize(input);
-    let mut i = 0;
-    while i < tokens.len() {
-        let token = &tokens[i];
+    for tok in tokens {
+        let token = tok.value.as_str();
+
+        if tok.quoted {
+            if let Some(neg) = token.strip_prefix('-')
+                && !neg.is_empty()
+            {
+                result.exclude_terms.push(neg.to_lowercase());
+                continue;
+            }
+            if !token.is_empty() {
+                result.exact_phrases.push(token.to_string());
+                if !result.text.is_empty() {
+                    result.text.push(' ');
+                }
+                result.text.push_str(token);
+            }
+            continue;
+        }
 
         if token.starts_with('-') && token.len() > 1 {
             result.exclude_terms.push(token[1..].to_lowercase());
-            i += 1;
             continue;
         }
 
         if token.starts_with('#') && token.len() > 1 {
             result.hashtags.push(token[1..].to_lowercase());
-            i += 1;
             continue;
         }
 
@@ -132,7 +176,6 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             } else {
                 result.author_names.push(value.to_string());
             }
-            i += 1;
             continue;
         }
 
@@ -142,7 +185,6 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             } else if let Ok(k) = value.parse::<u16>() {
                 result.kinds.push(Kind::from(k));
             }
-            i += 1;
             continue;
         }
 
@@ -150,7 +192,6 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             if let Some(ts) = parse_time_value(value) {
                 result.since = Some(ts);
             }
-            i += 1;
             continue;
         }
 
@@ -158,36 +199,91 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             if let Some(ts) = parse_time_value(value) {
                 result.until = Some(ts);
             }
-            i += 1;
             continue;
         }
 
-        if let Some(value) = token.strip_prefix("lang:") {
-            result.language = Some(value.to_lowercase());
-            i += 1;
+        if let Some(value) = token
+            .strip_prefix("lang:")
+            .or_else(|| token.strip_prefix("language:"))
+        {
+            if !value.is_empty() {
+                result.language = Some(value.to_lowercase());
+            }
             continue;
         }
 
         if let Some(value) = token.strip_prefix("domain:") {
-            result.domain = Some(value.to_lowercase());
-            i += 1;
+            if !value.is_empty() {
+                result.domain = Some(value.to_lowercase());
+            }
             continue;
         }
 
+        if let Some(value) = token.strip_prefix("observer:") {
+            if let Ok(pk) = PublicKey::from_hex(value) {
+                result.observer = Some(pk.to_hex());
+                continue;
+            } else if let Ok(nip19) = Nip19::from_bech32(value) {
+                match nip19 {
+                    Nip19::Pubkey(pk) => {
+                        result.observer = Some(pk.to_hex());
+                        continue;
+                    }
+                    Nip19::Profile(p) => {
+                        result.observer = Some(p.public_key.to_hex());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(value) = token.strip_prefix("sort:") {
+            match value.to_ascii_lowercase().as_str() {
+                "rank" => {
+                    result.sort = Some(WotSort::Rank);
+                    continue;
+                }
+                "recent" => {
+                    result.sort = Some(WotSort::Recent);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(value) = token.strip_prefix("filter:rank:gte:")
+            && let Ok(min_rank) = value.parse::<u32>()
+        {
+            result.min_rank = Some(min_rank);
+            continue;
+        }
+
+        if token.eq_ignore_ascii_case("include:spam") {
+            result.include_spam = true;
+            continue;
+        }
+
+        result.free_terms.push(token.to_string());
         if !result.text.is_empty() {
             result.text.push(' ');
         }
         result.text.push_str(token);
-        i += 1;
     }
 
     result
 }
 
-fn tokenize(input: &str) -> Vec<String> {
+struct Token {
+    value: String,
+    quoted: bool,
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut negated_quote = false;
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
 
@@ -196,19 +292,41 @@ fn tokenize(input: &str) -> Vec<String> {
         if c == '"' {
             if in_quotes {
                 if !current.is_empty() {
-                    tokens.push(current.clone());
+                    let value = if negated_quote {
+                        format!("-{current}")
+                    } else {
+                        current.clone()
+                    };
+                    tokens.push(Token {
+                        value,
+                        quoted: true,
+                    });
                     current.clear();
                 }
                 in_quotes = false;
+                negated_quote = false;
             } else {
+                if current == "-" {
+                    negated_quote = true;
+                    current.clear();
+                } else if !current.is_empty() {
+                    tokens.push(Token {
+                        value: current.clone(),
+                        quoted: false,
+                    });
+                    current.clear();
+                }
                 in_quotes = true;
             }
             i += 1;
             continue;
         }
-        if c == ' ' && !in_quotes {
+        if c.is_whitespace() && !in_quotes {
             if !current.is_empty() {
-                tokens.push(current.clone());
+                tokens.push(Token {
+                    value: current.clone(),
+                    quoted: false,
+                });
                 current.clear();
             }
             i += 1;
@@ -218,7 +336,15 @@ fn tokenize(input: &str) -> Vec<String> {
         i += 1;
     }
     if !current.is_empty() {
-        tokens.push(current);
+        let value = if negated_quote {
+            format!("-{current}")
+        } else {
+            current
+        };
+        tokens.push(Token {
+            value,
+            quoted: in_quotes,
+        });
     }
     tokens
 }
@@ -325,7 +451,118 @@ fn naive_datetime_to_timestamp(
     Some(Timestamp::from(total_secs))
 }
 
-/// Build relay `Filter`s for a parsed query.
+/// Format the NIP-50 `Filter::search` string for `dialect`.
+pub fn format_search_string(query: &ParsedSearchQuery, dialect: &SearchRelayDialect) -> String {
+    match dialect {
+        SearchRelayDialect::StandardNip50 => {
+            let mut parts: Vec<String> = Vec::new();
+            let trimmed = query.text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            if let Some(lang) = &query.language {
+                parts.push(format!("language:{lang}"));
+            }
+            if let Some(domain) = &query.domain {
+                parts.push(format!("domain:{domain}"));
+            }
+            parts.join(" ")
+        }
+        SearchRelayDialect::BrainstormWot {
+            observer_hex,
+            sort,
+            min_rank,
+            include_spam,
+        } => {
+            let mut parts: Vec<String> = Vec::new();
+            if query.free_terms.is_empty() && query.exact_phrases.is_empty() {
+                let trimmed = query.text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            } else {
+                for term in &query.free_terms {
+                    if !term.is_empty() {
+                        parts.push(term.clone());
+                    }
+                }
+                for phrase in &query.exact_phrases {
+                    let clean = phrase.replace('"', "");
+                    if !clean.is_empty() {
+                        parts.push(format!("\"{clean}\""));
+                    }
+                }
+            }
+            for ex in &query.exclude_terms {
+                let clean = ex.replace('"', "");
+                if clean.is_empty() {
+                    continue;
+                }
+                if clean.chars().any(char::is_whitespace) {
+                    parts.push(format!("-\"{clean}\""));
+                } else {
+                    parts.push(format!("-{clean}"));
+                }
+            }
+            if let Some(lang) = &query.language {
+                parts.push(format!("language:{lang}"));
+            }
+            if let Some(domain) = &query.domain {
+                parts.push(format!("domain:{domain}"));
+            }
+            let effective_observer = query
+                .observer
+                .as_deref()
+                .or(observer_hex.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(obs) = effective_observer {
+                parts.push(format!("observer:{obs}"));
+            }
+            let effective_include_spam = query.include_spam || *include_spam;
+            if effective_include_spam {
+                parts.push("include:spam".to_string());
+            }
+            let effective_sort = query.sort.unwrap_or(*sort);
+            parts.push(
+                match effective_sort {
+                    WotSort::Rank => "sort:rank",
+                    WotSort::Recent => "sort:recent",
+                }
+                .to_string(),
+            );
+            if !effective_include_spam
+                && let Some(min) = query.min_rank.or(*min_rank)
+            {
+                parts.push(format!("filter:rank:gte:{min}"));
+            }
+            parts.join(" ")
+        }
+    }
+}
+
+/// Format a NIP-50 profile (kind-0) search string for a Brainstorm WoT relay.
+pub fn format_profile_wot_search_query(
+    query: &str,
+    observer_hex: Option<&str>,
+    include_spam: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed = query.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    if let Some(obs) = observer_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("observer:{obs}"));
+    }
+    if include_spam {
+        parts.push("include:spam".to_string());
+    }
+    parts.push("sort:rank".to_string());
+    parts.join(" ")
+}
+
+/// Build relay `Filter`s for a parsed query using standard NIP-50 formatting.
 ///
 /// `default_kinds` supplies the search-tab's kind scope (Posts/Articles/
 /// Photos/Videos); it is only used when the query itself has no `kind:`
@@ -335,7 +572,18 @@ pub fn build_search_filters(
     limit: usize,
     default_kinds: Option<Vec<Kind>>,
 ) -> Vec<Filter> {
+    build_search_filters_for_dialect(query, limit, default_kinds, &SearchRelayDialect::StandardNip50)
+}
+
+/// Build relay `Filter`s for a parsed query tailored to a specific relay dialect.
+pub fn build_search_filters_for_dialect(
+    query: &ParsedSearchQuery,
+    limit: usize,
+    default_kinds: Option<Vec<Kind>>,
+    dialect: &SearchRelayDialect,
+) -> Vec<Filter> {
     if query.text.is_empty()
+        && query.exact_phrases.is_empty()
         && query.hashtags.is_empty()
         && query.authors.is_empty()
         && query.author_names.is_empty()
@@ -346,19 +594,7 @@ pub fn build_search_filters(
         return vec![];
     }
 
-    let mut search_string = query.text.clone();
-    if let Some(lang) = &query.language {
-        if !search_string.is_empty() {
-            search_string.push(' ');
-        }
-        search_string.push_str(&format!("language:{}", lang));
-    }
-    if let Some(domain) = &query.domain {
-        if !search_string.is_empty() {
-            search_string.push(' ');
-        }
-        search_string.push_str(&format!("domain:{}", domain));
-    }
+    let search_string = format_search_string(query, dialect);
 
     let kind_groups: Vec<Vec<Kind>> = if !query.kinds.is_empty() {
         vec![query.kinds.clone()]
@@ -531,6 +767,78 @@ mod tests {
     fn test_quoted_strings() {
         let q = parse_query("\"exact phrase\" hello");
         assert!(q.text.contains("exact phrase"));
+        assert_eq!(q.exact_phrases, vec!["exact phrase"]);
+        assert_eq!(q.free_terms, vec!["hello"]);
+    }
+
+    #[test]
+    fn test_dialect_brainstorm_vs_standard_nip50() {
+        let obs = "be7bf5de068c1d842ed34a7c270507ec940f5ea51671cfd062a95e9d09420d0a";
+        let q = parse_query("\"lightning network\" nostr -spam lang:en");
+
+        let std_filters = build_search_filters_for_dialect(
+            &q,
+            25,
+            Some(vec![Kind::TextNote]),
+            &SearchRelayDialect::StandardNip50,
+        );
+        let std_search = std_filters[0].search.as_deref().unwrap();
+        assert_eq!(std_search, "lightning network nostr language:en");
+        assert!(!std_search.contains("observer:"));
+        assert!(!std_search.contains("sort:"));
+        assert!(!std_search.contains("-spam"));
+
+        let wot_filters = build_search_filters_for_dialect(
+            &q,
+            25,
+            Some(vec![Kind::TextNote]),
+            &SearchRelayDialect::BrainstormWot {
+                observer_hex: Some(obs.to_string()),
+                sort: WotSort::Rank,
+                min_rank: Some(20),
+                include_spam: false,
+            },
+        );
+        let wot_search = wot_filters[0].search.as_deref().unwrap();
+        assert!(wot_search.contains("\"lightning network\""));
+        assert!(wot_search.contains("nostr"));
+        assert!(wot_search.contains("-spam"));
+        assert!(wot_search.contains("language:en"));
+        assert!(wot_search.contains(&format!("observer:{obs}")));
+        assert!(wot_search.contains("sort:rank"));
+        assert!(wot_search.contains("filter:rank:gte:20"));
+    }
+
+    #[test]
+    fn test_parse_explicit_wot_tokens() {
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let q = parse_query(&format!(
+            "bitcoin observer:{npub} sort:recent filter:rank:gte:50 include:spam"
+        ));
+        assert_eq!(q.observer.as_deref(), Some(keys.public_key().to_hex().as_str()));
+        assert_eq!(q.sort, Some(WotSort::Recent));
+        assert_eq!(q.min_rank, Some(50));
+        assert!(q.include_spam);
+        assert_eq!(q.text, "bitcoin");
+
+        // When include:spam is active, filter:rank:gte is omitted from Brainstorm query.
+        let filters = build_search_filters_for_dialect(
+            &q,
+            10,
+            Some(vec![Kind::TextNote]),
+            &SearchRelayDialect::BrainstormWot {
+                observer_hex: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                sort: WotSort::Rank,
+                min_rank: None,
+                include_spam: false,
+            },
+        );
+        let s = filters[0].search.as_deref().unwrap();
+        assert!(s.contains(&format!("observer:{}", keys.public_key().to_hex())));
+        assert!(s.contains("sort:recent"));
+        assert!(s.contains("include:spam"));
+        assert!(!s.contains("filter:rank:gte:"));
     }
 
     #[test]

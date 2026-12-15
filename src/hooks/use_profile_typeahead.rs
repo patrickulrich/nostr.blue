@@ -54,6 +54,8 @@ impl Default for TypeaheadOptions {
 pub struct UseProfileTypeahead {
     /// Instant local results (memoized; re-runs as the cache fills).
     pub local_results: Memo<Vec<ProfileSearchResult>>,
+    /// Streamed NIP-50 / WoT remote hits (preserves server rank and `about`/NIP-05 hits).
+    remote_results: Signal<Vec<ProfileSearchResult>>,
     /// Override results from the special tracks (NIP-05 / identifier).
     override_results: Signal<Option<Vec<ProfileSearchResult>>>,
     is_searching: Signal<bool>,
@@ -132,6 +134,7 @@ pub fn use_profile_typeahead(
     options: TypeaheadOptions,
 ) -> UseProfileTypeahead {
     let contacts: Signal<Vec<PublicKey>> = use_signal(Vec::new);
+    let remote_results: Signal<Vec<ProfileSearchResult>> = use_signal(Vec::new);
     let override_results: Signal<Option<Vec<ProfileSearchResult>>> = use_signal(|| None);
     let is_searching = use_signal(|| false);
     let search_task: Signal<Option<Task>> = use_signal(|| None);
@@ -166,6 +169,7 @@ pub fn use_profile_typeahead(
         let mut search_task = search_task;
         let mut is_searching = is_searching;
         let mut override_results = override_results;
+        let mut remote_results = remote_results;
         use_effect(move || {
             let q = query.read().clone();
             let enabled = *enabled.read();
@@ -176,6 +180,7 @@ pub fn use_profile_typeahead(
                 task.cancel();
             }
             override_results.set(None);
+            remote_results.write().clear();
 
             if !enabled || q.is_empty() {
                 is_searching.set(false);
@@ -235,6 +240,7 @@ pub fn use_profile_typeahead(
             if q.chars().count() >= options.min_chars_relay && local_count < options.relay_below {
                 is_searching.set(true);
                 let contacts_snapshot = contacts.read().clone();
+                let mut remote_sig = remote_results;
                 let task = spawn(async move {
                     crate::platform::timer::sleep_ms(DEBOUNCE_MS).await;
                     let snapshot = q.clone();
@@ -242,11 +248,31 @@ pub fn use_profile_typeahead(
                     if query.read().as_str() != snapshot.as_str() {
                         return;
                     }
-                    // Hits are written into PROFILE_CACHE by the stream (which
-                    // bumps PROFILE_CACHE_VERSION and re-runs `local_results`)
-                    // — no direct signal writes needed here.
-                    let _ = stream_profile_search(&snapshot, options.limit, &contacts_snapshot, |_| {})
-                        .await;
+                    // Capture streamed remote hits (preserving server WoT rank and
+                    // `about`/NIP-05 matches not indexed locally) in addition to
+                    // writing into PROFILE_CACHE.
+                    let snapshot_cb = snapshot.clone();
+                    let _ = stream_profile_search(
+                        &snapshot,
+                        options.limit,
+                        &contacts_snapshot,
+                        move |hit| {
+                            if query.peek().as_str() != snapshot_cb.as_str() {
+                                return;
+                            }
+                            let mut list = remote_sig.write();
+                            if let Some(existing) =
+                                list.iter_mut().find(|r| r.pubkey == hit.pubkey)
+                            {
+                                if hit.relevance > existing.relevance {
+                                    existing.relevance = hit.relevance;
+                                }
+                            } else {
+                                list.push(hit);
+                            }
+                        },
+                    )
+                    .await;
                     if query.read().as_str() == snapshot.as_str() {
                         is_searching.set(false);
                     }
@@ -260,6 +286,7 @@ pub fn use_profile_typeahead(
 
     UseProfileTypeahead {
         local_results,
+        remote_results,
         override_results,
         is_searching,
         search_task,
@@ -268,13 +295,49 @@ pub fn use_profile_typeahead(
 }
 
 impl UseProfileTypeahead {
-    /// Effective results: the special-track override when present, otherwise
-    /// the live local scan.
+    /// Effective results: special-track override when present, otherwise
+    /// instant local results merged with streamed WoT / NIP-50 remote hits.
     pub fn results(&self) -> Vec<ProfileSearchResult> {
         if let Some(overridden) = self.override_results.read().clone() {
             return overridden;
         }
-        self.local_results.read().clone()
+        let local = self.local_results.read().clone();
+        let remote = self.remote_results.read().clone();
+        if remote.is_empty() {
+            return local;
+        }
+        let mut merged = local;
+        let mut index_by_pk: std::collections::HashMap<PublicKey, usize> = merged
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.pubkey, i))
+            .collect();
+        for hit in remote {
+            if let Some(&idx) = index_by_pk.get(&hit.pubkey) {
+                if hit.relevance > merged[idx].relevance {
+                    merged[idx].relevance = hit.relevance;
+                }
+                if merged[idx].picture.is_none() {
+                    merged[idx].picture = hit.picture;
+                }
+                if merged[idx].nip05.is_none() {
+                    merged[idx].nip05 = hit.nip05;
+                }
+            } else {
+                let pos = merged.len();
+                index_by_pk.insert(hit.pubkey, pos);
+                merged.push(hit);
+            }
+        }
+        merged.sort_by_key(|r| {
+            (
+                std::cmp::Reverse(r.relevance),
+                r.get_display_name().to_lowercase(),
+                r.pubkey.to_hex(),
+            )
+        });
+        merged.truncate(self.options.limit);
+        merged
     }
 
     pub fn is_searching(&self) -> bool {

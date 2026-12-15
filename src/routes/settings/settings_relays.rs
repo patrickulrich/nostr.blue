@@ -454,7 +454,9 @@ pub fn SettingsRelays() -> Element {
                     dm_relays_updated_at: now_secs,
                 });
             }
+            let has_search_relays = !search.is_empty();
             *relay::SEARCH_RELAYS.write() = search;
+            relay::set_search_relays_user_configured(has_search_relays);
             *relay::BLOCKED_RELAYS.write() = blocked;
             *relay::INDEXER_RELAYS.write() = indexer;
             *relay::OUTBOX_RELAYS.write() = outbox;
@@ -746,6 +748,43 @@ pub fn SettingsRelays() -> Element {
                         }
                     }
                     SectionExplainer { kind: RelaySectionKind::Search }
+                    {
+                        let brainstorm_norm = normalize_known_relay_url(
+                            crate::services::brainstorm::DEFAULT_SEARCH_RELAY,
+                        );
+                        let has_brainstorm = search_relays
+                            .read()
+                            .iter()
+                            .any(|u| normalize_known_relay_url(u) == brainstorm_norm);
+                        rsx! {
+                            if !has_brainstorm {
+                                div { class: "mb-4 p-3 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 flex items-center justify-between gap-3",
+                                    div { class: "min-w-0",
+                                        div { class: "text-xs font-semibold text-blue-900 dark:text-blue-200",
+                                            "Recommended: Brainstorm Web-of-Trust Search"
+                                        }
+                                        p { class: "text-xs text-blue-800/80 dark:text-blue-300/80 mt-0.5",
+                                            "Ranks NIP-50 search results through GrapeRank Web of Trust to filter spam (wss://search.brainstorm.world)."
+                                        }
+                                    }
+                                    button {
+                                        class: "shrink-0 px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition",
+                                        onclick: move |_| {
+                                            let url = "wss://search.brainstorm.world".to_string();
+                                            let norm = normalize_known_relay_url(&url);
+                                            let mut list = search_relays.write();
+                                            if !list.iter().any(|u| normalize_known_relay_url(u) == norm) {
+                                                list.insert(0, url.clone());
+                                            }
+                                            drop(list);
+                                            relay::nip11_info::ensure_nip11_for(vec![url]);
+                                        },
+                                        "Add"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     div { class: "space-y-2 mb-4",
                         for (index , url) in search_relays.read().iter().enumerate() {
                             {
@@ -795,7 +834,7 @@ pub fn SettingsRelays() -> Element {
                         text: new_search_relay,
                         error: search_error,
                         existing: search_relays.read().clone(),
-                        placeholder: "wss://relay.nostr.band",
+                        placeholder: "wss://search.brainstorm.world",
                         on_add: move |url: String| {
                             search_relays.write().push(url.clone());
                             relay::nip11_info::ensure_nip11_for(vec![url]);

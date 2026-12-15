@@ -101,8 +101,10 @@ pub fn persist_public_relay_lists() {
             let _ = storage::set(&metadata_key(&pubkey), metadata);
         }
     }
-    let search = SEARCH_RELAYS.peek().clone();
-    let _ = storage::set(&list_key(&pubkey, "search"), &search);
+    if super::nip65::is_search_relays_user_configured() {
+        let search = SEARCH_RELAYS.peek().clone();
+        let _ = storage::set(&list_key(&pubkey, "search"), &search);
+    }
     let blocked = BLOCKED_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "blocked"), &blocked);
     let outbox = OUTBOX_RELAYS.peek().clone();
@@ -404,7 +406,15 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         metadata_seeded = true;
     }
     if !seeded.search.is_empty() {
-        *SEARCH_RELAYS.write() = seeded.search.clone();
+        if super::nip65::is_legacy_default_search_relays(&seeded.search) {
+            // Upgrade uncustomized legacy defaults (which led with dead
+            // relay.nostr.band) without touching custom user lists.
+            *SEARCH_RELAYS.write() = super::nip65::default_search_relays();
+            super::nip65::set_search_relays_user_configured(false);
+        } else {
+            *SEARCH_RELAYS.write() = seeded.search.clone();
+            super::nip65::set_search_relays_user_configured(true);
+        }
     }
     if !seeded.blocked.is_empty() {
         *BLOCKED_RELAYS.write() = seeded.blocked.clone();

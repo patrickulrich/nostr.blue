@@ -1,12 +1,13 @@
 use crate::components::{NoteCard, NoteCardSkeleton, PhotoCard, VideoCard};
 use crate::hooks::{use_mute_block_cache, use_stale_guard};
 use crate::services::content_search::{
-    get_contact_pubkeys, search_content_streaming, ContentSearchResult,
-    ERR_SEARCH_RELAYS_UNREACHABLE,
+    get_contact_pubkeys, search_content_streaming_with_options, ContentSearchOptions,
+    ContentSearchResult, ERR_SEARCH_RELAYS_UNREACHABLE,
 };
 use crate::services::profile_search::{search_profiles, ProfileSearchResult};
-use crate::services::search::query_parser;
-use crate::stores::nostr_client;
+use crate::services::search::brainstorm_observer::{self, ObserverMode};
+use crate::services::search::query_parser::{self, WotSort};
+use crate::stores::{auth_store, nostr_client, relay};
 use crate::stores::ui::{search_history, search_results_cache};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -43,18 +44,25 @@ impl SearchTab {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SortOrder {
+    WebOfTrust,
+    FollowingFirst,
     Newest,
     Oldest,
-    FollowingFirst,
-    Relevance,
 }
 impl SortOrder {
     fn label(&self) -> &'static str {
         match self {
+            SortOrder::WebOfTrust => "Web of Trust",
+            SortOrder::FollowingFirst => "Following first",
             SortOrder::Newest => "Newest",
             SortOrder::Oldest => "Oldest",
-            SortOrder::FollowingFirst => "Following first",
-            SortOrder::Relevance => "Relevance",
+        }
+    }
+
+    fn wot_sort(&self) -> WotSort {
+        match self {
+            SortOrder::Newest => WotSort::Recent,
+            _ => WotSort::Rank,
         }
     }
 }
@@ -74,8 +82,12 @@ pub fn Search(q: String) -> Element {
     let mut contact_pubkeys = use_signal(Vec::<PublicKey>::new);
     let mut query = use_signal(|| q.clone());
     let mut current_limit = use_signal(|| BASE_LIMIT);
-    let mut sort_order = use_signal(|| SortOrder::FollowingFirst);
+    let mut sort_order = use_signal(|| SortOrder::WebOfTrust);
+    let mut include_spam = use_signal(|| false);
     let mut show_sort_dropdown = use_signal(|| false);
+    let observer_mode = use_signal(brainstorm_observer::current_observer_cached);
+    let mut dismiss_pov_hint = use_signal(|| false);
+    let mut observer_refresh_tick = use_signal(|| 0u64);
     let mut search_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
     let stale_guard = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
@@ -152,13 +164,26 @@ pub fn Search(q: String) -> Element {
         let q = query.read().clone();
         let tab = *active_tab.read();
         let limit = *current_limit.read();
+        let wot_sort = sort_order.read().wot_sort();
+        let spam = *include_spam.read();
+        let _refresh_tick = *observer_refresh_tick.read();
         let contacts = contact_pubkeys.peek().clone();
         if !client_initialized || q.is_empty() {
             return;
         }
 
+        let cache_bucket = format!(
+            "{}:{}:{}",
+            tab.cache_key(),
+            match wot_sort {
+                WotSort::Rank => "rank",
+                WotSort::Recent => "recent",
+            },
+            if spam { "all" } else { "wot" }
+        );
+
         // Instant cache render (tab switches don't refetch-block).
-        if let Some(cached) = search_results_cache::get_cached(&q, tab.cache_key()) {
+        if let Some(cached) = search_results_cache::get_cached(&q, &cache_bucket) {
             results.set(cached.content);
             profile_results.set(cached.profiles);
             loading.set(false);
@@ -179,17 +204,19 @@ pub fn Search(q: String) -> Element {
             let mut profile_results_sig = profile_results;
             let mut loading_sig = loading;
             let mut error_sig = error;
+            let mut observer_sig = observer_mode;
             let guard = stale_guard;
             let task = spawn(async move {
                 let search_result = search_profiles(&q, limit, true).await;
                 if guard.is_stale(token) {
                     return;
                 }
+                observer_sig.set(brainstorm_observer::current_observer_cached());
                 match search_result {
                     Ok(profiles) => {
                         profile_results_sig.set(profiles.clone());
                         results_sig.set(Vec::new());
-                        search_results_cache::store(&q, "people", Vec::new(), profiles);
+                        search_results_cache::store(&q, &cache_bucket, Vec::new(), profiles);
                         loading_sig.set(false);
                     }
                     Err(e) => {
@@ -206,17 +233,23 @@ pub fn Search(q: String) -> Element {
         let mut loading_sig = loading;
         let mut error_sig = error;
         let mut unreachable_sig = search_relays_unreachable;
+        let mut observer_sig = observer_mode;
         let guard = stale_guard;
-        let tab_cache_key = tab.cache_key().to_string();
+        let tab_name = tab.cache_key().to_string();
         let mut batch_results = results_sig;
         let batch_guard = stale_guard;
         let batch_guard_token = token;
+        let options = ContentSearchOptions {
+            sort: wot_sort,
+            include_spam: spam,
+        };
         let task = spawn(async move {
-            let outcome = search_content_streaming(
+            let outcome = search_content_streaming_with_options(
                 &q,
                 limit,
-                &tab_cache_key,
+                &tab_name,
                 &contacts,
+                options,
                 move |batch| {
                     if batch_guard.is_stale(batch_guard_token) {
                         return;
@@ -229,12 +262,13 @@ pub fn Search(q: String) -> Element {
             if guard.is_stale(token) {
                 return;
             }
+            observer_sig.set(brainstorm_observer::current_observer_cached());
             match outcome {
                 Ok((final_results, _)) => {
-                    // Authoritative replace: includes engagement enrichment
-                    // and client-side `-exclude` filtering.
+                    // Authoritative replace: includes engagement enrichment,
+                    // upgraded WoT ranks, and client-side `-exclude` filtering.
                     results_sig.set(final_results.clone());
-                    search_results_cache::store(&q, &tab_cache_key, final_results, Vec::new());
+                    search_results_cache::store(&q, &cache_bucket, final_results, Vec::new());
                     loading_sig.set(false);
                 }
                 Err(e) if e == ERR_SEARCH_RELAYS_UNREACHABLE => {
@@ -266,6 +300,17 @@ pub fn Search(q: String) -> Element {
         }
         let order = *sort_order.read();
         match order {
+            SortOrder::WebOfTrust => {
+                sorted.sort_by(|a, b| match (a.server_rank, b.server_rank) {
+                    (Some(ra), Some(rb)) => ra.cmp(&rb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => b
+                        .relevance
+                        .cmp(&a.relevance)
+                        .then_with(|| b.event.created_at.cmp(&a.event.created_at)),
+                });
+            }
             SortOrder::Newest => {
                 sorted.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
             }
@@ -276,11 +321,11 @@ pub fn Search(q: String) -> Element {
                 sorted.sort_by(|a, b| match (a.is_from_contact, b.is_from_contact) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
-                    _ => b.event.created_at.cmp(&a.event.created_at),
+                    _ => match (a.server_rank, b.server_rank) {
+                        (Some(ra), Some(rb)) => ra.cmp(&rb),
+                        _ => b.event.created_at.cmp(&a.event.created_at),
+                    },
                 });
-            }
-            SortOrder::Relevance => {
-                sorted.sort_by_key(|b| std::cmp::Reverse(b.relevance));
             }
         }
         sorted
@@ -315,6 +360,70 @@ pub fn Search(q: String) -> Element {
                                         active_tab.set(tab_value);
                                     },
                                     "{tab.label()}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !query.read().is_empty() && brainstorm_observer::is_brainstorm_wot_enabled() {
+                {
+                    let has_wot_relay = {
+                        let list = relay::SEARCH_RELAYS.read();
+                        if list.is_empty() {
+                            true
+                        } else {
+                            list.iter()
+                                .any(|u| relay::nip11_info::supports_wot_observer(u))
+                        }
+                    };
+                    let mode = observer_mode.read().clone();
+                    let dismissed = *dismiss_pov_hint.read();
+                    let signed_in = auth_store::get_pubkey().is_some();
+                    rsx! {
+                        if has_wot_relay {
+                            div { class: "px-4 py-2 bg-muted/20 border-b border-border flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground",
+                                match mode {
+                                    ObserverMode::Personalized { .. } => rsx! {
+                                        span { class: "inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-medium",
+                                            span { class: "w-1.5 h-1.5 rounded-full bg-emerald-500" }
+                                            "Ranked by your Web of Trust"
+                                        }
+                                    },
+                                    ObserverMode::HouseDefault { user_unprovisioned: true, .. } if signed_in && !dismissed => rsx! {
+                                        div { class: "flex flex-wrap items-center gap-2",
+                                            span { "Using global Web of Trust —" }
+                                            a {
+                                                href: "https://brainstorm.world/setup/activate",
+                                                target: "_blank",
+                                                rel: "noopener noreferrer",
+                                                class: "text-primary hover:underline font-medium",
+                                                "personalize yours at brainstorm.world"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2 py-0.5 rounded border border-border hover:bg-accent text-foreground transition",
+                                                onclick: move |_| {
+                                                    if let Some(pk) = auth_store::get_pubkey() {
+                                                        brainstorm_observer::invalidate_pov_status(&pk);
+                                                    }
+                                                    let next = *observer_refresh_tick.read() + 1;
+                                                    observer_refresh_tick.set(next);
+                                                },
+                                                "Refresh"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Dismiss Web of Trust hint",
+                                                class: "px-1 hover:text-foreground transition",
+                                                onclick: move |_| dismiss_pov_hint.set(true),
+                                                "×"
+                                            }
+                                        }
+                                    },
+                                    _ => rsx! {
+                                        span { "Ranked by Brainstorm Web of Trust" }
+                                    },
                                 }
                             }
                         }
@@ -369,7 +478,7 @@ pub fn Search(q: String) -> Element {
             }
             if *active_tab.read() != SearchTab::People && !results.read().is_empty() {
                 div { class: "divide-y divide-border",
-                    div { class: "px-4 py-3 bg-muted/30 flex items-center justify-between gap-4",
+                    div { class: "px-4 py-3 bg-muted/30 flex flex-wrap items-center justify-between gap-3",
                         p { class: "text-sm text-muted-foreground",
                             "Found {results.read().len()} {active_tab.read().label().to_lowercase()}"
                             if *loading.read() {
@@ -377,7 +486,21 @@ pub fn Search(q: String) -> Element {
                                 span { class: "animate-pulse", "streaming…" }
                             }
                         }
-                        div { class: "relative",
+                        div { class: "flex items-center gap-2",
+                            button {
+                                r#type: "button",
+                                class: if *include_spam.read() {
+                                    "px-2.5 py-1.5 text-xs font-medium rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 transition"
+                                } else {
+                                    "px-2.5 py-1.5 text-xs font-medium rounded-lg border border-border bg-background text-muted-foreground hover:text-foreground hover:bg-accent/50 transition"
+                                },
+                                onclick: move |_| {
+                                    let current = *include_spam.read();
+                                    include_spam.set(!current);
+                                },
+                                "Include unranked / spam"
+                            }
+                            div { class: "relative",
                             button {
                                 class: "flex items-center gap-2 px-3 py-1.5 text-sm bg-background border border-border rounded-lg hover:bg-accent/50 transition",
                                 onclick: move |_| {
@@ -418,7 +541,7 @@ pub fn Search(q: String) -> Element {
                                     label: "Sort order".to_string(),
                                     is_open: show_sort_dropdown,
                                     class: Some("absolute right-0 top-full mt-1 w-40 bg-background border border-border rounded-lg shadow-lg z-50 overflow-hidden".to_string()),
-                                    for option in [SortOrder::Newest, SortOrder::Oldest, SortOrder::FollowingFirst, SortOrder::Relevance] {
+                                    for option in [SortOrder::WebOfTrust, SortOrder::FollowingFirst, SortOrder::Newest, SortOrder::Oldest] {
                                         {
                                             let is_selected = *sort_order.read() == option;
                                             rsx! {
@@ -454,6 +577,7 @@ pub fn Search(q: String) -> Element {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                     for result in sorted_results.read().iter() {
@@ -561,10 +685,31 @@ fn render_query_chips(
             if let Some(domain) = &parsed.domain {
                 chips.push(format!("domain:{}", domain));
             }
+            if !parsed.exact_phrases.is_empty() {
+                for phrase in &parsed.exact_phrases {
+                    chips.push(format!("\"{}\"", phrase));
+                }
+            }
             if !parsed.exclude_terms.is_empty() {
                 for term in &parsed.exclude_terms {
                     chips.push(format!("-{}", term));
                 }
+            }
+            if let Some(obs) = &parsed.observer {
+                let short = if obs.len() > 12 { &obs[..12] } else { obs.as_str() };
+                chips.push(format!("observer:{short}…"));
+            }
+            if let Some(sort) = parsed.sort {
+                chips.push(match sort {
+                    WotSort::Rank => "sort:rank".to_string(),
+                    WotSort::Recent => "sort:recent".to_string(),
+                });
+            }
+            if let Some(min_rank) = parsed.min_rank {
+                chips.push(format!("filter:rank:gte:{min_rank}"));
+            }
+            if parsed.include_spam {
+                chips.push("include:spam".to_string());
             }
             if chips.is_empty() {
                 return rsx! {};

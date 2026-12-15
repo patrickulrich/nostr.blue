@@ -60,6 +60,104 @@ pub static REVIEWS_CACHE: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, Vec<ProductReview>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Brainstorm-recommended trusted marketplace merchants (ranked order only,
+/// never raw floating-point scores).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrustedMerchantsSnapshot {
+    /// Ordered 64-char lowercase hex pubkeys in GrapeRank order.
+    pub ordered_pubkeys: Vec<String>,
+    /// Fast O(1) lookup from lowercase hex pubkey to 0-based rank position.
+    pub rank_by_pubkey: HashMap<String, usize>,
+    /// True when computed through the signed-in user's personalized POV.
+    pub personalized: bool,
+}
+
+const TRUSTED_MERCHANTS_TTL: Duration = Duration::from_secs(15 * 60);
+
+static TRUSTED_MERCHANTS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, (instant::Instant, TrustedMerchantsSnapshot)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Fetch Brainstorm-recommended trusted marketplace merchants (optionally scoped
+/// to a search `topic` via `merchants-topic` / `merchants-topic-pov`).
+///
+/// Respects `enable_brainstorm_wot` and Tor/SOCKS5 `user_initiated` rules,
+/// caches results for 15 minutes (cleared on logout), and prefetches seller
+/// profiles in the background.
+pub async fn fetch_trusted_merchants(
+    topic: Option<&str>,
+    limit: usize,
+    user_initiated: bool,
+) -> Result<TrustedMerchantsSnapshot> {
+    if !crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled() {
+        return Ok(TrustedMerchantsSnapshot::default());
+    }
+    let clean_topic = topic.map(str::trim).filter(|t| !t.is_empty());
+    let cache_key = format!(
+        "{}:{}",
+        clean_topic.map(|t| t.to_ascii_lowercase()).unwrap_or_default(),
+        limit
+    );
+    {
+        let guard = TRUSTED_MERCHANTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, snapshot)) = guard.get(&cache_key)
+            && fetched_at.elapsed() < TRUSTED_MERCHANTS_TTL
+        {
+            return Ok(snapshot.clone());
+        }
+    }
+
+    let obs =
+        crate::services::search::brainstorm_observer::resolve_effective_observer(user_initiated)
+            .await;
+    let pov = obs.ore_pov();
+    let outcome = crate::services::brainstorm::recommend_merchants(
+        clean_topic,
+        limit,
+        pov,
+        user_initiated,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if outcome.pov_unprovisioned
+        && let Some(user_hex) = pov
+    {
+        crate::services::search::brainstorm_observer::mark_pov_unprovisioned(user_hex);
+    }
+
+    let mut ordered_pubkeys = Vec::with_capacity(outcome.data.results.len());
+    let mut rank_by_pubkey = HashMap::with_capacity(outcome.data.results.len());
+    for entry in outcome.data.results {
+        let hex = entry.pubkey.to_ascii_lowercase();
+        if !rank_by_pubkey.contains_key(&hex) {
+            let idx = ordered_pubkeys.len();
+            rank_by_pubkey.insert(hex.clone(), idx);
+            ordered_pubkeys.push(hex);
+        }
+    }
+
+    let prefetch_list: Vec<String> = ordered_pubkeys.iter().take(24).cloned().collect();
+    if !prefetch_list.is_empty() {
+        spawn(async move {
+            let _ = crate::stores::profiles::fetch_profiles_batch(prefetch_list).await;
+        });
+    }
+
+    let snapshot = TrustedMerchantsSnapshot {
+        ordered_pubkeys,
+        rank_by_pubkey,
+        personalized: outcome.used_pov,
+    };
+    TRUSTED_MERCHANTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, (instant::Instant::now(), snapshot.clone()));
+    Ok(snapshot)
+}
+
 /// Shopping cart items (local, not persisted to Nostr)
 pub static CART_ITEMS: GlobalSignal<Vec<CartItem>> = GlobalSignal::new(Vec::new);
 
@@ -437,6 +535,10 @@ pub fn clear_caches() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     REVIEWS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    TRUSTED_MERCHANTS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();

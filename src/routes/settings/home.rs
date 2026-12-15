@@ -570,6 +570,37 @@ pub fn Settings() -> Element {
                         }
                     }
                 }
+                div { class: "pt-4 border-t border-gray-200 dark:border-gray-700",
+                    div { class: "flex items-center justify-between gap-4",
+                        div {
+                            p { class: "text-sm font-medium text-gray-900 dark:text-white mb-1",
+                                "Brainstorm Web-of-Trust Search"
+                            }
+                            p { class: "text-xs text-gray-600 dark:text-gray-400",
+                                "Rank search results and Marketplace Trusted Sellers through Brainstorm's GrapeRank Web of Trust (api.brainstorm.world & wss://search.brainstorm.world). Disable to stop all Brainstorm API requests."
+                            }
+                        }
+                        label { class: "relative inline-flex items-center cursor-pointer shrink-0",
+                            input {
+                                r#type: "checkbox",
+                                class: "sr-only peer",
+                                aria_label: "Enable Brainstorm Web-of-Trust search",
+                                checked: settings_store::SETTINGS.read().enable_brainstorm_wot,
+                                disabled: *settings_store::SETTINGS_LOADING.read(),
+                                onchange: move |evt| {
+                                    if *settings_store::SETTINGS_LOADING.read() {
+                                        return;
+                                    }
+                                    let enabled = evt.checked();
+                                    spawn(async move {
+                                        settings_store::update_brainstorm_wot_enabled(enabled).await;
+                                    });
+                                },
+                            }
+                            div { class: "w-11 h-6 bg-gray-300 dark:bg-gray-700 peer-focus:outline-hidden peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-blue-600" }
+                        }
+                    }
+                }
                 if cfg!(not(target_arch = "wasm32")) {
                     div { class: "pt-4 border-t border-gray-200 dark:border-gray-700 space-y-2",
                         p { class: "text-sm font-medium text-gray-900 dark:text-white",

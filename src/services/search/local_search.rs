@@ -2,11 +2,12 @@
 //! (which accumulates every event the app has seen) followed by a custom
 //! tokenized client-side matcher.
 //!
-//! Since the SDK 0.45 upgrade, the wasm database (nostr-sqlite) CAN evaluate
-//! `Filter::search` locally via FTS5 — but we deliberately keep the bounded
-//! corpus + tokenized matcher: nostr-ndb (native) still silently drops the
-//! `search` field, FTS matches `content` only (not allowlisted tag values),
-//! and our matcher enforces the tag-allowlist hygiene rules below.
+//! Since the SDK 0.45 upgrade, both `nostr-sqlite` (wasm) and `nostr-ndb`
+//! (native) advertise `full_text_search: true` (`nostr-sqlite` evaluates
+//! `Filter::search` via `INSTR` over `content` + `title`/`description`/
+//! `subject`/`name`). We deliberately keep the bounded corpus + tokenized
+//! matcher so multi-term queries and allowlisted `t`/`summary` tag hygiene
+//! rules below behave identically across Web and native builds.
 //!
 //! Hygiene rules (mirrored from relay-side search behavior):
 //! - noisy kinds (reactions, repost references, zap receipts, contact lists,
@@ -117,13 +118,12 @@ pub async fn search_local_content(
     };
 
     let mut filter = Filter::new().kinds(kinds.to_vec()).limit(LOCAL_CORPUS_LIMIT);
-    // NOTE on NIP-50 push-down: since the 0.45 upgrade the wasm SDK database
-    // is nostr-sqlite, whose local FTS5 implementation DOES support the
-    // `search` field. We deliberately do NOT push text terms down, because
-    // (a) FTS matches `content` only, while our matcher also matches
-    // allowlisted tag values (title/summary/...), and (b) native (nostrdb)
-    // silently drops the field, so the platforms would diverge. The bounded
-    // corpus + tokenized matcher below keeps behavior identical everywhere.
+    // NOTE on NIP-50 push-down: both `nostr-sqlite` (wasm) and `nostr-ndb`
+    // (native) advertise `full_text_search: true` in 0.45, but `nostr-sqlite`
+    // checks `INSTR` over `content` + `title`/`description`/`subject`/`name`
+    // without multi-term tokenization or `t`/`summary` tag coverage. Keeping
+    // the bounded corpus + tokenized matcher below preserves identical hygiene
+    // and multi-term semantics on every platform.
     if !parsed.hashtags.is_empty() {
         filter = filter.hashtags(parsed.hashtags.iter().map(|s| s.as_str()));
     }
@@ -155,6 +155,8 @@ pub async fn search_local_content(
             Some(ContentSearchResult {
                 is_from_contact,
                 relevance: score + if is_from_contact { 10_000 } else { 0 },
+                server_rank: None,
+                source_is_wot: false,
                 event,
                 engagement: None,
             })

@@ -1,13 +1,18 @@
+use super::brainstorm_observer;
+use super::query_parser::format_profile_wot_search_query;
 use super::search_relays::get_connected_search_relays;
-use crate::stores::nostr_client::NOSTR_CLIENT;
-use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
+use crate::services::brainstorm;
+use crate::stores::nostr_client::{stream_events_from, NOSTR_CLIENT};
 use crate::stores::profiles::{
-    cache_profile, cache_profile_search_result, get_cached_profile, PROFILE_CACHE,
+    cache_profile, cache_profile_search_result, fetch_profiles_batch, get_cached_profile,
+    PROFILE_CACHE,
 };
+use crate::stores::relay::{self, nip11_info};
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::utils::nips::nip19::parse_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Result type for profile search
@@ -269,19 +274,73 @@ fn ingest_metadata_event(
     })
 }
 
+/// Monotonically decreasing relevance score for Web-of-Trust ranked profile
+/// hits (0-based `rank_idx`). Earlier positions always outscore later ones.
+pub(crate) fn wot_rank_score(rank_idx: usize, is_contact: bool, local_score: u32) -> u32 {
+    let base = 5_000u32
+        .saturating_sub((rank_idx as u32).saturating_mul(25))
+        .max(200);
+    base.saturating_add(if is_contact { 1_000 } else { 0 })
+        .saturating_add(local_score)
+}
+
+/// Monotonically decreasing relevance score for generic NIP-50 profile search
+/// relay hits (never inverted `10 + received`).
+pub(crate) fn generic_relay_rank_score(rank_idx: usize, is_contact: bool, local_score: u32) -> u32 {
+    let base = 400u32
+        .saturating_sub((rank_idx as u32).saturating_mul(5))
+        .max(10);
+    base.saturating_add(if is_contact { 1_000 } else { 0 })
+        .saturating_add(local_score)
+}
+
+type RelayFilterTargets = Vec<(RelayUrl, Vec<Filter>)>;
+
+/// Partition connected search relays into WoT-capable vs generic NIP-50 targets
+/// with dialect-appropriate kind-0 filters.
+fn build_profile_relay_targets(
+    query: &str,
+    limit: usize,
+    search_urls: &[String],
+    observer_hex: Option<&str>,
+) -> (RelayFilterTargets, RelayFilterTargets) {
+    let cap = limit.min(100);
+    let wot_query = format_profile_wot_search_query(query, observer_hex, false);
+    let wot_filter = Filter::new()
+        .kind(Kind::Metadata)
+        .search(wot_query)
+        .limit(cap);
+    let std_filter = Filter::new()
+        .kind(Kind::Metadata)
+        .search(query)
+        .limit(cap);
+
+    let mut wot_targets = Vec::new();
+    let mut generic_targets = Vec::new();
+    for url_str in search_urls {
+        let Ok(url) = RelayUrl::parse(url_str) else {
+            continue;
+        };
+        if nip11_info::supports_wot_observer(url_str) {
+            wot_targets.push((url, vec![wot_filter.clone()]));
+        } else {
+            generic_targets.push((url, vec![std_filter.clone()]));
+        }
+    }
+    (wot_targets, generic_targets)
+}
+
 /// Stream NIP-50 profile search results as they arrive from the search relays.
 ///
 /// Subscribes with auto-close (exit after `limit` events or 1200ms idle,
 /// 3s hard cap) and fans each matching kind 0 event into `PROFILE_CACHE`
 /// (so `use_memo`-based typeahead lists live-fill) plus the `on_event`
-/// callback. The listener is attached *before* the REQ goes out so no early
-/// hit is missed (tokio broadcast only delivers to live receivers).
-/// Returns the number of events received.
+/// callback in monotonically decreasing WoT rank order.
 pub async fn stream_profile_search(
     query: &str,
     limit: usize,
     contacts: &[PublicKey],
-    on_event: impl Fn(ProfileSearchResult),
+    mut on_event: impl FnMut(ProfileSearchResult),
 ) -> std::result::Result<usize, String> {
     let client = (*NOSTR_CLIENT.read()).clone().ok_or("Nostr client not initialized")?;
     let search_urls = get_connected_search_relays(&client).await;
@@ -289,23 +348,48 @@ pub async fn stream_profile_search(
         return Ok(0);
     }
     let contact_set: HashSet<String> = contacts.iter().map(|p| p.to_hex()).collect();
+    let query_lower = query.to_lowercase();
+    let user_configured = relay::is_search_relays_user_configured();
+    let brainstorm_enabled = brainstorm_observer::is_brainstorm_wot_enabled();
 
-    let filter = Filter::new()
-        .kind(Kind::Metadata)
-        .search(query)
-        .limit(limit.min(50));
+    let has_wot = search_urls
+        .iter()
+        .any(|u| nip11_info::supports_wot_observer(u));
+    let observer_hex = if has_wot && (brainstorm_enabled || user_configured) {
+        Some(
+            brainstorm_observer::resolve_effective_observer(true)
+                .await
+                .observer_hex()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let (wot_targets, generic_targets) =
+        build_profile_relay_targets(query, limit.min(50), &search_urls, observer_hex.as_deref());
+
+    let (targets, is_wot_stream) = if user_configured {
+        let mut combined = Vec::with_capacity(wot_targets.len() + generic_targets.len());
+        let any_wot = !wot_targets.is_empty();
+        combined.extend(wot_targets);
+        combined.extend(generic_targets);
+        (combined, any_wot)
+    } else if brainstorm_enabled && !wot_targets.is_empty() {
+        (wot_targets, true)
+    } else {
+        (generic_targets, false)
+    };
+
+    if targets.is_empty() {
+        return Ok(0);
+    }
+
     let opts = SubscribeAutoCloseOptions::default()
         .exit_policy(ReqExitPolicy::WaitForEvents(limit.min(u16::MAX as usize) as u16))
         .idle_timeout(Some(Duration::from_millis(1200)))
         .timeout(Some(Duration::from_secs(3)));
 
-    let targets: Vec<(RelayUrl, Vec<Filter>)> = search_urls
-        .iter()
-        .filter_map(|url| RelayUrl::parse(url).ok())
-        .map(|url| (url, vec![filter.clone()]))
-        .collect();
-    // The REQ for the search, its listener attached before the REQ goes out
-    // (a search relay can answer within the same tick as the subscribe).
     let mut search_watch = ReqWatcher::open(
         client,
         SubTarget::Targeted(targets),
@@ -314,15 +398,29 @@ pub async fn stream_profile_search(
     )
     .await?;
     let mut received = 0usize;
-    // Collect until the hard deadline; the callback work is synchronous, so
-    // the predicate's future is always ready and answers nothing.
+    let mut seen_pubkeys: HashSet<PublicKey> = HashSet::new();
+    let max_events = limit.min(50);
     let (_, _) = search_watch
         .wait(Duration::from_millis(3500), move |event: nostr::event::Event| {
-            received += 1;
-            if let Some(mut result) = ingest_metadata_event(&event, &contact_set) {
-                // Keep NIP-50 server-side matches (the relay may match
-                // fields like `about` that we do not index locally).
-                result.relevance = 10 + received as u32;
+            if event.kind == Kind::Metadata
+                && received < max_events
+                && seen_pubkeys.insert(event.pubkey)
+                && let Some(mut result) = ingest_metadata_event(&event, &contact_set)
+            {
+                let rank_idx = received;
+                received += 1;
+                let local = score_profile(
+                    &query_lower,
+                    result.name.as_deref(),
+                    result.display_name.as_deref(),
+                    result.nip05.as_deref(),
+                    &event.pubkey.to_hex(),
+                );
+                result.relevance = if is_wot_stream {
+                    wot_rank_score(rank_idx, result.is_contact, local)
+                } else {
+                    generic_relay_rank_score(rank_idx, result.is_contact, local)
+                };
                 on_event(result);
             }
             async { None::<()> }
@@ -332,15 +430,17 @@ pub async fn stream_profile_search(
     Ok(received)
 }
 
-/// Search profiles by query string (async, includes relay queries)
+/// Search profiles by query string (async, includes rank-preserving NIP-50
+/// streaming + Brainstorm ORE `/search/pubkeys` fallback with batch kind-0
+/// hydration).
 ///
 /// Tracks, in order:
 /// 1. Identifier short-circuit: npub/nprofile/hex via `parse_pubkey`
 /// 2. Cached profiles from `PROFILE_CACHE`
-/// 3. NIP-50 relay search on the search relays (results are written back
-///    into `PROFILE_CACHE`)
-///
-/// Returns up to `limit` results sorted by relevance with deterministic tiebreaks.
+/// 3. Rank-preserving NIP-50 streaming on connected search relays (upgrading
+///    cached entries with WoT rank bonuses so server trust rank survives)
+/// 4. Brainstorm ORE `/search/pubkeys` HTTP fallback + batch kind-0 hydration
+///    when Brainstorm WoT is enabled and relay hits do not fill `limit`
 pub async fn search_profiles(
     query: &str,
     limit: usize,
@@ -351,15 +451,9 @@ pub async fn search_profiles(
     }
 
     if let Some(pk) = parse_pubkey(query) {
-        // Sanctioned profile pipeline (cache → DB → indexers); the old
-        // sdk_compat::fetch_metadata path could not reach indexers.
         if let Ok(profile) = crate::stores::profiles::fetch_profile(pk.to_hex()).await {
             let metadata = crate::stores::profiles::profile_to_metadata(&profile);
-            // Guarded write (no created_at → fills misses only).
             cache_profile_search_result(&pk.to_hex(), &metadata, None);
-            // 0.44 `get_contact_list_public_keys` used the signer's own
-            // kind 3 from relays; `get_contact_pubkeys` covers the same
-            // DB-first + relay fallback path.
             let contact_pubkeys: HashSet<PublicKey> =
                 get_contact_pubkeys().await.into_iter().collect();
             return Ok(vec![ProfileSearchResult {
@@ -391,65 +485,227 @@ pub async fn search_profiles(
         None => return Err("Nostr client not initialized".to_string()),
     };
     let contact_pubkeys = get_contact_pubkeys().await;
+    let contact_set: HashSet<String> = contact_pubkeys.iter().map(|p| p.to_hex()).collect();
     let mut results = search_cached_profiles(query, limit, &contact_pubkeys, &[]);
-    if query_relays && query.chars().count() >= 3 && results.len() < limit {
+
+    if query_relays && query.chars().count() >= 2 {
         let query_lower = query.to_lowercase();
-        log::debug!("Querying relays for profiles matching: {}", query);
-        let filter = Filter::new()
-            .kind(Kind::Metadata)
-            .search(query)
-            .limit(limit.min(100));
         let search_urls = get_connected_search_relays(&client).await;
-        let fetch_result = crate::stores::nostr_client::fetch_with_client(
-            &client,
-            if search_urls.is_empty() {
-                crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
-            } else {
-                crate::stores::nostr_client::FetchTarget::Targeted(
-                    search_urls
-                        .into_iter()
-                        .filter_map(|u| nostr::types::url::RelayUrl::parse(&u).ok())
-                        .map(|u| (u, vec![filter.clone()]))
-                        .collect(),
-                )
-            },
-            crate::stores::nostr_client::FetchProfile::Search,
-        )
-        .await;
-        match fetch_result {
-            Ok(events) => {
-                log::debug!("Found {} metadata events from relays", events.len());
-                let contact_set: HashSet<String> =
-                    contact_pubkeys.iter().map(|p| p.to_hex()).collect();
-                for event in events.iter() {
-                    if results.iter().any(|r| r.pubkey == event.pubkey) {
+        let user_configured = relay::is_search_relays_user_configured();
+        let brainstorm_enabled = brainstorm_observer::is_brainstorm_wot_enabled();
+
+        let has_wot = search_urls
+            .iter()
+            .any(|u| nip11_info::supports_wot_observer(u));
+        let observer = if has_wot || brainstorm_enabled {
+            Some(brainstorm_observer::resolve_effective_observer(true).await)
+        } else {
+            None
+        };
+        let observer_hex = observer.as_ref().map(|o| o.observer_hex());
+
+        let (wot_targets, generic_targets) =
+            build_profile_relay_targets(query, limit, &search_urls, observer_hex);
+
+        // Build index for O(1) upgrades when a WoT hit matches an already-cached profile.
+        let mut by_pubkey: HashMap<PublicKey, usize> = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.pubkey, i))
+            .collect();
+
+        let mut ingest_stream_events =
+            |events: Vec<nostr::event::Event>, is_wot: bool, results: &mut Vec<ProfileSearchResult>| {
+                let mut rank_idx = 0usize;
+                let mut seen_in_group: HashSet<PublicKey> = HashSet::new();
+                for event in events {
+                    if event.kind != Kind::Metadata || !seen_in_group.insert(event.pubkey) {
                         continue;
                     }
-                    if let Some(mut result) = ingest_metadata_event(event, &contact_set) {
-                        // The relay matched server-side (possibly on fields we do
-                        // not index, e.g. `about` or NIP-05) — accept the hit even
-                        // when local field matching finds nothing.
-                        let local = score_profile(
-                            &query_lower,
-                            result.name.as_deref(),
-                            result.display_name.as_deref(),
-                            result.nip05.as_deref(),
-                            &event.pubkey.to_hex(),
-                        );
-                        result.relevance = if result.is_contact {
-                            1000
-                        } else {
-                            10
-                        } + local;
-                        results.push(result);
+                    if rank_idx >= limit {
+                        break;
+                    }
+                    let Some(mut parsed) = ingest_metadata_event(&event, &contact_set) else {
+                        continue;
+                    };
+                    let local = score_profile(
+                        &query_lower,
+                        parsed.name.as_deref(),
+                        parsed.display_name.as_deref(),
+                        parsed.nip05.as_deref(),
+                        &event.pubkey.to_hex(),
+                    );
+                    let score = if is_wot {
+                        wot_rank_score(rank_idx, parsed.is_contact, local)
+                    } else {
+                        generic_relay_rank_score(rank_idx, parsed.is_contact, local)
+                    };
+                    rank_idx += 1;
+
+                    if let Some(&idx) = by_pubkey.get(&parsed.pubkey) {
+                        if score > results[idx].relevance {
+                            results[idx].relevance = score;
+                        }
+                        if results[idx].picture.is_none() {
+                            results[idx].picture = parsed.picture;
+                        }
+                        if results[idx].nip05.is_none() {
+                            results[idx].nip05 = parsed.nip05;
+                        }
+                    } else {
+                        parsed.relevance = score;
+                        let pos = results.len();
+                        by_pubkey.insert(parsed.pubkey, pos);
+                        results.push(parsed);
                     }
                 }
+                rank_idx
+            };
+
+        let mut relay_hits = 0usize;
+        if user_configured {
+            if !wot_targets.is_empty() {
+                let mut wot_events = Vec::new();
+                if let Err(e) = stream_events_from(
+                    &client,
+                    SubTarget::Targeted(wot_targets),
+                    Duration::from_secs(4),
+                    |_, ev| {
+                        if ev.kind == Kind::Metadata && wot_events.len() < limit {
+                            wot_events.push(ev);
+                        }
+                    },
+                )
+                .await
+                {
+                    log::warn!("WoT profile search stream failed: {e}");
+                }
+                relay_hits += ingest_stream_events(wot_events, true, &mut results);
             }
-            Err(e) => {
-                log::warn!("Failed to query relays for profiles: {}", e);
+            if !generic_targets.is_empty() {
+                let mut gen_events = Vec::new();
+                if let Err(e) = stream_events_from(
+                    &client,
+                    SubTarget::Targeted(generic_targets),
+                    Duration::from_secs(4),
+                    |_, ev| {
+                        if ev.kind == Kind::Metadata && gen_events.len() < limit {
+                            gen_events.push(ev);
+                        }
+                    },
+                )
+                .await
+                {
+                    log::warn!("Generic profile search stream failed: {e}");
+                }
+                relay_hits += ingest_stream_events(gen_events, false, &mut results);
+            }
+        } else {
+            if brainstorm_enabled && !wot_targets.is_empty() {
+                let mut wot_events = Vec::new();
+                if let Err(e) = stream_events_from(
+                    &client,
+                    SubTarget::Targeted(wot_targets),
+                    Duration::from_secs(4),
+                    |_, ev| {
+                        if ev.kind == Kind::Metadata && wot_events.len() < limit {
+                            wot_events.push(ev);
+                        }
+                    },
+                )
+                .await
+                {
+                    log::warn!("Brainstorm profile search stream failed: {e}");
+                }
+                relay_hits += ingest_stream_events(wot_events, true, &mut results);
+            }
+            if relay_hits == 0 && !generic_targets.is_empty() {
+                let mut gen_events = Vec::new();
+                if let Err(e) = stream_events_from(
+                    &client,
+                    SubTarget::Targeted(generic_targets),
+                    Duration::from_secs(4),
+                    |_, ev| {
+                        if ev.kind == Kind::Metadata && gen_events.len() < limit {
+                            gen_events.push(ev);
+                        }
+                    },
+                )
+                .await
+                {
+                    log::warn!("Fallback profile search stream failed: {e}");
+                }
+                relay_hits += ingest_stream_events(gen_events, false, &mut results);
+            }
+        }
+
+        // ORE HTTP fallback: when Brainstorm WoT is enabled and relay streaming
+        // returned fewer than `limit` hits (e.g. search relay unreachable or
+        // sparse results), query `/search/pubkeys` and batch-hydrate kind-0 profiles.
+        if brainstorm_enabled && relay_hits < limit && query.chars().count() >= 2 {
+            let pov = observer.as_ref().and_then(|o| o.ore_pov());
+            match brainstorm::search_pubkeys(query, limit, pov, true).await {
+                Ok(outcome) => {
+                    if outcome.pov_unprovisioned
+                        && let Some(user_hex) = pov
+                    {
+                        brainstorm_observer::mark_pov_unprovisioned(user_hex);
+                    }
+                    let ranked = outcome.data.results;
+                    let missing_hexes: Vec<String> = ranked
+                        .iter()
+                        .filter(|r| get_cached_profile(&r.pubkey).is_none())
+                        .map(|r| r.pubkey.clone())
+                        .take(limit)
+                        .collect();
+                    let hydrated = if !missing_hexes.is_empty() {
+                        fetch_profiles_batch(missing_hexes).await.unwrap_or_default()
+                    } else {
+                        HashMap::new()
+                    };
+
+                    for (rank_idx, entry) in ranked.iter().take(limit).enumerate() {
+                        let Ok(pk) = PublicKey::from_hex(&entry.pubkey) else {
+                            continue;
+                        };
+                        let cached = get_cached_profile(&entry.pubkey)
+                            .or_else(|| hydrated.get(&entry.pubkey).cloned());
+                        let is_contact = contact_set.contains(&entry.pubkey);
+                        let local = score_profile(
+                            &query_lower,
+                            cached.as_ref().and_then(|p| p.name.as_deref()),
+                            cached.as_ref().and_then(|p| p.display_name.as_deref()),
+                            cached.as_ref().and_then(|p| p.nip05.as_deref()),
+                            &entry.pubkey,
+                        );
+                        let score = wot_rank_score(rank_idx, is_contact, local);
+                        if let Some(&idx) = by_pubkey.get(&pk) {
+                            if score > results[idx].relevance {
+                                results[idx].relevance = score;
+                            }
+                        } else {
+                            let pos = results.len();
+                            by_pubkey.insert(pk, pos);
+                            results.push(ProfileSearchResult {
+                                pubkey: pk,
+                                name: cached.as_ref().and_then(|p| p.name.clone()),
+                                display_name: cached.as_ref().and_then(|p| p.display_name.clone()),
+                                picture: cached.as_ref().and_then(|p| p.picture.clone()),
+                                nip05: cached.as_ref().and_then(|p| p.nip05.clone()),
+                                is_contact,
+                                is_thread_participant: false,
+                                relevance: score,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::debug!("Brainstorm ORE profile fallback skipped: {e}");
+                }
             }
         }
     }
+
     results.sort_by_key(result_sort_key);
     results.truncate(limit);
     log::debug!(
@@ -613,5 +869,15 @@ mod tests {
         assert!(key_a(100) < key_b(100));
         // higher relevance wins regardless of name
         assert!(key_b(200) < key_a(100));
+    }
+
+    #[test]
+    fn relay_rank_scores_are_monotonically_decreasing() {
+        assert!(wot_rank_score(0, false, 0) > wot_rank_score(1, false, 0));
+        assert!(wot_rank_score(1, false, 0) > wot_rank_score(10, false, 0));
+        assert!(wot_rank_score(0, true, 0) > wot_rank_score(0, false, 0));
+
+        assert!(generic_relay_rank_score(0, false, 0) > generic_relay_rank_score(1, false, 0));
+        assert!(generic_relay_rank_score(1, false, 0) > generic_relay_rank_score(10, false, 0));
     }
 }

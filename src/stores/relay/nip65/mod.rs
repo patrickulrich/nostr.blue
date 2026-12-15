@@ -139,15 +139,51 @@ pub fn get_indexer_relay_urls() -> Vec<String> {
         relays
     }
 }
-/// Default search relay URLs (NIP-50 compatible). User kind-10007 lists take
-/// priority over these when present.
+/// Default search relay URLs (NIP-50 compatible) for new accounts and
+/// logged-out sessions. Existing users with a published kind-10007 search
+/// relay list strictly keep their own configured list.
 pub const DEFAULT_SEARCH_RELAYS: &[&str] = &[
+    "wss://search.brainstorm.world",
+    "wss://relay.ditto.pub",
+    "wss://nostr.wine",
+];
+
+/// Previous hardcoded default search relays, used strictly to detect old
+/// uncustomized disk mirrors when upgrading users who never published a
+/// kind-10007 search relay list.
+pub const LEGACY_DEFAULT_SEARCH_RELAYS: &[&str] = &[
     "wss://relay.nostr.band",
     "wss://search.nos.today",
     "wss://nostr.wine",
     "wss://relay.noswhere.com",
     "wss://relay.ditto.pub",
 ];
+
+/// Whether `SEARCH_RELAYS` currently reflects an explicit user-configured list
+/// (published kind-10007 event or saved Settings choice) rather than fallback
+/// defaults. Reset on logout in `account_reset.rs`.
+static SEARCH_RELAYS_IS_USER_LIST: AtomicBool = AtomicBool::new(false);
+
+pub fn is_search_relays_user_configured() -> bool {
+    SEARCH_RELAYS_IS_USER_LIST.load(Ordering::SeqCst)
+}
+
+pub fn set_search_relays_user_configured(is_user_list: bool) {
+    SEARCH_RELAYS_IS_USER_LIST.store(is_user_list, Ordering::SeqCst);
+}
+
+/// True if `urls` matches the exact historical default search relay set
+/// (ignoring trailing slashes and order).
+pub fn is_legacy_default_search_relays(urls: &[String]) -> bool {
+    if urls.len() != LEGACY_DEFAULT_SEARCH_RELAYS.len() {
+        return false;
+    }
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    let got: HashSet<String> = urls.iter().map(|u| norm(u)).collect();
+    let legacy: HashSet<String> = LEGACY_DEFAULT_SEARCH_RELAYS.iter().map(|u| norm(u)).collect();
+    got == legacy
+}
+
 /// Default search relays to use when no kind 10007 is found
 pub fn default_search_relays() -> Vec<String> {
     DEFAULT_SEARCH_RELAYS

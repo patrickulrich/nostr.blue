@@ -67,6 +67,85 @@ async fn add_specialty_relay(
     builder.capabilities(effective_caps).await
 }
 
+/// Add a NIP-50 search relay using `RelayCapabilities::GOSSIP` only so search
+/// relays never pollute untargeted home-feed/notification `READ` fan-outs.
+///
+/// Disables strict SDK subscription verification (`verify_subscriptions(false)`)
+/// because Web-of-Trust search relays (e.g. `wss://search.brainstorm.world/`)
+/// may return context-expanded events exceeding `Filter::limit`, which would
+/// otherwise fail the SDK's `received_events > limit` check before `match_event`.
+/// Full Schnorr signature checks, NIP-40 expiry, and `NostrBlueAdmissionPolicy`
+/// size/tag caps still run unconditionally, and structural filter matching +
+/// `limit` enforcement run in `content_search` / `profile_search`.
+async fn add_search_relay(
+    client: &Client,
+    url: RelayUrl,
+) -> Result<bool, nostr_sdk::error::Error> {
+    if is_blocked_by_e2e(url.as_str()) {
+        log::debug!("E2E mode: skipping external search relay {}", url);
+        return Ok(false);
+    }
+    let max_latency = if crate::stores::nostr_client::is_native_proxy_configured() {
+        None
+    } else {
+        Some(Duration::from_secs(5))
+    };
+    client
+        .add_relay(url)
+        .capabilities(RelayCapabilities::GOSSIP)
+        .max_avg_latency(max_latency)
+        .verify_subscriptions(false)
+        .ban_relay_on_mismatch(false)
+        .adjust_retry_interval(true)
+        .reconnect(true)
+        .await
+}
+
+/// Ensure a single search relay is added (with `GOSSIP` cap and relaxed
+/// `verify_subscriptions`) and connected. If the relay is already in the pool
+/// (e.g. also in the user's NIP-65 READ list), its existing capabilities are
+/// preserved untouched.
+async fn ensure_search_relay_connected(client: &Client, relay_url: &str) -> bool {
+    if is_blocked_by_e2e(relay_url) {
+        log::debug!("E2E mode: skipping external search relay {}", relay_url);
+        return false;
+    }
+    let Ok(url) = RelayUrl::parse(relay_url) else {
+        log::warn!("Invalid search relay URL: {}", relay_url);
+        return false;
+    };
+    let relays = client.relays().all().await;
+    match relays.get(&url) {
+        Some(relay) => {
+            if relay.status() == RelayStatus::Connected {
+                return true;
+            }
+        }
+        None => match add_search_relay(client, url.clone()).await {
+            Ok(true) => log::info!("Added GOSSIP-only search relay: {}", relay_url),
+            Ok(false) => log::debug!("Search relay already existed: {}", relay_url),
+            Err(e) => {
+                log::warn!("Failed to add search relay {}: {}", relay_url, e);
+                return false;
+            }
+        },
+    }
+    if let Err(e) = client.connect_relay(url.clone()).await {
+        log::warn!("Failed to connect to search relay {}: {}", relay_url, e);
+        return false;
+    }
+    let relays = client.relays().all().await;
+    if let Some(relay) = relays.get(&url) {
+        relay.wait_for_connection(Duration::from_secs(30)).await;
+        if relay.status() == RelayStatus::Connected {
+            log::info!("Search relay connected: {}", relay_url);
+            return true;
+        }
+    }
+    log::warn!("Search relay connection timeout: {}", relay_url);
+    false
+}
+
 /// Add a P2P daemon relay using granular `AddRelay` options (preserving proxy
 /// and disabling idle sleep so persistent GiftWrap subscriptions stay live).
 /// Uses `GOSSIP` capability so public READ/WRITE broadcasts never touch P2P relays.
@@ -535,7 +614,7 @@ pub async fn ensure_search_relays_connected(client: &Client) -> Vec<String> {
             use futures::future::{select, Either};
             use futures::pin_mut;
             let ok = {
-                let ensure_fut = ensure_connected(client, &url);
+                let ensure_fut = ensure_search_relay_connected(client, &url);
                 let sleep_fut = crate::platform::timer::sleep(SEARCH_CONNECT_BOUND);
                 pin_mut!(ensure_fut, sleep_fut);
                 match select(ensure_fut, sleep_fut).await {
@@ -551,9 +630,16 @@ pub async fn ensure_search_relays_connected(client: &Client) -> Vec<String> {
         .buffer_unordered(5)
         .collect::<Vec<(String, bool)>>()
         .await;
-    let connected: Vec<String> = outcomes
+    // Preserve `eligible` priority order (e.g. primary WoT relay first, or user's
+    // configured kind-10007 order) instead of unordered completion order.
+    let connected_set: std::collections::HashSet<String> = outcomes
         .into_iter()
         .filter_map(|(url, ok)| if ok { Some(url) } else { None })
+        .collect();
+    let connected: Vec<String> = eligible
+        .iter()
+        .filter(|url| connected_set.contains(*url))
+        .cloned()
         .collect();
 
     if connected.is_empty() {

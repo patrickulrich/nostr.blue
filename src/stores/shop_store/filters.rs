@@ -123,6 +123,7 @@ pub fn filter_products(products: &[Product], filters: &ShopFilterState) -> Vec<P
 pub enum ProductSortBy {
     #[default]
     Newest,
+    TrustedSellers,
     Oldest,
     PriceLow,
     PriceHigh,
@@ -134,6 +135,7 @@ impl ProductSortBy {
     pub fn label(&self) -> &'static str {
         match self {
             ProductSortBy::Newest => "Newest First",
+            ProductSortBy::TrustedSellers => "Trusted Sellers",
             ProductSortBy::Oldest => "Oldest First",
             ProductSortBy::PriceLow => "Price: Low to High",
             ProductSortBy::PriceHigh => "Price: High to Low",
@@ -146,7 +148,9 @@ impl ProductSortBy {
 /// Sort products
 pub fn sort_products(products: &mut [Product], sort_by: ProductSortBy) {
     match sort_by {
-        ProductSortBy::Newest => products.sort_by_key(|b| std::cmp::Reverse(b.created_at)),
+        ProductSortBy::Newest | ProductSortBy::TrustedSellers => {
+            products.sort_by_key(|b| std::cmp::Reverse(b.created_at))
+        }
         ProductSortBy::Oldest => products.sort_by_key(|a| a.created_at),
         ProductSortBy::PriceLow => products.sort_by(|a, b| {
             let a_sats = a.price.to_sats().unwrap_or(u64::MAX);
@@ -167,6 +171,33 @@ pub fn sort_products(products: &mut [Product], sort_by: ProductSortBy) {
         ProductSortBy::Title => {
             products.sort_by_cached_key(|p| p.title.to_lowercase());
         }
+    }
+}
+
+/// Sort products with optional Brainstorm GrapeRank trusted-seller rank order.
+///
+/// For `ProductSortBy::TrustedSellers`, listings from trusted sellers sort
+/// first in ascending 0-based rank order (newest-first tie-break), followed by
+/// unranked sellers newest-first.
+pub fn sort_products_with_trust(
+    products: &mut [Product],
+    sort_by: ProductSortBy,
+    trusted_ranks: &HashMap<String, usize>,
+) {
+    if sort_by == ProductSortBy::TrustedSellers {
+        products.sort_by(|a, b| {
+            let ra = trusted_ranks
+                .get(&a.pubkey.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rb = trusted_ranks
+                .get(&b.pubkey.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX);
+            ra.cmp(&rb).then_with(|| b.created_at.cmp(&a.created_at))
+        });
+    } else {
+        sort_products(products, sort_by);
     }
 }
 
@@ -194,4 +225,74 @@ pub fn reviews_filter_for_product(product_coordinate: &str, limit: usize) -> Fil
         .kind(Kind::Custom(KIND_REVIEW))
         .custom_tag(SingleLetterTag::from_char('d').unwrap(), d_prefix)
         .limit(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::nip99::ProductPrice;
+
+    fn sample_product(id: &str, pubkey: &str, created_at: u64) -> Product {
+        Product {
+            event_id: id.to_string(),
+            pubkey: pubkey.to_string(),
+            d_tag: id.to_string(),
+            coordinate: format!("30402:{pubkey}:{id}"),
+            naddr: format!("naddr_{id}"),
+            title: id.to_string(),
+            summary: None,
+            description: None,
+            price: ProductPrice::new(1000.0, "sats"),
+            images: Vec::new(),
+            categories: Vec::new(),
+            format: ProductFormat::Digital,
+            product_type: ProductType::Simple,
+            visibility: ProductVisibility::OnSale,
+            stock: Some(1),
+            specs: Vec::new(),
+            shipping_options: Vec::new(),
+            collections: Vec::new(),
+            condition: None,
+            location: None,
+            geohash: None,
+            weight: None,
+            dimensions: None,
+            download_url: None,
+            license_key: None,
+            content_hash: None,
+            file_size: None,
+            file_type: None,
+            status: None,
+            parent_product: None,
+            published_at: Some(created_at),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn sort_products_with_trust_orders_by_rank_then_newest_then_unranked() {
+        let mut items = vec![
+            sample_product("unranked_new", "cccc", 999),
+            sample_product("rank1_old", "bbbb", 100),
+            sample_product("rank0_old", "aaaa", 50),
+            sample_product("rank0_new", "aaaa", 200),
+            sample_product("unranked_old", "dddd", 10),
+        ];
+        let mut ranks = HashMap::new();
+        ranks.insert("aaaa".to_string(), 0);
+        ranks.insert("bbbb".to_string(), 1);
+
+        sort_products_with_trust(&mut items, ProductSortBy::TrustedSellers, &ranks);
+        let order: Vec<&str> = items.iter().map(|p| p.d_tag.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "rank0_new",
+                "rank0_old",
+                "rank1_old",
+                "unranked_new",
+                "unranked_old"
+            ]
+        );
+    }
 }

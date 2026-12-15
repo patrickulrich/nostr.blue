@@ -69,8 +69,14 @@ pub struct AppSettings {
     /// ISO-639-1 code (`"en"`, `"es"`, `"it"`, `"de"`, `"fr"`).
     #[serde(default)]
     pub locale: Option<String>,
+    /// Enable Brainstorm Web-of-Trust ranking (ORE API & NIP-50 observer lens).
+    #[serde(default = "default_enable_brainstorm_wot")]
+    pub enable_brainstorm_wot: bool,
     #[serde(default)]
     pub version: u32,
+}
+fn default_enable_brainstorm_wot() -> bool {
+    true
 }
 fn default_mempool_endpoint() -> String {
     crate::services::mempool::DEFAULT_ENDPOINT.to_string()
@@ -105,6 +111,7 @@ impl Default for AppSettings {
             story_view_receipts: false,
             workout_units: String::new(),
             locale: None,
+            enable_brainstorm_wot: default_enable_brainstorm_wot(),
             version: 7,
         }
     }
@@ -202,6 +209,11 @@ pub fn apply_settings_granular(next: &AppSettings) {
     }
     if cur.locale != next.locale {
         store.locale().set(next.locale.clone());
+    }
+    if cur.enable_brainstorm_wot != next.enable_brainstorm_wot {
+        store
+            .enable_brainstorm_wot()
+            .set(next.enable_brainstorm_wot);
     }
     if cur.version != next.version {
         store.version().set(next.version);
@@ -480,6 +492,14 @@ pub async fn update_publish_client_tag(enabled: bool) {
     drain_publish_client_tag_queue().await;
 }
 
+/// Update Brainstorm Web-of-Trust enrichment enabled setting and save to Nostr.
+pub async fn update_brainstorm_wot_enabled(enabled: bool) {
+    update_and_publish("the Brainstorm Web-of-Trust setting", |settings| {
+        settings.enable_brainstorm_wot = enabled;
+    })
+    .await;
+}
+
 /// Update negentropy sync enabled setting and save to Nostr
 pub async fn update_negentropy_sync_enabled(enabled: bool) {
     update_and_publish("the negentropy sync setting", |settings| {
@@ -669,5 +689,6 @@ mod tests {
         )
         .expect("valid v7 settings with locale");
         assert_eq!(with_locale.locale.as_deref(), Some("es"));
+        assert!(with_locale.enable_brainstorm_wot);
     }
 }
