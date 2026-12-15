@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::nostr_client::edits::KIND_NOTE_EDIT;
 
@@ -71,8 +71,8 @@ pub static EDIT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 pub static EDIT_REGISTRY: crate::stores::entity_store::GlobalEntityStore<String, EditInfo> =
     Global::new(|| crate::stores::entity_store::EntityMap::new(MAX_CACHED_EDITS));
 
-pub static EDIT_HISTORY: GlobalSignal<HashMap<String, Vec<EditHistoryEntry>>> =
-    Signal::global(HashMap::new);
+pub static EDIT_HISTORY: LazyLock<Mutex<HashMap<String, Vec<EditHistoryEntry>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn bump_version() {
     *EDIT_VERSION.write() += 1;
@@ -96,7 +96,8 @@ pub fn get_latest_edit_tracked(note_id: &str) -> Option<EditInfo> {
 
 pub fn get_edit_history(note_id: &str) -> Vec<EditHistoryEntry> {
     EDIT_HISTORY
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(note_id)
         .cloned()
         .unwrap_or_default()
@@ -111,7 +112,7 @@ pub fn clear_edit_cache() {
     cache.edits.clear();
     cache.order.clear();
     drop(cache);
-    EDIT_HISTORY.with_mut(|history| history.clear());
+    EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if dioxus_core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
         EDIT_REGISTRY.resolve().clear_entries();
@@ -137,7 +138,7 @@ fn append_to_history(key: &str, event: &NostrEvent) {
         event_id: event.id.to_hex(),
         author: event.pubkey,
     };
-    let mut history = EDIT_HISTORY.write();
+    let mut history = EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     if !history.contains_key(key) && history.len() >= MAX_CACHED_EDITS {
         // At the cap: forget the original whose newest edit is the oldest.
         let stale = history

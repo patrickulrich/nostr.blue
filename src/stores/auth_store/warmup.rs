@@ -387,7 +387,10 @@ async fn warmup_profiles_from_db(pk: PublicKey) {
             let count = db_contacts.len();
             if count > 0 {
                 let mut inserted = 0u32;
-                crate::stores::profiles::PROFILE_CACHE.with_mut(|cache| {
+                {
+                    let mut cache = crate::stores::profiles::PROFILE_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     for (contact_pk, metadata, created_at) in &db_contacts {
                         let pk_hex = contact_pk.to_hex();
                         if cache.peek(&pk_hex).is_some() {
@@ -412,7 +415,7 @@ async fn warmup_profiles_from_db(pk: PublicKey) {
                         cache.put(pk_hex, p);
                         inserted += 1;
                     }
-                });
+                }
                 if inserted > 0 {
                     log::info!(
                         "Loaded {inserted}/{count} followed profiles into PROFILE_CACHE from SDK database"

@@ -290,14 +290,18 @@ pub(super) async fn init_relay_lists_for_pubkey(
 /// newest list event applied per kind this session. Prevents a stale copy
 /// (e.g. an indexer backup lagging the user's own relays) from regressing a
 /// fresher signal write.
-static OWN_LIST_APPLIED_AT: GlobalSignal<HashMap<u16, u64>> = Signal::global(HashMap::new);
+static OWN_LIST_APPLIED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<u16, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Forget the per-kind "newest applied" timestamps. Account-scoped: after an
 /// account switch the guard must not compare the next account's lists
 /// against the previous account's (an older list would be skipped as
 /// stale). Called from the central logout registry.
 pub fn reset_own_list_guard() {
-    OWN_LIST_APPLIED_AT.write().clear();
+    OWN_LIST_APPLIED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Write an own-list value with partial-read safety: authoritative
@@ -333,7 +337,12 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
             continue;
         }
         let created_at = event.created_at.as_secs();
-        let applied_at = OWN_LIST_APPLIED_AT.peek().get(&kind).copied().unwrap_or(0);
+        let applied_at = OWN_LIST_APPLIED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&kind)
+            .copied()
+            .unwrap_or(0);
         if created_at < applied_at {
             log::debug!(
                 "Skipping stale own relay list kind {kind} ({created_at} < {applied_at})"
@@ -387,7 +396,10 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
             _ => false,
         };
         if written {
-            OWN_LIST_APPLIED_AT.write().insert(kind, created_at);
+            OWN_LIST_APPLIED_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(kind, created_at);
         }
     }
 

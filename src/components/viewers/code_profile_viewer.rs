@@ -96,7 +96,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                 .ok()
                 .map(|p| p.to_hex())
                 .unwrap_or(old_pk);
-            profiles::PROFILE_CACHE.write().pop(&normalized);
+            profiles::PROFILE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop(&normalized);
         }
         prev_pubkey.set(pk.clone());
         // Reset state

@@ -33,8 +33,37 @@ use nostr_sdk::prelude::*;
 /// by background hydration (see [`spawn_profile_repost_hydration`]) so the
 /// render path can unwrap them exactly like embedded-JSON reposts. Keyed
 /// by repost event id; cleared when the profile changes.
-static REPOST_ORIGINALS: GlobalSignal<std::collections::HashMap<nostr::event::EventId, NostrEvent>> =
-    Signal::global(std::collections::HashMap::new);
+static REPOST_ORIGINALS: crate::stores::entity_store::GlobalEntityStore<nostr::event::EventId, NostrEvent> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(500));
+
+/// Clear cached hydrated repost originals (e.g., on logout).
+pub fn clear_repost_originals() {
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        REPOST_ORIGINALS.resolve().clear_entries();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod account_reset_test_hooks {
+    use super::*;
+    use crate::stores::entity_store::EntityStoreExt;
+    use nostr::event::FinalizeEvent;
+
+    pub(crate) fn seed() {
+        let keys = nostr::key::Keys::generate();
+        let note = nostr::event::EventBuilder::new(nostr::event::Kind::TextNote, "repost orig")
+            .finalize(&keys)
+            .unwrap();
+        REPOST_ORIGINALS
+            .resolve()
+            .insert_entry(nostr::event::EventId::from_slice(&[0xAB; 32]).unwrap(), note);
+    }
+
+    pub(crate) fn is_cleared() -> bool {
+        REPOST_ORIGINALS.resolve().snapshot_entries().is_empty()
+    }
+}
 
 /// Hydrate the originals of a page's e-tag-only reposts in the background
 /// and fill [`REPOST_ORIGINALS`]: one bounded `ids` REQ per batch
@@ -42,11 +71,12 @@ static REPOST_ORIGINALS: GlobalSignal<std::collections::HashMap<nostr::event::Ev
 /// they don't become a per-render fetch storm. Fire-and-forget — the render
 /// path shows a compact placeholder until (unless) the original resolves.
 pub(crate) fn spawn_profile_repost_hydration(events: &[NostrEvent]) {
+    use crate::stores::entity_store::EntityStoreExt;
     let candidates: Vec<NostrEvent> = {
-        let resolved = REPOST_ORIGINALS.read();
+        let store = REPOST_ORIGINALS.resolve();
         crate::feeds::repost_hydration::select_hydration_candidates(events)
             .into_iter()
-            .filter(|repost| !resolved.contains_key(&repost.id))
+            .filter(|repost| store.peek_entry(&repost.id).is_none())
             .collect()
     };
     if candidates.is_empty() {
@@ -59,9 +89,9 @@ pub(crate) fn spawn_profile_repost_hydration(events: &[NostrEvent]) {
         if pairs.is_empty() {
             return;
         }
-        let mut map = REPOST_ORIGINALS.write();
+        let store = REPOST_ORIGINALS.resolve();
         for (repost, original) in pairs {
-            map.insert(repost.id, original);
+            store.insert_entry(repost.id, original);
         }
     });
 }
@@ -132,7 +162,10 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         retry_count.set(0);
         active_tab.set(ProfileTab::Posts);
         tab_data.set(default_tab_data_map());
-        REPOST_ORIGINALS.write().clear();
+        {
+            use crate::stores::entity_store::EntityStoreExt;
+            REPOST_ORIGINALS.resolve().clear_entries();
+        }
         loading_events.set(false);
         current_tab_has_more.set(true);
         feed_reset_generation.bump();
@@ -648,7 +681,8 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                                         let original = extract_reposted_event(event)
                                                             .ok()
                                                             .or_else(|| {
-                                                                REPOST_ORIGINALS.read().get(&event.id).cloned()
+                                                                use crate::stores::entity_store::EntityStoreExt;
+                                                                REPOST_ORIGINALS.resolve().get_tracked(&event.id)
                                                             });
                                                         match original {
                                                             Some(original_event) => {

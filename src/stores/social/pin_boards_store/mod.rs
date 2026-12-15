@@ -21,6 +21,7 @@ use nostr_sdk::prelude::*;
 pub use publish::*;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use nostr::event::FinalizeEvent;
 /// Kind 30067 - Pinboard Set (board metadata only, addressable event)
@@ -354,22 +355,28 @@ pub type PinBoard = Pinboard;
 pub type PinBoardInput = PinboardInput;
 pub type PinBoardContentType = PinContentType;
 /// Pinboards cache (keyed by a_tag)
-pub static PINBOARDS_CACHE: GlobalSignal<LruCache<String, Pinboard>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap()));
+pub static PINBOARDS_CACHE: LazyLock<Mutex<LruCache<String, Pinboard>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap())));
 /// Pins cache (keyed by event_id)
-pub static PINS_CACHE: GlobalSignal<LruCache<String, Pin>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PIN_CACHE_SIZE).unwrap()));
+pub static PINS_CACHE: LazyLock<Mutex<LruCache<String, Pin>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PIN_CACHE_SIZE).unwrap())));
 /// Loading state
 pub static LOADING_PINBOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization state
 pub static PINBOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a pinboard from cache by a_tag
 pub fn get_cached_pinboard(a_tag: &str) -> Option<Pinboard> {
-    PINBOARDS_CACHE.read().peek(a_tag).cloned()
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(a_tag)
+        .cloned()
 }
 /// Get a pinboard from cache by naddr
 pub fn get_cached_pinboard_by_naddr(naddr: &str) -> Option<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
+    let cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, board)| board.naddr == naddr)
@@ -377,23 +384,32 @@ pub fn get_cached_pinboard_by_naddr(naddr: &str) -> Option<Pinboard> {
 }
 /// Cache a pinboard
 pub fn cache_pinboard(board: Pinboard) {
-    PINBOARDS_CACHE.write().put(board.a_tag.clone(), board);
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(board.a_tag.clone(), board);
 }
 /// Cache multiple pinboards
 pub fn cache_pinboards(boards: &[Pinboard]) {
-    let mut cache = PINBOARDS_CACHE.write();
+    let mut cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for board in boards {
         cache.put(board.a_tag.clone(), board.clone());
     }
 }
 /// Get all cached pinboards
 pub fn get_all_cached_pinboards() -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
+    let cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, board)| board.clone()).collect()
 }
 /// Get cached boards by author
 pub fn get_cached_pinboards_by_author(pubkey: &str) -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
+    let cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter(|(_, board)| board.pubkey == pubkey)
@@ -402,18 +418,21 @@ pub fn get_cached_pinboards_by_author(pubkey: &str) -> Vec<Pinboard> {
 }
 /// Cache a pin
 pub fn cache_pin(pin: Pin) {
-    PINS_CACHE.write().put(pin.event_id.clone(), pin);
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(pin.event_id.clone(), pin);
 }
 /// Cache multiple pins
 pub fn cache_pins(pins: &[Pin]) {
-    let mut cache = PINS_CACHE.write();
+    let mut cache = PINS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pin in pins {
         cache.put(pin.event_id.clone(), pin.clone());
     }
 }
 /// Get cached pins for a board
 pub fn get_cached_pins_for_board(board_a_tag: &str) -> Vec<Pin> {
-    let cache = PINS_CACHE.read();
+    let cache = PINS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter(|(_, pin)| pin.board_addresses.contains(&board_a_tag.to_string()))
@@ -422,17 +441,31 @@ pub fn get_cached_pins_for_board(board_a_tag: &str) -> Vec<Pin> {
 }
 /// Clear all caches
 pub fn clear_cache() {
-    PINBOARDS_CACHE.write().clear();
-    PINS_CACHE.write().clear();
-    *PINBOARDS_INITIALIZED.write() = false;
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        *PINBOARDS_INITIALIZED.write() = false;
+    }
 }
 /// Remove a pinboard from cache
 pub fn remove_pinboard_from_cache(a_tag: &str) {
-    PINBOARDS_CACHE.write().pop(a_tag);
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(a_tag);
 }
 /// Remove a pin from cache
 pub fn remove_pin_from_cache(event_id: &str) {
-    PINS_CACHE.write().pop(event_id);
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(event_id);
 }
 /// Alias for old cache function
 pub fn get_cached_board(a_tag: &str) -> Option<Pinboard> {

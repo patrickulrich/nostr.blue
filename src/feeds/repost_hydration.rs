@@ -27,8 +27,8 @@
 //! resolve the boosted note lazily by id.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
-use dioxus::prelude::*;
 use nostr::event::{Event, EventId};
 use nostr_sdk::prelude::Filter;
 
@@ -51,8 +51,8 @@ const HYDRATION_MAX_ATTEMPTS: u8 = 2;
 
 /// Originals whose hydration keeps failing. Maps
 /// `original id -> (attempts, retry_deadline)`.
-static HYDRATION_EXHAUSTED: GlobalSignal<HashMap<EventId, (u8, instant::Instant)>> =
-    Signal::global(HashMap::new);
+static HYDRATION_EXHAUSTED: LazyLock<Mutex<HashMap<EventId, (u8, instant::Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Pure eligibility predicate over a dead-list snapshot, for tests.
 fn eligible_at(
@@ -72,14 +72,15 @@ fn eligible_at(
 /// or past the attempts cap but cooldown elapsed)?
 pub fn hydration_eligible(original_id: &EventId) -> bool {
     let now = instant::Instant::now();
-    eligible_at(&HYDRATION_EXHAUSTED.read(), original_id, now)
+    let map = HYDRATION_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
+    eligible_at(&map, original_id, now)
 }
 
 /// Record a failed hydration attempt: bumps the attempt count and (re)arms
 /// the cooldown deadline.
 pub fn record_hydration_failure(original_id: EventId) {
     let now = instant::Instant::now();
-    let mut map = HYDRATION_EXHAUSTED.write();
+    let mut map = HYDRATION_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(original_id).or_insert((0, now));
     entry.0 = entry.0.saturating_add(1);
     entry.1 = now + HYDRATION_COOLDOWN;
@@ -88,7 +89,10 @@ pub fn record_hydration_failure(original_id: EventId) {
 /// Clear dead-list state after a successful hydration (e.g. a late publish
 /// or a relay that finally has the original).
 fn clear_hydration_exhaustion(original_id: &EventId) {
-    HYDRATION_EXHAUSTED.write().remove(original_id);
+    HYDRATION_EXHAUSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(original_id);
 }
 
 /// Single-original hydration for realtime handlers: the facade's store-first

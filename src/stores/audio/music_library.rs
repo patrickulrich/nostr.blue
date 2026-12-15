@@ -442,3 +442,8 @@ pub fn is_loading() -> bool {
 pub fn is_loaded() -> bool {
     MUSIC_LIBRARY.read().loaded
 }
+
+/// Reset account-scoped music library state (logout / account switch).
+pub fn reset() {
+    *MUSIC_LIBRARY.write() = MusicLibraryState::default();
+}

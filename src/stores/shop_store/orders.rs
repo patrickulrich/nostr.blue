@@ -1007,7 +1007,11 @@ pub async fn listen_for_order_updates() -> Result<()> {
     let unwrap_signer = crate::stores::signer::get_signer().map(|s| s.as_nostr_signer());
     for event in events.iter() {
         let event_id = event.id.to_hex();
-        if PROCESSED_ORDER_EVENTS.read().contains(&event_id) {
+        if PROCESSED_ORDER_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&event_id)
+        {
             log::debug!("Skipping already processed order event: {}", event_id);
             continue;
         }
@@ -1025,7 +1029,10 @@ pub async fn listen_for_order_updates() -> Result<()> {
                     // showed our own orders as a seller's orders.
                     if nostr_client::get_cached_pubkey().is_ok_and(|me| rumor.pubkey == me) {
                         log::debug!("Skipping self-addressed order message copy");
-                        PROCESSED_ORDER_EVENTS.write().put(event_id, ());
+                        PROCESSED_ORDER_EVENTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .put(event_id, ());
                         continue;
                     }
                     let sender_pubkey = rumor.pubkey.to_hex();
@@ -1050,7 +1057,10 @@ pub async fn listen_for_order_updates() -> Result<()> {
                         }
                     }
                 }
-                PROCESSED_ORDER_EVENTS.write().put(event_id, ());
+                PROCESSED_ORDER_EVENTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(event_id, ());
             }
             Err(e) => {
                 log::debug!("Failed to unwrap gift wrap: {}", e);

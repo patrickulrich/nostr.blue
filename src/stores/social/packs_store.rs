@@ -40,8 +40,10 @@ pub struct PackMember {
 }
 
 /// Pack cache keyed by naddr
-pub static PACKS_CACHE: GlobalSignal<LruCache<String, StarterPack>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PACK_CACHE_SIZE).unwrap()));
+pub static PACKS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, StarterPack>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PACK_CACHE_SIZE).unwrap()))
+    });
 
 /// Loading state
 pub static LOADING_PACKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
@@ -120,12 +122,16 @@ impl StarterPack {
 
 /// Get a pack from cache by naddr
 pub fn get_cached_pack(naddr: &str) -> Option<StarterPack> {
-    PACKS_CACHE.read().peek(naddr).cloned()
+    PACKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(naddr)
+        .cloned()
 }
 
 /// Cache a pack (only if newer than existing)
 pub fn cache_pack(pack: &StarterPack) {
-    let mut cache = PACKS_CACHE.write();
+    let mut cache = PACKS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let should_insert = cache
         .peek(&pack.naddr)
         .is_none_or(|existing| pack.created_at > existing.created_at);
@@ -136,7 +142,7 @@ pub fn cache_pack(pack: &StarterPack) {
 
 /// Cache multiple packs (only if newer than existing)
 fn cache_packs(packs: &[StarterPack]) {
-    let mut cache = PACKS_CACHE.write();
+    let mut cache = PACKS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pack in packs {
         let should_insert = cache
             .peek(&pack.naddr)
@@ -478,7 +484,10 @@ pub async fn delete_starter_pack(pack: &StarterPack) -> StdResult<(), String> {
     .await
     .map_err(|e| format!("Failed to sign starter pack deletion: {}", e))?;
 
-    PACKS_CACHE.write().pop(&pack.naddr);
+    PACKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(&pack.naddr);
     log::info!("Starter pack deleted: {}", pack.naddr);
     Ok(())
 }

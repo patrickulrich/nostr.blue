@@ -36,16 +36,18 @@ pub async fn create_topic_metadata(
 
     let event_id = event.id.to_hex();
 
-    TOPIC_METADATA_CACHE.write().put(
-        topic.to_string(),
-        TopicMetadata {
-            name: topic.to_string(),
-            description: description.to_string(),
-            rules: rules.to_string(),
-            created_at: 0,
-            creator_pubkey: String::new(),
-        },
-    );
+    if dioxus_core::Runtime::try_current().is_some() {
+        TOPIC_METADATA_CACHE.resolve().insert_entry(
+            topic.to_string(),
+            TopicMetadata {
+                name: topic.to_string(),
+                description: description.to_string(),
+                rules: rules.to_string(),
+                created_at: 0,
+                creator_pubkey: String::new(),
+            },
+        );
+    }
 
     log::info!("Topic metadata published for #{}: {}", topic, event_id);
     Ok(event_id)
@@ -112,7 +114,8 @@ pub async fn pin_post(
     }
     let published = publish_topic_pins(topic, add_topic_pin(event_id)?).await?;
     TOPIC_PINS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Pinned post {} in topic #{}", event_id, topic);
     Ok(published.event_id.to_hex())
@@ -123,7 +126,8 @@ pub async fn pin_post(
 pub async fn unpin_post(topic: &str, event_id: &str) -> std::result::Result<String, String> {
     let published = publish_topic_pins(topic, remove_topic_pin(event_id)).await?;
     TOPIC_PINS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Unpinned post {} in topic #{}", event_id, topic);
     Ok(published.event_id.to_hex())
@@ -321,7 +325,7 @@ pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> 
         names_subscription(topic),
     ))
     .await?;
-    SUBSCRIBED_TOPICS.write().put(topic.to_string(), true);
+    SUBSCRIBED_TOPICS.write().insert(topic.to_string());
     log::info!("Subscribed to topic #{}", topic);
     Ok(())
 }
@@ -329,7 +333,7 @@ pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> 
 /// Unsubscribe: the entries naming the topic removed, the rest kept.
 pub async fn unsubscribe_from_topic(topic: &str) -> std::result::Result<(), String> {
     publish_subscriptions_change(ListMutation::remove_where(names_subscription(topic))).await?;
-    SUBSCRIBED_TOPICS.write().pop(topic);
+    SUBSCRIBED_TOPICS.write().remove(topic);
     log::info!("Unsubscribed from topic #{}", topic);
     Ok(())
 }

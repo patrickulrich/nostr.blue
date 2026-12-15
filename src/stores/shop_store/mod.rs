@@ -49,12 +49,16 @@ pub static PRODUCTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String,
 pub static SHOP_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Shipping options cache (keyed by naddr string)
-pub static SHIPPING_CACHE: GlobalSignal<LruCache<String, ShippingOption>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SHIPPING_CACHE_SIZE).unwrap()));
+pub static SHIPPING_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, ShippingOption>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(SHIPPING_CACHE_SIZE).unwrap()))
+});
 
 /// Reviews cache (keyed by product coordinate -> Vec<Review>)
-pub static REVIEWS_CACHE: GlobalSignal<HashMap<String, Vec<ProductReview>>> =
-    GlobalSignal::new(HashMap::new);
+pub static REVIEWS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Vec<ProductReview>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Shopping cart items (local, not persisted to Nostr)
 pub static CART_ITEMS: GlobalSignal<Vec<CartItem>> = GlobalSignal::new(Vec::new);
@@ -74,8 +78,12 @@ pub static SHOP_DB: GlobalSignal<Option<Arc<ShopDatabase>>> = GlobalSignal::new(
 /// Processed gift wrap event IDs to prevent duplicate order message processing
 /// This prevents the same order update from being applied multiple times
 /// Uses LRU cache to prevent unbounded memory growth
-pub static PROCESSED_ORDER_EVENTS: GlobalSignal<LruCache<String, ()>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PROCESSED_EVENTS_CACHE_SIZE).unwrap()));
+pub static PROCESSED_ORDER_EVENTS: std::sync::LazyLock<std::sync::Mutex<LruCache<String, ()>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(
+            NonZeroUsize::new(PROCESSED_EVENTS_CACHE_SIZE).unwrap(),
+        ))
+    });
 
 /// Flag to track if orders have been loaded from DB for this session
 /// Prevents skipping reload when BUYER_ORDERS/SELLER_ORDERS happen to be empty
@@ -127,12 +135,19 @@ pub fn cache_product_events(events: &[NostrEvent]) {
 
 /// Get a shipping option from cache by naddr
 pub fn get_cached_shipping(naddr: &str) -> Option<ShippingOption> {
-    SHIPPING_CACHE.read().peek(naddr).cloned()
+    SHIPPING_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(naddr)
+        .cloned()
 }
 
 /// Cache a shipping option
 pub fn cache_shipping(shipping: ShippingOption) {
-    SHIPPING_CACHE.write().put(shipping.naddr.clone(), shipping);
+    SHIPPING_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(shipping.naddr.clone(), shipping);
 }
 
 /// Fetch shipping options by coordinates (e.g., "30406:pubkey:d-tag")
@@ -175,7 +190,8 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
 /// Get reviews for a product by coordinate
 pub fn get_product_reviews(product_coordinate: &str) -> Vec<ProductReview> {
     REVIEWS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(product_coordinate)
         .cloned()
         .unwrap_or_default()
@@ -183,7 +199,7 @@ pub fn get_product_reviews(product_coordinate: &str) -> Vec<ProductReview> {
 
 /// Cache a review
 pub fn cache_review(review: ProductReview) {
-    let mut cache = REVIEWS_CACHE.write();
+    let mut cache = REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let reviews = cache.entry(review.product_coordinate.clone()).or_default();
     if !reviews.iter().any(|r| r.event_id == review.event_id) {
         reviews.push(review);
@@ -416,8 +432,18 @@ pub async fn fetch_product_reviews(product_coordinate: &str) -> Result<Vec<Produ
 /// Clear all shop caches (e.g., on logout)
 pub fn clear_caches() {
     PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    SHIPPING_CACHE.write().clear();
-    REVIEWS_CACHE.write().clear();
+    SHIPPING_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    REVIEWS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PROCESSED_ORDER_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     CART_ITEMS.write().clear();
     BUYER_ORDERS.write().clear();
     SELLER_ORDERS.write().clear();

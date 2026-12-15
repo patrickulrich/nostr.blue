@@ -433,9 +433,10 @@ pub static TRANSFER_PROGRESS: GlobalSignal<Option<TransferProgress>> = Signal::g
 /// Global signal for payment request progress (NUT-18)
 pub static PAYMENT_REQUEST_PROGRESS: GlobalSignal<Option<PaymentRequestProgress>> =
     Signal::global(|| None);
-/// Global signal for pending payment requests waiting for payment
-pub static PENDING_PAYMENT_REQUESTS: GlobalSignal<HashMap<String, NostrPaymentWaitInfo>> =
-    Signal::global(HashMap::new);
+/// Pending payment requests waiting for payment
+pub static PENDING_PAYMENT_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, NostrPaymentWaitInfo>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Counter backups for mint removal/re-addition
 /// When a mint is removed, its proof counters are backed up here
 /// When the same mint is re-added, counters are restored
@@ -557,7 +558,13 @@ pub fn reset_wallet_state() {
     *MELT_PROGRESS.write() = None;
     *TRANSFER_PROGRESS.write() = None;
     *PAYMENT_REQUEST_PROGRESS.write() = None;
-    PENDING_PAYMENT_REQUESTS.write().clear();
+    PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    super::ws::close_all_connections();
+    super::auth::clear_all_mint_auth_states();
+    super::auth_cache::clear_all_tokens();
     {
         let store = PENDING_MINT_QUOTES.resolve();
         let mut data = store.data();

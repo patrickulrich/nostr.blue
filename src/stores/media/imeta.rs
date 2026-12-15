@@ -10,8 +10,7 @@
 //! still flows through plain URL strings.
 
 use std::collections::HashMap;
-
-use dioxus::prelude::*;
+use std::sync::{LazyLock, Mutex};
 
 use crate::utils::parsing::content_parser::extract_content_urls;
 
@@ -41,15 +40,15 @@ pub struct ImetaAttachment {
 }
 
 /// Pending attachments keyed by URL.
-static IMETA_ATTACHMENTS: GlobalSignal<HashMap<String, ImetaAttachment>> =
-    Signal::global(HashMap::new);
+static IMETA_ATTACHMENTS: LazyLock<Mutex<HashMap<String, ImetaAttachment>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Register (or replace) the metadata for one attachment URL.
 pub fn register_attachment(attachment: ImetaAttachment) {
     if attachment.url.is_empty() {
         return;
     }
-    let mut map = IMETA_ATTACHMENTS.write();
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= MAX_ENTRIES && !map.contains_key(&attachment.url) {
         // Drop the oldest entry (HashMap order is unspecified but stable
         // enough for a cache; the cap only guards unbounded growth).
@@ -73,7 +72,8 @@ pub fn register_attachment(attachment: ImetaAttachment) {
 pub fn clear_attachments_except(content: &str) {
     let tokens = extract_content_urls(content);
     IMETA_ATTACHMENTS
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .retain(|url, _| !tokens.iter().any(|token| token == url));
 }
 
@@ -134,7 +134,8 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
 /// the registry once the event is safely enqueued.
 pub fn peek_imeta_fields_for(url: &str) -> Option<Vec<String>> {
     IMETA_ATTACHMENTS
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(url)
         .and_then(build_imeta_tag)
 }
@@ -148,18 +149,16 @@ pub fn peek_imeta_fields_for(url: &str) -> Option<Vec<String>> {
 /// registered for a later publish.
 pub fn take_imeta_tags_for(content: &str) -> Vec<Vec<String>> {
     let tokens = extract_content_urls(content);
-    let map = IMETA_ATTACHMENTS.read();
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
     let used: Vec<String> = map
         .keys()
         .filter(|url| tokens.iter().any(|token| token == url.as_str()))
         .cloned()
         .collect();
-    drop(map);
     if used.is_empty() {
         return Vec::new();
     }
     let mut tags = Vec::with_capacity(used.len());
-    let mut map = IMETA_ATTACHMENTS.write();
     for url in used {
         if let Some(attachment) = map.remove(&url)
             && let Some(mut tag) = build_imeta_tag(&attachment) {
@@ -243,12 +242,10 @@ mod tests {
         );
     }
 
-    // --- Registry (GlobalSignal) tests --------------------------------
+    // --- Registry tests ------------------------------------------------
     //
-    // The registry is process-global: GlobalSignal access needs a Dioxus
-    // runtime on the thread (same pattern as `stores/deflock_store.rs`),
-    // and the registry tests serialize on a mutex so parallel test threads
-    // don't wipe each other's fixtures.
+    // The registry is process-global; serialize mutating tests on a mutex so
+    // parallel test threads don't wipe each other's fixtures.
 
     /// Serializes registry-mutating tests (the harness runs tests on
     /// parallel threads; `IMETA_ATTACHMENTS` is shared per-process).
@@ -256,8 +253,6 @@ mod tests {
 
     #[test]
     fn take_imeta_tags_for_consumes_exact_token_matches() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let url = "https://imeta-take.example/a.png";
@@ -274,8 +269,6 @@ mod tests {
 
     #[test]
     fn take_imeta_tags_for_rejects_substring_matches() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let url = "https://imeta-substring.example/a.png";
@@ -300,8 +293,6 @@ mod tests {
 
     #[test]
     fn clear_attachments_except_spares_other_composers_entries() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // Two coexisting composers: this one references `mine`, another
@@ -313,7 +304,7 @@ mod tests {
 
         clear_attachments_except(&format!("posting {mine}"));
 
-        let map = IMETA_ATTACHMENTS.read();
+        let map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             !map.contains_key(mine),
             "entry referenced by the cleared content is removed"

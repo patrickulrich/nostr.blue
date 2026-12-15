@@ -2,7 +2,9 @@ use super::*;
 use std::time::Duration;
 
 pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
-    if let Some(cached) = TOPIC_METADATA_CACHE.read().peek(topic).cloned() {
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(cached) = TOPIC_METADATA_CACHE.resolve().peek_entry(topic)
+    {
         return Some(cached);
     }
 
@@ -19,10 +21,12 @@ pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
         Ok(events) => {
             let nostr_events: Vec<NostrEvent> = events;
             let meta = parse_topic_metadata(&nostr_events, topic);
-            if let Some(ref m) = meta {
+            if let Some(ref m) = meta
+                && dioxus_core::Runtime::try_current().is_some()
+            {
                 TOPIC_METADATA_CACHE
-                    .write()
-                    .put(topic.to_string(), m.clone());
+                    .resolve()
+                    .insert_entry(topic.to_string(), m.clone());
             }
             meta
         }
@@ -34,7 +38,12 @@ pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
 }
 
 pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> {
-    if let Some(cached) = TOPIC_PINS_CACHE.read().peek(topic).cloned() {
+    if let Some(cached) = TOPIC_PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(topic)
+        .cloned()
+    {
         return cached;
     }
 
@@ -67,7 +76,8 @@ pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> 
                 })
                 .unwrap_or_default();
             TOPIC_PINS_CACHE
-                .write()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .put(topic.to_string(), pins.clone());
             pins
         }
@@ -243,7 +253,7 @@ pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<S
             let mut cache = SUBSCRIBED_TOPICS.write();
             cache.clear();
             for topic in &topics {
-                cache.put(topic.clone(), true);
+                cache.insert(topic.clone());
             }
 
             log::info!("Fetched {} topic subscriptions", topics.len());

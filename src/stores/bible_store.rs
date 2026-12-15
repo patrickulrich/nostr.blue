@@ -53,8 +53,10 @@ pub static CURRENT_TRANSLATION: GlobalSignal<String> =
 /// Books for current translation
 pub static CURRENT_BOOKS: GlobalSignal<Vec<Book>> = GlobalSignal::new(Vec::new);
 /// Chapter cache (keyed by "translation:book:chapter")
-pub static CHAPTER_CACHE: GlobalSignal<LruCache<String, CachedChapter>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(CHAPTER_CACHE_SIZE).unwrap()));
+pub static CHAPTER_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedChapter>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(CHAPTER_CACHE_SIZE).unwrap()))
+    });
 /// User's own highlights
 pub static USER_HIGHLIGHTS: GlobalSignal<Vec<BibleHighlight>> = GlobalSignal::new(Vec::new);
 /// Highlights for current chapter (from all users)
@@ -91,10 +93,13 @@ fn chapter_cache_key(translation: &str, book: &str, chapter: u32) -> String {
     format!("{}:{}:{}", translation, book, chapter)
 }
 /// Get a chapter from cache.
-/// Uses write() + get() to properly update LRU access order.
 pub fn get_cached_chapter(translation: &str, book: &str, chapter: u32) -> Option<CachedChapter> {
     let key = chapter_cache_key(translation, book, chapter);
-    CHAPTER_CACHE.write().get(&key).cloned()
+    CHAPTER_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
 }
 /// Cache a chapter
 pub fn cache_chapter(translation: &str, book: &str, chapter: u32, response: ChapterResponse) {
@@ -105,23 +110,30 @@ pub fn cache_chapter(translation: &str, book: &str, chapter: u32, response: Chap
         api_url,
         fetched_at: Timestamp::now().as_secs(),
     };
-    CHAPTER_CACHE.write().put(key, cached);
+    CHAPTER_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, cached);
 }
 /// Get all cached chapters (for search)
 pub fn get_all_cached_chapters() -> Vec<CachedChapter> {
     CHAPTER_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, c)| c.clone())
         .collect()
 }
 /// Get count of cached chapters without cloning
 pub fn cached_chapter_count() -> usize {
-    CHAPTER_CACHE.read().len()
+    CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 /// Clear chapter cache
 pub fn clear_chapter_cache() {
-    CHAPTER_CACHE.write().clear();
+    CHAPTER_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 /// Initialize the Bible store - fetch translations and default books
 /// Only marks as initialized after ALL setup completes successfully
@@ -426,7 +438,7 @@ pub fn search_cached_verses(query: &str, limit: usize) -> Vec<BibleSearchResult>
         return Vec::new();
     }
     let query_lower = query.to_lowercase();
-    let cache = CHAPTER_CACHE.read();
+    let cache = CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut results = Vec::new();
     for (key, cached) in cache.iter() {
         let parts: Vec<&str> = key.rsplitn(3, ':').collect();
@@ -580,7 +592,10 @@ pub fn get_nostr_blue_bible_url(translation: &str, book: &str, chapter: u32) -> 
 }
 /// Clear all store state
 pub fn clear_store() {
-    CHAPTER_CACHE.write().clear();
+    CHAPTER_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *USER_HIGHLIGHTS.write() = Vec::new();
     *CURRENT_CHAPTER_HIGHLIGHTS.write() = Vec::new();
     *CURRENT_BOOKS.write() = Vec::new();

@@ -1,44 +1,72 @@
 //! P2P Store
 //! Handles NIP-69 P2P order events - caching, filtering, and state management
 #![allow(dead_code)]
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::nip69::{parse_p2p_order, Layer, Network, OrderStatus, OrderType, P2POrder};
 use dioxus::prelude::*;
-use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 const ORDER_CACHE_SIZE: usize = 500;
-/// P2P order cache (keyed by naddr string)
-pub static P2P_ORDERS_CACHE: GlobalSignal<LruCache<String, P2POrder>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(ORDER_CACHE_SIZE).unwrap()));
+/// P2P order cache (keyed by naddr string, O(1) per-order reactive)
+pub static P2P_ORDERS_CACHE: GlobalEntityStore<String, P2POrder> =
+    Global::new(|| EntityMap::new(ORDER_CACHE_SIZE));
+/// Version counter bumped whenever the order cache mutates, so whole-book
+/// views (`get_all_cached_orders`) reactively refresh without forcing
+/// single-order viewers (`get_cached_order`) to re-render on unrelated orders.
+pub static P2P_ORDERS_VERSION: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 /// Whether the P2P store has been initialized
 pub static P2P_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Currently loading orders
 pub static LOADING_ORDERS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Get an order from cache by naddr
+
+fn bump_orders_version() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        let mut v = P2P_ORDERS_VERSION.write();
+        *v = v.wrapping_add(1);
+    }
+}
+
+/// Get an order from cache by naddr (O(1) per-order reactive)
 pub fn get_cached_order(naddr: &str) -> Option<P2POrder> {
-    P2P_ORDERS_CACHE.read().peek(naddr).cloned()
+    dioxus_core::Runtime::try_current()?;
+    P2P_ORDERS_CACHE.resolve().get_tracked(naddr)
 }
 /// Get an order from cache by coordinate string
 pub fn get_cached_order_by_coordinate(coordinate: &str) -> Option<P2POrder> {
-    let cache = P2P_ORDERS_CACHE.read();
-    cache
-        .iter()
-        .find(|(_, order)| order.coordinate == coordinate)
-        .map(|(_, order)| order.clone())
+    dioxus_core::Runtime::try_current()?;
+    P2P_ORDERS_CACHE
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .find(|order| order.coordinate == coordinate)
 }
 /// Cache an order
 pub fn cache_order(order: P2POrder) {
-    P2P_ORDERS_CACHE.write().put(order.naddr.clone(), order);
+    if dioxus_core::Runtime::try_current().is_some()
+        && P2P_ORDERS_CACHE
+            .resolve()
+            .insert_entry(order.naddr.clone(), order)
+    {
+        bump_orders_version();
+    }
 }
 /// Parse and cache orders from events
 pub fn cache_order_events(events: &[NostrEvent]) {
-    let mut cache = P2P_ORDERS_CACHE.write();
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = P2P_ORDERS_CACHE.resolve();
+    let mut changed = false;
     for event in events {
-        if let Ok(order) = parse_p2p_order(event) {
-            cache.put(order.naddr.clone(), order);
+        if let Ok(order) = parse_p2p_order(event)
+            && store.insert_entry(order.naddr.clone(), order)
+        {
+            changed = true;
         }
+    }
+    if changed {
+        bump_orders_version();
     }
 }
 
@@ -46,26 +74,32 @@ pub fn cache_order_events(events: &[NostrEvent]) {
 /// Used by the live order book subscription to merge incoming events.
 pub fn upsert_order_from_event(event: &NostrEvent) {
     if let Ok(order) = parse_p2p_order(event) {
-        P2P_ORDERS_CACHE.write().put(order.naddr.clone(), order);
+        cache_order(order);
     }
 }
-/// Get all cached orders
+/// Get all cached orders (reactively tracks `P2P_ORDERS_VERSION`)
 pub fn get_all_cached_orders() -> Vec<P2POrder> {
-    let cache = P2P_ORDERS_CACHE.read();
-    cache.iter().map(|(_, order)| order.clone()).collect()
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    let _ = *P2P_ORDERS_VERSION.read();
+    P2P_ORDERS_CACHE
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .collect()
 }
 /// Get active orders (pending, not expired)
 pub fn get_active_orders() -> Vec<P2POrder> {
-    let cache = P2P_ORDERS_CACHE.read();
-    cache
-        .iter()
-        .filter_map(|(_, order)| {
-            if order.is_active() {
-                Some(order.clone())
-            } else {
-                None
-            }
-        })
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    let _ = *P2P_ORDERS_VERSION.read();
+    P2P_ORDERS_CACHE
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .filter(|order| order.is_active())
         .collect()
 }
 /// Filter state for client-side filtering
@@ -453,8 +487,11 @@ pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2P
 }
 /// Clear all caches (e.g., on logout)
 pub fn clear_caches() {
-    P2P_ORDERS_CACHE.write().clear();
-    *P2P_INITIALIZED.write() = false;
+    if dioxus_core::Runtime::try_current().is_some() {
+        P2P_ORDERS_CACHE.resolve().clear_entries();
+        bump_orders_version();
+        *P2P_INITIALIZED.write() = false;
+    }
 }
 /// Get order statistics
 pub struct OrderStats {
@@ -467,13 +504,17 @@ pub struct OrderStats {
 }
 /// Calculate statistics from cached orders
 pub fn get_order_stats() -> OrderStats {
-    let cache = P2P_ORDERS_CACHE.read();
+    let cache = if dioxus_core::Runtime::try_current().is_some() {
+        P2P_ORDERS_CACHE.resolve().snapshot_entries()
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut buy_count = 0;
     let mut sell_count = 0;
     let mut pending_count = 0;
     let mut currencies = std::collections::HashSet::new();
     let mut platforms = std::collections::HashSet::new();
-    for (_, order) in cache.iter() {
+    for order in cache.values() {
         match order.order_type {
             OrderType::Buy => buy_count += 1,
             OrderType::Sell => sell_count += 1,

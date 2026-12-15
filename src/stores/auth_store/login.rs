@@ -530,7 +530,10 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
         match crate::utils::sdk_compat::db_contact_profiles(&client, pubkey).await {
             Ok(db_contacts) => {
                 let mut inserted = 0u32;
-                crate::stores::profiles::PROFILE_CACHE.with_mut(|cache| {
+                {
+                    let mut cache = crate::stores::profiles::PROFILE_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     for (contact_pk, metadata, created_at) in &db_contacts {
                         let pk_hex = contact_pk.to_hex();
                         if cache.peek(&pk_hex).is_some() {
@@ -548,7 +551,7 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
                         cache.put(pk_hex, profile);
                         inserted += 1;
                     }
-                });
+                }
                 log::info!(
                     "Read-only: loaded {}/{} profiles from SDK database",
                     inserted,

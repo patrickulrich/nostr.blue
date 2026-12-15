@@ -183,9 +183,11 @@ pub async fn update_approved_members(
     .await
     .map_err(|e| format!("Failed to sign approved members: {}", e))?;
     let event_id = event.id.to_hex();
-    APPROVED_MEMBERS_CACHE
-        .write()
-        .insert(community.a_tag.clone(), members.into_iter().collect());
+    if dioxus_core::Runtime::try_current().is_some() {
+        APPROVED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(community.a_tag.clone(), members.into_iter().collect());
+    }
     log::info!("Updated approved members: {}", event_id);
     Ok(event_id)
 }
@@ -234,9 +236,11 @@ pub async fn submit_join_request(
         created_at: crate::platform::timestamp::now_secs(),
         event: None,
     };
-    USER_PENDING_REQUESTS
-        .write()
-        .insert(community.a_tag.clone(), request);
+    if dioxus_core::Runtime::try_current().is_some() {
+        USER_PENDING_REQUESTS
+            .resolve()
+            .insert_entry(community.a_tag.clone(), request);
+    }
     log::info!("Join request submitted: {}", event_id);
     Ok(event_id)
 }
@@ -312,15 +316,17 @@ pub async fn approve_join_request(
             );
         }
     };
-    let cached = APPROVED_MEMBERS_CACHE
-        .read()
-        .get(&community.a_tag)
-        .cloned();
+    let cached = if dioxus_core::Runtime::try_current().is_some() {
+        APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
+    } else {
+        None
+    };
     let mut members = member_list_base(fetched.as_ref(), cached.as_ref());
     add_member(&mut members, &request.user_pubkey);
     let result = update_approved_members(community, members).await?;
     if let Some(requests) = PENDING_JOIN_REQUESTS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get_mut(&community.a_tag)
     {
         requests.retain(|r| r.id != request.id);
@@ -357,10 +363,11 @@ pub async fn decline_join_request(
             );
         }
     };
-    let cached = DECLINED_MEMBERS_CACHE
-        .read()
-        .get(&community.a_tag)
-        .cloned();
+    let cached = if dioxus_core::Runtime::try_current().is_some() {
+        DECLINED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
+    } else {
+        None
+    };
     let mut declined = member_list_base(fetched.as_ref(), cached.as_ref());
     add_member(&mut declined, user_pubkey);
     let mut tags: Vec<Tag> = vec![
@@ -381,11 +388,14 @@ pub async fn decline_join_request(
     .await
     .map_err(|e| format!("Failed to sign declined members: {}", e))?;
     let event_id = event.id.to_hex();
-    DECLINED_MEMBERS_CACHE
-        .write()
-        .insert(community.a_tag.clone(), declined.into_iter().collect());
+    if dioxus_core::Runtime::try_current().is_some() {
+        DECLINED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(community.a_tag.clone(), declined.into_iter().collect());
+    }
     if let Some(requests) = PENDING_JOIN_REQUESTS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get_mut(&community.a_tag)
     {
         requests.retain(|r| r.user_pubkey != user_pubkey);

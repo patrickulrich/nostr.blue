@@ -142,7 +142,9 @@ pub async fn leave_group(
     )
     .await;
     {
-        let mut members = GROUP_MEMBERS_CACHE.write();
+        let mut members = GROUP_MEMBERS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(member_set) = members.get_mut(&group_id_from_parts(relay_url, group_id)) {
             let pk = crate::stores::auth_store::get_pubkey().unwrap_or_default();
             member_set.remove(&pk);

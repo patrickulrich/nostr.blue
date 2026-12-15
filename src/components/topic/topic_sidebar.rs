@@ -3,8 +3,8 @@
 use crate::components::topic::TopicInfoCard;
 use crate::routes::Route;
 use crate::stores::topic_store::{
-    fetch_topic_metadata, get_subscribed_topic_names, DISCOVERED_TOPICS, LOADING_SUBSCRIPTIONS,
-    TOPIC_METADATA_CACHE,
+    fetch_topic_metadata, get_cached_topic_metadata, get_subscribed_topic_names,
+    DISCOVERED_TOPICS, LOADING_SUBSCRIPTIONS,
 };
 use dioxus::prelude::*;
 
@@ -32,7 +32,7 @@ pub fn TopicSidebar(#[props(default)] current_topic: Option<String>) -> Element 
             Some(t) => t.clone(),
             None => return,
         };
-        if let Some(cached) = TOPIC_METADATA_CACHE.read().peek(&topic).cloned() {
+        if let Some(cached) = get_cached_topic_metadata(&topic) {
             metadata.set(Some(cached));
             return;
         }

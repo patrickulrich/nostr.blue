@@ -21,13 +21,15 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
 
 pub const KIND_TOPIC_SUBSCRIPTION: u16 = 10073;
 
@@ -173,30 +175,29 @@ impl TimeRange {
 // --- Global Caches ---
 
 /// Topic posts cache (keyed by event_id)
-pub static TOPIC_POSTS_CACHE: GlobalSignal<LruCache<String, TopicPost>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(TOPIC_POSTS_CACHE_SIZE).unwrap()));
+pub static TOPIC_POSTS_CACHE: LazyLock<Mutex<LruCache<String, TopicPost>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(TOPIC_POSTS_CACHE_SIZE).unwrap())));
 
 /// Vote counts cache (keyed by event_id)
-pub static TOPIC_VOTES_CACHE: GlobalSignal<LruCache<String, VoteCounts>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(TOPIC_VOTES_CACHE_SIZE).unwrap()));
+pub static TOPIC_VOTES_CACHE: LazyLock<Mutex<LruCache<String, VoteCounts>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(TOPIC_VOTES_CACHE_SIZE).unwrap())));
 
-/// User's subscribed topics (keyed by topic name)
-pub static SUBSCRIBED_TOPICS: GlobalSignal<LruCache<String, bool>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SUBSCRIBED_TOPICS_CACHE_SIZE).unwrap()));
+/// User's subscribed topics (whole-collection UI state rendered by TopicSidebar)
+pub static SUBSCRIBED_TOPICS: GlobalSignal<BTreeSet<String>> = GlobalSignal::new(BTreeSet::new);
 
 /// Discovered topics with metadata
 pub static DISCOVERED_TOPICS: GlobalSignal<LruCache<String, TopicInfo>> =
     GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(DISCOVERED_TOPICS_CACHE_SIZE).unwrap()));
 
-/// Topic metadata cache (keyed by topic name)
+/// Topic metadata cache (keyed by topic name, O(1) per-topic reactive)
 const TOPIC_METADATA_CACHE_SIZE: usize = 100;
-pub static TOPIC_METADATA_CACHE: GlobalSignal<LruCache<String, TopicMetadata>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(TOPIC_METADATA_CACHE_SIZE).unwrap()));
+pub static TOPIC_METADATA_CACHE: GlobalEntityStore<String, TopicMetadata> =
+    Global::new(|| EntityMap::new(TOPIC_METADATA_CACHE_SIZE));
 
 /// Topic pins cache (keyed by topic name, value is vec of pinned event IDs)
 const TOPIC_PINS_CACHE_SIZE: usize = 100;
-pub static TOPIC_PINS_CACHE: GlobalSignal<LruCache<String, Vec<String>>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(TOPIC_PINS_CACHE_SIZE).unwrap()));
+pub static TOPIC_PINS_CACHE: LazyLock<Mutex<LruCache<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(TOPIC_PINS_CACHE_SIZE).unwrap())));
 
 /// Max pinned posts per topic
 pub const MAX_PINS: usize = 3;
@@ -205,46 +206,65 @@ pub const MAX_PINS: usize = 3;
 pub static LOADING_TOPIC_POSTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_SUBSCRIPTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
+/// Reset account-scoped topic state (logout / account switch).
+pub fn reset_account_state() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        SUBSCRIBED_TOPICS.write().clear();
+    }
+}
+
 // --- Cache Accessors ---
 
+pub fn get_cached_topic_metadata(topic: &str) -> Option<TopicMetadata> {
+    dioxus_core::Runtime::try_current()?;
+    TOPIC_METADATA_CACHE.resolve().get_tracked(topic)
+}
+
 pub fn get_cached_topic_post(event_id: &str) -> Option<TopicPost> {
-    TOPIC_POSTS_CACHE.read().peek(event_id).cloned()
+    TOPIC_POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(event_id)
+        .cloned()
 }
 
 pub fn cache_topic_post(post: TopicPost) {
-    TOPIC_POSTS_CACHE.write().put(post.id.clone(), post);
+    TOPIC_POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(post.id.clone(), post);
 }
 
 pub fn cache_topic_posts(posts: &[TopicPost]) {
-    let mut cache = TOPIC_POSTS_CACHE.write();
+    let mut cache = TOPIC_POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for post in posts {
         cache.put(post.id.clone(), post.clone());
     }
 }
 
 pub fn get_cached_votes(event_id: &str) -> Option<VoteCounts> {
-    TOPIC_VOTES_CACHE.read().peek(event_id).cloned()
+    TOPIC_VOTES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(event_id)
+        .cloned()
 }
 
 pub fn cache_votes(event_id: &str, counts: VoteCounts) {
-    TOPIC_VOTES_CACHE.write().put(event_id.to_string(), counts);
+    TOPIC_VOTES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(event_id.to_string(), counts);
 }
 
 pub fn is_topic_subscribed(topic: &str) -> bool {
-    SUBSCRIBED_TOPICS
-        .read()
-        .peek(topic)
-        .copied()
-        .unwrap_or(false)
+    SUBSCRIBED_TOPICS.read().contains(topic)
 }
 
 pub fn get_subscribed_topic_names() -> Vec<String> {
-    SUBSCRIBED_TOPICS
-        .read()
-        .iter()
-        .filter(|(_, subscribed)| **subscribed)
-        .map(|(name, _)| name.clone())
-        .collect()
+    SUBSCRIBED_TOPICS.read().iter().cloned().collect()
 }
 
 // --- Parsing ---

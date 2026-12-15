@@ -51,8 +51,8 @@ pub struct DmDeliveryRecord {
 }
 
 /// Session-local outgoing DM delivery tracking keyed by rumor `EventId`.
-pub static DM_DELIVERY_STATUS: GlobalSignal<HashMap<EventId, DmDeliveryRecord>> =
-    Signal::global(HashMap::new);
+pub static DM_DELIVERY_STATUS: crate::stores::entity_store::GlobalEntityStore<EventId, DmDeliveryRecord> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(1024));
 
 pub(super) fn read_state_storage_key(pubkey_hex: &str) -> String {
     format!("nb_dm_last_read_v1:{}", pubkey_hex.to_ascii_lowercase())
@@ -298,11 +298,11 @@ pub fn clear_caches() {
     CONVERSATIONS.resolve().data().write().clear();
     if dioxus_core::Runtime::try_current().is_some() {
         DECRYPTED_BY_PARTNER.resolve().clear_entries();
+        DM_DELIVERY_STATUS.resolve().clear_entries();
     }
     *LAST_DM_SYNC.resolve().data().write() = Timestamp::from(0);
     DM_LAST_READ.write().clear();
     *ACTIVE_DM_CONVERSATION.write() = None;
-    DM_DELIVERY_STATUS.write().clear();
     get_decrypt_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

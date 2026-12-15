@@ -216,15 +216,19 @@ fn reset_per_account_content() {
     crate::stores::ui::emoji_store::reset_custom_emojis();
     crate::stores::draft_store::reset();
     crate::stores::podcast_subscription::reset();
+    crate::stores::audio::music_library::reset();
     crate::stores::webbookmarks::reset();
     crate::stores::audio::radio_favorites::reset();
     crate::stores::social::group_store::reset_account_state();
+    crate::stores::social::community_store::reset_account_state();
+    crate::stores::social::topic_store::reset_account_state();
     crate::stores::social::marmot_store::reset();
     crate::stores::onboarding::reset();
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
-/// the code/recipe/citation/wiki/publication/Quran stores, and the nest room
+/// calendar, profiles, repost originals, the code/recipe/citation/wiki/
+/// publication/pinboards/directory/Bible/Quran stores, and the nest room
 /// (a nest viewer that outlives the logout must not keep running its room
 /// tasks under the signed-out state; its own unmount reset is idempotent).
 fn reset_caches() {
@@ -232,11 +236,17 @@ fn reset_caches() {
     crate::stores::shop_store::reset_orders_loaded_flag();
     crate::stores::dms::clear_caches();
     crate::stores::ui::search_results_cache::invalidate_all();
+    crate::stores::calendar_store::clear_caches();
+    crate::stores::profiles::clear_cache();
+    crate::components::viewers::profile_viewer::clear_repost_originals();
     crate::stores::code_store::clear_caches();
     crate::stores::recipe_store::clear_cache();
     crate::stores::citation_store::clear_cache();
     crate::stores::wiki_store::clear_cache();
     crate::stores::publication_store::clear_cache();
+    crate::stores::social::pin_boards_store::clear_cache();
+    crate::stores::directory_store::clear_cache();
+    crate::stores::bible_store::clear_store();
     crate::stores::quran_store::clear_store();
     crate::stores::nest_room_store::reset();
 }
@@ -327,13 +337,41 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
 /// signal, and a file whose logout-path code writes it.
 #[cfg(test)]
 const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
-    ("stores/audio/radio_cache.rs", "RADIO_LIST_CACHE", "stores/audio/radio_cache.rs"),
+    ("components/viewers/profile_viewer.rs", "REPOST_ORIGINALS", "components/viewers/profile_viewer.rs"),
+    ("hooks/use_global_interaction.rs", "INTERACTION_REGISTRY", "hooks/use_global_interaction.rs"),
+    ("stores/audio/music_library.rs", "MUSIC_LIBRARY", "stores/audio/music_library.rs"),
+    ("stores/audio/podcast_subscription.rs", "PODCAST_SUBS", "stores/audio/podcast_subscription.rs"),
     ("stores/audio/radio_favorites.rs", "RADIO_FAVORITES", "stores/audio/radio_favorites.rs"),
     ("stores/auth_store/mod.rs", "AUTH_STATE", "stores/auth_store/mod.rs"),
     ("stores/auth_store/mod.rs", "GOOGLE_BACKUP_STATE", "stores/account_reset.rs"),
     ("stores/auth_store/mod.rs", "KEYS", "stores/auth_store/session.rs"),
     ("stores/auth_store/mod.rs", "PASSWORD_PROMPT", "stores/account_reset.rs"),
+    ("stores/bible_store.rs", "ALL_TRANSLATIONS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "BIBLE_STORE_INITIALIZED", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "CURRENT_BOOKS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "CURRENT_CHAPTER_HIGHLIGHTS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "CURRENT_TRANSLATION", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "DOWNLOADED_TRANSLATIONS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "DOWNLOAD_IN_PROGRESS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "GROUPED_TRANSLATIONS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LAST_POSITION", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LATEST_REQUESTED_CHAPTER", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LATEST_REQUESTED_HIGHLIGHT_URL", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LATEST_REQUESTED_TRANSLATION", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LOADING_BOOKS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LOADING_CHAPTER", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LOADING_HIGHLIGHTS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "LOADING_TRANSLATIONS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "TRANSLATIONS", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "USER_HIGHLIGHTS", "stores/bible_store.rs"),
+    ("stores/bookmarks.rs", "BOOKMARKED_EVENTS", "stores/bookmarks.rs"),
+    ("stores/bookmarks.rs", "BOOKMARKED_SET", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARK_SYNC_STATUS", "stores/bookmarks.rs"),
+    ("stores/calendar_store/mod.rs", "ALL_EVENT_HASHTAGS", "stores/calendar_store/mod.rs"),
+    ("stores/calendar_store/mod.rs", "CALENDAR_INITIALIZED", "stores/calendar_store/mod.rs"),
+    ("stores/calendar_store/mod.rs", "EVENTS_BY_DATE", "stores/calendar_store/mod.rs"),
+    ("stores/cashu/auth.rs", "MINT_AUTH_STATES", "stores/cashu/auth.rs"),
+    ("stores/cashu/auth_cache.rs", "BLIND_AUTH_CACHE", "stores/cashu/auth_cache.rs"),
     ("stores/cashu/nutzap_signals.rs", "MY_NUTZAP_INFO", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_ENABLED", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_INFO_CACHE", "stores/cashu/nutzap_signals.rs"),
@@ -348,25 +386,48 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/cashu/signals.rs", "MINT_OPERATION_LOCK", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PAYMENT_REQUEST_PROGRESS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_BY_MINT_SECRETS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_MELT_QUOTES", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_MINT_QUOTES", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_NOSTR_EVENTS", "stores/cashu/signals.rs"),
-    ("stores/cashu/signals.rs", "PENDING_PAYMENT_REQUESTS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PROOF_EVENT_MAP", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SHARED_LOCALSTORE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SYNC_STATE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "TERMS_ACCEPTED", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "TRANSFER_PROGRESS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_HISTORY", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "WALLET_STATE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "WALLET_STATUS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_TOKENS", "stores/cashu/signals.rs"),
     ("stores/cashu/offline_receive.rs", "PENDING_OFFLINE_TOKENS", "stores/cashu/offline_receive.rs"),
     ("stores/cashu_cdk_bridge.rs", "MULTI_WALLET", "stores/cashu_cdk_bridge.rs"),
     ("stores/cashu_cdk_bridge.rs", "WALLET_BALANCES", "stores/cashu/signals.rs"),
+    ("stores/content/citation_store.rs", "CITATION_STORE_INITIALIZED", "stores/content/citation_store.rs"),
+    ("stores/content/citation_store.rs", "USER_CITATIONS", "stores/content/citation_store.rs"),
+    ("stores/content/code_store.rs", "CODE_INITIALIZED", "stores/content/code_store.rs"),
+    ("stores/content/code_store.rs", "FORKED_REPOS", "stores/content/code_store.rs"),
+    ("stores/content/code_store.rs", "STARRED_REPOS", "stores/content/code_store.rs"),
+    ("stores/content/code_store.rs", "USER_REPOS", "stores/content/code_store.rs"),
+    ("stores/content/code_store.rs", "USER_SNIPPETS", "stores/content/code_store.rs"),
+    ("stores/content/code_store.rs", "WATCHED_REPOS", "stores/content/code_store.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS", "stores/content/draft_store.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS_LOADED", "stores/content/draft_store.rs"),
-    ("stores/edit_cache.rs", "EDIT_HISTORY", "stores/edit_cache.rs"),
+    ("stores/content/publication_store.rs", "ACTIVE_PUBLICATION", "stores/content/publication_store.rs"),
+    ("stores/content/publication_store.rs", "PUBLICATION_STORE_INITIALIZED", "stores/content/publication_store.rs"),
+    ("stores/content/recipe_store.rs", "POPULAR_CHEFS", "stores/content/recipe_store.rs"),
+    ("stores/content/recipe_store.rs", "RECIPE_STORE_INITIALIZED", "stores/content/recipe_store.rs"),
+    ("stores/content/recipe_store.rs", "TRENDING_RECIPES", "stores/content/recipe_store.rs"),
+    ("stores/content/wiki_store.rs", "RECENT_WIKI_PAGES", "stores/content/wiki_store.rs"),
+    ("stores/content/wiki_store.rs", "WIKI_STORE_INITIALIZED", "stores/content/wiki_store.rs"),
+    ("stores/directory_store.rs", "ACTIVE_DRIVE", "stores/directory_store.rs"),
+    ("stores/directory_store.rs", "CURRENT_PATH", "stores/directory_store.rs"),
+    ("stores/directory_store.rs", "DIRECTORY_STORE_INITIALIZED", "stores/directory_store.rs"),
+    ("stores/edit_cache.rs", "EDIT_REGISTRY", "stores/edit_cache.rs"),
+    ("stores/event_cache.rs", "ADDRESSABLES", "stores/event_cache.rs"),
+    ("stores/event_cache.rs", "NOTES", "stores/event_cache.rs"),
     ("stores/feed_cache.rs", "OPTIMISTIC_FEED_INSERTS", "stores/feed_cache.rs"),
     ("stores/media/blossom_payment.rs", "ANSWERED_PROMPTS", "stores/media/blossom_payment.rs"),
     ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT", "stores/media/blossom_payment.rs"),
-    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROOFS", "stores/media/blossom_payment.rs"),
+    ("stores/media/blossom_store.rs", "BLOSSOM_SERVERS", "stores/media/blossom_store.rs"),
     ("stores/media/blossom_store.rs", "LAST_FETCH_TIME", "stores/media/blossom_store.rs"),
     ("stores/media/blossom_store.rs", "MEDIA_ERROR", "stores/media/blossom_store.rs"),
     ("stores/media/blossom_store.rs", "MEDIA_ITEMS", "stores/media/blossom_store.rs"),
@@ -393,9 +454,28 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/nostr_client/signals.rs", "MUTE_BLOCK_INVALIDATE", "stores/nostr_client/signals.rs"),
     ("stores/nostr_client/signals.rs", "MUTE_LIST_CACHE", "stores/nostr_client/signals.rs"),
     ("stores/nostr_client/signals.rs", "NOSTR_CLIENT", "stores/nostr_client/signals.rs"),
+    ("stores/notification_event_cache.rs", "NOTIFICATION_EVENT_CACHE", "stores/notification_event_cache.rs"),
     ("stores/nwc_store.rs", "NWC_BALANCE", "stores/nwc_store.rs"),
     ("stores/nwc_store.rs", "NWC_CLIENT", "stores/nwc_store.rs"),
     ("stores/nwc_store.rs", "NWC_STATUS", "stores/nwc_store.rs"),
+    ("stores/profiles.rs", "PROFILE_REGISTRY", "stores/profiles.rs"),
+    ("stores/quran_store.rs", "ALL_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "AUDIO_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "CURRENT_SURAH_HIGHLIGHTS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "CURRENT_TRANSLATION", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "DOWNLOADED_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "DOWNLOAD_IN_PROGRESS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "GROUPED_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LAST_POSITION", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LATEST_REQUESTED_HIGHLIGHT_SURAH", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LATEST_REQUESTED_SURAH", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LOADING_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LOADING_HIGHLIGHTS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "LOADING_SURAH", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "QURAN_STORE_INITIALIZED", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "SURAH_LIST", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "TRANSLATION_EDITIONS", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "USER_HIGHLIGHTS", "stores/quran_store.rs"),
     ("stores/relay/coverage.rs", "RELAY_COVERAGE", "stores/relay/coverage.rs"),
     ("stores/onboarding.rs", "APP_TERMS_ACCEPTED", "stores/onboarding.rs"),
     ("stores/onboarding.rs", "CONVERSION_STAGE", "stores/onboarding.rs"),
@@ -409,26 +489,52 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/relay/nip65/mod.rs", "FAVORITE_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "INDEXER_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "OUTBOX_RELAYS", "stores/account_reset.rs"),
-    ("stores/relay/nip65/apply.rs", "OWN_LIST_APPLIED_AT", "stores/relay/nip65/apply.rs"),
     ("stores/relay/nip65/mod.rs", "PROXY_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/apply.rs", "RELAY_LIST_SUBSCRIPTION_ID", "stores/relay/nip65/apply.rs"),
     ("stores/relay/nip65/mod.rs", "SEARCH_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "TRUSTED_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "USER_RELAY_METADATA", "stores/account_reset.rs"),
     ("stores/relay/signals.rs", "USER_RELAYS_APPLIED", "stores/nostr_client/mod.rs"),
+    ("stores/shop_store/mod.rs", "BUYER_ORDERS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "CART_ITEMS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "CART_TOTAL_SATS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "MY_COLLECTIONS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "MY_PRODUCTS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "SELLER_ORDERS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "SHOP_INITIALIZED", "stores/shop_store/mod.rs"),
     ("stores/signer.rs", "CURRENT_SIGNER", "stores/signer.rs"),
     ("stores/signer.rs", "SIGNER_INFO", "stores/signer.rs"),
+    ("stores/social/community_store/mod.rs", "COMMUNITY_INITIALIZED", "stores/social/community_store/mod.rs"),
+    ("stores/social/community_store/mod.rs", "USER_PENDING_REQUESTS", "stores/social/community_store/mod.rs"),
     ("stores/social/dms/groups.rs", "DM_LAST_READ", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "DM_DELIVERY_STATUS", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "ACTIVE_DM_CONVERSATION", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/mod.rs", "CONVERSATIONS", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/mod.rs", "DECRYPTED_BY_PARTNER", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/mod.rs", "LAST_DM_SYNC", "stores/social/dms/groups.rs"),
+    ("stores/social/group_store/mod.rs", "GROUP_INITIALIZED", "stores/social/group_store/mod.rs"),
+    ("stores/social/group_store/mod.rs", "GROUP_PINNED_CACHE", "stores/social/group_store/mod.rs"),
+    ("stores/social/group_store/mod.rs", "MUTED_GROUPS", "stores/social/group_store/mod.rs"),
     ("stores/social/marmot_store.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
+    ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
+    ("stores/social/nest_room_store.rs", "NEST_ROOM", "stores/social/nest_room_store.rs"),
+    ("stores/social/p2p_store.rs", "P2P_INITIALIZED", "stores/social/p2p_store.rs"),
+    ("stores/social/p2p_store.rs", "P2P_ORDERS_CACHE", "stores/social/p2p_store.rs"),
+    ("stores/social/p2p_store.rs", "P2P_ORDERS_VERSION", "stores/social/p2p_store.rs"),
+    ("stores/social/pin_boards_store/mod.rs", "PINBOARDS_INITIALIZED", "stores/social/pin_boards_store/mod.rs"),
+    ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES", "stores/social/pinned_communities.rs"),
     ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES_SYNC_STATUS", "stores/social/pinned_communities.rs"),
+    ("stores/social/pinned_notes.rs", "PINNED_EVENTS", "stores/social/pinned_notes.rs"),
+    ("stores/social/pinned_notes.rs", "PINNED_REGISTRY", "stores/social/pinned_notes.rs"),
     ("stores/social/pinned_notes.rs", "PINNED_SYNC_STATUS", "stores/social/pinned_notes.rs"),
     ("stores/social/reactions_store.rs", "PREFERRED_REACTIONS", "stores/account_reset.rs"),
     ("stores/social/reactions_store.rs", "REACTIONS_STATE", "stores/account_reset.rs"),
+    ("stores/social/topic_store/mod.rs", "SUBSCRIBED_TOPICS", "stores/social/topic_store/mod.rs"),
+    ("stores/social/wot_store.rs", "WOT_EVENT_REPORTS", "stores/social/wot_store.rs"),
+    ("stores/social/wot_store.rs", "WOT_PUBKEY_REPORTS", "stores/social/wot_store.rs"),
     ("stores/social/wot_store.rs", "WOT_VERSION", "stores/social/wot_store.rs"),
     ("stores/stories_store/mod.rs", "STORIES", "stores/stories_store/mod.rs"),
     ("stores/stories_store/mod.rs", "STORIES_LOADED", "stores/stories_store/mod.rs"),
@@ -437,7 +543,10 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/stories_store/receipts.rs", "PENDING", "stores/stories_store/receipts.rs"),
     ("stores/stories_store/receipts.rs", "SENT", "stores/stories_store/receipts.rs"),
     ("stores/ui/ai_provider_store.rs", "AI_PROVIDER_STATE", "stores/ui/ai_provider_store.rs"),
+    ("stores/ui/emoji_store.rs", "CUSTOM_EMOJIS", "stores/ui/emoji_store.rs"),
     ("stores/ui/emoji_store.rs", "EMOJI_FETCH_TIME", "stores/ui/emoji_store.rs"),
+    ("stores/ui/emoji_store.rs", "EMOJI_PACK_REFS", "stores/ui/emoji_store.rs"),
+    ("stores/ui/emoji_store.rs", "EMOJI_SETS", "stores/ui/emoji_store.rs"),
     ("stores/ui/notifications.rs", "ETAG_QTAG_SUBS", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "LAST_PUBLISHED_AT", "stores/account_reset.rs"),
     ("stores/ui/notifications.rs", "NOTIFICATIONS_CHECKED_AT", "stores/account_reset.rs"),
@@ -448,7 +557,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/notifications.rs", "UNREAD_COUNT", "stores/account_reset.rs"),
     ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS", "stores/account_reset.rs"),
     ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "stores/account_reset.rs"),
-    ("stores/ui/search_results_cache.rs", "SEARCH_RESULTS_CACHE", "stores/ui/search_results_cache.rs"),
+    ("stores/ui/settings_store.rs", "SETTINGS", "stores/ui/settings_store.rs"),
     ("stores/ui/settings_store.rs", "SETTINGS_STATE", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "SIDEBAR_ITEMS", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "SIDEBAR_SLOT_COUNT", "stores/account_reset.rs"),
@@ -463,6 +572,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/user_prefs/mod.rs", "USER_PREFS_CREATED_AT", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "USER_PREFS_EVENT_ID", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "USER_PREFS_STATE", "stores/account_reset.rs"),
+    ("stores/webbookmarks.rs", "WEB_BOOKMARKS", "stores/webbookmarks.rs"),
 ];
 
 /// Statics the logout path does not clear: the declaring file and the
@@ -471,10 +581,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
 const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("components/media/lightbox.rs", "VIEWPORT_KNOWN"),
     ("components/media/lightbox.rs", "VIEWPORT_SIZE"),
-    ("components/viewers/profile_viewer.rs", "REPOST_ORIGINALS"),
-    ("feeds/repost_hydration.rs", "HYDRATION_EXHAUSTED"),
     ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("hooks/use_viewport_engagement.rs", "ENGAGED_IDS"),
+    ("services/nip05.rs", "NIP05_CACHE"),
     ("services/payments/btc_price.rs", "BTC_PRICES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES_FETCHED_AT"),
@@ -482,17 +591,32 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("services/payments/lnurl.rs", "LNURL_PUBKEY_VERSION"),
     ("services/payments/yadio.rs", "YADIO_LAST_FETCH"),
     ("services/payments/yadio.rs", "YADIO_RATES"),
+    ("stores/audio/music_player.rs", "MUSIC_PLAYER"),
     ("stores/audio/voice_messages_store.rs", "VOICE_PLAYBACK"),
     ("stores/bible_store.rs", "FAVORITE_TRANSLATIONS"),
-    ("stores/cashu/mpp.rs", "MINT_MPP_CACHE"),
+    ("stores/calendar_store/mod.rs", "LOADING_EVENTS"),
+    ("stores/cashu/cache.rs", "MINT_CACHE"),
+    ("stores/cashu/cache.rs", "RESPONSE_CACHE"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
     ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
+    ("stores/content/citation_store.rs", "LOADING_CITATIONS"),
+    ("stores/content/code_store.rs", "LOADING_REPOS"),
+    ("stores/content/code_store.rs", "LOADING_SNIPPETS"),
+    ("stores/content/publication_store.rs", "LOADING_PUBLICATIONS"),
+    ("stores/content/publication_store.rs", "LOADING_SECTIONS"),
+    ("stores/content/recipe_store.rs", "LOADING_CHEFS"),
+    ("stores/content/recipe_store.rs", "LOADING_RECIPES"),
+    ("stores/content/wiki_store.rs", "LOADING_BACKLINKS"),
+    ("stores/content/wiki_store.rs", "LOADING_WIKI"),
     ("stores/deflock_store.rs", "CAMERAS"),
     ("stores/deflock_store.rs", "CAMERAS_LOADING"),
     ("stores/deflock_store.rs", "FETCHED_BBOXES"),
     ("stores/deflock_store.rs", "FILTERS"),
     ("stores/deflock_store.rs", "LAST_ERROR"),
     ("stores/deflock_store.rs", "VIEWPORT"),
+    ("stores/directory_store.rs", "LOADING_DIRECTORY"),
+    ("stores/directory_store.rs", "LOADING_DRIVES"),
+    ("stores/downloads/store.rs", "DOWNLOADS"),
     ("stores/dvm_store.rs", "DVM_FEED_ERROR"),
     ("stores/dvm_store.rs", "DVM_FEED_EVENTS"),
     ("stores/dvm_store.rs", "DVM_FEED_LOADING"),
@@ -501,28 +625,28 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/dvm_store.rs", "DVM_PROVIDERS_LOADING"),
     ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER"),
     ("stores/edit_cache.rs", "EDIT_VERSION"),
+    ("stores/embedding_store.rs", "LOADING_EMBEDDINGS"),
     ("stores/grasp_servers.rs", "GRASP_SERVERS"),
+    ("stores/media/active_media.rs", "ACTIVE_MEDIA"),
+    ("stores/media/active_media.rs", "MEDIA_ASPECT_CACHE"),
     ("stores/media/blossom_store.rs", "MEDIA_OPTIMIZATION_ENABLED"),
     ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS"),
     ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS_GEN"),
-    ("stores/media/blossom_uri.rs", "BLOSSOM_MISS_CACHE"),
-    ("stores/media/blossom_uri.rs", "BLOSSOM_URL_CACHE"),
     ("stores/media/gif_store.rs", "CURRENT_SEARCH_QUERY"),
     ("stores/media/gif_store.rs", "GIF_LOADING"),
     ("stores/media/gif_store.rs", "GIF_OLDEST_TIMESTAMP"),
+    ("stores/media/gif_store.rs", "GIF_RESULTS"),
     ("stores/media/gif_store.rs", "GIF_SEARCH_SEQ"),
-    ("stores/media/imeta.rs", "IMETA_ATTACHMENTS"),
+    ("stores/media/gif_store.rs", "RECENT_GIFS"),
     ("stores/media/lightbox_store.rs", "LIGHTBOX_STATE"),
     ("stores/media/nip96_store.rs", "CURRENT_UPLOAD_ID"),
     ("stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
-    ("stores/mostro/dedup.rs", "SEEN_EVENTS"),
     ("stores/mostro/deeplink.rs", "PENDING_DEEP_LINK"),
     ("stores/mostro/keys.rs", "MOSTRO_KEYS_VERSION"),
     ("stores/mostro/waiter.rs", "WAITERS"),
     ("stores/ndb/mod.rs", "NDB_LIVE_EVENTS"),
     ("stores/nostr_client/signals.rs", "CLIENT_INITIALIZED"),
     ("stores/nostr_client/signals.rs", "CONTACTS_VERSION"),
-    ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_CACHE"),
     ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_VERSION"),
     ("stores/places_store.rs", "BTCMAP_LOADING"),
     ("stores/places_store.rs", "BTCMAP_PLACES"),
@@ -537,24 +661,42 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/places_store.rs", "USER_LOCATION"),
     ("stores/places_store.rs", "VIEWPORT"),
     ("stores/places_store.rs", "VIEWPORT_ZOOM"),
-    ("stores/profiles.rs", "PROFILE_CACHE"),
     ("stores/profiles.rs", "PROFILE_CACHE_VERSION"),
-    ("stores/profiles.rs", "PROFILE_EXHAUSTED"),
     ("stores/profiles.rs", "PROFILE_FETCH_ERRORED"),
     ("stores/profiles.rs", "PROFILE_QUEUE_VERSION"),
     ("stores/profiles.rs", "PROFILE_REQUEST_QUEUE"),
     ("stores/profiles.rs", "RECENT_FEED_PUBKEYS"),
     ("stores/publish_queue/mod.rs", "PUBLISH_NOTICES"),
+    ("stores/publish_queue/mod.rs", "PUBLISH_QUEUE"),
     ("stores/quran_store.rs", "FAVORITE_EDITIONS"),
     ("stores/relay/health.rs", "RELAY_HEALTH"),
     ("stores/relay/nip11_info.rs", "NIP11_INFO"),
     ("stores/relay/nip65/mod.rs", "LOCAL_RELAYS"),
     ("stores/relay/signals.rs", "RELAY_CONNECTED"),
+    ("stores/relay/signals.rs", "RELAY_POOL"),
     ("stores/relay/suggestions.rs", "RELAY_SUGGESTIONS"),
+    ("stores/shop_store/mod.rs", "LOADING_MY_COLLECTIONS"),
+    ("stores/shop_store/mod.rs", "LOADING_MY_PRODUCTS"),
+    ("stores/shop_store/mod.rs", "SHOP_DB"),
+    ("stores/social/community_store/mod.rs", "APPROVED_MEMBERS_CACHE"),
+    ("stores/social/community_store/mod.rs", "BANNED_MEMBERS_CACHE"),
+    ("stores/social/community_store/mod.rs", "DECLINED_MEMBERS_CACHE"),
+    ("stores/social/community_store/mod.rs", "LOADING_COMMUNITIES"),
+    ("stores/social/community_store/mod.rs", "LOADING_POSTS"),
+    ("stores/social/group_store/mod.rs", "GROUPS_LOADING"),
+    ("stores/social/group_store/mod.rs", "GROUP_ADMINS_CACHE"),
+    ("stores/social/group_store/mod.rs", "GROUP_ROLES_CACHE"),
     ("stores/social/nest_room_store.rs", "CLIFF_TASK"),
     ("stores/social/nest_room_store.rs", "HEARTBEAT_TASK"),
     ("stores/social/nest_room_store.rs", "JWT_REFRESH_TASK"),
     ("stores/social/nest_room_store.rs", "LEVEL_POLL_TASK"),
+    ("stores/social/p2p_store.rs", "LOADING_ORDERS"),
+    ("stores/social/packs_store.rs", "LOADING_PACKS"),
+    ("stores/social/pin_boards_store/mod.rs", "LOADING_PINBOARDS"),
+    ("stores/social/topic_store/mod.rs", "DISCOVERED_TOPICS"),
+    ("stores/social/topic_store/mod.rs", "LOADING_SUBSCRIPTIONS"),
+    ("stores/social/topic_store/mod.rs", "LOADING_TOPIC_POSTS"),
+    ("stores/social/topic_store/mod.rs", "TOPIC_METADATA_CACHE"),
     ("stores/stories_store/mod.rs", "STORIES_TICK"),
     ("stores/stories_store/seen.rs", "SEEN_STORIES"),
     ("stores/subscription_coordinator.rs", "APP_IN_BACKGROUND"),
@@ -568,6 +710,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ui/back_navigation.rs", "RADIAL_MENU_OPEN"),
     ("stores/ui/back_navigation.rs", "SIDEBAR_CUSTOMIZER_OPEN"),
     ("stores/ui/back_navigation.rs", "STORY_VIEWER_OPEN"),
+    ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS"),
     ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_FETCH_TIME"),
     ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_LOADING"),
     ("stores/ui/emoji_store.rs", "RECENT_EMOJIS"),
@@ -591,7 +734,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/weather/weather_store.rs", "WEATHER_DATA"),
     ("stores/weather/weather_store.rs", "WEATHER_ERROR"),
     ("stores/weather/weather_store.rs", "WEATHER_LOADING"),
-    ("stores/workout_template_cache.rs", "WORKOUT_TEMPLATE_CACHE"),
     ("stores/workout_template_cache.rs", "WORKOUT_TEMPLATE_CACHE_VERSION"),
 ];
 
@@ -713,11 +855,17 @@ mod tests {
         assert!(writes("*LIST.write() = None;"));
         assert!(writes("LIST.with_mut(|items| items.clear());"));
         assert!(writes("*LIST.peek().data().write() = Vec::new();"));
+        assert!(writes("LIST.resolve().clear_entries();"));
+        assert!(writes("*LIST.resolve().data().write() = Vec::new();"));
+        assert!(writes(
+            "let store = LIST.resolve();\nlet mut data = store.data();\ndata.write().clear();"
+        ));
         assert!(writes(
             "let store = LIST.read();\nlet mut data = store.data();\ndata.write().clear();"
         ));
         assert!(writes("let mut slot = LIST.write();\nslot.drain(..);\n*slot = kept;"));
         assert!(!writes("let current = LIST.read().peek().clone();"));
+        assert!(!writes("let current = LIST.resolve().peek_entry(\"k\");"));
         assert!(!writes(
             "let mine = LIST.read();\nlet theirs = OTHER.read();\nlet mut data = theirs.data();\ndata.write().clear();"
         ));
@@ -744,10 +892,10 @@ mod tests {
         }
     }
 
-    /// The names of the `Signal::global` statics declared in `code`: every
+    /// The names of the global reactive statics declared in `code`: every
     /// `static NAME: …` declaration (the keyword on its own — not the tail of
     /// a longer name, and not the `'static` lifetime) whose initializer up to
-    /// its `;` is a `Signal::global(`.
+    /// its `;` is a `Signal::global(`, `GlobalSignal::new(`, or `Global::new(`.
     fn global_signal_statics(code: &str) -> impl Iterator<Item = String> + '_ {
         code.match_indices("static")
             .filter(|(at, _)| {
@@ -768,18 +916,22 @@ mod tests {
                     return None;
                 }
                 let end = rest.find(';')?;
-                (name.len() > 2 && rest[..end].contains("Signal::global(")).then_some(name)
+                let decl = &rest[..end];
+                let is_global_reactive = decl.contains("Signal::global(")
+                    || decl.contains("GlobalSignal::new(")
+                    || decl.contains("Global::new(");
+                (name.len() > 2 && is_global_reactive).then_some(name)
             })
     }
 
-    /// Whether `code` writes the signal `name`, which `declared_in` declares:
+    /// Whether `code` writes the signal/store `name`, which `declared_in` declares:
     ///
     /// * directly — `NAME.write()`, `NAME.set(..)`, `NAME.with_mut(..)`; or
-    /// * through a `Store` handle taken from the signal and written through
-    ///   `data()`, in one expression (`*NAME.peek().data().write() = …`) or
-    ///   in steps (`let store = NAME.read(); let mut data = store.data();
-    ///   data.write().clear();`) — the look-ahead ends where a handle is
-    ///   next taken from any other signal, or 240 characters on; or
+    /// * through a `Store` / `EntityMap` handle taken from the signal/store
+    ///   (`.read()`, `.peek()`, `.resolve()`) and written through `.data()…write()`,
+    ///   `.clear_entries()`, `.remove_entry(`, or `.set(` — the look-ahead ends
+    ///   where a handle is next taken from any other signal/store, or 240
+    ///   characters on; or
     /// * through a `&'static` reference: `declared_in` hands the signal to
     ///   another module as a field (`subscription: &NAME`) and `code` writes
     ///   that field (`slot.subscription.write()`).
@@ -790,15 +942,25 @@ mod tests {
         if direct {
             return true;
         }
-        let through_handle = [".read()", ".peek()"].iter().any(|handle| {
+        let through_handle = [".read()", ".peek()", ".resolve()"].iter().any(|handle| {
             whole_occurrences(code, &format!("{name}{handle}")).any(|at| {
                 let rest = &code[at + name.len() + handle.len()..];
-                let next_handle = [rest.find(".read()"), rest.find(".peek()")]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .unwrap_or(rest.len());
+                let next_handle = [
+                    rest.find(".read()"),
+                    rest.find(".peek()"),
+                    rest.find(".resolve()"),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(rest.len());
                 let window = &rest[..crate::utils::format::floor_char_boundary(rest, next_handle.min(240))];
+                if window.contains(".clear_entries()") || window.contains(".remove_entry(") {
+                    return true;
+                }
+                if *handle == ".resolve()" && (window.contains(".set(") || window.contains(".write()")) {
+                    return true;
+                }
                 match window.find(".data()") {
                     Some(data) => window[data..].contains(".write()"),
                     None => false,
@@ -1078,6 +1240,11 @@ mod tests {
             crate::stores::media::blossom_payment::account_reset_test_hooks::seed,
             crate::stores::media::blossom_payment::account_reset_test_hooks::is_cleared,
         ),
+        (
+            "wave10 user-scoped caches: calendar MY_RSVPS_CACHE, community USER_PENDING_REQUESTS, topic SUBSCRIBED_TOPICS, music MUSIC_LIBRARY, profiles, DM_DELIVERY_STATUS, mostro RATINGS, REPOST_ORIGINALS, bible, pinboards, directory",
+            seed_wave10_user_caches,
+            wave10_user_caches_cleared,
+        ),
     ];
 
     #[cfg(feature = "cashu")]
@@ -1215,7 +1382,8 @@ mod tests {
     fn edits_cleared() -> bool {
         edit_cache::edit_cache_size() == 0
             && edit_cache::EDIT_HISTORY
-                .peek()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .all(|entries| entries.is_empty())
     }
@@ -1382,6 +1550,31 @@ mod tests {
                 stored_at: 1,
             },
         );
+        cashu::auth::set_mint_auth_state(
+            "https://mint.example",
+            cashu::auth::MintAuthState {
+                clear_token: Some("jwt-seed".to_string()),
+                ..Default::default()
+            },
+        );
+        cashu::auth_cache::BLIND_AUTH_CACHE.write().add_tokens(
+            "https://mint.example",
+            Vec::new(),
+            None,
+        );
+        let wait_keys = Keys::generate();
+        cashu::signals::PENDING_PAYMENT_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "req-seed".to_string(),
+                cashu::types::NostrPaymentWaitInfo {
+                    request_id: "req-seed".to_string(),
+                    secret_key: wait_keys.secret_key().clone(),
+                    relays: vec!["wss://relay.example".to_string()],
+                    pubkey: wait_keys.public_key(),
+                },
+            );
     }
     #[cfg(feature = "cashu")]
     fn cashu_cleared() -> bool {
@@ -1398,6 +1591,11 @@ mod tests {
             && cashu::PENDING_MINT_QUOTES.resolve().data().peek().is_empty()
             && cashu::PENDING_MELT_QUOTES.resolve().data().peek().is_empty()
             && cashu::offline_receive::PENDING_OFFLINE_TOKENS.peek().is_empty()
+            && cashu::auth::MINT_AUTH_STATES.peek().is_empty()
+            && cashu::signals::PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 
     // ── Seeds for the entries added with the Phase 1 registry completion ──
@@ -1571,7 +1769,8 @@ mod tests {
         *crate::stores::dms::LAST_DM_SYNC.resolve().data().write() =
             nostr::types::Timestamp::from(1_700_000_000);
         crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
-            .write()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert("seed".to_string(), Default::default());
     }
     fn interaction_caches_cleared() -> bool {
@@ -1580,7 +1779,8 @@ mod tests {
             && *crate::stores::dms::LAST_DM_SYNC.resolve().data().read()
                 == nostr::types::Timestamp::from(0)
             && crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
-                .peek()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
     }
 
@@ -1632,6 +1832,117 @@ mod tests {
     }
     fn nest_room_cleared() -> bool {
         !crate::stores::nest_room_store::NEST_ROOM.read().is_joined
+    }
+
+    fn seed_wave10_user_caches() {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::calendar_store::MY_RSVPS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "31922:seed:ev".to_string(),
+                crate::utils::nip52::CalendarRsvp {
+                    event_id: "rsvp-seed".to_string(),
+                    pubkey: "aa".repeat(32),
+                    d_tag: "seed".to_string(),
+                    coordinate: "31925:seed:seed".to_string(),
+                    event_coordinate: "31922:seed:ev".to_string(),
+                    event_author: None,
+                    status: crate::utils::nip52::RsvpStatus::Accepted,
+                    free_busy: crate::utils::nip52::FreeBusy::Busy,
+                    note: String::new(),
+                    created_at: 1,
+                },
+            );
+        crate::stores::social::community_store::USER_PENDING_REQUESTS
+            .resolve()
+            .insert_entry(
+                "34550:seed:comm".to_string(),
+                crate::stores::social::community_store::JoinRequest {
+                    id: "req-1".to_string(),
+                    community_a_tag: "34550:seed:comm".to_string(),
+                    user_pubkey: "aa".repeat(32),
+                    reason: None,
+                    created_at: 1,
+                    event: None,
+                },
+            );
+        crate::stores::social::topic_store::SUBSCRIBED_TOPICS
+            .write()
+            .insert("rust".to_string());
+        crate::stores::audio::music_library::MUSIC_LIBRARY.write().loaded = true;
+        crate::stores::profiles::cache_profile(
+            &"aa".repeat(32),
+            &nostr::nips::nip01::Metadata::new(),
+            None,
+        );
+        crate::stores::profiles::PROFILE_EXHAUSTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("bb".repeat(32), (2, instant::Instant::now()));
+        crate::stores::dms::DM_DELIVERY_STATUS
+            .resolve()
+            .insert_entry(
+                EventId::from_slice(&[0x42; 32]).unwrap(),
+                crate::stores::dms::DmDeliveryRecord {
+                    status: crate::stores::dms::DmDeliveryStatus::Sending,
+                    relays: Vec::new(),
+                    conversation_key: "seed-conv".to_string(),
+                    content: "seed".to_string(),
+                    reply_to: None,
+                    subject: None,
+                    expiration_secs: None,
+                    rumor: None,
+                },
+            );
+        mostro::ratings::upsert_rating(
+            "aa".repeat(32),
+            mostro_core::prelude::Rating::new(1, 5.0, 5, 5, 5),
+        );
+        crate::components::viewers::profile_viewer::account_reset_test_hooks::seed();
+        *crate::stores::bible_store::BIBLE_STORE_INITIALIZED.write() = true;
+        *crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.write() = true;
+        *crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.write() = true;
+    }
+
+    fn wave10_user_caches_cleared() -> bool {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::calendar_store::MY_RSVPS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && crate::stores::social::community_store::USER_PENDING_REQUESTS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && crate::stores::social::topic_store::SUBSCRIBED_TOPICS
+                .peek()
+                .is_empty()
+            && !crate::stores::audio::music_library::MUSIC_LIBRARY.read().loaded
+            && crate::stores::profiles::PROFILE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            && crate::stores::profiles::PROFILE_EXHAUSTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            && crate::stores::profiles::PROFILE_REGISTRY
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && crate::stores::dms::DM_DELIVERY_STATUS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && mostro::ratings::RATINGS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && crate::components::viewers::profile_viewer::account_reset_test_hooks::is_cleared()
+            && !*crate::stores::bible_store::BIBLE_STORE_INITIALIZED.peek()
+            && !*crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.peek()
+            && !*crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.peek()
     }
 
     fn seed_password_prompt() {

@@ -21,8 +21,8 @@ use nostr::prelude::EventId;
 use std::collections::HashMap;
 /// Cache for mint MPP support: mint_url -> (timestamp_ms, supports_mpp)
 /// TTL is 5 minutes (300,000 ms)
-pub static MINT_MPP_CACHE: GlobalSignal<HashMap<String, (f64, bool)>> =
-    Signal::global(HashMap::new);
+pub static MINT_MPP_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (f64, bool)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 pub const MINT_INFO_CACHE_TTL_MS: f64 = 300_000.0;
 /// Balance info for a single mint
 #[derive(Clone, Debug)]
@@ -446,7 +446,7 @@ pub async fn execute_mpp_melt(
 pub async fn mint_supports_mpp(mint_url: &str) -> bool {
     let now = crate::platform::timestamp::now_millis() as f64;
     {
-        let cache = MINT_MPP_CACHE.read();
+        let cache = MINT_MPP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((timestamp, supports)) = cache.get(mint_url)
             && now - timestamp < MINT_INFO_CACHE_TTL_MS {
                 return *supports;
@@ -454,7 +454,8 @@ pub async fn mint_supports_mpp(mint_url: &str) -> bool {
     }
     let supports = fetch_mint_mpp_support(mint_url).await;
     MINT_MPP_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(mint_url.to_string(), (now, supports));
     supports
 }

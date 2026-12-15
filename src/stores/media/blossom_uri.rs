@@ -8,8 +8,8 @@
 
 use crate::utils::event::{imeta_fields, imeta_tags};
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
-use dioxus::prelude::*;
 use nostr_blossom::bud03;
 use nostr_blossom::bud10::BlossomUri;
 use nostr_blossom::client::BlossomPaymentRequest;
@@ -26,11 +26,12 @@ const MISS_TTL_SECS: u64 = 30;
 
 /// Verified working URL per blob hash: `sha256 -> (url, resolved_at)`.
 /// Content-addressed (not URL-keyed) so entries survive server flips.
-pub static BLOSSOM_URL_CACHE: GlobalSignal<HashMap<String, (String, u64)>> =
-    Signal::global(HashMap::new);
+pub static BLOSSOM_URL_CACHE: LazyLock<Mutex<HashMap<String, (String, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Negative cache: `sha256 -> failed_at` (short TTL, see `MISS_TTL_SECS` —
 /// a brief outage must not permanently hide a blob).
-static BLOSSOM_MISS_CACHE: GlobalSignal<HashMap<String, u64>> = Signal::global(HashMap::new);
+static BLOSSOM_MISS_CACHE: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// What the renderer should do with a blob of a given file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +74,16 @@ pub fn is_https_page() -> bool {
 /// still within the miss TTL.
 pub fn cached_url(sha256_hex: &str) -> Option<String> {
     let now = now_secs();
-    let misses = BLOSSOM_MISS_CACHE.read();
-    if let Some(&failed_at) = misses.get(sha256_hex)
-        && now.saturating_sub(failed_at) < MISS_TTL_SECS {
-            return None;
-        }
-    drop(misses);
+    {
+        let misses = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&failed_at) = misses.get(sha256_hex)
+            && now.saturating_sub(failed_at) < MISS_TTL_SECS {
+                return None;
+            }
+    }
     BLOSSOM_URL_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(sha256_hex)
         .map(|(url, _)| url.clone())
 }
@@ -89,15 +92,22 @@ pub fn cached_url(sha256_hex: &str) -> Option<String> {
 pub fn record_hit(sha256_hex: &str, url: &str) {
     let now = now_secs();
     BLOSSOM_URL_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(sha256_hex.to_string(), (url.to_string(), now));
-    BLOSSOM_MISS_CACHE.write().remove(sha256_hex);
+    BLOSSOM_MISS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(sha256_hex);
 }
 
 /// Record that no server currently serves the blob (short-lived).
 pub fn record_miss(sha256_hex: &str) {
     let now = now_secs();
-    BLOSSOM_MISS_CACHE.write().insert(sha256_hex.to_string(), now);
+    BLOSSOM_MISS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(sha256_hex.to_string(), now);
 }
 
 fn parse_server_url(s: &str) -> Option<Url> {

@@ -20,6 +20,7 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
@@ -29,6 +30,7 @@ use nostr_sdk::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 pub const KIND_COMMUNITY_DEFINITION: u16 = 34550;
@@ -168,40 +170,43 @@ pub struct CommunityThread {
     pub depth: usize,
 }
 
+const MEMBERSHIP_CACHE_SIZE: usize = 200;
+
 /// Community definitions cache (keyed by a_tag)
-pub static COMMUNITIES_CACHE: GlobalSignal<LruCache<String, Community>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(COMMUNITY_CACHE_SIZE).unwrap()));
+pub static COMMUNITIES_CACHE: LazyLock<Mutex<LruCache<String, Community>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(COMMUNITY_CACHE_SIZE).unwrap())));
 
 /// Posts cache (keyed by event_id)
-pub static POSTS_CACHE: GlobalSignal<LruCache<String, CommunityPost>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(POST_CACHE_SIZE).unwrap()));
+pub static POSTS_CACHE: LazyLock<Mutex<LruCache<String, CommunityPost>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(POST_CACHE_SIZE).unwrap())));
 
 /// Approvals cache (keyed by post event_id -> Vec<Approval>)
-pub static APPROVALS_CACHE: GlobalSignal<HashMap<String, Vec<Approval>>> =
-    GlobalSignal::new(HashMap::new);
+pub static APPROVALS_CACHE: LazyLock<Mutex<HashMap<String, Vec<Approval>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Removals cache (keyed by post event_id -> Removal)
-pub static REMOVALS_CACHE: GlobalSignal<HashMap<String, Removal>> = GlobalSignal::new(HashMap::new);
+pub static REMOVALS_CACHE: LazyLock<Mutex<HashMap<String, Removal>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Approved members by community (a_tag -> Set of pubkeys)
-pub static APPROVED_MEMBERS_CACHE: GlobalSignal<HashMap<String, HashSet<String>>> =
-    GlobalSignal::new(HashMap::new);
+/// Approved members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+pub static APPROVED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
 /// Pending join requests by community (a_tag -> Vec<JoinRequest>)
-pub static PENDING_JOIN_REQUESTS_CACHE: GlobalSignal<HashMap<String, Vec<JoinRequest>>> =
-    GlobalSignal::new(HashMap::new);
+pub static PENDING_JOIN_REQUESTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<JoinRequest>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// User's own pending join requests (a_tag -> JoinRequest)
-pub static USER_PENDING_REQUESTS: GlobalSignal<HashMap<String, JoinRequest>> =
-    GlobalSignal::new(HashMap::new);
+/// User's own pending join requests (a_tag -> JoinRequest, O(1) per-community reactive)
+pub static USER_PENDING_REQUESTS: GlobalEntityStore<String, JoinRequest> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Declined members by community (a_tag -> Set of pubkeys)
-pub static DECLINED_MEMBERS_CACHE: GlobalSignal<HashMap<String, HashSet<String>>> =
-    GlobalSignal::new(HashMap::new);
+/// Declined members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+pub static DECLINED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Banned members by community (a_tag -> Set of pubkeys)
-pub static BANNED_MEMBERS_CACHE: GlobalSignal<HashMap<String, HashSet<String>>> =
-    GlobalSignal::new(HashMap::new);
+/// Banned members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+pub static BANNED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
 /// Whether community store is initialized
 pub static COMMUNITY_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
@@ -210,14 +215,28 @@ pub static COMMUNITY_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| fals
 pub static LOADING_COMMUNITIES: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_POSTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
+/// Reset account-scoped community state (logout / account switch).
+pub fn reset_account_state() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        USER_PENDING_REQUESTS.resolve().clear_entries();
+        *COMMUNITY_INITIALIZED.write() = false;
+    }
+}
+
 /// Get a community from cache by a_tag
 pub fn get_cached_community(a_tag: &str) -> Option<Community> {
-    COMMUNITIES_CACHE.read().peek(a_tag).cloned()
+    COMMUNITIES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(a_tag)
+        .cloned()
 }
 
 /// Get a community from cache by naddr
 pub fn get_cached_community_by_naddr(naddr: &str) -> Option<Community> {
-    let cache = COMMUNITIES_CACHE.read();
+    let cache = COMMUNITIES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, comm)| comm.naddr == naddr)
@@ -227,13 +246,16 @@ pub fn get_cached_community_by_naddr(naddr: &str) -> Option<Community> {
 /// Cache a community
 pub fn cache_community(community: Community) {
     COMMUNITIES_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(community.a_tag.clone(), community);
 }
 
 /// Cache multiple communities
 pub fn cache_communities(communities: &[Community]) {
-    let mut cache = COMMUNITIES_CACHE.write();
+    let mut cache = COMMUNITIES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for community in communities {
         cache.put(community.a_tag.clone(), community.clone());
     }
@@ -241,17 +263,26 @@ pub fn cache_communities(communities: &[Community]) {
 
 /// Get a post from cache by event_id
 pub fn get_cached_post(event_id: &str) -> Option<CommunityPost> {
-    POSTS_CACHE.read().peek(event_id).cloned()
+    POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(event_id)
+        .cloned()
 }
 
 /// Cache a post
 pub fn cache_post(post: CommunityPost) {
-    POSTS_CACHE.write().put(post.id.clone(), post);
+    POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(post.id.clone(), post);
 }
 
 /// Cache multiple posts
 pub fn cache_posts(posts: &[CommunityPost]) {
-    let mut cache = POSTS_CACHE.write();
+    let mut cache = POSTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for post in posts {
         cache.put(post.id.clone(), post.clone());
     }
@@ -259,7 +290,9 @@ pub fn cache_posts(posts: &[CommunityPost]) {
 
 /// Get all cached communities
 pub fn get_all_cached_communities() -> Vec<Community> {
-    let cache = COMMUNITIES_CACHE.read();
+    let cache = COMMUNITIES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, comm)| comm.clone()).collect()
 }
 
@@ -553,11 +586,12 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
     if community.moderators.contains(&user_pubkey.to_string()) {
         return UserRole::Moderator;
     }
-    let approved_members = APPROVED_MEMBERS_CACHE.read();
-    if let Some(members) = approved_members.get(&community.a_tag)
-        && members.contains(user_pubkey) {
-            return UserRole::ApprovedMember;
-        }
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+        && members.contains(user_pubkey)
+    {
+        return UserRole::ApprovedMember;
+    }
     UserRole::Visitor
 }
 
@@ -576,7 +610,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
             ApprovalStatus::AutoApproved(AutoApprovalReason::ApprovedMember)
         }
         UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
-            let removals = REMOVALS_CACHE.read();
+            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals
                 .get(&post.id)
                 .filter(|removal| removal_applies_to_community(removal, community))
@@ -584,7 +618,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
                 return ApprovalStatus::Removed(removal.clone());
             }
             drop(removals);
-            let approvals = APPROVALS_CACHE.read();
+            let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(post_approvals) = approvals.get(&post.id) {
                 let valid_approvals: Vec<_> = post_approvals
                     .iter()
@@ -617,32 +651,31 @@ pub fn get_membership_status(user_pubkey: &str, community: &Community) -> Member
     if community.moderators.contains(&user_pubkey.to_string()) {
         return MembershipStatus::Moderator;
     }
-    let approved_members = APPROVED_MEMBERS_CACHE.read();
-    if let Some(members) = approved_members.get(&community.a_tag)
-        && members.contains(user_pubkey) {
+    if dioxus_core::Runtime::try_current().is_some() {
+        if let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && members.contains(user_pubkey)
+        {
             return MembershipStatus::Member;
         }
-    drop(approved_members);
-    let banned_members = BANNED_MEMBERS_CACHE.read();
-    if let Some(banned) = banned_members.get(&community.a_tag)
-        && banned.contains(user_pubkey) {
+        if let Some(banned) = BANNED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && banned.contains(user_pubkey)
+        {
             return MembershipStatus::Banned { reason: None };
         }
-    drop(banned_members);
-    let declined_members = DECLINED_MEMBERS_CACHE.read();
-    if let Some(declined) = declined_members.get(&community.a_tag)
-        && declined.contains(user_pubkey) {
+        if let Some(declined) = DECLINED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && declined.contains(user_pubkey)
+        {
             return MembershipStatus::Declined { reason: None };
         }
-    drop(declined_members);
-    let user_pending = USER_PENDING_REQUESTS.read();
-    if let Some(request) = user_pending.get(&community.a_tag)
-        && request.user_pubkey == user_pubkey {
+        if let Some(request) = USER_PENDING_REQUESTS.resolve().get_tracked(&community.a_tag)
+            && request.user_pubkey == user_pubkey
+        {
             return MembershipStatus::Pending {
-                request_id: request.id.clone(),
+                request_id: request.id,
                 requested_at: request.created_at,
             };
         }
+    }
     MembershipStatus::None
 }
 
@@ -676,7 +709,8 @@ pub fn sort_communities_by_membership(
             let pending_request_count = match &membership_status {
                 MembershipStatus::Owner | MembershipStatus::Moderator => {
                     PENDING_JOIN_REQUESTS_CACHE
-                        .read()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(&community.a_tag)
                         .map(|requests| requests.len() as u32)
                 }

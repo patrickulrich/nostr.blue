@@ -13,7 +13,7 @@
 //! the native stubs leave the teardown chain unreferenced there, and
 //! `cashu/mod.rs` re-exports `mint_supports_websocket`, which has no caller.
 use crate::platform::http::http_client;
-use dioxus::prelude::*;
+use dioxus::prelude::ReadableExt;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "web")]
 use std::cell::RefCell;
@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "web")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use tokio::sync::mpsc;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
@@ -31,13 +32,37 @@ use web_sys::{CloseEvent, ErrorEvent, MessageEvent, WebSocket};
 /// Global counter for JSON-RPC request IDs
 #[cfg(feature = "web")]
 static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
-/// Global signal tracking active WebSocket connections by mint URL
-pub static WS_CONNECTIONS: GlobalSignal<HashMap<String, WsConnectionState>> =
-    GlobalSignal::new(HashMap::new);
+// Active WebSocket connections by mint URL.
+//
+// On web, `WsConnectionState` holds `web_sys::WebSocket` (not `Send`), so it
+// lives in a single-threaded `thread_local! RefCell`. On native it uses a
+// plain `LazyLock<Mutex<...>>`. Never drives UI render directly.
+#[cfg(feature = "web")]
+thread_local! {
+    static WS_CONNECTIONS: RefCell<HashMap<String, WsConnectionState>> = RefCell::new(
+        HashMap::new(),
+    );
+}
+#[cfg(not(feature = "web"))]
+static WS_CONNECTIONS: LazyLock<Mutex<HashMap<String, WsConnectionState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn with_ws_connections<R>(f: impl FnOnce(&mut HashMap<String, WsConnectionState>) -> R) -> R {
+    #[cfg(feature = "web")]
+    {
+        WS_CONNECTIONS.with(|c| f(&mut c.borrow_mut()))
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let mut guard = WS_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
 /// Cache for mint NUT-17 WebSocket support: mint_url -> (timestamp_ms, supports_ws)
 /// TTL is 5 minutes (300,000 ms)
-pub static MINT_WS_SUPPORT_CACHE: GlobalSignal<HashMap<String, (f64, bool)>> =
-    GlobalSignal::new(HashMap::new);
+static MINT_WS_SUPPORT_CACHE: LazyLock<Mutex<HashMap<String, (f64, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 const MINT_WS_CACHE_TTL_MS: f64 = 300_000.0;
 #[cfg(feature = "web")]
 thread_local! {
@@ -140,10 +165,7 @@ fn release_sockets(sockets: impl IntoIterator<Item = (String, WebSocket)>) {
 /// Close every subscription to `mint_url` and release all of its resources.
 #[cfg(feature = "web")]
 pub fn close_connection(mint_url: &str) {
-    let state = {
-        let mut connections = WS_CONNECTIONS.write();
-        connections.remove(mint_url)
-    };
+    let state = with_ws_connections(|connections| connections.remove(mint_url));
     let Some(state) = state else {
         return;
     };
@@ -155,9 +177,27 @@ pub fn close_connection(mint_url: &str) {
 
 #[cfg(not(feature = "web"))]
 pub fn close_connection(mint_url: &str) {
-    let mut connections = WS_CONNECTIONS.write();
-    connections.remove(mint_url);
+    with_ws_connections(|connections| {
+        connections.remove(mint_url);
+    });
     log::info!("Cleaned up WebSocket resources for {}", mint_url);
+}
+
+/// Close all active mint WebSocket connections (e.g., on logout / account switch).
+pub fn close_all_connections() {
+    #[cfg(feature = "web")]
+    {
+        let drained: Vec<WsConnectionState> = with_ws_connections(|connections| {
+            connections.drain().map(|(_, state)| state).collect()
+        });
+        for state in drained {
+            release_sockets(state.websockets);
+        }
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        with_ws_connections(|connections| connections.clear());
+    }
 }
 /// Owned handle for one NUT-17 subscription: the update receiver plus the
 /// identity needed to tear the subscription down.
@@ -225,10 +265,8 @@ impl<R: FnMut(&str, &str)> Drop for SubscriptionLease<R> {
 /// dropped handle clean up through the same path.
 #[cfg(feature = "web")]
 pub fn unsubscribe(mint_url: &str, sub_id: &str) {
-    let (socket, mint_has_no_subscriptions_left) = {
-        let mut connections = WS_CONNECTIONS.write();
-        detach_subscription(&mut connections, mint_url, sub_id)
-    };
+    let (socket, mint_has_no_subscriptions_left) =
+        with_ws_connections(|connections| detach_subscription(connections, mint_url, sub_id));
     if let Some(ws) = socket {
         release_sockets([(sub_id.to_string(), ws)]);
     }
@@ -425,16 +463,15 @@ pub async fn subscribe_to_quote(
     let kind_str = kind.as_str().to_string();
     let onopen_callback = Closure::wrap(Box::new(move |_: web_sys::Event| {
         log::info!("WebSocket connected to {}", mint_url_for_onopen);
-        {
+        with_ws_connections(|connections| {
             // The subscription itself was registered when the socket was
             // created; a handle dropped meanwhile already removed it, and
             // that path also cleared this handler, so re-creating the
             // entry here would only be wrong.
-            let mut connections = WS_CONNECTIONS.write();
             if let Some(state) = connections.get_mut(&mint_url_for_onopen) {
                 state.connected = true;
             }
-        }
+        });
         let request = SubscribeRequest {
             jsonrpc: "2.0",
             method: "subscribe",
@@ -522,11 +559,10 @@ pub async fn subscribe_to_quote(
             },
         );
     });
-    {
+    with_ws_connections(|connections| {
         // Registered before the socket can open: from here on the
         // subscription is findable for teardown even during the connect
         // window, and `subscriptions` / `websockets` stay in step.
-        let mut connections = WS_CONNECTIONS.write();
         let state = connections
             .entry(mint_url.clone())
             .or_insert_with(|| WsConnectionState {
@@ -538,7 +574,7 @@ pub async fn subscribe_to_quote(
             .subscriptions
             .insert(sub_id.clone(), quote_id.clone());
         state.websockets.insert(sub_id.clone(), ws);
-    }
+    });
     Ok(WsSubscription::new(mint_url, sub_id, rx))
 }
 
@@ -636,13 +672,12 @@ pub async fn subscribe_to_proof_states(
             "WebSocket connected for proof state subscription to {}",
             mint_url_for_onopen
         );
-        {
+        with_ws_connections(|connections| {
             // Registered at creation; see `subscribe_to_quote`.
-            let mut connections = WS_CONNECTIONS.write();
             if let Some(state) = connections.get_mut(&mint_url_for_onopen) {
                 state.connected = true;
             }
-        }
+        });
         let request = SubscribeRequest {
             jsonrpc: "2.0",
             method: "subscribe",
@@ -731,9 +766,8 @@ pub async fn subscribe_to_proof_states(
             },
         );
     });
-    {
+    with_ws_connections(|connections| {
         // Registered at creation; see `subscribe_to_quote`.
-        let mut connections = WS_CONNECTIONS.write();
         let state = connections
             .entry(mint_url.clone())
             .or_insert_with(|| WsConnectionState {
@@ -743,7 +777,7 @@ pub async fn subscribe_to_proof_states(
             });
         state.subscriptions.insert(sub_id.clone(), "proof_states".to_string());
         state.websockets.insert(sub_id.clone(), ws);
-    }
+    });
     Ok(WsSubscription::new(mint_url, sub_id, rx))
 }
 
@@ -980,7 +1014,9 @@ where
 pub async fn mint_supports_websocket(mint_url: &str) -> bool {
     let now = crate::platform::timestamp::now_millis() as f64;
     {
-        let cache = MINT_WS_SUPPORT_CACHE.read();
+        let cache = MINT_WS_SUPPORT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((timestamp, supports)) = cache.get(mint_url)
             && now - timestamp < MINT_WS_CACHE_TTL_MS {
                 return *supports;
@@ -988,7 +1024,8 @@ pub async fn mint_supports_websocket(mint_url: &str) -> bool {
     }
     let supports = fetch_mint_ws_support(mint_url).await;
     MINT_WS_SUPPORT_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(mint_url.to_string(), (now, supports));
     supports
 }

@@ -13,7 +13,6 @@
 //! subscription, the pattern the Dioxus docs prescribe for exactly this.
 
 use crate::utils::radio::RadioStation;
-use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 /// Millisecond clock. Gated on target arch (not the `web` feature) so host
@@ -78,8 +77,9 @@ impl CachedRadioList {
 }
 
 /// Cached pages by list key (`genre:{g}` / `search:{q}` / `favorites`).
-pub static RADIO_LIST_CACHE: GlobalSignal<HashMap<String, CachedRadioList>> =
-    Signal::global(HashMap::new);
+pub static RADIO_LIST_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, CachedRadioList>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Cache key for a genre page ("all" included).
 pub fn genre_key(genre: &str) -> String {
@@ -96,19 +96,26 @@ pub const FAVORITES_KEY: &str = "favorites";
 
 /// Non-subscribing cache read (see the module doc for why not `.read()`).
 pub fn peek(key: &str) -> Option<CachedRadioList> {
-    RADIO_LIST_CACHE.peek().get(key).cloned()
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
 }
 
 /// Store a completed page.
 pub fn store(key: &str, stations: Vec<RadioStation>, favorites_snapshot: Option<HashSet<String>>) {
-    RADIO_LIST_CACHE.write().insert(
-        key.to_string(),
-        CachedRadioList {
-            stations,
-            fetched_at_ms: now_millis(),
-            favorites_snapshot,
-        },
-    );
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.to_string(),
+            CachedRadioList {
+                stations,
+                fetched_at_ms: now_millis(),
+                favorites_snapshot,
+            },
+        );
 }
 
 /// Extend an existing entry with a pagination page (deduped by coordinate).
@@ -116,7 +123,7 @@ pub fn store(key: &str, stations: Vec<RadioStation>, favorites_snapshot: Option<
 /// network page hasn't landed yet) are left alone — the next completed
 /// fetch stores the full page.
 pub fn append_page(key: &str, more: &[RadioStation]) {
-    let mut cache = RADIO_LIST_CACHE.write();
+    let mut cache = RADIO_LIST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = cache.get_mut(key) else {
         return;
     };
@@ -134,7 +141,10 @@ pub fn append_page(key: &str, more: &[RadioStation]) {
 /// Clear everything (logout/user switch — called from
 /// `radio_favorites::reset`).
 pub fn clear_all() {
-    RADIO_LIST_CACHE.write().clear();
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 #[cfg(test)]

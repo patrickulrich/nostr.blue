@@ -936,7 +936,6 @@ fn ConversationView(
                             .iter()
                             .map(|(m, c)| (m.id(), c.clone()))
                             .collect();
-                        let delivery_map = dms::DM_DELIVERY_STATUS.read();
                         let (visible_range, hidden_earlier) =
                             crate::hooks::compute_chat_tail_window(all_msgs.len(), *visible_msg_limit.read());
                         let my_pubkey = auth_store::get_pubkey().unwrap_or_default();
@@ -981,7 +980,8 @@ fn ConversationView(
                                         })
                                         .unwrap_or_default();
                                     let delivery_rec = if is_mine {
-                                        delivery_map.get(&msg_id).cloned()
+                                        use crate::stores::entity_store::EntityStoreExt;
+                                        dms::DM_DELIVERY_STATUS.resolve().get_tracked(&msg_id)
                                     } else {
                                         None
                                     };

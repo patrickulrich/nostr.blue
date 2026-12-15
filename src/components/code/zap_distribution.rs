@@ -62,7 +62,7 @@ fn selected_pubkeys_with_lightning(
         })
     }
 
-    let profiles = PROFILE_CACHE.peek();
+    let profiles = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     pubkeys
         .iter()
         .filter_map(|pubkey| {

@@ -50,8 +50,11 @@ pub static CODE_BOUNTIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<St
 pub static CODE_REVIEWS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Vec<PersistedReview>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(REVIEW_CACHE_SIZE).unwrap())));
 /// Pages manifest cache (keyed by "pubkey:d_tag")
-pub static PAGES_MANIFESTS_CACHE: GlobalSignal<LruCache<String, SiteManifest>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PAGES_CACHE_SIZE).unwrap()));
+pub static PAGES_MANIFESTS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, SiteManifest>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PAGES_CACHE_SIZE).unwrap()))
+});
 /// User's own repositories (coordinate strings)
 pub static USER_REPOS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 /// User's own code snippets (event IDs)
@@ -102,7 +105,11 @@ pub fn cache_repo_events(events: &[NostrEvent]) {
 }
 
 pub fn get_cached_pages_manifest(key: &str) -> Option<SiteManifest> {
-    PAGES_MANIFESTS_CACHE.read().peek(key).cloned()
+    PAGES_MANIFESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .cloned()
 }
 
 pub fn cache_pages_manifest(manifest: SiteManifest) {
@@ -111,11 +118,16 @@ pub fn cache_pages_manifest(manifest: SiteManifest) {
     } else {
         manifest.pubkey.clone()
     };
-    PAGES_MANIFESTS_CACHE.write().put(key, manifest);
+    PAGES_MANIFESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, manifest);
 }
 
 pub fn cache_pages_manifests(manifests: &[SiteManifest]) {
-    let mut cache = PAGES_MANIFESTS_CACHE.write();
+    let mut cache = PAGES_MANIFESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for m in manifests {
         let key = if let Some(ref d) = m.d_tag {
             format!("{}:{}", m.pubkey, d)
@@ -434,15 +446,24 @@ fn persist_forked_repos() {
 }
 const README_CACHE_SIZE: usize = 50;
 /// README content cache (keyed by coordinate string)
-pub static README_CACHE: GlobalSignal<LruCache<String, String>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(README_CACHE_SIZE).unwrap()));
+pub static README_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, String>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(README_CACHE_SIZE).unwrap()))
+    });
 /// Get cached README content
 pub fn get_cached_readme(coordinate: &str) -> Option<String> {
-    README_CACHE.read().peek(coordinate).cloned()
+    README_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(coordinate)
+        .cloned()
 }
 /// Cache README content
 pub fn cache_readme(coordinate: &str, content: String) {
-    README_CACHE.write().put(coordinate.to_string(), content);
+    README_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(coordinate.to_string(), content);
 }
 /// Build filter for fetching repositories by author
 pub fn repo_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {
@@ -563,7 +584,14 @@ pub fn clear_caches() {
     STARRED_REPOS.write().clear();
     WATCHED_REPOS.write().clear();
     FORKED_REPOS.write().clear();
-    README_CACHE.write().clear();
+    PAGES_MANIFESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    README_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *CODE_INITIALIZED.write() = false;
 }
 

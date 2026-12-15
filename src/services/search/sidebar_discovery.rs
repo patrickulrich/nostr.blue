@@ -1,7 +1,6 @@
 use crate::platform::storage;
 use crate::services::trending::{get_trending_notes, TrendingNote};
 use crate::stores::{nostr_client, profiles, relay};
-use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::{
     Event,
     Filter,
@@ -524,7 +523,8 @@ fn generate_sparkline_days(label_created_at: u64) -> Vec<(Timestamp, Timestamp)>
 
 pub fn profile_display_name(pubkey: &str) -> String {
     profiles::PROFILE_CACHE
-        .peek()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(pubkey)
         .map(|profile| profile.get_display_name())
         .unwrap_or_else(|| crate::utils::truncate_pubkey(pubkey))
@@ -532,7 +532,8 @@ pub fn profile_display_name(pubkey: &str) -> String {
 
 pub fn profile_avatar(pubkey: &str) -> String {
     profiles::PROFILE_CACHE
-        .peek()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(pubkey)
         .map(|profile| profile.get_avatar_url())
         .unwrap_or_else(|| nostrblue_protocol::identicon::identicon_data_url(pubkey))

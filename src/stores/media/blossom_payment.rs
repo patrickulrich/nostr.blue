@@ -67,8 +67,9 @@ fn proof_key(server: &str, sha256: &str) -> String {
 /// pending upload/download task set this and waits on the proof map.
 pub static BLOSSOM_PAYMENT_PROMPT: GlobalSignal<Option<PaymentPrompt>> = Signal::global(|| None);
 /// Proofs submitted after successful payment, keyed by (server, sha256).
-static BLOSSOM_PAYMENT_PROOFS: GlobalSignal<HashMap<String, BlossomPaymentProof>> =
-    Signal::global(HashMap::new);
+static BLOSSOM_PAYMENT_PROOFS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, BlossomPaymentProof>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Guards against a malicious server looping pay→402→prompt: at most one
 /// prompt per (server, blob) per app session (a per-session prompt ledger).
 static ANSWERED_PROMPTS: GlobalSignal<std::collections::HashSet<String>> =
@@ -91,7 +92,8 @@ pub fn prompt_for_payment(prompt: PaymentPrompt) -> bool {
 pub fn submit_proof(server: &str, sha256: &str, proof: BlossomPaymentProof) {
     ANSWERED_PROMPTS.write().insert(proof_key(server, sha256));
     BLOSSOM_PAYMENT_PROOFS
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(proof_key(server, sha256), proof);
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
 }
@@ -105,7 +107,10 @@ pub fn dismiss_prompt() {
 /// answer records on logout so bearer payment proofs never leak across accounts.
 pub fn reset() {
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
-    BLOSSOM_PAYMENT_PROOFS.write().clear();
+    BLOSSOM_PAYMENT_PROOFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     ANSWERED_PROMPTS.write().clear();
 }
 
@@ -120,7 +125,10 @@ pub(crate) mod account_reset_test_hooks {
             requests: Vec::new(),
             reason: None,
         });
-        BLOSSOM_PAYMENT_PROOFS.write().insert(
+        BLOSSOM_PAYMENT_PROOFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
             "https://blossom.example|seed".to_string(),
             BlossomPaymentProof {
                 method: "lightning".to_string(),
@@ -134,7 +142,10 @@ pub(crate) mod account_reset_test_hooks {
 
     pub fn is_cleared() -> bool {
         BLOSSOM_PAYMENT_PROMPT.peek().is_none()
-            && BLOSSOM_PAYMENT_PROOFS.peek().is_empty()
+            && BLOSSOM_PAYMENT_PROOFS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && ANSWERED_PROMPTS.peek().is_empty()
     }
 }
@@ -146,7 +157,11 @@ pub async fn wait_for_proof(server: &str, sha256: &str) -> Option<BlossomPayment
     let key = proof_key(server, sha256);
     let deadline = crate::platform::timestamp::now_secs() + PAYMENT_WAIT_SECS;
     loop {
-        if let Some(proof) = BLOSSOM_PAYMENT_PROOFS.write().remove(&key) {
+        if let Some(proof) = BLOSSOM_PAYMENT_PROOFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
             return Some(proof);
         }
         if crate::platform::timestamp::now_secs() >= deadline

@@ -453,7 +453,9 @@ pub async fn fetch_group_notes(
         .filter_map(|e| parse_group_note(&e))
         .collect();
     {
-        let mut cache = GROUP_NOTES_CACHE.write();
+        let mut cache = GROUP_NOTES_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for note in &notes {
             cache.put(note.id.clone(), note.clone());
         }

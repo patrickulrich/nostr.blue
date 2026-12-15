@@ -184,7 +184,8 @@ pub(super) async fn deliver_nip17_rumor(
         }
     }
     if let Some(rid) = rumor_id {
-        DM_DELIVERY_STATUS.write().insert(
+        use crate::stores::entity_store::EntityStoreExt;
+        DM_DELIVERY_STATUS.resolve().insert_entry(
             rid,
             DmDeliveryRecord {
                 status: DmDeliveryStatus::Sending,
@@ -282,10 +283,14 @@ pub(super) async fn deliver_nip17_rumor(
                 .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
         )
     };
-    if let Some(rid) = rumor_id
-        && let Some(rec) = DM_DELIVERY_STATUS.write().get_mut(&rid) {
+    if let Some(rid) = rumor_id {
+        use crate::stores::entity_store::EntityStoreExt;
+        let store = DM_DELIVERY_STATUS.resolve();
+        if let Some(mut rec) = store.peek_entry(&rid) {
             rec.status = final_status.clone();
+            store.insert_entry(rid, rec);
         }
+    }
 
     match optimistic {
         Some((message, key)) => {
@@ -374,10 +379,10 @@ pub async fn send_dm_full(
 /// Retry sending a previously failed or partial outgoing DM rumor, preserving
 /// original rumor kind & tags (including NIP-17 kind-15 encrypted media).
 pub async fn retry_dm(rumor_id: EventId) -> Result<PublishResult, String> {
+    use crate::stores::entity_store::EntityStoreExt;
     let rec = DM_DELIVERY_STATUS
-        .peek()
-        .get(&rumor_id)
-        .cloned()
+        .resolve()
+        .peek_entry(&rumor_id)
         .ok_or_else(|| "Original message delivery record not found".to_string())?;
     if let Some(saved_rumor) = rec.rumor {
         let delivery = resolve_nip17_delivery(&rec.conversation_key).await?;

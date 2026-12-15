@@ -43,6 +43,10 @@ pub fn mint_requires_auth(mint_url: &str) -> bool {
 pub fn clear_mint_auth_state(mint_url: &str) {
     MINT_AUTH_STATES.write().remove(mint_url);
 }
+/// Clear all cached mint auth states (JWTs / refresh tokens) on logout.
+pub fn clear_all_mint_auth_states() {
+    MINT_AUTH_STATES.write().clear();
+}
 /// Auth state for a single mint
 #[derive(Clone, Default)]
 pub struct MintAuthState {

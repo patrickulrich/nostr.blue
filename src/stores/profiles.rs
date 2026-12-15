@@ -149,11 +149,12 @@ impl Profile {
         nostrblue_protocol::identicon::identicon_data_url(&self.pubkey)
     }
 }
-/// Global signal to cache profiles (pubkey -> Profile)
 /// LRU cache with max capacity of 5000 profiles to prevent unbounded memory growth
 /// Increased from 1000 to better serve power users who follow many accounts
-pub static PROFILE_CACHE: GlobalSignal<LruCache<String, Profile>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(5000).unwrap()));
+pub static PROFILE_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Profile>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(5000).unwrap()))
+    });
 /// O(1) per-pubkey reactive profile registry backed by `SelectorScope::hash_child_unmapped`.
 /// Components using [`get_profile_tracked`] re-render ONLY when their specific
 /// pubkey's metadata changes, avoiding O(N×M) wakeups on `PROFILE_CACHE_VERSION`.
@@ -166,6 +167,23 @@ fn mirror_profile_to_registry(profile: &Profile) {
         PROFILE_REGISTRY
             .resolve()
             .insert_entry(profile.pubkey.clone(), profile.clone());
+    }
+}
+
+/// Clear in-memory profile caches on account switch / logout.
+pub fn clear_cache() {
+    use crate::stores::entity_store::EntityStoreExt;
+    PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PROFILE_EXHAUSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        PROFILE_REGISTRY.resolve().clear_entries();
+        bump_cache_version();
     }
 }
 /// Bumped every time a profile is inserted into `PROFILE_CACHE` (or a
@@ -209,8 +227,9 @@ const PROFILE_EXHAUSTED_MAX_ATTEMPTS: u8 = 2;
 /// don't hammer the indexers for pubkeys that genuinely have no kind 0 (and
 /// still retry later in case of a race or a late publish) — a dead-list
 /// with bounded attempts.
-pub static PROFILE_EXHAUSTED: GlobalSignal<HashMap<String, (u8, instant::Instant)>> =
-    Signal::global(HashMap::new);
+pub static PROFILE_EXHAUSTED: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, (u8, instant::Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Pubkeys whose last batch lookup errored specifically because no indexer
 /// relay was connected yet (cold start racing the TLS handshakes). Kept so
 /// the recovery hook in `nip65::fetch_events_from_indexers` can re-enqueue
@@ -267,7 +286,9 @@ const PROFILE_BATCH_NETWORK_BUDGET_MS: u32 = 15_000;
 /// `dioxus-signals-0.7.9/src/global/mod.rs:100` that occurs when `.peek()`
 /// and `.write()` overlap on the same signal.
 pub fn bump_cache_version() {
-    PROFILE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));
+    if dioxus_core::Runtime::try_current().is_some() {
+        PROFILE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));
+    }
 }
 /// Increment the queue version (same `with_mut` discipline as
 /// [`bump_cache_version`], for the same borrow-aliasing reason).
@@ -277,7 +298,8 @@ pub fn bump_queue_version() {
 /// Returns true if a pubkey is within its exhaustion cooldown (too many
 /// failed indexer fetches recently) and should not be re-queued.
 pub fn is_profile_exhausted(pubkey: &str) -> bool {
-    if let Some((attempts, last)) = PROFILE_EXHAUSTED.peek().get(pubkey)
+    let exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((attempts, last)) = exh.get(pubkey)
         && *attempts >= PROFILE_EXHAUSTED_MAX_ATTEMPTS
             && last.elapsed() < PROFILE_EXHAUSTED_COOLDOWN
         {
@@ -288,7 +310,7 @@ pub fn is_profile_exhausted(pubkey: &str) -> bool {
 /// Bump the exhaustion counter for pubkeys whose metadata was not returned by
 /// the indexers. Clears the entry for pubkeys that *were* found.
 fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = String>) {
-    let mut exh = PROFILE_EXHAUSTED.write();
+    let mut exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let now = instant::Instant::now();
     for pk in found {
         exh.remove(pk);
@@ -317,7 +339,7 @@ fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = St
 /// set, not genuinely missing metadata (issue #374). The periodic sweep
 /// (`start_profile_sweep`) re-enqueues the still-missing pubkeys.
 pub fn reset_profile_exhaustion() {
-    let mut exh = PROFILE_EXHAUSTED.write();
+    let mut exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let cleared = exh.len();
     exh.clear();
     if cleared > 0 {
@@ -449,7 +471,8 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
 /// Get a profile from cache only (synchronous, untracked)
 pub fn get_profile(pubkey: &str) -> Option<nostr::nips::nip01::Metadata> {
     PROFILE_CACHE
-        .peek()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(pubkey)
         .map(profile_to_metadata)
 }
@@ -469,7 +492,12 @@ pub fn get_profile_tracked(pubkey: &str) -> Option<nostr::nips::nip01::Metadata>
 /// Returns cached profile immediately if available (even if stale),
 /// and spawns a background refresh if stale
 pub async fn fetch_profile(pubkey: String) -> Result<Profile, String> {
-    if let Some(cached_profile) = PROFILE_CACHE.peek().peek(&pubkey).cloned() {
+    if let Some(cached_profile) = PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&pubkey)
+        .cloned()
+    {
         // `needs_revalidation` (not raw insertion age): a DB-warmed entry
         // whose source event is older than the TTL must refresh in the
         // background even though it was just inserted.
@@ -799,25 +827,26 @@ pub fn cache_profile(pubkey: &str, metadata: &Metadata, event_created_at: Option
     let mut profile = metadata_to_profile(pubkey.to_string(), metadata);
     profile.event_created_at = event_created_at;
     PROFILE_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(profile.pubkey.clone(), profile.clone());
     mirror_profile_to_registry(&profile);
-    PROFILE_EXHAUSTED.write().remove(pubkey);
+    PROFILE_EXHAUSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(pubkey);
     bump_cache_version();
 }
 
 /// Evict a single profile from `PROFILE_CACHE` and `PROFILE_REGISTRY` (e.g., on
-/// NIP-62 request-to-vanish). No-op if called outside a Dioxus runtime.
+/// NIP-62 request-to-vanish).
 pub fn evict_profile(pubkey: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
-        return;
-    }
-    let removed = if PROFILE_CACHE.peek().peek(pubkey).is_some() {
-        PROFILE_CACHE.write().pop(pubkey).is_some()
-    } else {
-        false
-    };
-    {
+    let removed = PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(pubkey)
+        .is_some();
+    if dioxus_core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
         let key = pubkey.to_string();
         PROFILE_REGISTRY.resolve().remove_entry(&key);
@@ -831,25 +860,30 @@ pub fn evict_profile(pubkey: &str) {
 /// `PROFILE_REGISTRY` (newest-wins by `event_created_at`). Called by the
 /// central `event_cache::ingest_event` funnel on the Dioxus runtime.
 pub fn upsert_profile_from_event(event: &Event) {
-    if event.kind != Kind::Metadata || dioxus_core::Runtime::try_current().is_none() {
+    if event.kind != Kind::Metadata {
         return;
     }
     let Ok(profile) = parse_profile_event(event) else {
         return;
     };
     let incoming_ts = event.created_at.as_secs();
-    let is_stale = PROFILE_CACHE
-        .peek()
-        .peek(&profile.pubkey)
-        .and_then(|cur| cur.event_created_at)
-        .is_some_and(|cur_ts| cur_ts > incoming_ts);
-    if is_stale {
-        return;
+    {
+        let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let is_stale = cache
+            .peek(&profile.pubkey)
+            .and_then(|cur| cur.event_created_at)
+            .is_some_and(|cur_ts| cur_ts > incoming_ts);
+        if is_stale {
+            return;
+        }
+        cache.put(profile.pubkey.clone(), profile.clone());
     }
     let pubkey = profile.pubkey.clone();
-    PROFILE_CACHE.write().put(pubkey.clone(), profile.clone());
     mirror_profile_to_registry(&profile);
-    PROFILE_EXHAUSTED.write().remove(&pubkey);
+    PROFILE_EXHAUSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pubkey);
     bump_cache_version();
 }
 
@@ -968,21 +1002,23 @@ fn incoming_replaces(incoming: Option<u64>, incumbent: Option<u64>) -> bool {
 fn upsert_profile_newest_wins(profile: &Profile) -> Profile {
     // Scoped read: the guard must drop before `put` (`bump_cache_version`
     // documents the `AlreadyBorrowed` hazard of overlapping the two).
-    let incumbent = PROFILE_CACHE.peek().peek(&profile.pubkey).cloned();
-    match incumbent {
-        Some(existing)
-            if !incoming_replaces(profile.event_created_at, existing.event_created_at) =>
-        {
-            existing
+    let winner = {
+        let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let incumbent = cache.peek(&profile.pubkey).cloned();
+        match incumbent {
+            Some(existing)
+                if !incoming_replaces(profile.event_created_at, existing.event_created_at) =>
+            {
+                return existing;
+            }
+            _ => {
+                cache.put(profile.pubkey.clone(), profile.clone());
+                profile.clone()
+            }
         }
-        _ => {
-            PROFILE_CACHE
-                .write()
-                .put(profile.pubkey.clone(), profile.clone());
-            mirror_profile_to_registry(profile);
-            profile.clone()
-        }
-    }
+    };
+    mirror_profile_to_registry(&winner);
+    winner
 }
 
 /// Guarded cache write for search/typeahead-ingested profiles. Returns
@@ -994,10 +1030,11 @@ pub fn cache_profile_search_result(
     metadata: &Metadata,
     event_created_at: Option<u64>,
 ) -> bool {
-    // The comparison holds a read guard — scope it so it is dropped before
-    // the write (`bump_cache_version` documents the `AlreadyBorrowed`
-    // hazard of overlapping the two).
-    let existing = PROFILE_CACHE.peek().peek(pubkey).cloned();
+    let existing = PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(pubkey)
+        .cloned();
     if !should_cache_search_result(metadata, event_created_at, existing.as_ref()) {
         return false;
     }
@@ -1021,10 +1058,7 @@ pub fn mark_profile_revalidated(pubkey: &str) {
 /// `last_revalidated_at` silently without bumping `PROFILE_CACHE_VERSION` or
 /// dirtying reactive subscribers (no rendered profile fields changed).
 pub fn mark_profiles_revalidated(pubkeys: impl IntoIterator<Item = String>) {
-    // No UI component reads `PROFILE_CACHE` reactively (all UI readers use
-    // O(1) `PROFILE_REGISTRY` via `get_*_tracked`), and we deliberately do not
-    // bump `PROFILE_CACHE_VERSION` since no rendered profile fields changed.
-    let mut cache = PROFILE_CACHE.write();
+    let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pubkey in pubkeys {
         if let Some(profile) = cache.get_mut(&pubkey) {
             profile.last_revalidated_at = Some(Utc::now());
@@ -1124,7 +1158,11 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
 /// For reactive UI rendering, use [`get_cached_profile_tracked`] (O(1) per-pubkey
 /// subscription via `PROFILE_REGISTRY`) instead.
 pub fn get_cached_profile(pubkey: &str) -> Option<Profile> {
-    PROFILE_CACHE.peek().peek(pubkey).cloned()
+    PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(pubkey)
+        .cloned()
 }
 
 /// Get a full `Profile` reactively with O(1) per-pubkey tracking via
@@ -1197,7 +1235,7 @@ pub async fn fetch_profiles_batch_native(
     let mut settled: HashSet<PublicKey> = HashSet::new();
     let mut missing = Vec::new();
     {
-        let cache = PROFILE_CACHE.peek();
+        let cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for &pk in &pubkeys {
             let pk_str = pk.to_string();
             if let Some(cached) = cache.peek(&pk_str) {
@@ -1506,7 +1544,12 @@ pub async fn sweep_profiles() {
     }
     let mut enqueued = 0u32;
     for pk in &feed_pubkeys {
-        if PROFILE_CACHE.peek().peek(pk).is_none() {
+        let missing = PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(pk)
+            .is_none();
+        if missing {
             queue_profile_request(pk.clone());
             enqueued += 1;
         }
@@ -1514,23 +1557,19 @@ pub async fn sweep_profiles() {
     // Clear exhausted entries whose cooldown has elapsed so they become
     // retryable for the next drain cycle.
     let now = instant::Instant::now();
-    let expired: Vec<String> = PROFILE_EXHAUSTED
-        .peek()
-        .iter()
-        .filter(|(_, (attempts, last))| {
-            *attempts >= PROFILE_EXHAUSTED_MAX_ATTEMPTS
-                && now.duration_since(*last) >= PROFILE_EXHAUSTED_COOLDOWN
-        })
-        .map(|(pk, _)| pk.clone())
-        .collect();
-    if !expired.is_empty() {
-        let mut exh = PROFILE_EXHAUSTED.write();
-        for pk in &expired {
-            exh.remove(pk);
-        }
+    let expired_count = {
+        let mut exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
+        let before = exh.len();
+        exh.retain(|_, (attempts, last)| {
+            !(*attempts >= PROFILE_EXHAUSTED_MAX_ATTEMPTS
+                && now.duration_since(*last) >= PROFILE_EXHAUSTED_COOLDOWN)
+        });
+        before.saturating_sub(exh.len())
+    };
+    if expired_count > 0 {
         log::debug!(
             "sweep_profiles: cleared {} expired exhausted entries",
-            expired.len()
+            expired_count
         );
     }
     if enqueued > 0 {
@@ -1695,11 +1734,15 @@ mod tests {
         stale.fetched_at = Utc::now();
         stale.event_created_at = Some(days_before_now(30).timestamp() as u64);
         assert!(stale.needs_revalidation());
-        PROFILE_CACHE.write().put(pubkey.clone(), stale);
+        PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(pubkey.clone(), stale);
         // A completed check (found-something or found-nothing) stamps:
         mark_profile_revalidated(&pubkey);
         let stamped = PROFILE_CACHE
-            .read()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .peek(&pubkey)
             .cloned()
             .expect("cache entry present");
@@ -1707,7 +1750,11 @@ mod tests {
         assert!(!stamped.needs_revalidation());
         // Unknown pubkeys are a no-op (no panic, no phantom entry).
         mark_profile_revalidated("stamp-test-unknown");
-        assert!(PROFILE_CACHE.read().peek("stamp-test-unknown").is_none());
+        assert!(PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek("stamp-test-unknown")
+            .is_none());
     }
 
     #[test]

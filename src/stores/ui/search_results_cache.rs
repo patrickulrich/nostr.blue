@@ -7,8 +7,8 @@
 
 use crate::services::content_search::ContentSearchResult;
 use crate::services::profile_search::ProfileSearchResult;
-use dioxus::prelude::*;
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use crate::platform::timestamp::now_secs;
 
 /// Cache TTL in seconds.
@@ -23,8 +23,8 @@ pub struct CachedTabResults {
     pub cached_at: u64,
 }
 
-pub static SEARCH_RESULTS_CACHE: GlobalSignal<HashMap<String, CachedTabResults>> =
-    Signal::global(HashMap::new);
+pub static SEARCH_RESULTS_CACHE: LazyLock<Mutex<HashMap<String, CachedTabResults>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cache_key(query: &str, tab: &str) -> String {
     format!("{}\u{1}{}", query.to_lowercase(), tab)
@@ -32,7 +32,7 @@ fn cache_key(query: &str, tab: &str) -> String {
 
 /// Fetch fresh cached results for (query, tab), if any.
 pub fn get_cached(query: &str, tab: &str) -> Option<CachedTabResults> {
-    let cache = SEARCH_RESULTS_CACHE.peek();
+    let cache = SEARCH_RESULTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get(&cache_key(query, tab))?;
     if now_secs().saturating_sub(entry.cached_at) > TTL_SECS {
         return None;
@@ -43,7 +43,7 @@ pub fn get_cached(query: &str, tab: &str) -> Option<CachedTabResults> {
 /// Store results for (query, tab), evicting beyond `MAX_ENTRIES` (oldest
 /// `cached_at` first).
 pub fn store(query: &str, tab: &str, content: Vec<ContentSearchResult>, profiles: Vec<ProfileSearchResult>) {
-    let mut cache = SEARCH_RESULTS_CACHE.write();
+    let mut cache = SEARCH_RESULTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= MAX_ENTRIES && !cache.contains_key(&cache_key(query, tab))
         && let Some(oldest_key) = cache
             .iter()
@@ -64,7 +64,7 @@ pub fn store(query: &str, tab: &str, content: Vec<ContentSearchResult>, profiles
 
 /// Invalidate all cached results (e.g. on logout).
 pub fn invalidate_all() {
-    SEARCH_RESULTS_CACHE.write().clear();
+    SEARCH_RESULTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]

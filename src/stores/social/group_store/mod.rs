@@ -4,6 +4,7 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,6 +15,7 @@ use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 
 pub const KIND_GROUP_METADATA: u16 = 39000;
 pub const KIND_GROUP_ADMINS: u16 = 39001;
@@ -191,40 +193,40 @@ pub enum GroupMembershipStatus {
     NotInGroup,
 }
 
-const GROUPS_CACHE: GlobalSignal<LruCache<String, Group>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(GROUP_CACHE_SIZE).unwrap()));
+static GROUPS_CACHE: LazyLock<Mutex<LruCache<String, Group>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(GROUP_CACHE_SIZE).unwrap())));
 
-const MESSAGES_CACHE: GlobalSignal<LruCache<String, GroupMessage>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(MESSAGE_CACHE_SIZE).unwrap()));
+static MESSAGES_CACHE: LazyLock<Mutex<LruCache<String, GroupMessage>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(MESSAGE_CACHE_SIZE).unwrap())));
 
-const GROUP_MEMBERS_CACHE: GlobalSignal<HashMap<String, HashSet<String>>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_MEMBERS_CACHE: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const GROUP_ADMINS_CACHE: GlobalSignal<HashMap<String, Vec<GroupAdmin>>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_ADMINS_CACHE: GlobalEntityStore<String, Vec<GroupAdmin>> =
+    Global::new(|| EntityMap::new(GROUP_CACHE_SIZE));
 
-const GROUP_MEMBERSHIP_CACHE: GlobalSignal<HashMap<String, GroupMembershipStatus>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_MEMBERSHIP_CACHE: LazyLock<Mutex<HashMap<String, GroupMembershipStatus>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub static GROUPS_LOADING: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static GROUP_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
-const PREVIOUS_EVENTS_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
-    GlobalSignal::new(HashMap::new);
+static PREVIOUS_EVENTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const GROUP_ROLES_CACHE: GlobalSignal<HashMap<String, Vec<GroupRole>>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_ROLES_CACHE: GlobalEntityStore<String, Vec<GroupRole>> =
+    Global::new(|| EntityMap::new(GROUP_CACHE_SIZE));
 
-const GROUP_JOIN_REQUESTS_CACHE: GlobalSignal<HashMap<String, Vec<JoinRequest>>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_JOIN_REQUESTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<JoinRequest>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const MUTED_GROUPS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
+static MUTED_GROUPS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 
-const GROUP_PINNED_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
-    GlobalSignal::new(HashMap::new);
+static GROUP_PINNED_CACHE: GlobalEntityStore<String, Vec<String>> =
+    Global::new(|| EntityMap::new(GROUP_CACHE_SIZE));
 
-const GROUP_NOTES_CACHE: GlobalSignal<LruCache<String, GroupNote>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(200).unwrap()));
+static GROUP_NOTES_CACHE: LazyLock<Mutex<LruCache<String, GroupNote>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(200).unwrap())));
 
 /// Reset the account-scoped group state (logout): the membership cache, the
 /// muted-groups list, the pinned-groups cache and the initialized flag, so the
@@ -232,10 +234,15 @@ const GROUP_NOTES_CACHE: GlobalSignal<LruCache<String, GroupNote>> =
 /// group-content caches (admins, roles, notes, ...) are keyed by group and
 /// stay.
 pub fn reset_account_state() {
-    GROUP_MEMBERSHIP_CACHE.write().clear();
-    MUTED_GROUPS.write().clear();
-    GROUP_PINNED_CACHE.write().clear();
-    *GROUP_INITIALIZED.write() = false;
+    GROUP_MEMBERSHIP_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        MUTED_GROUPS.write().clear();
+        GROUP_PINNED_CACHE.resolve().clear_entries();
+        *GROUP_INITIALIZED.write() = false;
+    }
 }
 
 /// Hooks for the `account_reset` registry contract test: seed every signal
@@ -248,19 +255,23 @@ pub(crate) mod account_reset_test_hooks {
     pub(crate) fn seed() {
         let group = "wss://groups.example'abc";
         GROUP_MEMBERSHIP_CACHE
-            .write()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(group.to_string(), GroupMembershipStatus::Member);
         MUTED_GROUPS.write().insert(group.to_string());
         GROUP_PINNED_CACHE
-            .write()
-            .insert(group.to_string(), vec!["note-id".to_string()]);
+            .resolve()
+            .insert_entry(group.to_string(), vec!["note-id".to_string()]);
         *GROUP_INITIALIZED.write() = true;
     }
 
     pub(crate) fn is_cleared() -> bool {
-        GROUP_MEMBERSHIP_CACHE.read().is_empty()
+        GROUP_MEMBERSHIP_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
             && MUTED_GROUPS.read().is_empty()
-            && GROUP_PINNED_CACHE.read().is_empty()
+            && GROUP_PINNED_CACHE.resolve().snapshot_entries().is_empty()
             && !*GROUP_INITIALIZED.read()
     }
 }
@@ -283,11 +294,14 @@ pub fn group_id_from_parts(relay_url: &str, group_id: &str) -> String {
 
 pub fn cache_group(group: &Group) {
     let key = group_id_from_parts(&group.relay_url, &group.id);
-    GROUPS_CACHE.write().put(key, group.clone());
+    GROUPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, group.clone());
 }
 
 pub fn cache_groups(groups: &[Group]) {
-    let mut cache = GROUPS_CACHE.write();
+    let mut cache = GROUPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for group in groups {
         let key = group_id_from_parts(&group.relay_url, &group.id);
         cache.put(key, group.clone());
@@ -296,13 +310,17 @@ pub fn cache_groups(groups: &[Group]) {
 
 pub fn get_cached_group(relay_url: &str, group_id: &str) -> Option<Group> {
     let key = group_id_from_parts(relay_url, group_id);
-    GROUPS_CACHE.read().peek(&key).cloned()
+    GROUPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&key)
+        .cloned()
 }
 
 
 
 pub fn cache_messages(msgs: &[GroupMessage]) {
-    let mut cache = MESSAGES_CACHE.write();
+    let mut cache = MESSAGES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for msg in msgs {
         cache.put(msg.id.clone(), msg.clone());
     }
@@ -310,35 +328,46 @@ pub fn cache_messages(msgs: &[GroupMessage]) {
 
 pub fn cache_members(relay_url: &str, group_id: &str, members: HashSet<String>) {
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_MEMBERS_CACHE.write().insert(key, members);
+    GROUP_MEMBERS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, members);
 }
 
 pub fn get_cached_members(relay_url: &str, group_id: &str) -> HashSet<String> {
     let key = group_id_from_parts(relay_url, group_id);
     GROUP_MEMBERS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned()
         .unwrap_or_default()
 }
 
 pub fn cache_admins(relay_url: &str, group_id: &str, admins: Vec<GroupAdmin>) {
-    let key = group_id_from_parts(relay_url, group_id);
-    GROUP_ADMINS_CACHE.write().insert(key, admins);
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = group_id_from_parts(relay_url, group_id);
+        GROUP_ADMINS_CACHE.resolve().insert_entry(key, admins);
+    }
 }
 
 pub fn get_cached_admins(relay_url: &str, group_id: &str) -> Vec<GroupAdmin> {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
     let key = group_id_from_parts(relay_url, group_id);
     GROUP_ADMINS_CACHE
-        .read()
-        .get(&key)
-        .cloned()
+        .resolve()
+        .get_tracked(&key)
         .unwrap_or_default()
 }
 
 pub fn cache_membership(relay_url: &str, group_id: &str, status: GroupMembershipStatus) {
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_MEMBERSHIP_CACHE.write().insert(key, status);
+    GROUP_MEMBERSHIP_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, status);
 }
 
 
@@ -362,7 +391,9 @@ pub fn get_admin_permissions(
 
 pub fn track_previous_event(relay_url: &str, group_id: &str, event_id: &str) {
     let key = group_id_from_parts(relay_url, group_id);
-    let mut cache = PREVIOUS_EVENTS_CACHE.write();
+    let mut cache = PREVIOUS_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let entries = cache.entry(key).or_default();
     if !entries.contains(&event_id.to_string()) {
         entries.push(event_id.to_string());
@@ -374,7 +405,9 @@ pub fn track_previous_event(relay_url: &str, group_id: &str, event_id: &str) {
 
 pub fn get_previous_refs(relay_url: &str, group_id: &str, count: usize) -> Vec<String> {
     let key = group_id_from_parts(relay_url, group_id);
-    let cache = PREVIOUS_EVENTS_CACHE.read();
+    let cache = PREVIOUS_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .get(&key)
         .map(|entries| {
@@ -511,28 +544,48 @@ pub fn parse_group_roles(event: &NostrEvent) -> Vec<GroupRole> {
 }
 
 pub fn cache_roles(relay_url: &str, group_id: &str, roles: Vec<GroupRole>) {
-    let key = group_id_from_parts(relay_url, group_id);
-    GROUP_ROLES_CACHE.write().insert(key, roles);
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = group_id_from_parts(relay_url, group_id);
+        GROUP_ROLES_CACHE.resolve().insert_entry(key, roles);
+    }
 }
 
 pub fn get_cached_roles(relay_url: &str, group_id: &str) -> Vec<GroupRole> {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_ROLES_CACHE.read().get(&key).cloned().unwrap_or_default()
+    GROUP_ROLES_CACHE
+        .resolve()
+        .get_tracked(&key)
+        .unwrap_or_default()
 }
 
 pub fn cache_join_requests(relay_url: &str, group_id: &str, requests: Vec<JoinRequest>) {
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_JOIN_REQUESTS_CACHE.write().insert(key, requests);
+    GROUP_JOIN_REQUESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, requests);
 }
 
 pub fn get_cached_join_requests(relay_url: &str, group_id: &str) -> Vec<JoinRequest> {
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_JOIN_REQUESTS_CACHE.read().get(&key).cloned().unwrap_or_default()
+    GROUP_JOIN_REQUESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub fn ignore_join_request(relay_url: &str, group_id: &str, request_id: &str) {
     let key = group_id_from_parts(relay_url, group_id);
-    if let Some(requests) = GROUP_JOIN_REQUESTS_CACHE.write().get_mut(&key) {
+    if let Some(requests) = GROUP_JOIN_REQUESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&key)
+    {
         requests.retain(|r| r.id != request_id);
     }
 }
@@ -553,13 +606,21 @@ pub fn toggle_group_mute(relay_url: &str, group_id: &str) {
 }
 
 pub fn cache_pinned(relay_url: &str, group_id: &str, pinned: Vec<String>) {
-    let key = group_id_from_parts(relay_url, group_id);
-    GROUP_PINNED_CACHE.write().insert(key, pinned);
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = group_id_from_parts(relay_url, group_id);
+        GROUP_PINNED_CACHE.resolve().insert_entry(key, pinned);
+    }
 }
 
 pub fn get_cached_pinned(relay_url: &str, group_id: &str) -> Vec<String> {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
     let key = group_id_from_parts(relay_url, group_id);
-    GROUP_PINNED_CACHE.read().get(&key).cloned().unwrap_or_default()
+    GROUP_PINNED_CACHE
+        .resolve()
+        .get_tracked(&key)
+        .unwrap_or_default()
 }
 
 pub fn toggle_pin_message(relay_url: &str, group_id: &str, event_id: &str) {

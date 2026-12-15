@@ -110,7 +110,8 @@ pub async fn create_payment_request(
     let request_string = request.to_string();
     if let Some(ref info) = nostr_info {
         PENDING_PAYMENT_REQUESTS
-            .write()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(request_id, info.clone());
     }
     log::info!(
@@ -435,7 +436,8 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     log::info!("Waiting for Nostr payment for request: {}", request_id);
     *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::WaitingForPayment);
     let wait_info = PENDING_PAYMENT_REQUESTS
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&request_id)
         .cloned()
         .ok_or("No pending request found for this ID")?;
@@ -460,7 +462,12 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     .map_err(|e| format!("Failed to subscribe: {e}"))?;
     // A request can be cancelled while no payment ever arrives, so the
     // check runs between events too, not only on each one.
-    let cancelled = || !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id);
+    let cancelled = || {
+        !PENDING_PAYMENT_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&request_id)
+    };
     let (paid, end) = payment_watch
         .wait_polling(
             std::time::Duration::from_secs(timeout_secs),
@@ -515,19 +522,29 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     // The REQ is closed here whatever happened.
     payment_watch.close().await;
 
-    if !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id) {
+    if !PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&request_id)
+    {
         return Err(PAYMENT_CANCELLED_MSG.to_string());
     }
     match (paid, end) {
         (Some(amount), _) => {
             *PAYMENT_REQUEST_PROGRESS.write() =
                 Some(PaymentRequestProgress::Received { amount });
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Ok(amount)
         }
         (_, WatchEnd::TimedOut) => {
             *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Err("Timeout waiting for payment".to_string())
         }
         // The stream ended, or the request was removed while a late
@@ -536,7 +553,10 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
             *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Error {
                 message: "Connection closed".to_string(),
             });
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Err("Connection closed while waiting for payment".to_string())
         }
     }
@@ -592,7 +612,10 @@ async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Resul
 }
 /// Cancel waiting for a payment request
 pub fn cancel_payment_request(request_id: &str) {
-    PENDING_PAYMENT_REQUESTS.write().remove(request_id);
+    PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(request_id);
     *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
 }
 /// Alias for API compatibility

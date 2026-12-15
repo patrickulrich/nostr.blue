@@ -77,7 +77,8 @@ async fn fetch_my_existing_pin_boards(d_tag: &str) -> Vec<String> {
     // Cache scan first (pins are keyed by event id, so scan values).
     if let Some(pubkey) = crate::stores::auth_store::get_pubkey() {
         let cached = PINS_CACHE
-            .read()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(_, pin)| pin.pubkey == pubkey && pin.d_tag == d_tag)
             .map(|(_, pin)| pin.board_addresses.clone());

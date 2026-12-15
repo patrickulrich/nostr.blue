@@ -547,7 +547,8 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                                 raw_metadata_json: None,
                             };
                             profiles::PROFILE_CACHE
-                                .write()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .put(meta.pubkey.clone(), profile);
                         }
 

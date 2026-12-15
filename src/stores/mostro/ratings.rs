@@ -154,25 +154,46 @@ pub fn rating_filter_batch(
 /// with a real `lru::LruCache` that tracks access order properly.
 const MAX_CACHE: usize = 500;
 
-/// Global reactive cache: hex master pubkey → Rating.
-///
-/// Read with `RATINGS.read().peek(&hex)` (immutable, doesn't touch LRU
-/// order) or `get_rating(&hex)` (helper that does the same). For
-/// iteration, use `RATINGS.read().iter()`.
-pub static RATINGS: GlobalSignal<lru::LruCache<String, Rating>> =
-    Signal::global(|| lru::LruCache::new(std::num::NonZeroUsize::new(MAX_CACHE).unwrap()));
+/// Newtype around `mostro_core::Rating` adding `PartialEq` so `RATINGS`
+/// can live in an O(1) per-pubkey [`GlobalEntityStore`].
+#[derive(Clone, Debug)]
+pub struct CachedRating(pub Rating);
 
-/// Insert a rating into the cache. `LruCache::put` handles automatic
-/// LRU eviction when the capacity is exceeded — no manual eviction
-/// logic needed (unlike the previous HashMap implementation).
-pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
-    RATINGS.write().put(pubkey_hex, rating);
+impl PartialEq for CachedRating {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_reviews == other.0.total_reviews
+            && self.0.total_rating.to_bits() == other.0.total_rating.to_bits()
+            && self.0.last_rating == other.0.last_rating
+            && self.0.max_rate == other.0.max_rate
+            && self.0.min_rate == other.0.min_rate
+            && self.0.since == other.0.since
+    }
 }
 
+/// Global O(1) per-pubkey reactive cache: hex master pubkey → Rating.
+pub static RATINGS: crate::stores::entity_store::GlobalEntityStore<String, CachedRating> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(MAX_CACHE));
+
+/// O(1) per-pubkey reactive read for UI components.
+pub fn get_rating_tracked(pubkey_hex: &str) -> Option<Rating> {
+    use crate::stores::entity_store::EntityStoreExt;
+    RATINGS.resolve().get_tracked(pubkey_hex).map(|c| c.0)
+}
+
+/// Insert a rating into the cache (dirties only `pubkey_hex`).
+pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        RATINGS.resolve().insert_entry(pubkey_hex, CachedRating(rating));
+    }
+}
 
 /// Clear the ratings cache (e.g., on logout).
 pub fn clear_ratings() {
-    RATINGS.write().clear();
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        RATINGS.resolve().clear_entries();
+    }
 }
 
 /// Format a rating as a star string (e.g., "★★★☆☆" for 3.0).

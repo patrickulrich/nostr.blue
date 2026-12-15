@@ -567,7 +567,9 @@ pub async fn fetch_unified_event_by_naddr(naddr: &str) -> StdResult<Option<Unifi
         return Ok(Some(UnifiedEvent::Calendar(cached)));
     }
     {
-        let cache = LIVE_EVENTS_CACHE.read();
+        let cache = LIVE_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((_, activity)) = cache.iter().find(|(_, e)| e.naddr() == naddr) {
             log::info!(
                 "[calendar_store] Found meeting in cache: {}",
@@ -627,7 +629,8 @@ pub async fn fetch_unified_event_by_naddr(naddr: &str) -> StdResult<Option<Unifi
                     );
                     let activity = LiveActivityEvent::Space(space);
                     LIVE_EVENTS_CACHE
-                        .write()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .put(activity.coordinate().to_string(), activity.clone());
                     return Ok(Some(UnifiedEvent::Live(activity)));
                 }
@@ -640,7 +643,8 @@ pub async fn fetch_unified_event_by_naddr(naddr: &str) -> StdResult<Option<Unifi
                     );
                     let activity = LiveActivityEvent::Meeting(meeting);
                     LIVE_EVENTS_CACHE
-                        .write()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .put(activity.coordinate().to_string(), activity.clone());
                     return Ok(Some(UnifiedEvent::Live(activity)));
                 }
@@ -691,7 +695,9 @@ pub async fn fetch_availability_templates(
         .filter_map(|e| parse_availability_template(e).ok())
         .collect();
     {
-        let mut cache = AVAILABILITY_TEMPLATES_CACHE.write();
+        let mut cache = AVAILABILITY_TEMPLATES_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for template in &templates {
             cache.put(template.coordinate.clone(), template.clone());
         }
@@ -713,7 +719,9 @@ pub async fn fetch_availability_blocks(pubkey: &str) -> StdResult<Vec<Availabili
         .filter_map(|e| parse_availability_block(e).ok())
         .collect();
     {
-        let mut cache = AVAILABILITY_BLOCKS_CACHE.write();
+        let mut cache = AVAILABILITY_BLOCKS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for block in &blocks {
             cache.put(block.coordinate.clone(), block.clone());
         }
@@ -747,7 +755,9 @@ pub async fn fetch_calendars(
         .filter_map(|e| parse_calendar(e).ok())
         .collect();
     {
-        let mut cache = CALENDARS_CACHE.write();
+        let mut cache = CALENDARS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for calendar in &calendars {
             cache.put(calendar.coordinate.clone(), calendar.clone());
         }

@@ -15,8 +15,11 @@ use nostr_sdk::prelude::*;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-pub static WORKOUT_TEMPLATE_CACHE: GlobalSignal<LruCache<String, Option<ExerciseTemplate>>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(500).unwrap()));
+pub static WORKOUT_TEMPLATE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, Option<ExerciseTemplate>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(500).unwrap()))
+});
 
 /// Bumped on every cache insert (LruCache mutation alone is not reactive).
 pub static WORKOUT_TEMPLATE_CACHE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
@@ -31,7 +34,7 @@ static IN_FLIGHT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashS
 /// else the slug prettified. `None` when not yet cached (caller falls
 /// back to the workout-side slug).
 pub fn cached_title(reference: &str) -> Option<String> {
-    let cache = WORKOUT_TEMPLATE_CACHE.read();
+    let cache = WORKOUT_TEMPLATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.peek(reference).and_then(|opt| {
         opt.as_ref()
             .and_then(|t| t.title.clone().or_else(|| Some(nip101e::slug_to_title(&t.d_tag))))
@@ -42,7 +45,11 @@ pub fn cached_title(reference: &str) -> Option<String> {
 /// that genuinely does not exist is cached as `None`; network errors
 /// leave the entry uncached so a later mount can retry.
 pub async fn fetch_template(reference: String) {
-    if WORKOUT_TEMPLATE_CACHE.read().contains(&reference) {
+    if WORKOUT_TEMPLATE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&reference)
+    {
         return;
     }
     {
@@ -85,7 +92,7 @@ pub async fn fetch_template(reference: String) {
 
 async fn insert(reference: String, template: Option<ExerciseTemplate>) {
     {
-        let mut cache = WORKOUT_TEMPLATE_CACHE.write();
+        let mut cache = WORKOUT_TEMPLATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(reference, template);
     }
     WORKOUT_TEMPLATE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));

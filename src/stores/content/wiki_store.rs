@@ -66,10 +66,12 @@ pub struct WikiEngagement {
 pub static WIKI_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedWikiPage>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap())));
 /// Backlinks cache (keyed by identifier -> list of linking identifiers)
-pub static BACKLINKS_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
-    GlobalSignal::new(HashMap::new);
+pub static BACKLINKS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Vec<String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Redirects cache (source -> target identifier)
-pub static REDIRECTS_CACHE: GlobalSignal<HashMap<String, String>> = GlobalSignal::new(HashMap::new);
+pub static REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Recent wiki pages for browse view
 pub static RECENT_WIKI_PAGES: GlobalSignal<Vec<WikiMetadata>> = GlobalSignal::new(Vec::new);
 /// Loading states
@@ -128,7 +130,8 @@ pub fn cache_wiki_pages(pages: &[CachedWikiPage]) {
 pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
     let normalized = normalize_wiki_dtag(identifier);
     BACKLINKS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&normalized)
         .cloned()
         .unwrap_or_default()
@@ -136,19 +139,27 @@ pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
 /// Cache backlinks for an identifier
 pub fn cache_backlinks(identifier: &str, backlinks: Vec<String>) {
     let normalized = normalize_wiki_dtag(identifier);
-    BACKLINKS_CACHE.write().insert(normalized, backlinks);
+    BACKLINKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(normalized, backlinks);
 }
 /// Get redirect target for an identifier
 pub fn get_redirect_target(identifier: &str) -> Option<String> {
     let normalized = normalize_wiki_dtag(identifier);
-    REDIRECTS_CACHE.read().get(&normalized).cloned()
+    REDIRECTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&normalized)
+        .cloned()
 }
 /// Cache a redirect
 pub fn cache_redirect(source: &str, target: &str) {
     let source_normalized = normalize_wiki_dtag(source);
     let target_normalized = normalize_wiki_dtag(target);
     REDIRECTS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(source_normalized, target_normalized);
 }
 /// Get all cached wiki pages
@@ -159,8 +170,14 @@ pub fn get_all_cached_wiki_pages() -> Vec<CachedWikiPage> {
 /// Clear all caches
 pub fn clear_cache() {
     WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    BACKLINKS_CACHE.write().clear();
-    REDIRECTS_CACHE.write().clear();
+    BACKLINKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    REDIRECTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *RECENT_WIKI_PAGES.write() = Vec::new();
     *WIKI_STORE_INITIALIZED.write() = false;
 }

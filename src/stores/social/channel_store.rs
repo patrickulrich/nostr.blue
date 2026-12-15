@@ -7,7 +7,6 @@
 //! - 43: Hide message (client-side moderation)
 //! - 44: Mute user (client-side moderation)
 
-use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event;
 use nostr_sdk::prelude::*;
@@ -45,12 +44,15 @@ pub struct ChannelMetadataUpdate {
 }
 
 /// Channel cache keyed by event ID (hex)
-pub static CHANNELS_CACHE: GlobalSignal<LruCache<String, Channel>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(CHANNEL_CACHE_SIZE).unwrap()));
+pub static CHANNELS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Channel>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(CHANNEL_CACHE_SIZE).unwrap()))
+    });
 
 /// Latest kind 41 metadata per channel ID
-pub static CHANNEL_METADATA_CACHE: GlobalSignal<HashMap<String, ChannelMetadataUpdate>> =
-    GlobalSignal::new(HashMap::new);
+pub static CHANNEL_METADATA_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, ChannelMetadataUpdate>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 // -- Parsing --
 
@@ -140,16 +142,24 @@ fn parse_channel_content(
 // -- Caching --
 
 pub fn get_cached_channel(event_id: &str) -> Option<Channel> {
-    CHANNELS_CACHE.read().peek(event_id).cloned()
+    CHANNELS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(event_id)
+        .cloned()
 }
 
 pub fn cache_channel(channel: Channel) {
-    CHANNELS_CACHE.write().put(channel.id.clone(), channel);
+    CHANNELS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(channel.id.clone(), channel);
 }
 
 pub fn cache_channel_metadata(meta: ChannelMetadataUpdate) {
     CHANNEL_METADATA_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(meta.channel_id.clone(), meta);
 }
 
@@ -157,7 +167,9 @@ pub fn cache_channel_metadata(meta: ChannelMetadataUpdate) {
 pub fn get_channel_display_info(
     channel: &Channel,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let meta_cache = CHANNEL_METADATA_CACHE.read();
+    let meta_cache = CHANNEL_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(meta) = meta_cache.get(&channel.id) {
         (
             meta.name.clone().or_else(|| channel.name.clone()),

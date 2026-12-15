@@ -168,6 +168,11 @@ pub fn clear_mint_tokens(mint_url: &str) {
     let mut cache = BLIND_AUTH_CACHE.write();
     cache.clear_mint(mint_url);
 }
+/// Clear all cached blind auth tokens on logout.
+pub fn clear_all_tokens() {
+    let mut cache = BLIND_AUTH_CACHE.write();
+    *cache = BlindAuthCache::new();
+}
 /// Request new blind auth tokens from mint
 ///
 /// This mints blind auth tokens that can be used for protected endpoints.

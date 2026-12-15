@@ -24,6 +24,7 @@ use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 type StdResult<T, E> = std::result::Result<T, E>;
 use crate::utils::nip52::{
@@ -41,23 +42,23 @@ const DEFAULT_CALENDAR_DURATION_SECS: u64 = 86_400;
 const DEFAULT_LIVE_DURATION_SECS: u64 = 7_200;
 
 /// Calendar events cache (keyed by coordinate string)
-pub static CALENDAR_EVENTS_CACHE: GlobalSignal<LruCache<String, CalendarEvent>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(EVENT_CACHE_SIZE).unwrap()));
+pub static CALENDAR_EVENTS_CACHE: LazyLock<Mutex<LruCache<String, CalendarEvent>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(EVENT_CACHE_SIZE).unwrap())));
 /// Live activity events cache (meetings, streams) - keyed by coordinate
-pub static LIVE_EVENTS_CACHE: GlobalSignal<LruCache<String, LiveActivityEvent>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(EVENT_CACHE_SIZE).unwrap()));
+pub static LIVE_EVENTS_CACHE: LazyLock<Mutex<LruCache<String, LiveActivityEvent>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(EVENT_CACHE_SIZE).unwrap())));
 /// RSVPs cache (keyed by event coordinate)
-pub static RSVPS_CACHE: GlobalSignal<HashMap<String, Vec<CalendarRsvp>>> =
-    GlobalSignal::new(HashMap::new);
+pub static RSVPS_CACHE: LazyLock<Mutex<HashMap<String, Vec<CalendarRsvp>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// User's own RSVPs (keyed by event coordinate -> status)
-pub static MY_RSVPS_CACHE: GlobalSignal<HashMap<String, CalendarRsvp>> =
-    GlobalSignal::new(HashMap::new);
+pub static MY_RSVPS_CACHE: LazyLock<Mutex<HashMap<String, CalendarRsvp>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Availability templates (keyed by coordinate)
-pub static AVAILABILITY_TEMPLATES_CACHE: GlobalSignal<LruCache<String, AvailabilityTemplate>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(50).unwrap()));
+pub static AVAILABILITY_TEMPLATES_CACHE: LazyLock<Mutex<LruCache<String, AvailabilityTemplate>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(50).unwrap())));
 /// Availability blocks (keyed by coordinate)
-pub static AVAILABILITY_BLOCKS_CACHE: GlobalSignal<LruCache<String, AvailabilityBlock>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(100).unwrap()));
+pub static AVAILABILITY_BLOCKS_CACHE: LazyLock<Mutex<LruCache<String, AvailabilityBlock>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(100).unwrap())));
 /// Events sorted by date for efficient calendar rendering
 pub static EVENTS_BY_DATE: GlobalSignal<BTreeMap<String, Vec<String>>> =
     GlobalSignal::new(BTreeMap::new);
@@ -68,16 +69,22 @@ pub static LOADING_EVENTS: GlobalSignal<u32> = GlobalSignal::new(|| 0);
 /// All unique hashtags from events
 pub static ALL_EVENT_HASHTAGS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 /// Calendars cache
-pub static CALENDARS_CACHE: GlobalSignal<LruCache<String, crate::utils::nip52::Calendar>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(50).unwrap()));
+pub static CALENDARS_CACHE: LazyLock<Mutex<LruCache<String, crate::utils::nip52::Calendar>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(50).unwrap())));
 
 /// Get a calendar event from cache by coordinate
 pub fn get_cached_event(coordinate: &str) -> Option<CalendarEvent> {
-    CALENDAR_EVENTS_CACHE.read().peek(coordinate).cloned()
+    CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(coordinate)
+        .cloned()
 }
 /// Get a calendar event from cache by naddr
 pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
-    let cache = CALENDAR_EVENTS_CACHE.read();
+    let cache = CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, event)| event.naddr == naddr)
@@ -85,38 +92,45 @@ pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
 }
 /// Cache a calendar event
 pub fn cache_event(event: CalendarEvent) {
-    if CALENDAR_EVENTS_CACHE
-        .read()
-        .peek(&event.coordinate)
-        .is_some_and(|existing| existing.created_at >= event.created_at)
-    {
-        return;
-    }
+    let (old_date_key, new_date_key, hashtags_to_add, coord) = {
+        let mut cache = CALENDAR_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache
+            .peek(&event.coordinate)
+            .is_some_and(|existing| existing.created_at >= event.created_at)
+        {
+            return;
+        }
+        let old_date_key = cache
+            .peek(&event.coordinate)
+            .map(|existing| get_date_key(&existing.start));
+        let new_date_key = get_date_key(&event.start);
+        let hashtags_to_add = event.hashtags.clone();
+        let coord = event.coordinate.clone();
+        cache.put(coord.clone(), event);
+        (old_date_key, new_date_key, hashtags_to_add, coord)
+    };
     {
         let mut hashtags = ALL_EVENT_HASHTAGS.write();
-        for tag in &event.hashtags {
-            hashtags.insert(tag.clone());
+        for tag in hashtags_to_add {
+            hashtags.insert(tag);
         }
     }
     {
-        let new_date_key = get_date_key(&event.start);
         let mut by_date = EVENTS_BY_DATE.write();
         // Remove from old date bucket if event moved dates
-        if let Some(existing) = CALENDAR_EVENTS_CACHE.read().peek(&event.coordinate) {
-            let old_date_key = get_date_key(&existing.start);
-            if old_date_key != new_date_key
-                && let Some(old_vec) = by_date.get_mut(&old_date_key) {
-                    old_vec.retain(|c| c != &event.coordinate);
-                }
+        if let Some(old_date_key) = old_date_key
+            && old_date_key != new_date_key
+            && let Some(old_vec) = by_date.get_mut(&old_date_key)
+        {
+            old_vec.retain(|c| c != &coord);
         }
         let entry = by_date.entry(new_date_key).or_default();
-        if !entry.contains(&event.coordinate) {
-            entry.push(event.coordinate.clone());
+        if !entry.contains(&coord) {
+            entry.push(coord);
         }
     }
-    CALENDAR_EVENTS_CACHE
-        .write()
-        .put(event.coordinate.clone(), event);
 }
 /// Get date key (YYYY-MM-DD) from EventTime
 fn get_date_key(time: &EventTime) -> String {
@@ -139,7 +153,9 @@ fn get_date_key(time: &EventTime) -> String {
 /// Uses HashSet for O(1) deduplication lookups instead of O(n) Vec::contains
 pub fn cache_calendar_events(events: &[NostrEvent]) {
     use std::collections::HashSet;
-    let mut cache = CALENDAR_EVENTS_CACHE.write();
+    let mut cache = CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut hashtags = ALL_EVENT_HASHTAGS.write();
     let mut by_date = EVENTS_BY_DATE.write();
     let mut existing_by_date: HashMap<String, HashSet<String>> = HashMap::new();
@@ -187,7 +203,9 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
 }
 /// Cache live activity events
 pub fn cache_live_events(events: &[NostrEvent]) {
-    let mut cache = LIVE_EVENTS_CACHE.write();
+    let mut cache = LIVE_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut hashtags = ALL_EVENT_HASHTAGS.write();
     for event in events {
         let kind = event.kind.as_u16();
@@ -246,31 +264,45 @@ pub fn dedupe_events_by_coordinate(events: Vec<UnifiedEvent>) -> Vec<UnifiedEven
 
 /// Get all cached calendar events
 pub fn get_all_cached_events() -> Vec<CalendarEvent> {
-    let cache = CALENDAR_EVENTS_CACHE.read();
+    let cache = CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, event)| event.clone()).collect()
 }
 /// Get all cached live activities
 pub fn get_all_live_events() -> Vec<LiveActivityEvent> {
-    let cache = LIVE_EVENTS_CACHE.read();
+    let cache = LIVE_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, event)| event.clone()).collect()
 }
 /// Get all events (calendar + live) combined
 pub fn get_all_events_combined() -> Vec<UnifiedEvent> {
     let mut all = Vec::new();
-    let calendar_cache = CALENDAR_EVENTS_CACHE.read();
-    for (_, event) in calendar_cache.iter() {
-        all.push(UnifiedEvent::Calendar(event.clone()));
+    {
+        let calendar_cache = CALENDAR_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, event) in calendar_cache.iter() {
+            all.push(UnifiedEvent::Calendar(event.clone()));
+        }
     }
-    let live_cache = LIVE_EVENTS_CACHE.read();
-    for (_, event) in live_cache.iter() {
-        all.push(UnifiedEvent::Live(event.clone()));
+    {
+        let live_cache = LIVE_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, event) in live_cache.iter() {
+            all.push(UnifiedEvent::Live(event.clone()));
+        }
     }
     all
 }
 /// Get events for a specific date
 pub fn get_events_for_date(date: &str) -> Vec<CalendarEvent> {
     let by_date = EVENTS_BY_DATE.read();
-    let cache = CALENDAR_EVENTS_CACHE.read();
+    let cache = CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     by_date
         .get(date)
         .map(|coords| {
@@ -284,7 +316,9 @@ pub fn get_events_for_date(date: &str) -> Vec<CalendarEvent> {
 /// Get events for a date range
 pub fn get_events_in_range(start_date: &str, end_date: &str) -> Vec<CalendarEvent> {
     let by_date = EVENTS_BY_DATE.read();
-    let cache = CALENDAR_EVENTS_CACHE.read();
+    let cache = CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     by_date
         .range(start_date.to_string()..=end_date.to_string())
         .flat_map(|(_, coords)| coords.iter().filter_map(|coord| cache.peek(coord).cloned()))
@@ -438,13 +472,15 @@ impl UnifiedEvent {
 /// Cache RSVPs for an event
 pub fn cache_rsvps(event_coordinate: &str, rsvps: Vec<CalendarRsvp>) {
     RSVPS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(event_coordinate.to_string(), rsvps);
 }
 /// Get RSVPs for an event
 pub fn get_rsvps(event_coordinate: &str) -> Vec<CalendarRsvp> {
     RSVPS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(event_coordinate)
         .cloned()
         .unwrap_or_default()
@@ -452,7 +488,8 @@ pub fn get_rsvps(event_coordinate: &str) -> Vec<CalendarRsvp> {
 /// Get RSVP count for an event
 pub fn get_rsvp_count(event_coordinate: &str) -> usize {
     RSVPS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(event_coordinate)
         .map(|r| r.len())
         .unwrap_or(0)
@@ -460,29 +497,40 @@ pub fn get_rsvp_count(event_coordinate: &str) -> usize {
 /// Cache user's own RSVP
 pub fn cache_my_rsvp(rsvp: CalendarRsvp) {
     MY_RSVPS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(rsvp.event_coordinate.clone(), rsvp);
 }
 /// Get user's RSVP for an event
 pub fn get_my_rsvp(event_coordinate: &str) -> Option<CalendarRsvp> {
-    MY_RSVPS_CACHE.read().get(event_coordinate).cloned()
+    MY_RSVPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(event_coordinate)
+        .cloned()
 }
 
 /// Get cached availability template
 pub fn get_cached_availability_template(coordinate: &str) -> Option<AvailabilityTemplate> {
     AVAILABILITY_TEMPLATES_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(coordinate)
         .cloned()
 }
 /// Get cached availability block
 pub fn get_cached_availability_block(coordinate: &str) -> Option<AvailabilityBlock> {
-    AVAILABILITY_BLOCKS_CACHE.read().peek(coordinate).cloned()
+    AVAILABILITY_BLOCKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(coordinate)
+        .cloned()
 }
 /// Get all cached availability templates
 pub fn get_all_cached_templates() -> Vec<AvailabilityTemplate> {
     AVAILABILITY_TEMPLATES_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, t)| t.clone())
         .collect()
@@ -490,19 +538,25 @@ pub fn get_all_cached_templates() -> Vec<AvailabilityTemplate> {
 /// Get all cached availability blocks
 pub fn get_all_cached_blocks() -> Vec<AvailabilityBlock> {
     AVAILABILITY_BLOCKS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, b)| b.clone())
         .collect()
 }
 /// Get cached calendar
 pub fn get_cached_calendar(coordinate: &str) -> Option<crate::utils::nip52::Calendar> {
-    CALENDARS_CACHE.read().peek(coordinate).cloned()
+    CALENDARS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(coordinate)
+        .cloned()
 }
 /// Get all cached calendars
 pub fn get_all_cached_calendars() -> Vec<crate::utils::nip52::Calendar> {
     CALENDARS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, c)| c.clone())
         .collect()
@@ -510,16 +564,39 @@ pub fn get_all_cached_calendars() -> Vec<crate::utils::nip52::Calendar> {
 
 /// Clear all calendar caches
 pub fn clear_caches() {
-    CALENDAR_EVENTS_CACHE.write().clear();
-    LIVE_EVENTS_CACHE.write().clear();
-    RSVPS_CACHE.write().clear();
-    MY_RSVPS_CACHE.write().clear();
-    AVAILABILITY_TEMPLATES_CACHE.write().clear();
-    AVAILABILITY_BLOCKS_CACHE.write().clear();
-    CALENDARS_CACHE.write().clear();
-    EVENTS_BY_DATE.write().clear();
-    ALL_EVENT_HASHTAGS.write().clear();
-    *CALENDAR_INITIALIZED.write() = false;
+    CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    LIVE_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    RSVPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    MY_RSVPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    AVAILABILITY_TEMPLATES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    AVAILABILITY_BLOCKS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    CALENDARS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        EVENTS_BY_DATE.write().clear();
+        ALL_EVENT_HASHTAGS.write().clear();
+        *CALENDAR_INITIALIZED.write() = false;
+    }
 }
 
 /// Calendar statistics
@@ -533,22 +610,36 @@ pub struct CalendarStats {
 /// Get calendar statistics
 pub fn get_calendar_stats() -> CalendarStats {
     let now_secs = crate::platform::timestamp::now_secs();
-    let cal_cache = CALENDAR_EVENTS_CACHE.read();
-    let live_cache = LIVE_EVENTS_CACHE.read();
+    let (calendar_events, cal_upcoming) = {
+        let cal_cache = CALENDAR_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            cal_cache.len(),
+            cal_cache
+                .iter()
+                .filter(|(_, e)| e.start_timestamp() >= now_secs)
+                .count(),
+        )
+    };
+    let (live_activities, live_upcoming) = {
+        let live_cache = LIVE_EVENTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            live_cache.len(),
+            live_cache
+                .iter()
+                .filter(|(_, e)| e.start_timestamp() >= now_secs)
+                .count(),
+        )
+    };
     let hashtags = ALL_EVENT_HASHTAGS.read();
-    let upcoming = cal_cache
-        .iter()
-        .filter(|(_, e)| e.start_timestamp() >= now_secs)
-        .count()
-        + live_cache
-            .iter()
-            .filter(|(_, e)| e.start_timestamp() >= now_secs)
-            .count();
     CalendarStats {
-        total_events: cal_cache.len() + live_cache.len(),
-        calendar_events: cal_cache.len(),
-        live_activities: live_cache.len(),
-        upcoming_events: upcoming,
+        total_events: calendar_events + live_activities,
+        calendar_events,
+        live_activities,
+        upcoming_events: cal_upcoming + live_upcoming,
         unique_hashtags: hashtags.len(),
     }
 }
@@ -617,7 +708,7 @@ mod tests {
             cache_event(newer1.clone());
             cache_event(older1);
 
-            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            let stored1 = get_cached_event(&coord1).unwrap();
             assert_eq!(stored1.title, "Newer");
             assert_eq!(stored1.created_at, 200);
             assert!(date_bucket_contains("2099-05-02", &coord1));
@@ -631,7 +722,7 @@ mod tests {
 
             cache_calendar_events(&[newer2, older2]);
 
-            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            let stored2 = get_cached_event(&coord2).unwrap();
             assert_eq!(stored2.title, "Newer");
             assert_eq!(stored2.created_at, 200);
             assert!(date_bucket_contains("2099-06-02", &coord2));
@@ -665,7 +756,7 @@ mod tests {
             cache_event(first1);
             cache_event(second1);
 
-            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            let stored1 = get_cached_event(&coord1).unwrap();
             assert_eq!(stored1.title, "First");
             assert!(date_bucket_contains("2099-07-01", &coord1));
             assert!(!date_bucket_contains("2099-07-02", &coord1));
@@ -677,7 +768,7 @@ mod tests {
 
             cache_calendar_events(&[first2, second2]);
 
-            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            let stored2 = get_cached_event(&coord2).unwrap();
             assert_eq!(stored2.title, "First");
             assert!(date_bucket_contains("2099-08-01", &coord2));
             assert!(!date_bucket_contains("2099-08-02", &coord2));
@@ -712,7 +803,7 @@ mod tests {
             cache_event(old1);
             cache_event(new1);
 
-            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            let stored1 = get_cached_event(&coord1).unwrap();
             assert_eq!(stored1.title, "V2");
             assert!(!date_bucket_contains("2099-09-01", &coord1));
             assert!(date_bucket_contains("2099-09-02", &coord1));
@@ -725,7 +816,7 @@ mod tests {
 
             cache_calendar_events(&[v1, v2, v3]);
 
-            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            let stored2 = get_cached_event(&coord2).unwrap();
             assert_eq!(stored2.title, "V3");
             assert!(date_bucket_contains("2099-10-01", &coord2));
             assert!(!date_bucket_contains("2099-10-02", &coord2));

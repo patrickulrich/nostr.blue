@@ -473,7 +473,13 @@ pub async fn delete_calendar_event(coordinate: &str) -> StdResult<String, String
     .await
     .map_err(|e| format!("Failed to sign deletion: {}", e))?;
     let event_id = event.id.to_hex();
-    CALENDAR_EVENTS_CACHE.write().pop(coordinate);
-    LIVE_EVENTS_CACHE.write().pop(coordinate);
+    CALENDAR_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(coordinate);
+    LIVE_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(coordinate);
     Ok(event_id)
 }

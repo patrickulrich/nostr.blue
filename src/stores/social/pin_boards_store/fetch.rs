@@ -373,7 +373,9 @@ pub async fn fetch_my_pins() -> std::result::Result<Vec<Pin>, String> {
 /// Search pinboards by title/description (local cache search)
 pub fn search_pinboards_local(query: &str) -> Vec<Pinboard> {
     let query_lower = query.to_lowercase();
-    let cache = PINBOARDS_CACHE.read();
+    let cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter(|(_, board)| {

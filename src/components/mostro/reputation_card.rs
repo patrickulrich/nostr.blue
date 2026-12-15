@@ -22,13 +22,7 @@ pub struct ReputationCardProps {
 /// reputation data" message.
 #[component]
 pub fn ReputationCard(props: ReputationCardProps) -> Element {
-    // Subscribe to the ratings signal so we re-render when the rating
-    // arrives. Use `peek` (immutable, doesn't touch LRU order) since
-    // we're reading, not promoting the entry.
-    let rating = crate::stores::mostro::ratings::RATINGS
-        .read()
-        .peek(&props.pubkey_hex)
-        .cloned();
+    let rating = crate::stores::mostro::ratings::get_rating_tracked(&props.pubkey_hex);
 
     if let Some(r) = rating {
         let stars = crate::stores::mostro::ratings::format_stars(r.total_rating);

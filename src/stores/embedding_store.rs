@@ -84,17 +84,19 @@ pub struct EmbeddingModel {
     pub hash: Option<String>,
 }
 /// Embeddings cache (keyed by source event ID -> list of embeddings)
-pub static EMBEDDINGS_CACHE: GlobalSignal<HashMap<String, Vec<EmbeddingEvent>>> =
-    GlobalSignal::new(HashMap::new);
+pub static EMBEDDINGS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Vec<EmbeddingEvent>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Known models
-pub static KNOWN_MODELS: GlobalSignal<HashMap<String, EmbeddingModel>> =
-    GlobalSignal::new(HashMap::new);
+pub static KNOWN_MODELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, EmbeddingModel>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Loading state
 pub static LOADING_EMBEDDINGS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get embeddings for a source event
 pub fn get_cached_embeddings(source_event_id: &str) -> Vec<EmbeddingEvent> {
     EMBEDDINGS_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(source_event_id)
         .cloned()
         .unwrap_or_default()
@@ -102,12 +104,13 @@ pub fn get_cached_embeddings(source_event_id: &str) -> Vec<EmbeddingEvent> {
 /// Cache embeddings for a source event
 pub fn cache_embeddings(source_event_id: &str, embeddings: Vec<EmbeddingEvent>) {
     EMBEDDINGS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(source_event_id.to_string(), embeddings);
 }
 /// Add a single embedding to cache
 pub fn add_embedding_to_cache(embedding: EmbeddingEvent) {
-    let mut cache = EMBEDDINGS_CACHE.write();
+    let mut cache = EMBEDDINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = cache.entry(embedding.source_event_id.clone()).or_default();
     if !entry.iter().any(|e| e.event_id == embedding.event_id) {
         entry.push(embedding);
@@ -115,8 +118,14 @@ pub fn add_embedding_to_cache(embedding: EmbeddingEvent) {
 }
 /// Clear cache
 pub fn clear_cache() {
-    EMBEDDINGS_CACHE.write().clear();
-    KNOWN_MODELS.write().clear();
+    EMBEDDINGS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    KNOWN_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 /// Parse a Kind 1987 event into an EmbeddingEvent
 pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {

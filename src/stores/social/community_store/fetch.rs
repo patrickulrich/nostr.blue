@@ -93,7 +93,7 @@ pub async fn fetch_community_posts(
     );
     *LOADING_POSTS.write() = false;
     if let Ok(approval_events) = approvals_result {
-        let mut approvals_cache = APPROVALS_CACHE.write();
+        let mut approvals_cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &approval_events {
             if let Some((post_id, approval)) = parse_approval_event(event) {
                 approvals_cache.entry(post_id).or_default().push(approval);
@@ -101,7 +101,7 @@ pub async fn fetch_community_posts(
         }
     }
     if let Ok(removal_events) = removals_result {
-        let mut removals_cache = REMOVALS_CACHE.write();
+        let mut removals_cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &removal_events {
             if let Some((post_id, removal)) = parse_removal_event(event) {
                 removals_cache.insert(post_id, removal);
@@ -185,9 +185,11 @@ fn cache_member_list_if_authentic(event: &NostrEvent, coordinate: String) -> Opt
         members.len(),
         coordinate
     );
-    APPROVED_MEMBERS_CACHE
-        .write()
-        .insert(coordinate.clone(), members);
+    if dioxus_core::Runtime::try_current().is_some() {
+        APPROVED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(coordinate.clone(), members);
+    }
     Some(coordinate)
 }
 
@@ -388,11 +390,12 @@ pub async fn fetch_user_communities(
                 .moderators
                 .iter()
                 .any(|m| m.to_lowercase() == user_pk_str);
-            let is_member = APPROVED_MEMBERS_CACHE
-                .read()
-                .get(&community.a_tag)
-                .map(|members| members.contains(&user_pk_str))
-                .unwrap_or(false);
+            let is_member = dioxus_core::Runtime::try_current()
+                .is_some()
+                && APPROVED_MEMBERS_CACHE
+                    .resolve()
+                    .peek_entry(&community.a_tag)
+                    .is_some_and(|members| members.contains(&user_pk_str));
             if (is_owner || is_moderator || is_member) && seen.insert(community.a_tag.clone()) {
                 log::debug!(
                     "Found user community from recent: {} (owner={}, mod={}, member={})",
@@ -555,11 +558,14 @@ pub async fn fetch_approved_members(
     .await
     .map_err(|e| format!("Failed to fetch approved members: {}", e))?;
     let Some(event) = newest_members_list_event(events, owner_pubkey) else {
-        let cached = APPROVED_MEMBERS_CACHE
-            .read()
-            .get(&community.a_tag)
-            .cloned()
-            .unwrap_or_default();
+        let cached = if dioxus_core::Runtime::try_current().is_some() {
+            APPROVED_MEMBERS_CACHE
+                .resolve()
+                .peek_entry(&community.a_tag)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         log::warn!(
             "No approved members list found for {}; keeping {} cached members",
             community.a_tag,
@@ -568,9 +574,11 @@ pub async fn fetch_approved_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    APPROVED_MEMBERS_CACHE
-        .write()
-        .insert(community.a_tag.clone(), members.clone());
+    if dioxus_core::Runtime::try_current().is_some() {
+        APPROVED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(community.a_tag.clone(), members.clone());
+    }
     log::info!(
         "Fetched {} approved members for {}",
         members.len(),
@@ -600,9 +608,11 @@ pub async fn fetch_user_join_requests(
         .into_iter()
         .filter_map(|e| parse_join_request(&e))
         .collect();
-    let mut cache = USER_PENDING_REQUESTS.write();
-    for request in &requests {
-        cache.insert(request.community_a_tag.clone(), request.clone());
+    if dioxus_core::Runtime::try_current().is_some() {
+        let store = USER_PENDING_REQUESTS.resolve();
+        for request in &requests {
+            store.insert_entry(request.community_a_tag.clone(), request.clone());
+        }
     }
     log::info!("Fetched {} join requests for user", requests.len());
     Ok(requests)
@@ -628,29 +638,37 @@ pub async fn fetch_community_join_requests(
         .into_iter()
         .filter_map(|e| parse_join_request(&e))
         .collect();
-    let approved = APPROVED_MEMBERS_CACHE.read();
-    let declined = DECLINED_MEMBERS_CACHE.read();
-    let banned = BANNED_MEMBERS_CACHE.read();
-    let approved_set = approved.get(&community.a_tag);
-    let declined_set = declined.get(&community.a_tag);
-    let banned_set = banned.get(&community.a_tag);
+    let has_rt = dioxus_core::Runtime::try_current().is_some();
+    let approved_set = has_rt
+        .then(|| APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag))
+        .flatten();
+    let declined_set = has_rt
+        .then(|| DECLINED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag))
+        .flatten();
+    let banned_set = has_rt
+        .then(|| BANNED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag))
+        .flatten();
     let pending_requests: Vec<JoinRequest> = requests
         .into_iter()
         .filter(|r| {
             let is_approved = approved_set
+                .as_ref()
                 .map(|s| s.contains(&r.user_pubkey))
                 .unwrap_or(false);
             let is_declined = declined_set
+                .as_ref()
                 .map(|s| s.contains(&r.user_pubkey))
                 .unwrap_or(false);
             let is_banned = banned_set
+                .as_ref()
                 .map(|s| s.contains(&r.user_pubkey))
                 .unwrap_or(false);
             !is_approved && !is_declined && !is_banned
         })
         .collect();
     PENDING_JOIN_REQUESTS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(community.a_tag.clone(), pending_requests.clone());
     log::info!(
         "Fetched {} pending join requests for {}",
@@ -683,11 +701,14 @@ pub async fn fetch_declined_members(
     .await
     .map_err(|e| format!("Failed to fetch declined members: {}", e))?;
     let Some(event) = newest_members_list_event(events, owner_pubkey) else {
-        let cached = DECLINED_MEMBERS_CACHE
-            .read()
-            .get(&community.a_tag)
-            .cloned()
-            .unwrap_or_default();
+        let cached = if dioxus_core::Runtime::try_current().is_some() {
+            DECLINED_MEMBERS_CACHE
+                .resolve()
+                .peek_entry(&community.a_tag)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         log::warn!(
             "No declined members list found for {}; keeping {} cached members",
             community.a_tag,
@@ -696,9 +717,11 @@ pub async fn fetch_declined_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    DECLINED_MEMBERS_CACHE
-        .write()
-        .insert(community.a_tag.clone(), members.clone());
+    if dioxus_core::Runtime::try_current().is_some() {
+        DECLINED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(community.a_tag.clone(), members.clone());
+    }
     log::info!(
         "Fetched {} declined members for {}",
         members.len(),
@@ -730,11 +753,14 @@ pub async fn fetch_banned_members(
     .await
         .map_err(|e| format!("Failed to fetch banned members: {}", e))?;
     let Some(event) = newest_members_list_event(events, owner_pubkey) else {
-        let cached = BANNED_MEMBERS_CACHE
-            .read()
-            .get(&community.a_tag)
-            .cloned()
-            .unwrap_or_default();
+        let cached = if dioxus_core::Runtime::try_current().is_some() {
+            BANNED_MEMBERS_CACHE
+                .resolve()
+                .peek_entry(&community.a_tag)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         log::warn!(
             "No banned members list found for {}; keeping {} cached members",
             community.a_tag,
@@ -743,9 +769,11 @@ pub async fn fetch_banned_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    BANNED_MEMBERS_CACHE
-        .write()
-        .insert(community.a_tag.clone(), members.clone());
+    if dioxus_core::Runtime::try_current().is_some() {
+        BANNED_MEMBERS_CACHE
+            .resolve()
+            .insert_entry(community.a_tag.clone(), members.clone());
+    }
     log::info!(
         "Fetched {} banned members for {}",
         members.len(),
