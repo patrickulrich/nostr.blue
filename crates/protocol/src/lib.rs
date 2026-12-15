@@ -21,6 +21,7 @@ pub mod mention_ranges;
 pub mod nip13_policy;
 pub mod nip85;
 pub mod nips;
+pub mod nips_registry;
 pub mod nkbips;
 pub mod notification_nip78;
 pub mod pagination;
@@ -37,7 +38,7 @@ pub mod zeroize_string;
 
 pub use nips::chess;
 pub use nips::{
-    nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private,
+    nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip53, nip54, nip57_private,
     nip66, nip73, zap_poll,
 };
 pub use nkbips::{nkbip03, nkbip06, nkbip08};

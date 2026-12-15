@@ -21,5 +21,6 @@ pub mod quran_api;
 pub mod routstr;
 pub mod scripture_offline;
 pub mod social_graph;
+pub mod url_metadata;
 pub mod wavlake;
 pub mod weather;

@@ -2,8 +2,10 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use nostrblue_nests_audio::ConnectionState;
+
 #[cfg(feature = "native_audio")]
-mod native;
+use nostrblue_nests_audio::native;
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
 pub mod android;
@@ -11,16 +13,6 @@ pub mod android;
 pub mod admin;
 pub mod reconnect;
 pub mod room;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConnectionState {
-    Disconnected,
-    Connecting,
-    Authenticating,
-    Connected,
-    Publishing,
-    Error(String),
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthResponse {

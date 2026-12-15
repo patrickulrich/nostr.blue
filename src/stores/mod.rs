@@ -95,7 +95,7 @@ pub mod subscription_manager;
 pub mod subscription_coordinator;
 #[cfg(feature = "cashu")]
 pub mod wallet_database;
-pub mod weather;
+pub use nostrblue_weather::stores as weather;
 pub mod webbookmarks;
 pub mod workout_template_cache;
 pub mod payto_targets_cache;

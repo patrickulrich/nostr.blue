@@ -60,7 +60,7 @@ pub mod repost;
 pub mod time;
 #[cfg(test)]
 pub mod timed_serializer;
-pub mod url_metadata;
+pub use nostrblue_services_api::url_metadata;
 pub mod validation;
 pub mod route_for_kind;
 pub mod sdk_compat;

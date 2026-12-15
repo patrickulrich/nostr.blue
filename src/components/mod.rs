@@ -375,4 +375,3 @@ pub mod deflock;
 pub mod downloads;
 
 pub mod viewers;
-pub mod weather;

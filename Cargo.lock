@@ -6751,7 +6751,6 @@ dependencies = [
  "chrono-tz",
  "ciborium",
  "console_error_panic_hook",
- "cpal",
  "dioxus",
  "dioxus-primitives",
  "dioxus-stores",
@@ -6777,7 +6776,6 @@ dependencies = [
  "log",
  "lru 0.16.4",
  "maplit",
- "moq-lite",
  "mostro-core",
  "mpris-server",
  "ndk-context",
@@ -6796,16 +6794,17 @@ dependencies = [
  "nostrblue-icons",
  "nostrblue-marmot",
  "nostrblue-mostro",
+ "nostrblue-nests-audio",
  "nostrblue-platform",
  "nostrblue-protocol",
  "nostrblue-services-api",
  "nostrblue-ui",
+ "nostrblue-weather",
  "nostrdb",
  "notify-rust",
  "num-bigint",
  "nwc",
  "once_cell",
- "opus",
  "pulldown-cmark",
  "qrcode",
  "quick-xml 0.39.4",
@@ -6839,7 +6838,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-sys",
- "web-transport-quinn",
  "webbrowser",
  "zeroize",
 ]
@@ -6908,6 +6906,19 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "nostrblue-nests-audio"
+version = "0.8.24"
+dependencies = [
+ "cpal",
+ "log",
+ "moq-lite",
+ "opus",
+ "tokio",
+ "url",
+ "web-transport-quinn",
 ]
 
 [[package]]
@@ -6993,6 +7004,7 @@ dependencies = [
  "git2",
  "instant",
  "log",
+ "lru 0.16.4",
  "nostr",
  "nostrblue-platform",
  "nostrblue-protocol",
@@ -7022,6 +7034,20 @@ dependencies = [
  "dioxus",
  "dioxus-primitives",
  "nostrblue-icons",
+]
+
+[[package]]
+name = "nostrblue-weather"
+version = "0.8.24"
+dependencies = [
+ "chrono",
+ "dioxus",
+ "log",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-services-api",
+ "nostrblue-ui",
+ "serde",
 ]
 
 [[package]]

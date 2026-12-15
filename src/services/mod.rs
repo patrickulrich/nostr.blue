@@ -19,7 +19,7 @@ pub use payments::mempool;
 
 pub use nostrblue_services_api::{
     bible_api, geocoding, git_types, openlibrary, ppq, profile_stats, quran_api,
-    routstr, scripture_offline, social_graph, wavlake, weather,
+    routstr, scripture_offline, social_graph, wavlake,
 };
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub use nostrblue_services_api::cloud_backup;

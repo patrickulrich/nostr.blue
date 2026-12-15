@@ -1,16 +1,15 @@
+pub use nostrblue_mostro::nip69;
 pub use nostrblue_protocol::nips::{
-    chess, nip06, nip101e, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private, nip66, nip73,
-    zap_poll,
+    chess, nip06, nip101e, nip19, nip36, nip48, nip49, nip52, nip53, nip54, nip57_private, nip66,
+    nip73, zap_poll,
 };
 pub mod dip03;
 pub mod nip19_urls;
 pub mod nip34;
 pub mod nip39;
-pub mod nip53;
 pub mod nip57_verify;
 pub mod nip58;
 pub mod nip5a;
-pub mod nip69;
 pub mod nip84;
 pub mod nip89;
 pub mod nip98;

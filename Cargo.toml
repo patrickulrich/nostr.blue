@@ -10,6 +10,8 @@ members = [
     "crates/services-api",
     "crates/icons",
     "crates/ui",
+    "crates/nests-audio",
+    "crates/weather",
 ]
 exclude = [
     "vendor/*",
@@ -62,11 +64,12 @@ nests = []
 e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
-mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform"]
-playstore = ["full", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather/mobile_platform"]
+playstore = ["full", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore", "nostrblue-weather/playstore"]
 web = [
     "nostrblue-platform/web",
     "nostrblue-services-api/web",
+    "nostrblue-weather/web",
     "dioxus/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
     "dep:web-sys", "dep:indexed_db_futures",
@@ -80,12 +83,13 @@ web = [
     "dep:getrandom_04",
     "cashu",
 ]
-native_audio = ["dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
+native_audio = ["nostrblue-nests-audio/native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
+    "nostrblue-weather/native",
     "dep:nostr-ndb", "dep:nostrdb", "dep:git2",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
     "dep:dirs", "dep:env_logger", "dep:rusqlite",
@@ -122,6 +126,8 @@ nostrblue-platform = { path = "crates/platform", default-features = false }
 nostrblue-services-api = { path = "crates/services-api", default-features = false }
 nostrblue-icons = { path = "crates/icons" }
 nostrblue-ui = { path = "crates/ui" }
+nostrblue-nests-audio = { path = "crates/nests-audio" }
+nostrblue-weather = { path = "crates/weather", default-features = false }
 zeroize = "1.8"
 
 # Chess engine
@@ -372,15 +378,6 @@ notify-rust = { version = "4", optional = true }
 # Android-only (NIP-55 signer via JNI)
 jni = { version = "0.21", optional = true }
 ndk-context = { version = "0.1", optional = true }
-
-# Desktop-only native audio for Nests
-moq-lite = { version = "0.16", optional = true }
-# Ring-only TLS provider: default features pull aws-lc-rs which, unified with
-# the ring features used everywhere else (reqwest, cdk, tokio-rustls), leaves
-# rustls with two CryptoProviders and panics at first TLS use (issue #381).
-web-transport-quinn = { version = "0.11", default-features = false, features = ["ring"], optional = true }
-cpal = { version = "0.15", optional = true }
-opus = { version = "0.3", optional = true }
 
 # Native-only: install the ring CryptoProvider explicitly at startup so a
 # future dependency can't silently reintroduce provider ambiguity (#381).

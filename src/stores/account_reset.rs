@@ -728,12 +728,12 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ui/theme_store.rs", "SYSTEM_THEME_IS_DARK"),
     ("stores/ui/theme_store.rs", "THEME"),
     ("stores/user_prefs/mod.rs", "AUTH_RESTORING"),
-    ("stores/weather/location_store.rs", "LOCATIONS"),
-    ("stores/weather/location_store.rs", "SELECTED_LOCATION_INDEX"),
-    ("stores/weather/weather_settings.rs", "WEATHER_SETTINGS"),
-    ("stores/weather/weather_store.rs", "WEATHER_DATA"),
-    ("stores/weather/weather_store.rs", "WEATHER_ERROR"),
-    ("stores/weather/weather_store.rs", "WEATHER_LOADING"),
+    ("crates/weather/src/stores/location_store.rs", "LOCATIONS"),
+    ("crates/weather/src/stores/location_store.rs", "SELECTED_LOCATION_INDEX"),
+    ("crates/weather/src/stores/weather_settings.rs", "WEATHER_SETTINGS"),
+    ("crates/weather/src/stores/weather_store.rs", "WEATHER_DATA"),
+    ("crates/weather/src/stores/weather_store.rs", "WEATHER_ERROR"),
+    ("crates/weather/src/stores/weather_store.rs", "WEATHER_LOADING"),
     ("stores/workout_template_cache.rs", "WORKOUT_TEMPLATE_CACHE_VERSION"),
 ];
 

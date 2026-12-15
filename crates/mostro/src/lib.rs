@@ -7,4 +7,5 @@
 pub mod chat;
 pub mod encrypted_attachment;
 pub mod helpers;
+pub mod nip69;
 pub mod source_tag;
