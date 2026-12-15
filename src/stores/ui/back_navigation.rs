@@ -6,6 +6,7 @@ pub static MOBILE_SIDEBAR_PAGE: GlobalSignal<usize> = Signal::global(|| 0);
 pub static RADIAL_MENU_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static SIDEBAR_CUSTOMIZER_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static MOBILE_SEARCH_OPEN: GlobalSignal<bool> = Signal::global(|| false);
+pub static STORY_VIEWER_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static ADDRESS_WIDE_MODE: GlobalSignal<bool> = Signal::global(|| false);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +36,11 @@ pub fn platform_android_back_request_count() -> u64 {
 pub fn close_topmost_mobile_overlay() -> bool {
     if crate::stores::media::LIGHTBOX_STATE.read().is_open {
         crate::stores::media::close_lightbox();
+        return true;
+    }
+
+    if *STORY_VIEWER_OPEN.read() {
+        *STORY_VIEWER_OPEN.write() = false;
         return true;
     }
 

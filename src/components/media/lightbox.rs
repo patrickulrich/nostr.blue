@@ -96,6 +96,8 @@ fn read_window_viewport_size() -> Option<(f64, f64)> {
 
 #[component]
 pub fn MediaLightbox() -> Element {
+    let overlay = crate::components::overlay::use_overlay(120);
+    crate::components::overlay::use_focus_return(overlay);
     let state = media::LIGHTBOX_STATE.read().clone();
     let mut zoom_level = use_signal(|| 1.0f64);
     let mut pan_offset = use_signal(|| (0.0f64, 0.0f64));
@@ -226,8 +228,10 @@ pub fn MediaLightbox() -> Element {
 
     rsx! {
         div {
-            class: "fixed inset-0 z-[120] bg-black/90 backdrop-blur-sm flex items-center justify-center px-4 pb-4 pt-safe-top",
+            class: "fixed inset-0 bg-black/90 backdrop-blur-sm flex items-center justify-center px-4 pb-4 pt-safe-top",
+            style: "z-index: {overlay.z_index()}",
             onclick: move |_| media::close_lightbox(),
+            crate::components::overlay::OverlayShown { overlay }
             div {
                 class: "relative flex h-full w-full max-w-7xl flex-col items-center justify-center",
                 role: "dialog",

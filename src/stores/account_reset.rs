@@ -567,6 +567,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ui/back_navigation.rs", "MOBILE_SIDEBAR_PAGE"),
     ("stores/ui/back_navigation.rs", "RADIAL_MENU_OPEN"),
     ("stores/ui/back_navigation.rs", "SIDEBAR_CUSTOMIZER_OPEN"),
+    ("stores/ui/back_navigation.rs", "STORY_VIEWER_OPEN"),
     ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_FETCH_TIME"),
     ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_LOADING"),
     ("stores/ui/emoji_store.rs", "RECENT_EMOJIS"),

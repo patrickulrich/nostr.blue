@@ -6,8 +6,8 @@
 //! the panel, Escape, and the roles assistive technology reads are written
 //! once. A row of the menu is a `button` with `role="menuitem"`.
 
-use crate::components::icons::MoreHorizontalIcon;
 use dioxus::prelude::*;
+use nostrblue_icons::MoreHorizontalIcon;
 
 /// The class every row of a menu carries.
 pub const MENU_ITEM_CLASS: &str =

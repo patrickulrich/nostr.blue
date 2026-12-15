@@ -3,6 +3,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 
 use crate::components::icons::{SearchIcon, XIcon};
+use crate::components::{Sheet, SheetContent, SheetSide};
 use crate::hooks::use_profile_typeahead::{
     use_profile_typeahead, TypeaheadOptions,
 };
@@ -153,54 +154,58 @@ pub fn MobileSearchSlideout(show: bool, on_close: EventHandler<()>) -> Element {
     }
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm lg:hidden",
-            onclick: move |_| on_close.call(()),
-        }
-
-        div {
-            class: "fixed top-0 left-0 right-0 z-50 bg-background shadow-2xl lg:hidden pt-safe-top
-                    transform transition-transform duration-300 ease-out",
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": "Search",
-            onclick: move |e| e.stop_propagation(),
-            onkeydown: handle_keydown,
-
-            div { class: "flex items-center gap-3 p-4 border-b border-border",
-                div { class: "flex-1 relative",
-                    input {
-                        r#type: "text",
-                        placeholder: "Search Nostr...",
-                        value: "{query}",
-                        class: "w-full px-4 py-3 pl-10 bg-muted border border-border rounded-full text-base focus:outline-hidden focus:ring-2 focus:ring-ring",
-                        autofocus: true,
-                        oninput: handle_input,
-                        onkeydown: handle_keydown,
-                    }
-                    div { class: "absolute left-3 top-1/2 -translate-y-1/2",
-                        SearchIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
-                    }
+        Sheet {
+            open: true,
+            class: "lg:hidden",
+            on_open_change: move |next: bool| {
+                if !next {
+                    on_close.call(());
                 }
+            },
+            SheetContent {
+                side: SheetSide::Top,
+                class: "bg-background shadow-2xl lg:hidden pt-safe-top p-0 border-b border-border".to_string(),
+                style: "gap: 0;",
+                aria_label: "Search",
 
-                button {
-                    class: "p-2 hover:bg-muted rounded-full transition shrink-0",
-                    onclick: move |_| on_close.call(()),
-                    "aria-label": "Close search",
-                    XIcon { class: "w-6 h-6".to_string() }
-                }
-            }
+                div {
+                    onkeydown: handle_keydown,
+                    div { class: "flex items-center gap-3 p-4 border-b border-border",
+                        div { class: "flex-1 relative",
+                            input {
+                                r#type: "text",
+                                placeholder: "Search Nostr...",
+                                value: "{query}",
+                                class: "w-full px-4 py-3 pl-10 bg-muted border border-border rounded-full text-base focus:outline-hidden focus:ring-2 focus:ring-ring",
+                                autofocus: true,
+                                oninput: handle_input,
+                                onkeydown: handle_keydown,
+                            }
+                            div { class: "absolute left-3 top-1/2 -translate-y-1/2",
+                                SearchIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                            }
+                        }
 
-            if *show_dropdown.read() {
-                div { class: "max-h-[60vh] overflow-y-auto",
-                    {render_mobile_results(
-                        &results,
-                        *selected_index.read(),
-                        is_searching,
-                        query,
-                        on_close,
-                        history_version,
-                    )}
+                        button {
+                            class: "p-2 hover:bg-muted rounded-full transition shrink-0",
+                            onclick: move |_| on_close.call(()),
+                            "aria-label": "Close search",
+                            XIcon { class: "w-6 h-6".to_string() }
+                        }
+                    }
+
+                    if *show_dropdown.read() {
+                        div { class: "max-h-[60vh] overflow-y-auto",
+                            {render_mobile_results(
+                                &results,
+                                *selected_index.read(),
+                                is_searching,
+                                query,
+                                on_close,
+                                history_version,
+                            )}
+                        }
+                    }
                 }
             }
         }

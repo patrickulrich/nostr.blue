@@ -6799,6 +6799,7 @@ dependencies = [
  "nostrblue-platform",
  "nostrblue-protocol",
  "nostrblue-services-api",
+ "nostrblue-ui",
  "nostrdb",
  "notify-rust",
  "num-bigint",
@@ -7012,6 +7013,15 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zeroize",
+]
+
+[[package]]
+name = "nostrblue-ui"
+version = "0.8.24"
+dependencies = [
+ "dioxus",
+ "dioxus-primitives",
+ "nostrblue-icons",
 ]
 
 [[package]]

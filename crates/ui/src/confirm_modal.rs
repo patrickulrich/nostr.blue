@@ -1,4 +1,4 @@
-use crate::components::modal::{DialogDescription, DialogTitle, Modal, ModalSize};
+use crate::modal::{DialogDescription, DialogTitle, Modal, ModalSize};
 use dioxus::prelude::*;
 
 /// A two-answer question: confirm or cancel, on the dialog primitive.

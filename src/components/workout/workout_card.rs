@@ -454,16 +454,10 @@ pub fn WorkoutCard(
                         }
                     }
                     if *show_repost_menu.read() {
-                        div {
-                            class: "fixed inset-0 z-40",
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                show_repost_menu.set(false);
-                            },
-                        }
-                        div {
-                            class: "absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50",
-                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                        crate::components::ActionMenuPanel {
+                            label: "Repost options".to_string(),
+                            is_open: show_repost_menu,
+                            class: Some("absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50".to_string()),
                             button {
                                 class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
                                 onclick: move |e: MouseEvent| {

@@ -247,17 +247,24 @@ pub fn Layout() -> Element {
                     CompactNavRail {}
                 }
                 if *sidebar_open.read() {
-                    div {
-                        class: "fixed inset-0 bg-black/50 z-50 lg:hidden",
-                        onclick: move |_| {
-                            *sidebar_open.write() = false;
-                            *sidebar_page.write() = 0;
+                    crate::components::Sheet {
+                        open: true,
+                        class: "lg:hidden",
+                        on_open_change: move |next: bool| {
+                            if !next {
+                                *sidebar_open.write() = false;
+                                *sidebar_page.write() = 0;
+                            }
                         },
-                        aside {
-                            class: "w-64 bg-background h-full overflow-y-auto pt-safe-top",
-                            onclick: move |e| e.stop_propagation(),
-                            div { class: "p-4 space-y-6",
-                                SidebarNav { mobile: true }
+                        crate::components::SheetContent {
+                            side: crate::components::SheetSide::Left,
+                            class: "bg-background h-full overflow-y-auto pt-safe-top p-0 lg:hidden border-r border-border".to_string(),
+                            style: "width: 16rem; gap: 0;",
+                            aria_label: "Mobile navigation",
+                            aside { class: "w-full h-full",
+                                div { class: "p-4 space-y-6",
+                                    SidebarNav { mobile: true }
+                                }
                             }
                         }
                     }

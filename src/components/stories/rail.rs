@@ -161,7 +161,10 @@ pub fn StoriesRail() -> Element {
                     button {
                         class: "flex flex-col items-center gap-1 px-1.5 shrink-0",
                         aria_label: "Story",
-                        onclick: move |_| open.set(Some(idx)),
+                        onclick: move |_| {
+                            open.set(Some(idx));
+                            *crate::stores::back_navigation::STORY_VIEWER_OPEN.write() = true;
+                        },
                         StoryRing {
                             segments: entry.segments.clone(),
                             gradient_id: entry.gradient_id.clone(),
@@ -183,7 +186,10 @@ pub fn StoriesRail() -> Element {
             StoryViewer {
                 groups: playlist_for_viewer,
                 start_group: index,
-                on_close: move |_| open.set(None),
+                on_close: move |_| {
+                    open.set(None);
+                    *crate::stores::back_navigation::STORY_VIEWER_OPEN.write() = false;
+                },
             }
         }
     }

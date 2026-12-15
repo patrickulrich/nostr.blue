@@ -26,7 +26,7 @@
 //! A dialog whose content has neither a `title` nor a `DialogTitle` needs a
 //! `label`: a dialog without a name is announced as nothing.
 
-use super::overlay::{use_focus_return, use_overlay, OverlayShown};
+use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
 use dioxus::prelude::*;
 use dioxus_primitives::dialog::{DialogContent, DialogRoot};
 
@@ -208,7 +208,7 @@ pub fn ModalHeader(props: ModalHeaderProps) -> Element {
                 class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 aria_label: "Close",
                 onclick: move |_| props.on_close.call(()),
-                crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
+                nostrblue_icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
             }
         }
     }

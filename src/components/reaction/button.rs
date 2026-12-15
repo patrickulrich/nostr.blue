@@ -308,10 +308,8 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                 }
             }
             if *show_picker.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
+                crate::components::PopoverBackdrop {
+                    on_close: move |_| {
                         picker_session_id.with_mut(|id| *id = id.wrapping_add(1));
                         show_picker.set(false);
                     },

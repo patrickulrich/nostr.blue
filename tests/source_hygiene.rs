@@ -610,7 +610,7 @@ fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
 
 /// The one module that names a signal like a stamp and is right to: it is
 /// the guard itself.
-const STALE_GUARD_OWNER: &str = "hooks/use_stale_guard.rs";
+const STALE_GUARD_OWNER: &str = "crates/ui/src/use_stale_guard.rs";
 
 /// The counters that stay signals, each with why it is not a stamp.
 const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
@@ -861,6 +861,15 @@ fn every_rule_fails_on_its_fixture() {
         "only the hand-rolled guard is flagged: {guards:?}"
     );
 
+    let overlays = shown(&raw_fixed_inset_overlays(&root));
+    flagged("raw fixed inset-0 overlay", &overlays, "other/raw_overlay.rs:2");
+    let paths: BTreeSet<&str> = overlays.iter().map(|v| v.split(':').next().unwrap_or("")).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/raw_overlay.rs"]),
+        "only the unsanctioned raw overlay fixture is flagged: {overlays:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -1039,6 +1048,67 @@ fn no_std_clock_outside_the_sanctioned_sites() {
         assert!(
             seen.contains(*file),
             "`{file}` is on STD_CLOCK_SANCTIONED_FILES but no longer spells a std clock — remove it"
+        );
+    }
+}
+
+// ─── rule 9: no raw `fixed inset-0` overlays outside crates/ui ──────────
+//
+// Dialogs, drawers, dropdown click-catchers, and loading overlays live in
+// `crates/ui` (`Modal`, `Sheet`, `ActionMenuPanel`, `PopoverBackdrop`,
+// `FullScreenLoading`) so focus trapping, Escape, overlay stacking, and
+// Android back-button dismissal stay consistent. Only full-viewport media /
+// map canvases and immersive fullscreen players belong on the allowlist.
+
+const RAW_OVERLAY_SANCTIONED: &[&str] = &[
+    "components/deflock/map_container.rs",
+    "components/live/channel_chat.rs",
+    "components/live/chat.rs",
+    "components/media/lightbox.rs",
+    "components/music/player/player_expanded.rs",
+    "components/places/map_container.rs",
+    "components/stories/viewer.rs",
+    "components/viewers/video_viewer.rs",
+];
+
+fn raw_fixed_inset_overlays(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "raw `fixed inset-0` overlay outside crates/ui: use Modal, Sheet, ActionMenuPanel, PopoverBackdrop, or FullScreenLoading";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if path.starts_with("crates/ui/") || RAW_OVERLAY_SANCTIONED.contains(&path.as_str()) {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            if without_comment(line).contains("fixed inset-0") {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_raw_fixed_inset_overlay() {
+    assert_eq!(
+        shown(&raw_fixed_inset_overlays(&src_root())),
+        BTreeSet::new(),
+        "dialogs, drawers, dropdowns, and loading screens must use crates/ui primitives"
+    );
+    for entry in RAW_OVERLAY_SANCTIONED {
+        let full = src_root().join(entry);
+        assert!(
+            full.is_file(),
+            "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer exists"
+        );
+        let text = std::fs::read_to_string(&full).unwrap();
+        assert!(
+            text.lines().any(|l| without_comment(l).contains("fixed inset-0")),
+            "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer contains `fixed inset-0`"
         );
     }
 }

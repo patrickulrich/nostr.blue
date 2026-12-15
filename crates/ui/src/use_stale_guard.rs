@@ -126,6 +126,7 @@ mod tests {
             static PLAIN_RUNS: Cell<u32> = const { Cell::new(0) };
         }
 
+        #[allow(non_snake_case)]
         fn App() -> Element {
             let bump_requests = use_signal(|| 0u32);
             BUMP_REQUESTS.with(|slot| slot.set(Some(bump_requests)));

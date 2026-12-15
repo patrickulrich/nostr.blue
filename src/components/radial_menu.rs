@@ -55,9 +55,9 @@ pub fn RadialMenu(props: RadialMenuProps) -> Element {
     };
     rsx! {
         if props.is_open {
-            div {
-                class: "fixed inset-0 z-40",
-                onclick: move |_| props.on_close.call(()),
+            crate::components::PopoverBackdrop {
+                stop_propagation: false,
+                on_close: move |_| props.on_close.call(()),
             }
         }
         if props.is_open {

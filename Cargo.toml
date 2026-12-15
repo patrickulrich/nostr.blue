@@ -9,6 +9,7 @@ members = [
     "crates/platform",
     "crates/services-api",
     "crates/icons",
+    "crates/ui",
 ]
 exclude = [
     "vendor/*",
@@ -120,6 +121,7 @@ nostrblue-mostro = { path = "crates/mostro" }
 nostrblue-platform = { path = "crates/platform", default-features = false }
 nostrblue-services-api = { path = "crates/services-api", default-features = false }
 nostrblue-icons = { path = "crates/icons" }
+nostrblue-ui = { path = "crates/ui" }
 zeroize = "1.8"
 
 # Chess engine

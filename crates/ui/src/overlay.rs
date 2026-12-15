@@ -104,7 +104,7 @@ fn take_close_request(id: u64) -> bool {
 /// dialog, and puts it on the stack for exactly as long as the dialog is in
 /// the tree.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Overlay {
+pub struct Overlay {
     id: u64,
     base_z: usize,
     /// Whether the overlay's dialog is in the tree.
@@ -114,7 +114,7 @@ pub(crate) struct Overlay {
 /// An overlay's place among the ones being shown, made once for the component
 /// that called this — not on each of its renders, or every render would be a
 /// new overlay: a new id, a new layer, a latch that forgets it has closed.
-pub(crate) fn use_overlay(base_z: usize) -> Overlay {
+pub fn use_overlay(base_z: usize) -> Overlay {
     use_hook(|| Overlay::new(base_z))
 }
 
@@ -133,13 +133,13 @@ impl Overlay {
     }
 
     /// The `z-index` for the overlay's root element.
-    pub(crate) fn z_index(self) -> usize {
+    pub fn z_index(self) -> usize {
         layer_z(self.id, self.base_z)
     }
 
     /// Whether a close request — the primitive's, on Escape or a press
     /// outside the panel — is for this overlay: nothing is open above it.
-    pub(crate) fn is_top(self) -> bool {
+    pub fn is_top(self) -> bool {
         is_top(self.id)
     }
 
@@ -148,20 +148,20 @@ impl Overlay {
     /// one, or this showing has already taken one: closing the dialog returns
     /// focus outside its panel, and the primitive reads that as another
     /// request.
-    pub(crate) fn take_close_request(self) -> bool {
+    pub fn take_close_request(self) -> bool {
         take_close_request(self.id)
     }
 
     /// Let a closed-while-mounted overlay take a request again: its caller
     /// kept it open.
-    pub(crate) fn allow_close_again(self) {
+    pub fn allow_close_again(self) {
         allow_close_again(self.id);
     }
 }
 
 /// Put an overlay on the stack for as long as this is mounted.
 #[component]
-pub(crate) fn OverlayShown(overlay: Overlay) -> Element {
+pub fn OverlayShown(overlay: Overlay) -> Element {
     let (id, base_z, mut shown) = (overlay.id, overlay.base_z, overlay.shown);
     use_hook(|| {
         enter(id, base_z);
@@ -209,7 +209,7 @@ const RETURN_FOCUS: &str = r#"
 /// component is unmounted, the recording is answered. The effect sits in the
 /// overlay component's own scope, which runs before its dialog's — so the
 /// element is recorded before the primitive's focus trap moves focus into it.
-pub(crate) fn use_focus_return(overlay: Overlay) {
+pub fn use_focus_return(overlay: Overlay) {
     let recording = use_hook(|| Rc::new(RefCell::new(None::<Eval>)));
     let for_effect = recording.clone();
     use_effect(move || {
@@ -309,6 +309,7 @@ mod tests {
             LOWER.with(|slot| slot.get().expect("the app made the lower overlay"))
         }
 
+        #[allow(non_snake_case)]
         fn UpperDialog() -> Element {
             // A component, so its overlay is made once for it.
             let overlay = use_overlay(50);
@@ -316,6 +317,7 @@ mod tests {
             rsx! { OverlayShown { overlay } }
         }
 
+        #[allow(non_snake_case)]
         fn App() -> Element {
             let show_upper = use_signal(|| true);
             SHOW_UPPER.with(|slot| slot.set(Some(show_upper)));

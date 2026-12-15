@@ -9,6 +9,8 @@ use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 #[component]
 pub fn PlayerExpanded() -> Element {
+    let overlay = crate::components::overlay::use_overlay(60);
+    crate::components::overlay::use_focus_return(overlay);
     let store = MUSIC_PLAYER.resolve();
     let Some(track) = store.current_track().cloned() else {
         return rsx! {};
@@ -49,7 +51,22 @@ pub fn PlayerExpanded() -> Element {
 
     rsx! {
         div {
-            class: "fixed inset-0 z-[60] bg-background flex flex-col",
+            class: "fixed inset-0 bg-background flex flex-col",
+            style: "z-index: {overlay.z_index()}",
+            role: "dialog",
+            aria_modal: "true",
+            aria_label: "Now playing",
+            tabindex: "-1",
+            onmounted: move |evt| async move {
+                let _ = evt.set_focus(true).await;
+            },
+            onkeydown: move |evt: KeyboardEvent| {
+                if evt.key() == Key::Escape && overlay.is_top() {
+                    evt.stop_propagation();
+                    music_player::set_view_mode(PlayerViewMode::Bar);
+                }
+            },
+            crate::components::overlay::OverlayShown { overlay }
 
             // Header
             div { class: "flex items-center justify-between px-4 pt-safe-top pb-2",

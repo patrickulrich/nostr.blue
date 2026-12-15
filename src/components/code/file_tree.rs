@@ -241,11 +241,10 @@ pub fn BranchSelector(
                 crate::components::icons::ChevronDownIcon { class: "w-3 h-3".to_string() }
             }
             if is_open() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |_| is_open.set(false),
-                }
-                div { class: "absolute top-full left-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg z-50 py-1",
+                crate::components::ActionMenuPanel {
+                    label: "Select branch".to_string(),
+                    is_open,
+                    class: Some("absolute top-full left-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg z-50 py-1".to_string()),
                     for branch in branches.iter() {
                         {
                             rsx! {

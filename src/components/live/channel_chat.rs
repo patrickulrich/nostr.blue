@@ -335,6 +335,15 @@ pub fn ChannelChat(channel_id: String) -> Element {
             } else {
                 "flex-1 min-h-0 flex flex-col bg-background"
             },
+            role: if expanded() { Some("dialog") } else { None },
+            aria_modal: if expanded() { Some("true") } else { None },
+            aria_label: if expanded() { Some("Channel chat") } else { None },
+            onkeydown: move |evt: KeyboardEvent| {
+                if evt.key() == Key::Escape && expanded() {
+                    evt.stop_propagation();
+                    expanded.set(false);
+                }
+            },
             // Header
             div { class: "shrink-0 px-4 py-3 border-b border-border flex items-center justify-between",
                 h3 { class: "font-bold text-lg truncate", "{channel_name}" }

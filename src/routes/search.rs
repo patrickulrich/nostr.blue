@@ -414,11 +414,10 @@ pub fn Search(q: String) -> Element {
                                 }
                             }
                             if *show_sort_dropdown.read() {
-                                div {
-                                    class: "fixed inset-0 z-40",
-                                    onclick: move |_| show_sort_dropdown.set(false),
-                                }
-                                div { class: "absolute right-0 top-full mt-1 w-40 bg-background border border-border rounded-lg shadow-lg z-50 overflow-hidden",
+                                crate::components::ActionMenuPanel {
+                                    label: "Sort order".to_string(),
+                                    is_open: show_sort_dropdown,
+                                    class: Some("absolute right-0 top-full mt-1 w-40 bg-background border border-border rounded-lg shadow-lg z-50 overflow-hidden".to_string()),
                                     for option in [SortOrder::Newest, SortOrder::Oldest, SortOrder::FollowingFirst, SortOrder::Relevance] {
                                         {
                                             let is_selected = *sort_order.read() == option;

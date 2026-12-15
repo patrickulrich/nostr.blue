@@ -667,9 +667,10 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                 }
             }
             if *show_picker.read() {
-                div {
-                    class: "fixed inset-0 z-[60]",
-                    onclick: move |_| {
+                crate::components::PopoverBackdrop {
+                    z_class: "z-[60]".to_string(),
+                    stop_propagation: false,
+                    on_close: move |_| {
                         tone_menu.set(None);
                         show_picker.set(false);
                     },

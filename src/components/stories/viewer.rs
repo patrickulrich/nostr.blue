@@ -40,6 +40,21 @@ pub fn StoryViewer(
     }
     let start_group = start_group.min(groups.len() - 1);
 
+    let overlay = crate::components::overlay::use_overlay(50);
+    crate::components::overlay::use_focus_return(overlay);
+    use_effect(move || {
+        if !*crate::stores::back_navigation::STORY_VIEWER_OPEN.read() {
+            on_close.call(());
+        }
+    });
+    use_drop(move || {
+        if dioxus_core::Runtime::try_current().is_some() {
+            let mut open_sig = crate::stores::back_navigation::STORY_VIEWER_OPEN.signal();
+            if let Ok(mut open_flag) = open_sig.try_write() {
+                *open_flag = false;
+            }
+        }
+    });
     let mut group_idx = use_signal(|| start_group);
     let first_unseen = groups
         .get(start_group)
@@ -286,7 +301,21 @@ pub fn StoryViewer(
 
     rsx! {
         div {
-            class: "fixed inset-0 z-50 bg-black text-white select-none",
+            class: "fixed inset-0 bg-black text-white select-none",
+            style: "z-index: {overlay.z_index()}",
+            role: "dialog",
+            aria_modal: "true",
+            aria_label: "Story viewer",
+            tabindex: "-1",
+            onmounted: move |evt| async move {
+                let _ = evt.set_focus(true).await;
+            },
+            onkeydown: move |evt: KeyboardEvent| {
+                if evt.key() == Key::Escape && overlay.is_top() {
+                    evt.stop_propagation();
+                    on_close.call(());
+                }
+            },
             onclick: move |_| {
                 // A long hold was a pause, not a tap.
                 if *hold_ms.read() > HOLD_THRESHOLD_MS {
@@ -309,6 +338,7 @@ pub fn StoryViewer(
                 paused.set(false);
                 hold_ms.set(HOLD_THRESHOLD_MS + 1);
             },
+            crate::components::overlay::OverlayShown { overlay }
 
             // Progress bars: one per story of this creator.
             div {

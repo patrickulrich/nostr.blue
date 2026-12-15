@@ -59,17 +59,10 @@ pub fn WikiDownloadMenu(props: WikiDownloadMenuProps) -> Element {
 
             // Dropdown menu
             if expanded {
-                // Backdrop to close on click outside
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-
-                // Menu dropdown
-                div { class: "absolute right-0 mt-2 w-56 bg-background border border-border rounded-lg shadow-lg z-50 py-1 overflow-hidden",
+                crate::components::ActionMenuPanel {
+                    label: "Download options".to_string(),
+                    is_open,
+                    class: Some("absolute right-0 mt-2 w-56 bg-background border border-border rounded-lg shadow-lg z-50 py-1 overflow-hidden".to_string()),
                     // Print to PDF option
                     {
                         rsx! {

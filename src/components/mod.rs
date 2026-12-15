@@ -8,8 +8,9 @@ pub use user_avatar::UserAvatar;
 pub use sensitive_guard::SensitiveGuard;
 pub mod status_pill;
 pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
-pub mod action_menu;
+pub use nostrblue_ui::action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
+pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 pub mod ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;
@@ -28,7 +29,7 @@ pub mod citation;
 pub mod client_initializing;
 pub mod code;
 pub mod composer_body;
-pub mod confirm_modal;
+pub use nostrblue_ui::confirm_modal;
 pub mod copy_button;
 pub mod chat_message_text;
 pub mod encrypted_chat;
@@ -110,7 +111,7 @@ pub mod search_input;
 pub mod share_modal;
 pub mod sensitive_content;
 pub mod shared_states;
-pub mod sheet;
+pub use nostrblue_ui::sheet;
 pub mod shop;
 pub mod stories;
 // The stories rail renders above the photos feed.
@@ -251,11 +252,11 @@ pub use token_list::TokenList;
 pub use transaction_history::TransactionHistory;
 #[cfg(feature = "cashu")]
 pub use wallet_balance_card::WalletBalanceCard;
-pub mod modal;
-pub(crate) mod overlay;
+pub use nostrblue_ui::modal;
+pub use nostrblue_ui::overlay;
 #[allow(unused_imports)]
 pub use modal::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalHeader};
-pub mod toast;
+pub use nostrblue_ui::toast;
 pub use book_picker_modal::{BookPickerModal, BookSelection};
 pub use citation::{CitationPickerModal, CitationSelection};
 #[allow(unused_imports)]

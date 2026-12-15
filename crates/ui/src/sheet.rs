@@ -6,7 +6,7 @@
 //! request is for the top one only, and focus goes back to the element that
 //! had it when the sheet was shown.
 
-use super::overlay::{use_focus_return, use_overlay, OverlayShown};
+use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
 use dioxus::prelude::*;
 use dioxus_primitives::dialog::{
     self, DialogCtx, DialogDescriptionProps, DialogRootProps, DialogTitleProps,
@@ -18,7 +18,6 @@ const BASE_Z_INDEX: usize = 1000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SheetSide {
-    #[expect(dead_code)]
     Top,
     #[default]
     Right,
@@ -70,11 +69,20 @@ pub fn Sheet(props: DialogRootProps) -> Element {
         },
         None => attributes.push(Attribute::new("style", z_index, None, false)),
     }
+    let mut root_class = "sheet-root".to_string();
+    if let Some(pos) = attributes.iter().position(|attribute| attribute.name == "class") {
+        let existing = attributes.remove(pos);
+        if let dioxus::dioxus_core::AttributeValue::Text(extra) = existing.value
+            && !extra.is_empty()
+        {
+            root_class = format!("sheet-root {extra}");
+        }
+    }
 
     rsx! {
         document::Link { rel: "stylesheet", href: asset!("./sheet.css") }
         dialog::DialogRoot {
-            class: "sheet-root",
+            class: root_class,
             id: props.id,
             is_modal: props.is_modal,
             open: props.open,
