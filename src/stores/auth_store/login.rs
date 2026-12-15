@@ -374,10 +374,14 @@ pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, pres
                 prev,
                 incoming_pubkey_hex
             );
-            let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
-            if let Err(e) = crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await
+            #[cfg(feature = "ai_chat")]
             {
-                log::warn!("Failed to clear AI chat history during account switch: {}", e);
+                let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
+                if let Err(e) =
+                    crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await
+                {
+                    log::warn!("Failed to clear AI chat history during account switch: {}", e);
+                }
             }
             supersede_session();
             crate::stores::notifications::stop_realtime_subscription().await;
@@ -402,6 +406,7 @@ pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, pres
             set_bunker_reconnect_error(None);
             clear_nip46_auth_url();
             crate::stores::nwc_store::disconnect_nwc(false);
+            #[cfg(feature = "mostro")]
             crate::stores::mostro::client::unregister_monitors().await;
             clear_auth();
             crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
@@ -498,6 +503,7 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc(false);
+    #[cfg(feature = "mostro")]
     crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();
     crate::stores::account_reset::reset_all_account_state(prev_account.as_deref());

@@ -13,9 +13,11 @@ use nostr_sdk::prelude::{Coordinate, ToBech32};
 /// that only sends the visitor on again.
 macro_rules! redirect {
     ($(
+        $(#[$meta:meta])*
         fn $name:ident ($($arg:ident: $ty:ty),* $(,)?) -> Route $target:block
     )+) => {
         $(
+            $(#[$meta])*
             #[component]
             pub fn $name($($arg: $ty),*) -> Element {
                 // A parameter the target does not name is still part of the path.
@@ -52,13 +54,19 @@ redirect! {
     fn PollView(noteid: String) -> Route { Route::AddressViewer { address: noteid } }
     fn RadioStation(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     fn RecipeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "marketplace")]
     fn ShopCollection(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "marketplace")]
     fn ShopProductDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     fn MusicPlaylistDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "podcasts")]
     fn PodcastNostrDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "podcasts")]
     fn PodcastNostrEpisodeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "nests")]
     fn NestDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     fn CitationDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    #[cfg(feature = "code_hosting")]
     fn CodeRepo(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
 
     // A community by its `naddr`, or by its `kind:pubkey:d` coordinate.
@@ -85,15 +93,19 @@ redirect! {
     fn VideoDetail(video_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&video_id, None) }
     }
+    #[cfg(feature = "code_hosting")]
     fn CodeIssueDetail(note_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
     }
+    #[cfg(feature = "code_hosting")]
     fn CodePullDetail(note_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
     }
+    #[cfg(feature = "code_hosting")]
     fn CodeDiscussionDetail(note_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
     }
+    #[cfg(feature = "code_hosting")]
     fn CodeSnippetDetail(note_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
     }
@@ -116,6 +128,7 @@ redirect! {
 
     // Profiles.
     fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: pubkey } }
+    #[cfg(feature = "code_hosting")]
     fn CodeUserProfile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
     fn WikiAuthor(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
 

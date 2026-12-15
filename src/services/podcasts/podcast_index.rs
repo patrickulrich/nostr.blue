@@ -3,6 +3,7 @@
 //! Client for the Podcast Index proxy at podnostrblue.ulrich-patrickr.workers.dev
 //! Provides podcast search, trending, categories, and episode discovery.
 //! Uses NIP-98 HTTP Authentication for API access.
+#![cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 use crate::platform::http::http_client;
 use crate::utils::nip98 as nip98_utils;
 use crate::utils::validation::parse_http_url;

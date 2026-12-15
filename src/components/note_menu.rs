@@ -4,23 +4,30 @@ use crate::components::board::item_selector::PinToBoardModal;
 use crate::components::edit_post::EditPostView;
 use crate::components::icons::MoreHorizontalIcon;
 use crate::components::{AddToListModal, ConfirmModal, ReportModal};
+#[cfg(feature = "ai_chat")]
 use crate::routes::Route;
+#[cfg(feature = "ai_chat")]
 use crate::stores::ai_chat_seed_store::{queue_ai_chat_seed, AiChatSeedPayload};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use crate::stores::pinned_notes;
-use crate::stores::{ai_chat_store, auth_store, nostr_client, relay};
+#[cfg(feature = "ai_chat")]
+use crate::stores::ai_chat_store;
+use crate::stores::{auth_store, nostr_client, relay};
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
+#[cfg(feature = "ai_chat")]
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 use std::rc::Rc;
 use std::time::Duration;
 use crate::components::{ShareModal, ShareTarget};
 
+#[cfg(feature = "ai_chat")]
 const NOTE_AI_CONTENT_CHAR_LIMIT: usize = 2_000;
 
+#[cfg(feature = "ai_chat")]
 fn format_note_context_for_ai(event: &nostr::event::Event) -> String {
     let author = event
         .pubkey
@@ -68,6 +75,7 @@ pub struct NoteMenuProps {
 }
 #[component]
 pub fn NoteMenu(props: NoteMenuProps) -> Element {
+    #[cfg(feature = "ai_chat")]
     let navigator = navigator();
     let mut is_open = use_signal(|| false);
     let mut show_report_modal = use_signal(|| false);
@@ -76,7 +84,9 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let mut show_pin_to_board_modal = use_signal(|| false);
     let mut is_updating_pin = use_signal(|| false);
     let mut is_broadcasting = use_signal(|| false);
+    #[cfg(feature = "ai_chat")]
     let mut show_ai_chat_confirm = use_signal(|| false);
+    #[cfg(feature = "ai_chat")]
     let mut pending_ai_chat_seed = use_signal(|| None::<AiChatSeedPayload>);
     let mut show_edit_modal = use_signal(|| false);
     let mut show_propose_modal = use_signal(|| false);
@@ -333,50 +343,62 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         },
                         span { class: "text-sm", "Share..." }
                     }
-                    button {
-                        class: crate::components::action_menu::MENU_ITEM_CLASS,
-                        "role": "menuitem",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            is_open.set(false);
-                            let payload = AiChatSeedPayload {
-                                source: "note".to_string(),
-                                title_hint: Some("Note discussion".to_string()),
-                                message: format_note_context_for_ai(&event),
-                            };
-                            let event_for_prefetch = event.clone();
-                            let nav = navigator;
-                            spawn(async move {
-                                let author_hex = event_for_prefetch.pubkey.to_hex();
-                                let event_id = event_for_prefetch.id;
-                                spawn(async move {
-                                    let _ = crate::stores::profiles::fetch_profile(author_hex).await;
-                                    let _ = crate::services::aggregation::fetch_interaction_counts_batch(
-                                        vec![event_id],
-                                        std::time::Duration::from_secs(5),
-                                    )
-                                    .await;
-                                });
-                                let account_key = ai_chat_store::current_account_key();
-                                match ai_chat_store::load_chat_state(&account_key).await {
-                                    Ok(state) if ai_chat_store::has_saved_conversation_context(&state) => {
-                                        pending_ai_chat_seed.set(Some(payload));
-                                        show_ai_chat_confirm.set(true);
-                                    }
-                                    Ok(_) => {
-                                        queue_ai_chat_seed(payload);
-                                        nav.push(Route::AIChat {});
-                                    }
-                                    Err(err) => {
-                                        log::warn!("Failed to load AI chat state before note seed: {err}");
-                                        queue_ai_chat_seed(payload);
-                                        nav.push(Route::AIChat {});
-                                    }
+                    {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let event = Rc::clone(&event);
+                            rsx! {
+                                button {
+                                    class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                    "role": "menuitem",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        is_open.set(false);
+                                        let payload = AiChatSeedPayload {
+                                            source: "note".to_string(),
+                                            title_hint: Some("Note discussion".to_string()),
+                                            message: format_note_context_for_ai(&event),
+                                        };
+                                        let event_for_prefetch = event.clone();
+                                        let nav = navigator;
+                                        spawn(async move {
+                                            let author_hex = event_for_prefetch.pubkey.to_hex();
+                                            let event_id = event_for_prefetch.id;
+                                            spawn(async move {
+                                                let _ = crate::stores::profiles::fetch_profile(author_hex).await;
+                                                let _ = crate::services::aggregation::fetch_interaction_counts_batch(
+                                                    vec![event_id],
+                                                    std::time::Duration::from_secs(5),
+                                                )
+                                                .await;
+                                            });
+                                            let account_key = ai_chat_store::current_account_key();
+                                            match ai_chat_store::load_chat_state(&account_key).await {
+                                                Ok(state) if ai_chat_store::has_saved_conversation_context(&state) => {
+                                                    pending_ai_chat_seed.set(Some(payload));
+                                                    show_ai_chat_confirm.set(true);
+                                                }
+                                                Ok(_) => {
+                                                    queue_ai_chat_seed(payload);
+                                                    nav.push(Route::AIChat {});
+                                                }
+                                                Err(err) => {
+                                                    log::warn!("Failed to load AI chat state before note seed: {err}");
+                                                    queue_ai_chat_seed(payload);
+                                                    nav.push(Route::AIChat {});
+                                                }
+                                            }
+                                        });
+                                    },
+                                    span { class: "text-sm", "AI Chat" }
                                 }
-                            });
-                        },
-                         span { class: "text-sm", "AI Chat" }
-                     }
+                            }
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            rsx! {}
+                        }
+                    }
                      if is_own_note {
                         button {
                             class: crate::components::action_menu::MENU_ITEM_CLASS,
@@ -577,24 +599,35 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                 on_close: move |_| show_pin_to_board_modal.set(false),
             }
         }
-        if *show_ai_chat_confirm.read() {
-            ConfirmModal {
-                title: "Start a new AI chat?".to_string(),
-                message: "This opens AI Chat with this note as context and switches away from your current saved conversation.".to_string(),
-                confirm_text: Some("Start new chat".to_string()),
-                cancel_text: Some("Cancel".to_string()),
-                on_confirm: move |_| {
-                    if let Some(payload) = pending_ai_chat_seed.read().clone() {
-                        queue_ai_chat_seed(payload);
-                        navigator.push(Route::AIChat {});
+        {
+            #[cfg(feature = "ai_chat")]
+            {
+                rsx! {
+                    if *show_ai_chat_confirm.read() {
+                        ConfirmModal {
+                            title: "Start a new AI chat?".to_string(),
+                            message: "This opens AI Chat with this note as context and switches away from your current saved conversation.".to_string(),
+                            confirm_text: Some("Start new chat".to_string()),
+                            cancel_text: Some("Cancel".to_string()),
+                            on_confirm: move |_| {
+                                if let Some(payload) = pending_ai_chat_seed.read().clone() {
+                                    queue_ai_chat_seed(payload);
+                                    navigator.push(Route::AIChat {});
+                                }
+                                pending_ai_chat_seed.set(None);
+                                show_ai_chat_confirm.set(false);
+                            },
+                            on_cancel: move |_| {
+                                pending_ai_chat_seed.set(None);
+                                show_ai_chat_confirm.set(false);
+                            },
+                        }
                     }
-                    pending_ai_chat_seed.set(None);
-                    show_ai_chat_confirm.set(false);
-                },
-                on_cancel: move |_| {
-                    pending_ai_chat_seed.set(None);
-                    show_ai_chat_confirm.set(false);
-                },
+                }
+            }
+            #[cfg(not(feature = "ai_chat"))]
+            {
+                rsx! {}
             }
         }
         if *show_edit_modal.read() {
@@ -700,7 +733,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ai_chat"))]
 mod tests {
     use super::{format_note_context_for_ai, NOTE_AI_CONTENT_CHAR_LIMIT};
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};

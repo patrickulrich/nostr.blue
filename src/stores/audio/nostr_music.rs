@@ -41,6 +41,7 @@ pub enum PodcastAddr {
 
 impl PodcastAddr {
     /// Whether this is a NIP-F4 (kind 54) episode.
+    #[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
     pub fn is_f4(&self) -> bool {
         matches!(self, PodcastAddr::F4 { .. })
     }
@@ -445,6 +446,7 @@ pub fn episode_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> 
 ///
 /// Returns an `naddr` for kind 30078 (legacy, d="podcast-metadata") or kind
 /// 10154 (NIP-F4, replaceable with empty d-tag), depending on the episode's scheme.
+#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 pub fn show_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> {
     let pk = PublicKey::from_hex(pubkey).ok()?;
     let coord = if addr.is_f4() {

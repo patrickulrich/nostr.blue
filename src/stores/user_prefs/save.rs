@@ -23,6 +23,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
@@ -148,6 +149,7 @@ pub fn take<B: PrefsBlob>() -> Option<(B, InFlightGuard<B>)> {
 /// session's first save.
 pub fn reset_in_flight() {
     reset_queue(UserPrefsBlob::queue());
+    #[cfg(feature = "mostro")]
     reset_queue(MostroPrefsBlob::queue());
 }
 
@@ -161,6 +163,7 @@ pub fn reset_in_flight() {
 /// of a session (logout, or a login that replaces a live session).
 pub fn discard_pending() {
     discard_queue(UserPrefsBlob::queue());
+    #[cfg(feature = "mostro")]
     discard_queue(MostroPrefsBlob::queue());
 }
 
@@ -248,7 +251,10 @@ pub async fn flush_slot<B: PrefsBlob>() {
 
 /// Flush both pending saves (convenience for logout).
 pub async fn flush_all() {
+    #[cfg(feature = "mostro")]
     tokio::join!(flush_slot::<UserPrefsBlob>(), flush_slot::<MostroPrefsBlob>());
+    #[cfg(not(feature = "mostro"))]
+    flush_slot::<UserPrefsBlob>().await;
 }
 
 #[cfg(test)]

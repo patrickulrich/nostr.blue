@@ -6,6 +6,7 @@ use nostr::key::Keys;
 use nostr::nips::nip44::{self, Version};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::{MAX_RECENT_TRADES, PREFS_D_TAG};
 
@@ -18,7 +19,7 @@ fn user_prefs_blob_round_trip() {
         settings: crate::stores::ui::settings_store::AppSettings::default(),
         sidebar: crate::stores::ui::sidebar_store::SidebarPreferencesData::default(),
         reactions: vec![],
-        ai_credentials: crate::stores::ui::ai_provider_store::AiProviderState::default(),
+        ai_credentials: Default::default(),
         notifications_checked_at: 1700000000,
         cashu_terms_accepted: Some(1),
         p2p_terms_accepted: Some(3),
@@ -60,6 +61,7 @@ fn mostro_mnemonic_defaults_none_for_legacy_blobs() {
     assert_eq!(decoded.mostro_mnemonic, None);
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn mostro_prefs_blob_round_trip() {
     let blob = MostroPrefsBlob {
@@ -164,6 +166,7 @@ fn wrong_key_cannot_decrypt() {
 
 /// Create a Trade with the given order_id and updated_at, using serde
 /// default for all other fields (Trade has `#[serde(default)]` on all fields).
+#[cfg(feature = "mostro")]
 fn test_trade(order_id: &str, updated_at: i64) -> crate::stores::mostro::trade_store::Trade {
     let d_tag = format!("d-{order_id}");
     let json = format!(
@@ -172,6 +175,7 @@ fn test_trade(order_id: &str, updated_at: i64) -> crate::stores::mostro::trade_s
     serde_json::from_str(&json).unwrap_or_else(|e| panic!("test_trade serde: {e}"))
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn bound_trades_keeps_newest_50() {
     let mut blob = MostroPrefsBlob::default();
@@ -187,6 +191,7 @@ fn bound_trades_keeps_newest_50() {
     assert_eq!(spillover.last().unwrap().order_id, "order-0");
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn merge_trades_unions_by_order_id() {
     use crate::stores::mostro::trade_store::Trade;

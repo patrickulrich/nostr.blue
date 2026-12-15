@@ -425,6 +425,7 @@ pub(super) fn SidebarNav(mobile: bool) -> Element {
                                 }
                             }
                         }
+                        #[cfg(feature = "mostro")]
                         SidebarItem::Mostro => {
                             let trade_unread = *crate::stores::mostro::TRADE_UNREAD.read();
                             let notif_unread = crate::stores::mostro::notification_store::unread_count();

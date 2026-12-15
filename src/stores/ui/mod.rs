@@ -1,6 +1,10 @@
+#[cfg(feature = "ai_chat")]
 pub mod ai_chat_seed_store;
+#[cfg(feature = "ai_chat")]
 pub mod ai_chat_store;
+#[cfg(feature = "ai_chat")]
 pub mod ai_provider_store;
+#[cfg(feature = "ai_chat")]
 pub(crate) mod ai_web_db;
 pub mod back_navigation;
 pub mod emoji_store;
@@ -9,6 +13,7 @@ pub mod mention_mru;
 pub mod notices;
 pub mod notifications;
 pub mod online_status;
+#[cfg(feature = "mostro")]
 pub mod p2p_settings;
 pub mod scroll_restore;
 pub mod search_history;

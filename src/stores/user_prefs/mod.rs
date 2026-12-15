@@ -61,6 +61,7 @@ pub mod blob;
 pub mod encrypt;
 pub mod load;
 pub mod migration;
+#[cfg(feature = "mostro")]
 pub mod mostro_blob;
 pub mod save;
 pub mod sidecar;

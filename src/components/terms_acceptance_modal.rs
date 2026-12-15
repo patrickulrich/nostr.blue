@@ -8,6 +8,7 @@
 //! It cannot be dismissed: the only ways out are to accept, or to leave.
 
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
+#[cfg(feature = "mostro")]
 use crate::stores::mostro::nip78;
 use dioxus::prelude::*;
 
@@ -64,6 +65,7 @@ pub enum Terms {
     #[cfg(feature = "cashu")]
     CashuWallet,
     /// The P2P trading disclaimer.
+    #[cfg(feature = "mostro")]
     MostroTrading,
 }
 
@@ -74,6 +76,7 @@ impl Terms {
             Self::AppWide => crate::stores::onboarding::accept_app_terms_and_sync().await,
             #[cfg(feature = "cashu")]
             Self::CashuWallet => crate::stores::cashu::accept_terms().await,
+            #[cfg(feature = "mostro")]
             Self::MostroTrading => nip78::accept_p2p_terms().await,
         }
     }
@@ -144,6 +147,7 @@ impl Terms {
                     text-destructive-foreground rounded-lg font-semibold transition \
                     disabled:opacity-50 disabled:cursor-not-allowed",
             },
+            #[cfg(feature = "mostro")]
             Self::MostroTrading => TermsCopy {
                 icon: "🤝",
                 icon_class: "text-center text-5xl mb-4",

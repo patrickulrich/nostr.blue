@@ -2,6 +2,7 @@
 //!
 //! Kind 9802 events for highlighting content from articles, URLs, or other sources.
 //! The `.content` field contains the highlighted text, with source references in tags.
+#![cfg_attr(not(feature = "scripture"), allow(dead_code))]
 use crate::utils::event::{tag_value};
 use crate::stores::nostr_client;
 use nostr::event::Event as NostrEvent;

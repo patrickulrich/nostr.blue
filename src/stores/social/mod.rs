@@ -3,7 +3,9 @@ pub mod community_store;
 pub mod dms;
 pub mod group_store;
 pub mod marmot_store;
+#[cfg(feature = "nests")]
 pub mod nest_room_store;
+#[cfg(feature = "mostro")]
 pub mod p2p_store;
 pub mod packs_store;
 pub mod pin_boards_store;

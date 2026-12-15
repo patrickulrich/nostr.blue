@@ -238,18 +238,25 @@ pub fn is_ephemeral_subscription_relay(caps: &RelayCapabilities, in_use: bool) -
 // Consumed by `coverage::cleanup_gossip_relays` (R5 sweep exemption); drop
 // this allow once that call site lands.
 pub fn active_room_relay_urls() -> HashSet<String> {
-    let registry = &crate::stores::social::nest_room_store::NEST_ROOM;
-    let tracked: Vec<String> = match registry.try_peek() {
-        Ok(state) => state.pool_added_relays.clone(),
-        Err(e) => {
-            log::warn!(
-                "Active-room relay registry unreadable ({}); sweep sees no room relays",
-                e
-            );
-            Vec::new()
-        }
-    };
-    normalize_relay_url_set(&tracked)
+    #[cfg(feature = "nests")]
+    {
+        let registry = &crate::stores::social::nest_room_store::NEST_ROOM;
+        let tracked: Vec<String> = match registry.try_peek() {
+            Ok(state) => state.pool_added_relays.clone(),
+            Err(e) => {
+                log::warn!(
+                    "Active-room relay registry unreadable ({}); sweep sees no room relays",
+                    e
+                );
+                Vec::new()
+            }
+        };
+        normalize_relay_url_set(&tracked)
+    }
+    #[cfg(not(feature = "nests"))]
+    {
+        HashSet::new()
+    }
 }
 
 /// Relays an active view outside the nest room added through
@@ -358,6 +365,7 @@ pub fn diff_pool_membership(urls: &[String], members: &HashSet<RelayUrl>) -> Poo
 /// Pure function over the three input slices — callers pass `user_relays`
 /// sourced reactively from `RELAY_POOL` (see [`user_nip65_relays`]) so the
 /// result tracks changes to the user's relay list.
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub fn effective_room_relays(
     user_relays: &[String],
     naddr_hints: &[String],
@@ -383,6 +391,7 @@ pub fn effective_room_relays(
 /// and whose `has_read` flag is set. Disconnected relays are kept — the
 /// subscription layer will skip them if it can't connect, but the user
 /// explicitly listed them so we honor the intent.
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub fn user_nip65_relays() -> Vec<String> {
     let pool = RELAY_POOL.resolve();
     pool.data()

@@ -1,6 +1,7 @@
 pub mod nips;
 pub mod nips_registry;
 pub use nips::nip36;
+#[cfg(feature = "code_hosting")]
 pub use nips::nip34;
 pub use nips::nip48;
 pub use nips::nip49;
@@ -8,6 +9,7 @@ pub use nips::nip52;
 pub use nips::nip53;
 pub use nips::nip54;
 pub use nips::nip58;
+#[cfg(feature = "mostro")]
 pub use nips::nip69;
 pub use nips::nip73;
 pub use nips::nip84;
@@ -39,9 +41,11 @@ pub use recipes::recipe_tags;
 
 pub use nostrblue_protocol::{
     article_meta, content_filter, data_state, duration, error, event, generate_option_id,
-    list_kinds, mention_ranges, notification_nip78, pagination, path_validation, recipe_slug,
+    list_kinds, mention_ranges, notification_nip78, pagination, recipe_slug,
     slugify, stories, text, video_kinds, zeroize_string,
 };
+#[cfg(feature = "code_hosting")]
+pub use nostrblue_protocol::path_validation;
 #[allow(unused_imports)]
 pub use nostrblue_protocol::{media, workout_merger};
 
@@ -52,6 +56,7 @@ pub mod date_helpers;
 pub mod debounced_collector;
 pub mod format;
 pub mod list_encryption;
+#[cfg(feature = "code_hosting")]
 pub mod permissions;
 pub mod pin_metadata;
 pub mod profile_prefetch;
@@ -74,10 +79,12 @@ pub use format::{
 #[cfg(feature = "cashu")]
 pub use format::{format_sats_with_separator, shorten_url};
 pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
+#[cfg(feature = "code_hosting")]
 pub use path_validation::is_safe_path;
 pub use repost::{process_events_to_feed_items, FeedItem};
 pub use thread_tree::{
     build_thread_tree, filter_replies_to_descendants, resolve_thread_root_id, ThreadNode,
 };
+#[allow(unused_imports)]
 pub use time::{format_commit_date, format_time_ago, safe_duration_millis};
 pub use validation::{css_safe_url, is_valid_http_url};

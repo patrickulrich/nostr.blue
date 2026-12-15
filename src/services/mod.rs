@@ -18,29 +18,41 @@ pub use payments::lnurl;
 pub use payments::mempool;
 
 pub use nostrblue_services_api::{
-    bible_api, geocoding, git_types, openlibrary, ppq, profile_stats, quran_api,
-    routstr, scripture_offline, social_graph, wavlake,
+    geocoding, git_types, openlibrary, profile_stats, social_graph, wavlake,
 };
+#[cfg(feature = "scripture")]
+pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
+#[cfg(feature = "ai_chat")]
+pub use nostrblue_services_api::{ppq, routstr};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub use nostrblue_services_api::cloud_backup;
-#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
+#[cfg(all(any(feature = "desktop", feature = "mobile_platform"), feature = "code_hosting"))]
 #[allow(unused_imports)]
 pub use nostrblue_services_api::git_native;
 
+#[cfg(feature = "nests")]
 pub mod nests_audio;
 pub mod admission_policy;
 pub mod aggregation;
+#[cfg(feature = "ai_chat")]
 pub mod ai_chat;
+#[cfg(feature = "ai_chat")]
 pub mod ai_tools;
+#[cfg(feature = "code_hosting")]
 pub mod git_hosting;
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", feature = "code_hosting"))]
 pub mod git_worker;
+#[cfg(feature = "code_hosting")]
 pub mod pages;
 pub mod nip05;
 pub mod scheduler;
 pub mod sync;
+#[cfg(feature = "places")]
 pub mod places;
+#[cfg(feature = "places")]
 pub mod deflock;
+#[cfg(feature = "mostro")]
 pub mod mostro_push;
+#[cfg(feature = "mostro")]
 pub mod mostro_deeplink;
 pub mod music_explore;

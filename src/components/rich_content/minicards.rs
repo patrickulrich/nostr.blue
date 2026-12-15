@@ -9,6 +9,7 @@ use crate::stores::ui::emoji_store::EmojiSet;
 use crate::stores::social::channel_store::{get_channel_display_info, parse_channel_creation};
 use crate::utils::article_meta::{get_image, get_summary, get_title};
 use crate::utils::nips::nip19_urls::note_route_id_with_kind;
+#[cfg(feature = "code_hosting")]
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
 use crate::utils::nip58::BadgeDefinition;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview};
@@ -176,14 +177,20 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
         .map(|i| i.url.clone())
         .filter(|u| is_valid_http_url(u));
     let naddr_owned = naddr.to_string();
+    #[cfg(feature = "marketplace")]
+    let dest = Route::ShopProductDetail {
+        naddr: naddr_owned.clone(),
+    };
+    #[cfg(not(feature = "marketplace"))]
+    let dest = Route::AddressViewer {
+        address: naddr_owned.clone(),
+    };
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
-                to: Route::ShopProductDetail {
-                    naddr: naddr_owned.clone(),
-                },
+                to: dest,
                 class: "flex items-center gap-2 p-2 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
                 div { class: "w-10 h-10 rounded bg-muted shrink-0 overflow-hidden",
                     if let Some(ref img) = image_url {
@@ -910,14 +917,20 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
     let description = collection.description.clone();
     let product_count = collection.products.len();
     let naddr_owned = naddr.to_string();
+    #[cfg(feature = "marketplace")]
+    let dest = Route::ShopCollection {
+        naddr: naddr_owned.clone(),
+    };
+    #[cfg(not(feature = "marketplace"))]
+    let dest = Route::AddressViewer {
+        address: naddr_owned.clone(),
+    };
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
-                to: Route::ShopCollection {
-                    naddr: naddr_owned.clone(),
-                },
+                to: dest,
                 class: "flex items-center gap-2 p-2 border border-border rounded-lg hover:bg-accent/50 transition",
                 div { class: "w-10 h-10 rounded bg-accent/20 shrink-0 flex items-center justify-center",
                     icons::ShoppingBagIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
@@ -996,6 +1009,7 @@ pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> El
 }
 
 /// Render a Git Issue minicard with HoverCard preview
+#[cfg(feature = "code_hosting")]
 pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
     let title = issue.display_title();
     let status = issue.status;
@@ -1054,6 +1068,7 @@ pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
 }
 
 /// Render a Git PR minicard with HoverCard preview
+#[cfg(feature = "code_hosting")]
 pub(super) fn render_pr_minicard(pr: &PullRequest) -> Element {
     let title = if pr.is_cover_letter {
         pr.content

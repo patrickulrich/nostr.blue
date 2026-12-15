@@ -18,6 +18,7 @@
 //! Decoding is done in pure Rust via `rqrr`, which takes an
 //! `image::GrayImage` and finds+decodes QR codes in it. No JS QR
 //! dependency — works on WASM and native.
+#![cfg_attr(not(feature = "mostro"), allow(dead_code))]
 
 use dioxus::prelude::*;
 

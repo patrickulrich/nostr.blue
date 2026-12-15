@@ -148,12 +148,14 @@ impl MusicTrack {
     /// Get route to the podcast show page (for podcasts) or artist page (for music)
     pub fn get_show_route(&self) -> Option<Route> {
         match &self.source {
+            #[cfg(feature = "podcasts")]
             TrackSource::NostrPodcast { pubkey, addr, .. } => {
                 if let Some(naddr) = crate::stores::nostr_music::show_share_bech32(pubkey, addr) {
                     return Some(Route::PodcastNostrDetail { naddr });
                 }
                 None
             }
+            #[cfg(feature = "podcasts")]
             TrackSource::RssPodcast { podcast_id, .. } => {
                 podcast_id.map(|id| Route::PodcastRssFeedDetail {
                     podcast_id: id.to_string(),
@@ -171,12 +173,14 @@ impl MusicTrack {
     /// Get route to the episode/track detail page
     pub fn get_episode_route(&self) -> Option<Route> {
         match &self.source {
+            #[cfg(feature = "podcasts")]
             TrackSource::NostrPodcast { pubkey, addr, .. } => {
                 if let Some(naddr) = crate::stores::nostr_music::episode_share_bech32(pubkey, addr) {
                     return Some(Route::PodcastNostrEpisodeDetail { naddr });
                 }
                 None
             }
+            #[cfg(feature = "podcasts")]
             TrackSource::RssPodcast {
                 podcast_id,
                 episode_guid,
@@ -216,6 +220,7 @@ impl MusicTrack {
             } => Some(Route::MusicTrackDetail {
                 track_id: format!("rss:{}:{}", feed_id, episode_id),
             }),
+            #[cfg(feature = "scripture")]
             TrackSource::Bible {
                 translation,
                 book,
@@ -226,6 +231,7 @@ impl MusicTrack {
                 book: book.clone(),
                 chapter: *chapter,
             }),
+            #[cfg(feature = "scripture")]
             TrackSource::Quran { surah, .. } => Some(Route::QuranSurah { surah: *surah }),
             _ => None,
         }
@@ -875,6 +881,7 @@ fn native_queue(
         .collect()
 }
 
+#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 pub fn append_to_playlist(tracks: Vec<MusicTrack>) {
     let mut state = MUSIC_PLAYER.write();
     state.playlist.extend(tracks);

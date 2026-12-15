@@ -32,6 +32,7 @@ use crate::stores::relay::wait_for_user_relays;
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, BlobSource};
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::save;
 use crate::stores::user_prefs::PrefsBlob;
@@ -96,6 +97,7 @@ pub async fn enqueue_main_from_signals() {
 }
 
 /// Enqueue a Mostro blob save (`nostr.blue/p2p`) from current GlobalSignals.
+#[cfg(feature = "mostro")]
 pub async fn enqueue_mostro_from_signals() {
     enqueue_from_signals::<MostroPrefsBlob>().await
 }
@@ -108,6 +110,7 @@ pub async fn publish_main_now() -> Result<(), String> {
 }
 
 /// [`publish_main_now`] for the Mostro blob (`nostr.blue/p2p`).
+#[cfg(feature = "mostro")]
 pub async fn publish_mostro_now() -> Result<(), String> {
     save::publish_now(MostroPrefsBlob::snapshot()).await
 }
@@ -203,6 +206,7 @@ pub async fn flush_all() {
 /// bound to the previous session's client.
 pub async fn start_subscriptions() {
     start_slot_subscription::<UserPrefsBlob>().await;
+    #[cfg(feature = "mostro")]
     start_slot_subscription::<MostroPrefsBlob>().await;
 }
 
@@ -210,6 +214,7 @@ pub async fn start_subscriptions() {
 /// re-login's [`start_subscriptions`]. Idempotent.
 pub async fn stop_subscriptions() {
     stop_slot_subscription::<UserPrefsBlob>().await;
+    #[cfg(feature = "mostro")]
     stop_slot_subscription::<MostroPrefsBlob>().await;
 }
 
@@ -366,6 +371,7 @@ async fn stop_slot_subscription<B: PrefsBlob>() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "mostro")]
     use crate::stores::user_prefs::save::PendingSave;
 
     #[test]
@@ -400,9 +406,8 @@ mod tests {
     #[test]
     fn slots_point_at_their_own_d_tags_caches_and_signals() {
         use crate::stores::user_prefs::{
-            LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_CACHE_PREFIX,
-            MOSTRO_PREFS_D_TAG, MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE, PREFS_CACHE_PREFIX,
-            PREFS_D_TAG, USER_PREFS_EVENT_ID, USER_PREFS_STATE,
+            LAST_PUBLISHED_EVENT_ID, PREFS_CACHE_PREFIX, PREFS_D_TAG, USER_PREFS_EVENT_ID,
+            USER_PREFS_STATE,
         };
         let main = UserPrefsBlob::SLOT;
         assert_eq!(main.d_tag, PREFS_D_TAG);
@@ -412,24 +417,34 @@ mod tests {
         assert!(std::ptr::eq(main.last_published, &LAST_PUBLISHED_EVENT_ID));
         assert!(std::ptr::eq(main.load_state, &USER_PREFS_STATE));
 
-        let mostro = MostroPrefsBlob::SLOT;
-        assert_eq!(mostro.d_tag, MOSTRO_PREFS_D_TAG);
-        assert_eq!(mostro.cache_prefix, MOSTRO_PREFS_CACHE_PREFIX);
-        assert_eq!(mostro.debounce, Duration::from_millis(500));
-        assert!(std::ptr::eq(mostro.event_id, &MOSTRO_PREFS_EVENT_ID));
-        assert!(std::ptr::eq(mostro.last_published, &LAST_PUBLISHED_MOSTRO_EVENT_ID));
-        assert!(std::ptr::eq(mostro.load_state, &MOSTRO_PREFS_LOAD_STATE));
+        #[cfg(feature = "mostro")]
+        {
+            use crate::stores::user_prefs::{
+                LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_CACHE_PREFIX, MOSTRO_PREFS_D_TAG,
+                MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE,
+            };
+            let mostro = MostroPrefsBlob::SLOT;
+            assert_eq!(mostro.d_tag, MOSTRO_PREFS_D_TAG);
+            assert_eq!(mostro.cache_prefix, MOSTRO_PREFS_CACHE_PREFIX);
+            assert_eq!(mostro.debounce, Duration::from_millis(500));
+            assert!(std::ptr::eq(mostro.event_id, &MOSTRO_PREFS_EVENT_ID));
+            assert!(std::ptr::eq(
+                mostro.last_published,
+                &LAST_PUBLISHED_MOSTRO_EVENT_ID
+            ));
+            assert!(std::ptr::eq(mostro.load_state, &MOSTRO_PREFS_LOAD_STATE));
 
-        // Each blob has its own save queue, and asking twice yields the same
-        // one (the queues are module-level statics).
-        let main_queue = UserPrefsBlob::queue() as *const Mutex<PendingSave<UserPrefsBlob>>;
-        let mostro_queue =
-            MostroPrefsBlob::queue() as *const Mutex<PendingSave<MostroPrefsBlob>>;
-        assert_ne!(
-            main_queue as *const u8,
-            mostro_queue as *const u8,
-            "each blob has its own save queue"
-        );
+            // Each blob has its own save queue, and asking twice yields the same
+            // one (the queues are module-level statics).
+            let main_queue = UserPrefsBlob::queue() as *const Mutex<PendingSave<UserPrefsBlob>>;
+            let mostro_queue =
+                MostroPrefsBlob::queue() as *const Mutex<PendingSave<MostroPrefsBlob>>;
+            assert_ne!(
+                main_queue as *const u8,
+                mostro_queue as *const u8,
+                "each blob has its own save queue"
+            );
+        }
         assert!(std::ptr::eq(
             UserPrefsBlob::queue(),
             <UserPrefsBlob as PrefsBlob>::queue()

@@ -3,21 +3,28 @@
 //! NIP-73 external content display cards for books, papers, Bitcoin, podcasts, etc.
 //! Each card type provides appropriate visualization and linking.
 use crate::components::icons;
+#[cfg(feature = "podcasts")]
 use crate::components::podcast::episode_card::DisplayEpisode;
+#[cfg(feature = "podcasts")]
 use crate::routes::Route;
+#[cfg(feature = "podcasts")]
+use crate::services::{podcast_index, podcast_rss::format_duration};
 use crate::services::{
     mempool,
     openlibrary::{self, CoverSize},
-    podcast_index,
-    podcast_rss::format_duration,
 };
-use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, settings_store};
+#[cfg(feature = "podcasts")]
+use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt};
+use crate::stores::settings_store;
 use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip73;
-use crate::utils::validation::{is_valid_http_url, safe_external_href};
+use crate::utils::validation::safe_external_href;
+#[cfg(feature = "podcasts")]
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use nostr::nips::nip73::ExternalContentId;
 /// Truncate a GUID for privacy-conscious logging (first 8 chars + "...")
+#[cfg(feature = "podcasts")]
 fn truncate_guid(guid: &str) -> String {
     if guid.chars().count() > 12 {
         let prefix: String = guid.chars().take(8).collect();
@@ -140,6 +147,7 @@ pub fn ExternalContentCard(
                 BitcoinAddressCard { address: address.clone(), compact }
             }
         }
+        #[cfg(feature = "podcasts")]
         ExternalContentId::PodcastFeed(guid) => {
             rsx! {
                 PodcastGuidCard {
@@ -150,6 +158,7 @@ pub fn ExternalContentCard(
                 }
             }
         }
+        #[cfg(feature = "podcasts")]
         ExternalContentId::PodcastEpisode(guid) => {
             rsx! {
                 PodcastEpisodeGuidCard {
@@ -784,6 +793,7 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
         }
     }
 }
+#[cfg(feature = "podcasts")]
 #[derive(Props, Clone, PartialEq)]
 struct PodcastEpisodeGuidCardProps {
     guid: String,
@@ -793,6 +803,7 @@ struct PodcastEpisodeGuidCardProps {
     compact: bool,
 }
 /// Podcast episode card that fetches episode data and provides playback
+#[cfg(feature = "podcasts")]
 #[component]
 fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
     let guid = props.guid.clone();
@@ -1059,6 +1070,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
         }
     }
 }
+#[cfg(feature = "podcasts")]
 #[derive(Props, Clone, PartialEq)]
 struct PodcastGuidCardProps {
     guid: String,
@@ -1071,6 +1083,7 @@ struct PodcastGuidCardProps {
     episode_guid: Option<String>,
 }
 /// Podcast GUID card - fetches podcast data and links to internal route
+#[cfg(feature = "podcasts")]
 #[component]
 fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
     let guid = props.guid.clone();

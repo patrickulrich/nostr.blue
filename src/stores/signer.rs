@@ -356,6 +356,7 @@ pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
 /// Check if a signer is currently set
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn has_signer() -> bool {
     CURRENT_SIGNER.read().is_some()
 }

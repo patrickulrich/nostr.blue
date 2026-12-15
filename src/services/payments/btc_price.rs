@@ -9,6 +9,7 @@
 //! cascade pattern, Mostro rates take precedence when fresh — they
 //! represent the daemon's actual quote (more relevant for trades on
 //! that daemon than broad-market CoinGecko).
+#![cfg_attr(not(any(feature = "mostro", feature = "marketplace")), allow(dead_code))]
 use crate::platform::http::http_client;
 use dioxus::prelude::*;
 use serde::Deserialize;

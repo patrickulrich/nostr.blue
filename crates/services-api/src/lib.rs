@@ -5,7 +5,7 @@
 pub mod bible_api;
 pub mod cloud_backup;
 pub mod geocoding;
-#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
+#[cfg(all(any(feature = "desktop", feature = "mobile_platform"), feature = "code_hosting"))]
 pub mod git_native;
 pub mod git_types;
 pub mod github_import;

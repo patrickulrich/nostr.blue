@@ -128,6 +128,7 @@ impl Profile {
     }
     /// Read the market-spec `payment_preference` from the kind-0 metadata content
     /// (`manual` | `ecash` | `lud16`). Returns None when unset (defaults to `manual`).
+    #[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
     pub fn payment_preference(&self) -> Option<String> {
         let json = self.raw_metadata_json.as_ref()?;
         let parsed: serde_json::Value = serde_json::from_str(json).ok()?;

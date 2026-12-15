@@ -1,7 +1,10 @@
+#[cfg(feature = "code_hosting")]
 use crate::components::code::repo_card::CodeRepoCardCompact;
 use crate::components::live::stream_card::LiveStreamCard;
+#[cfg(feature = "mostro")]
+use crate::components::P2POrderCard;
 use crate::components::{
-    EventCardCompact, P2POrderCard, PhotoCard, PollCard, VideoCard, VoiceMessageCard,
+    EventCardCompact, PhotoCard, PollCard, VideoCard, VoiceMessageCard,
 };
 use crate::routes::Route;
 use crate::stores::calendar_store::UnifiedEvent;
@@ -11,11 +14,13 @@ use crate::utils::event::build_naddr;
 use crate::stores::pin_boards_store::parse_pinboard_event;
 use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
+#[cfg(feature = "code_hosting")]
 use crate::utils::nip34::{Issue, PullRequest, Repository};
 use crate::utils::nip52::parse_calendar_event;
 use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space, LiveActivityEvent};
 use crate::utils::nip54::parse_wiki_article;
 use crate::utils::nip58::parse_badge_definition;
+#[cfg(feature = "mostro")]
 use crate::utils::nip69::parse_p2p_order;
 use crate::utils::nip99::{parse_collection, parse_product, parse_review};
 use crate::utils::nkbip03::parse_citation;
@@ -519,6 +524,7 @@ fn EventMentionLoader(
                         }
                     }
                 }
+                #[cfg(feature = "code_hosting")]
                 1621 => {
                     if let Some(issue) = Issue::from_event(&event) {
                         rsx! {
@@ -530,6 +536,7 @@ fn EventMentionLoader(
                         }
                     }
                 }
+                #[cfg(feature = "code_hosting")]
                 1622 => {
                     if let Some(pr) = PullRequest::from_event(&event) {
                         rsx! {
@@ -870,7 +877,9 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         if let Some(event) = event_clone {
             const LIVE_EVENT: u16 = 30311;
             const ARTICLE: u16 = 30023;
+            #[cfg(feature = "code_hosting")]
             const GIT_REPO: u16 = 30617;
+            #[cfg(feature = "mostro")]
             const P2P_ORDER: u16 = 38383;
             const DATE_CALENDAR: u16 = 31922;
             const TIME_CALENDAR: u16 = 31923;
@@ -956,6 +965,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         }
                     }
                 }
+                #[cfg(feature = "code_hosting")]
                 GIT_REPO => {
                     if let Some(repo) = Repository::from_event(&event) {
                         rsx! {
@@ -976,6 +986,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         // episode detail page. Legacy (kind 30054) is a show
                         // coordinate → the show page. Routing both to the show
                         // page made F4 episodes fail to parse there.
+                        #[cfg(feature = "podcasts")]
                         let dest = if kind == PODCAST_EPISODE_F4 {
                             Route::PodcastNostrEpisodeDetail {
                                 naddr: naddr_for_link.clone(),
@@ -984,6 +995,10 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                             Route::PodcastNostrDetail {
                                 naddr: naddr_for_link.clone(),
                             }
+                        };
+                        #[cfg(not(feature = "podcasts"))]
+                        let dest = Route::AddressViewer {
+                            address: naddr_for_link.clone(),
                         };
                         rsx! {
                             Link {
@@ -1016,6 +1031,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         }
                     }
                 }
+                #[cfg(feature = "mostro")]
                 P2P_ORDER => {
                     if let Ok(order) = parse_p2p_order(&event) {
                         rsx! {

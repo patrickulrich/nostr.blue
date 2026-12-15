@@ -5,7 +5,9 @@
 //! converge here into one typed [`UserNotice`] rendering pipeline.
 
 use crate::stores::ui::notices::{self, NoticeLevel, UserNotice};
-use crate::stores::{mostro, publish_queue};
+#[cfg(feature = "mostro")]
+use crate::stores::mostro;
+use crate::stores::publish_queue;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
 use std::time::Duration;
@@ -118,6 +120,7 @@ pub fn GlobalToastDrainer() -> Element {
         }
     });
 
+    #[cfg(feature = "mostro")]
     use_effect(move || {
         if mostro::MOSTRO_BACKGROUND_TOASTS.read().is_empty() {
             return;

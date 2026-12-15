@@ -3,6 +3,7 @@
 //! Lives in `stores::audio` so background download sync and audio playback
 //! never depend upward on UI components. Route helpers stay alongside the
 //! episode card component (`components::podcast::episode_card`).
+#![cfg_attr(not(any(feature = "podcasts", feature = "native")), allow(dead_code))]
 
 use crate::services::podcast_index::{Episode as PodcastIndexEpisode, PodcastFeed};
 use crate::services::podcast_rss::{RssEpisode, RssPodcast};

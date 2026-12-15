@@ -33,9 +33,9 @@ playstore = [
 ]
 native = [
     "nostrblue-platform/native",
-    "dep:git2",
     "dep:rusqlite",
 ]
+code_hosting = ["dep:git2"]
 
 [dependencies]
 nostrblue-protocol = { path = "../protocol" }
@@ -67,8 +67,10 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["Window", "Request", "RequestInit", "RequestMode", "Response", "Headers"] }
 
 # Native-only dependencies (scripture_offline SQLite + git_native libgit2)
-git2 = { version = "0.19", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+git2 = { version = "0.19", optional = true }
 
 [dev-dependencies]
 uuid = { version = "1.0", features = ["v4"] }

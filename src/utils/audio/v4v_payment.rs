@@ -28,6 +28,7 @@ pub enum RecipientPaymentStatus {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 pub enum PaymentOutcome {
     FullSuccess,
     PartialSuccess {
@@ -324,6 +325,7 @@ pub async fn pay_recipient_via_nwc(
 }
 
 
+#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 pub async fn execute_v4v_boost(
     value_block: &ValueBlock,
     total_sats: u64,

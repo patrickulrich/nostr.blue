@@ -1182,6 +1182,7 @@ pub async fn upload_encrypted_blob(
 /// Uses the same `BlossomClient::upload_blob` call as the `SignerType::Keys`
 /// arm of `upload_blob_with_auth`, but bypasses the `nostr_client::get_signer()`
 /// lookup entirely.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn upload_raw_blob_with_signer(
     data: Vec<u8>,
     content_type: String,
@@ -1213,6 +1214,7 @@ pub async fn upload_raw_blob_with_signer(
 }
 
 /// Calculate SHA-256 hash of data
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn calculate_sha256(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -1227,6 +1229,7 @@ pub fn calculate_sha256(data: &[u8]) -> String {
 /// auth, downloads don't, per BUD-01).
 ///
 /// Works on both WASM (via `reqwest`'s fetch adapter) and native.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     download_blob_checked(url, None).await
 }

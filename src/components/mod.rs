@@ -6,11 +6,15 @@ pub mod user_avatar;
 pub mod sensitive_guard;
 pub use user_avatar::UserAvatar;
 pub use sensitive_guard::SensitiveGuard;
+#[cfg(any(feature = "marketplace", feature = "mostro"))]
 pub mod status_pill;
+#[cfg(any(feature = "marketplace", feature = "mostro"))]
+#[allow(unused_imports)]
 pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
 pub use nostrblue_ui::action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
 pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
+#[cfg(feature = "ai_chat")]
 pub mod ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;
@@ -24,18 +28,23 @@ pub mod funds_key_modal;
 pub mod book_picker_modal;
 #[cfg(feature = "cashu")]
 pub mod cashu;
+#[cfg(feature = "chess")]
 pub mod chess;
 pub mod citation;
 pub mod client_initializing;
+#[cfg(feature = "code_hosting")]
 pub mod code;
 pub mod composer_body;
 pub use nostrblue_ui::confirm_modal;
 pub mod copy_button;
 pub mod chat_message_text;
+#[cfg(feature = "mostro")]
 pub mod encrypted_chat;
 pub mod qr_code;
+#[cfg(feature = "marketplace")]
 pub mod orders_view;
 pub mod pin_board_form;
+#[cfg(feature = "marketplace")]
 pub mod shop_product_form;
 pub mod video_composer_form;
 pub mod zap_visibility_selector;
@@ -69,17 +78,21 @@ pub mod media;
 pub mod media_uploader;
 pub mod mention_autocomplete;
 pub mod mobile_search_slideout;
+#[cfg(feature = "nests")]
 pub mod nests;
 pub mod nip05_badge;
 pub mod nip_card;
 pub mod note;
 pub mod supported_spec_card;
 pub mod note_card;
+#[cfg(feature = "scripture")]
 pub mod bible_commentary_panel;
+#[cfg(feature = "scripture")]
 pub mod bible_cross_ref_panel;
 pub mod note_composer;
 pub mod note_menu;
 pub mod nwc_setup_modal;
+#[cfg(feature = "scripture")]
 pub mod offline_download_indicator;
 pub mod offline_banner;
 pub use offline_banner::OfflineBanner;
@@ -90,10 +103,13 @@ pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;
 pub mod nip46_overlay;
 pub mod global_toast_drainer;
+#[cfg(feature = "mostro")]
 pub mod mostro_deeplink_handler;
 pub mod qr_scanner;
 pub mod photo_card;
+#[cfg(feature = "ai_chat")]
 pub mod ppq_import_form;
+#[cfg(feature = "ai_chat")]
 pub mod ppq_settings_panel;
 pub mod profile_badges;
 pub mod profile_editor_modal;
@@ -103,15 +119,18 @@ pub mod resilient_image;
 pub use resilient_image::ResilientImage;
 pub mod link_preview;
 pub mod report_modal;
+#[cfg(feature = "ai_chat")]
 pub mod routstr_settings_panel;
 pub mod rich_content;
 pub mod right_discovery_sidebar;
+#[cfg(feature = "scripture")]
 pub mod scripture;
 pub mod search_input;
 pub mod share_modal;
 pub mod sensitive_content;
 pub mod shared_states;
 pub use nostrblue_ui::sheet;
+#[cfg(feature = "marketplace")]
 pub mod shop;
 pub mod stories;
 // The stories rail renders above the photos feed.
@@ -122,6 +141,7 @@ pub mod token_list;
 #[cfg(feature = "cashu")]
 pub mod transaction_history;
 pub mod trending_notes;
+#[cfg(feature = "scripture")]
 pub mod translation_picker_modal;
 pub mod video_card;
 #[cfg(feature = "cashu")]
@@ -142,6 +162,7 @@ pub use relay_url_input::RelayUrlInput;
 pub use rtt_badge::RttBadge;
 #[allow(unused_imports)]
 pub use stale_relay_hint::StaleRelayHint;
+#[cfg(feature = "ai_chat")]
 pub use ai_settings_panel::AiSettingsPanel;
 pub use article_card::{ArticleCard, ArticleCardSkeleton};
 pub use article_content::ArticleContent;
@@ -155,12 +176,15 @@ pub use shared_states::{
 };
 pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;
+#[cfg(feature = "mostro")]
 pub use encrypted_chat::{ChatFlavor, EncryptedChat};
 pub use confirm_modal::ConfirmModal;
 pub mod blossom_server_select;
 pub use qr_code::QrCodeSvg;
 pub use pin_board_form::PinBoardForm;
+#[cfg(feature = "marketplace")]
 pub use orders_view::{order_date, use_shop_orders, OrderCard, OrderDetailsModal, OrdersPage, OrderSide};
+#[cfg(feature = "marketplace")]
 pub use shop_product_form::ShopProductForm;
 pub use video_composer_form::VideoComposerForm;
 pub use global_toast_drainer::GlobalToastDrainer;
@@ -180,8 +204,10 @@ pub use note_card::{NoteCard, NoteCardSkeleton};
 pub use note_composer::NoteComposer;
 pub use photo_card::PhotoCard;
 pub use draft_discard_modal::DraftDiscardModal;
+#[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use ppq_import_form::PpqImportForm;
+#[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use ppq_settings_panel::PpqSettingsPanel;
 pub use reply_composer::ReplyComposer;
@@ -259,6 +285,7 @@ pub use modal::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalHeader};
 pub use nostrblue_ui::toast;
 pub use book_picker_modal::{BookPickerModal, BookSelection};
 pub use citation::{CitationPickerModal, CitationSelection};
+#[cfg(feature = "code_hosting")]
 #[allow(unused_imports)]
 pub use code::{
     BranchSelector, CodeFileTree, CodeFileViewer, CodeFileViewerSkeleton, CodeIssueRow,
@@ -271,7 +298,9 @@ pub use nip05_badge::Nip05Badge;
 pub use nip_card::{CustomNipCard, NipCardSkeleton};
 pub use supported_spec_card::SupportedSpecCard;
 pub use profile_badges::ProfileBadgesSection;
+#[cfg(feature = "mostro")]
 pub mod mostro;
+#[cfg(feature = "mostro")]
 pub use mostro::{
     DaemonDiscoveryModal, P2PDepthChart, P2PDepthChartSkeleton, P2PLayerBadge,
     P2PNetworkBadge, P2POrderCard, P2POrderCardSkeleton, P2POrderFilters, P2PStatusBadge,
@@ -326,7 +355,9 @@ pub use music::{
     TrackCard, TrackCardSkeleton,
 };
 
+#[cfg(feature = "podcasts")]
 pub mod podcast;
+#[cfg(feature = "podcasts")]
 pub use podcast::{
     DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastAddFeedModal, PodcastChapters,
     PodcastEpisodeCard, PodcastEpisodeCardSkeleton, PodcastEpisodeList, PodcastPersons,
@@ -370,7 +401,9 @@ pub use wiki::{
     WikiBacklinks, WikiCardSearchResult, WikiCardSkeleton, WikiDownloadMenu, WikiForwardLinks,
     WikiGrid, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton,
 };
+#[cfg(feature = "places")]
 pub mod places;
+#[cfg(feature = "places")]
 pub mod deflock;
 pub mod downloads;
 

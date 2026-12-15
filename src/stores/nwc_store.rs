@@ -115,6 +115,7 @@ fn delete_nwc_uri() {
 ///
 /// This is intended for features that need to reuse the user's configured
 /// wallet connection, such as PPQ auto-topup setup.
+#[cfg_attr(not(feature = "ai_chat"), allow(dead_code))]
 pub fn current_nwc_uri() -> Option<String> {
     load_nwc_uri_secure().or_else(load_nwc_uri)
 }
@@ -346,6 +347,7 @@ pub async fn lookup_invoice(
 }
 
 /// Generate a Lightning invoice via NWC
+#[cfg_attr(not(any(feature = "mostro", feature = "marketplace")), allow(dead_code))]
 pub async fn make_invoice(
     amount_msats: u64,
     description: Option<String>,

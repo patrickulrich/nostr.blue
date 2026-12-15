@@ -146,6 +146,7 @@ pub fn remove_account(pubkey_hex: &str) {
     save_roster(&roster);
     let _ = secure_storage::delete_secret(&account_ncryptsec_key(&pk));
     let _ = secure_storage::delete_secret(&account_app_keys_key(&pk));
+    #[cfg(feature = "mostro")]
     crate::stores::mostro::keys::purge_account_storage(&pk);
     crate::stores::onboarding::purge_account_funds_storage(&pk);
     let _ = storage::delete(&format!("nb_dm_last_read_v1:{pk}"));

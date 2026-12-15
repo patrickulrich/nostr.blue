@@ -48,12 +48,13 @@ pub mod signals;
 pub mod specialty;
 pub mod suggestions;
 pub use connection::{
-    any_user_read_relay_connected, ensure_chess_relays_connected,
-    ensure_radio_relay_connected, ensure_relays_ready,
+    any_user_read_relay_connected, ensure_radio_relay_connected, ensure_relays_ready,
     ensure_video_relay_connected, fetch_event_by_coordinate_with_relays, fetch_events_from_relays,
     try_connect_relays, wait_for_user_read_relay_connected,
     wait_for_user_read_relays_quorum, wait_for_user_relays, USER_READ_RELAY_QUORUM_FRACTION,
 };
+#[cfg(feature = "chess")]
+pub use connection::ensure_chess_relays_connected;
 pub use coverage::{
     clear_coverage, cleanup_ephemeral_relays, compute_outbox_plan, connect_ephemeral_relays,
     get_relays_for_pubkey, ingest_event_provenance, prefetch_relay_lists_for_follows,

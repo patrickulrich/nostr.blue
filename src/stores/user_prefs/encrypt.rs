@@ -69,12 +69,14 @@ pub async fn decrypt_from_self_signer<T: DeserializeOwned>(content: &str) -> Res
 
 /// Encrypt a JSON string to self using the Mostro identity key (sync).
 /// Delegates to `private_app_data::encrypt_to_self`.
+#[cfg(feature = "mostro")]
 pub fn encrypt_to_self_mostro(json: &str) -> Result<String, String> {
     crate::stores::private_app_data::encrypt_to_self(json)
 }
 
 /// Decrypt content from self using the Mostro identity key, with legacy
 /// plaintext fallback. Delegates to `private_app_data::decrypt_from_self_or_legacy`.
+#[cfg(feature = "mostro")]
 pub fn decrypt_from_self_mostro<T: DeserializeOwned>(content: &str) -> Result<T, String> {
     crate::stores::private_app_data::decrypt_from_self_or_legacy(content)
 }
@@ -105,6 +107,7 @@ pub fn build_event_builder(
 
 /// Serialize a payload, encrypt it, and return the event builder.
 /// Uses the Mostro identity key (sync track).
+#[cfg(feature = "mostro")]
 pub fn build_encrypted_mostro_event_builder<T: Serialize>(
     d_tag: &str,
     payload: &T,

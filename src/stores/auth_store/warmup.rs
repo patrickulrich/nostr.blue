@@ -311,32 +311,35 @@ pub(super) fn run_post_login_init() {
                 log::warn!("Failed to load user pinned notes: {}", e);
             }
         });
-        crate::stores::mostro::client::start_background_trade_monitor().await;
-        superseded!();
-        // E6 invariant: `mostro::init_node_config_from_cache()` and
-        // `mostro::init()` both run synchronously in `main.rs:66-67`
-        // (well before this function), so the monitor can rely on
-        // `try_get_node_config()` returning Some on the first poll.
-        // The monitor's `dispute_status_filter` (client.rs:1720) and
-        // `build_trade_key_map` (client.rs:434) both depend on this.
-        dioxus_core::spawn_forever(async move {
-            crate::stores::mostro::cleanup::run_all_cleanup_loops().await;
-        });
+        #[cfg(feature = "mostro")]
+        {
+            crate::stores::mostro::client::start_background_trade_monitor().await;
+            superseded!();
+            // E6 invariant: `mostro::init_node_config_from_cache()` and
+            // `mostro::init()` both run synchronously in `main.rs`
+            // (well before this function), so the monitor can rely on
+            // `try_get_node_config()` returning Some on the first poll.
+            // The monitor's `dispute_status_filter` and
+            // `build_trade_key_map` both depend on this.
+            dioxus_core::spawn_forever(async move {
+                crate::stores::mostro::cleanup::run_all_cleanup_loops().await;
+            });
 
-        // B2: hydrate persisted Mostro notifications from local cache (for
-        // instant availability on app boot), then refresh from relays in
-        // the background (best-effort cross-device sync).
-        crate::stores::mostro::notification_store::init_from_cache();
-        dioxus_core::spawn_forever(async move {
-            let _ = crate::stores::mostro::notification_store::refresh_from_relays().await;
-        });
+            // B2: hydrate persisted Mostro notifications from local cache (for
+            // instant availability on app boot), then refresh from relays in
+            // the background (best-effort cross-device sync).
+            crate::stores::mostro::notification_store::init_from_cache();
+            dioxus_core::spawn_forever(async move {
+                let _ = crate::stores::mostro::notification_store::refresh_from_relays().await;
+            });
 
-        // Phase 10.5: register push tokens for all active trades so the
-        // Mostro push server can wake the user's device when trade events
-        // arrive while the app is closed. Best-effort — silently fails
-        // if the push server is unreachable.
-        crate::services::mostro_push::register_all_active_trades().await;
-        superseded!();
+            // Phase 10.5: register push tokens for all active trades so the
+            // Mostro push server can wake the user's device when trade events
+            // arrive while the app is closed. Best-effort — silently fails
+            // if the push server is unreachable.
+            crate::services::mostro_push::register_all_active_trades().await;
+            superseded!();
+        }
 
         // Live cross-device sync for the unified preference blobs, now that
         // the initial load has completed. Restart (stop → start) rather than

@@ -2,6 +2,7 @@ pub mod music_library;
 pub mod music_player;
 pub mod nostr_music;
 pub mod podcast_episode;
+#[cfg(feature = "podcasts")]
 pub mod podcast_subscription;
 pub mod queue_state;
 pub mod radio_cache;

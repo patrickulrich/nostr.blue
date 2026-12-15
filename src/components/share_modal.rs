@@ -30,6 +30,7 @@ static NEXT_TEXTAREA_ID: AtomicU32 = AtomicU32::new(0);
 
 /// What kind of thing is being shared. The words around it depend on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub enum ShareKind {
     Podcast,
     PodcastEpisode,
@@ -196,6 +197,7 @@ impl ShareTarget {
 
     /// A repository: its page on nostr.blue, and its `naddr` as the Nostr
     /// link offered beside it.
+    #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
     pub fn repository(name: String, naddr: String) -> Self {
         let origin = crate::stores::settings_store::get_canonical_external_origin();
         Self {

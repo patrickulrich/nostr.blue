@@ -1,12 +1,13 @@
 //! [`UserPrefsBlob`] — unified user preferences encrypted to self via the
 //! main signer (async NIP-44).
 
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::stores::social::reactions_store::PreferredReaction;
+#[cfg(feature = "ai_chat")]
 use crate::stores::ui::ai_provider_store::AiProviderState;
 use crate::stores::ui::settings_store::AppSettings;
 use crate::stores::ui::sidebar_store::SidebarPreferencesData;
@@ -14,6 +15,37 @@ use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
 use crate::stores::user_prefs::save::{PendingSave, Queue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAIN_SLOT, SIDEBAR_SCHEMA_VERSION};
+
+/// Wire-compatible AI credentials payload. Full builds deserialize directly into
+/// `AiProviderState`; lean builds without `feature = "ai_chat"` retain the raw
+/// JSON value so cross-device preference saves never clobber AI credentials.
+#[cfg(feature = "ai_chat")]
+pub type AiCredentialsField = AiProviderState;
+#[cfg(not(feature = "ai_chat"))]
+pub type AiCredentialsField = serde_json::Value;
+
+/// Carries forward preference fields belonging to verticals disabled at compile
+/// time (`ai_chat` / `mostro`) so saving `UserPrefsBlob` from a lean build
+/// never erases data authored on a full build. Cleared on logout.
+#[derive(Default)]
+struct PreservedDisabledFields {
+    #[cfg(not(feature = "ai_chat"))]
+    ai_credentials: Option<serde_json::Value>,
+    #[cfg(not(feature = "mostro"))]
+    p2p_terms_accepted: Option<u32>,
+    #[cfg(not(feature = "mostro"))]
+    mostro_mnemonic: Option<String>,
+}
+
+static PRESERVED_DISABLED_FIELDS: LazyLock<Mutex<PreservedDisabledFields>> =
+    LazyLock::new(|| Mutex::new(PreservedDisabledFields::default()));
+
+/// Clear carry-forward fields retained for compile-time-disabled verticals.
+pub fn clear_preserved_disabled_fields() {
+    *PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = PreservedDisabledFields::default();
+}
 
 /// Unified user preference blob.
 ///
@@ -53,7 +85,7 @@ pub struct UserPrefsBlob {
     /// AI provider credentials + custom provider config. Encrypted at the
     /// blob level (not separately) since the entire blob is NIP-44 encrypted.
     #[serde(default)]
-    pub ai_credentials: AiProviderState,
+    pub ai_credentials: AiCredentialsField,
 
     /// Notification "checked at" timestamp (unix seconds). Monotonic —
     /// `max(remote, local)` merge on apply.
@@ -149,7 +181,7 @@ impl Default for UserPrefsBlob {
             settings: AppSettings::default(),
             sidebar: SidebarPreferencesData::default(),
             reactions: Vec::new(),
-            ai_credentials: AiProviderState::default(),
+            ai_credentials: AiCredentialsField::default(),
             notifications_checked_at: 0,
             app_terms_accepted: None,
             cashu_terms_accepted: None,
@@ -225,7 +257,14 @@ impl PrefsBlob for UserPrefsBlob {
         // Back up the Mostro mnemonic (if keys are ready) and unified BIP-39
         // funds recovery phrase + archived legacy Cashu keys so everything
         // survives a storage wipe and syncs across devices (encrypted via NIP-44).
+        #[cfg(feature = "mostro")]
         let mostro_mnemonic = crate::stores::mostro::try_get().map(|k| k.mnemonic.0.clone());
+        #[cfg(not(feature = "mostro"))]
+        let mostro_mnemonic = PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mostro_mnemonic
+            .clone();
         let funds_mnemonic = crate::stores::onboarding::load_funds_mnemonic().map(|m| m.0.clone());
         let legacy_cashu_p2pk_privkeys = crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
             .into_iter()
@@ -324,8 +363,18 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
         if let Some(version) = self.p2p_terms_accepted {
-            *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(version >= 1);
-            *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() = Some(version);
+            #[cfg(feature = "mostro")]
+            {
+                *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(version >= 1);
+                *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() = Some(version);
+            }
+            #[cfg(not(feature = "mostro"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .p2p_terms_accepted = Some(version);
+            }
         }
 
         // Unified BIP-39 Funds Key & archived legacy Cashu keys — restore from
@@ -360,19 +409,29 @@ impl PrefsBlob for UserPrefsBlob {
         if !matches!(source, BlobSource::Cache)
             && let Some(ref remote_mnemonic) = self.mostro_mnemonic
         {
-            let local_mnemonic = crate::stores::mostro::keys::stored_mnemonic();
-            if local_mnemonic.as_deref() != Some(remote_mnemonic.as_str()) {
-                // Surface the replacement: 'last relay write wins' can confuse a
-                // user who intentionally changed their Mostro identity locally
-                // (e.g. via import_mnemonic). Log so the change is traceable.
-                log::info!(
-                    "apply (main): replacing local Mostro mnemonic with \
-                     the value from the {:?} blob (cross-device / recovery sync)",
-                    source
-                );
-                if let Err(e) = crate::stores::mostro::keys::restore_mnemonic(remote_mnemonic) {
-                    log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+            #[cfg(feature = "mostro")]
+            {
+                let local_mnemonic = crate::stores::mostro::keys::stored_mnemonic();
+                if local_mnemonic.as_deref() != Some(remote_mnemonic.as_str()) {
+                    // Surface the replacement: 'last relay write wins' can confuse a
+                    // user who intentionally changed their Mostro identity locally
+                    // (e.g. via import_mnemonic). Log so the change is traceable.
+                    log::info!(
+                        "apply (main): replacing local Mostro mnemonic with \
+                         the value from the {:?} blob (cross-device / recovery sync)",
+                        source
+                    );
+                    if let Err(e) = crate::stores::mostro::keys::restore_mnemonic(remote_mnemonic) {
+                        log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                    }
                 }
+            }
+            #[cfg(not(feature = "mostro"))]
+            {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mostro_mnemonic = Some(remote_mnemonic.clone());
             }
         }
 
@@ -383,10 +442,18 @@ impl PrefsBlob for UserPrefsBlob {
         // its AI providers. Not from the cached blob either: the local cache
         // is already the instant-UI source for this field, and a cached blob
         // older than a key the user has since changed would take it back.
+        #[cfg(feature = "ai_chat")]
         if !matches!(source, BlobSource::Cache)
             && crate::stores::ui::ai_provider_store::has_credentials(&self.ai_credentials)
         {
             crate::stores::ui::ai_provider_store::apply_credentials(self.ai_credentials.clone());
+        }
+        #[cfg(not(feature = "ai_chat"))]
+        if !matches!(source, BlobSource::Cache) && !self.ai_credentials.is_null() {
+            PRESERVED_DISABLED_FIELDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ai_credentials = Some(self.ai_credentials.clone());
         }
 
         log::debug!(
@@ -416,7 +483,7 @@ impl PrefsBlob for UserPrefsBlob {
         copy.funds_mnemonic = None;
         copy.legacy_cashu_p2pk_privkeys.clear();
         copy.legacy_cashu_seeds.clear();
-        copy.ai_credentials = AiProviderState::default();
+        copy.ai_credentials = AiCredentialsField::default();
         copy
     }
 
@@ -432,13 +499,25 @@ impl PrefsBlob for UserPrefsBlob {
 /// restoring from that blob would come up with the AI chat logged out.
 /// Every write path keeps the cache current: the settings panels call
 /// `cache_provider_state` before queuing a save.
-fn snapshot_ai_state() -> AiProviderState {
+#[cfg(feature = "ai_chat")]
+fn snapshot_ai_state() -> AiCredentialsField {
     ai_state_from_cache(crate::stores::ui::ai_provider_store::load_cached_provider_state())
+}
+
+#[cfg(not(feature = "ai_chat"))]
+fn snapshot_ai_state() -> AiCredentialsField {
+    PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ai_credentials
+        .clone()
+        .unwrap_or_default()
 }
 
 /// Pure: the cached AI state, or defaults when nothing is cached yet
 /// (fresh install, storage unavailable, or post-logout — `logout` deletes
 /// the key, so a logged-out snapshot can never carry stale credentials).
+#[cfg(feature = "ai_chat")]
 pub(crate) fn ai_state_from_cache(cached: Option<AiProviderState>) -> AiProviderState {
     cached.unwrap_or_default()
 }
@@ -454,17 +533,28 @@ fn snapshot_cashu_terms() -> Option<u32> {
 }
 
 fn snapshot_p2p_terms() -> Option<u32> {
-    crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED
-        .read()
-        .filter(|_| {
-            *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.read() == Some(true)
-        })
+    #[cfg(feature = "mostro")]
+    {
+        crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED
+            .read()
+            .filter(|_| {
+                *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.read() == Some(true)
+            })
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .p2p_terms_accepted
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "ai_chat")]
     #[test]
     fn ai_state_comes_from_the_cache_not_defaults() {
         use crate::stores::ui::ai_provider_store::{AiProviderKind, CustomAiProvider};

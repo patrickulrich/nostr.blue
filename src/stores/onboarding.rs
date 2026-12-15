@@ -214,9 +214,12 @@ pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
             let _ = storage::set(&format!("cashu_terms_accepted/{pk_str}"), &true);
         }
     }
-    *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(true);
-    *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() =
-        Some(crate::stores::mostro::nip78::P2P_TERMS_VERSION);
+    #[cfg(feature = "mostro")]
+    {
+        *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(true);
+        *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() =
+            Some(crate::stores::mostro::nip78::P2P_TERMS_VERSION);
+    }
 }
 
 /// Record app-wide terms acceptance locally and immediately publish the
@@ -368,6 +371,7 @@ pub fn store_funds_mnemonic(words: &str) -> Result<(), String> {
     *FUNDS_KEY_READY.write() = true;
     // If Mostro doesn't already have its own distinct mnemonic, hydrate it from
     // the unified phrase without disturbing any existing trade index.
+    #[cfg(feature = "mostro")]
     if !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
         && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid)
     {
@@ -568,8 +572,11 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
 
     init_for_active_account();
     result.has_funds_key = *FUNDS_KEY_READY.peek() || load_funds_mnemonic().is_some();
-    result.has_legacy_mostro_mnemonic =
-        crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
+    #[cfg(feature = "mostro")]
+    {
+        result.has_legacy_mostro_mnemonic =
+            crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
+    }
 
     // Check kind 10002 / 10050 / 10063 already hydrated by bootstrap.
     result.has_nip65_relays = crate::stores::relay::nip65::USER_RELAY_METADATA
@@ -638,14 +645,11 @@ mod tests {
         assert_eq!(p2pk_a.len(), 64);
 
         // Mostro identity key (m/44'/1237'/38383'/0/0) must differ from Cashu P2PK key (m/44'/1237'/17375'/0/0).
-        let mostro_id = nip06::derive_at(
-            TEST_MNEMONIC,
-            None,
-            crate::stores::mostro::keys::MOSTRO_ACCOUNT,
-            0,
-            0,
-        )
-        .unwrap();
+        #[cfg(feature = "mostro")]
+        let mostro_account = crate::stores::mostro::keys::MOSTRO_ACCOUNT;
+        #[cfg(not(feature = "mostro"))]
+        let mostro_account: u32 = 38383;
+        let mostro_id = nip06::derive_at(TEST_MNEMONIC, None, mostro_account, 0, 0).unwrap();
         assert_ne!(p2pk_a, mostro_id.secret_key().to_secret_hex());
     }
 

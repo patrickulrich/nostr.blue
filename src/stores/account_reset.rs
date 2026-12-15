@@ -46,7 +46,11 @@
 
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::{MOSTRO_PREFS_CACHE_PREFIX, PREFS_CACHE_PREFIX};
-use crate::stores::{ai_provider_store, mostro, nostr_client, relay};
+#[cfg(feature = "ai_chat")]
+use crate::stores::ai_provider_store;
+#[cfg(feature = "mostro")]
+use crate::stores::mostro;
+use crate::stores::{nostr_client, relay};
 
 /// The localStorage keys of the legacy NIP-78 stores. They are global (not
 /// per-account), so the next login must not read the previous user's values
@@ -78,13 +82,16 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         .resolve()
         .proxy_url()
         .set(crate::stores::settings_store::load_device_proxy_url());
-    mostro::admin_keys::clear();
-    // Storage-backed resets (see the module docs for why these are not in
-    // `reset_account_signals`). The Mostro reset drops the monitor-owned
-    // stores, so `logout` unregisters the monitors before coming here: a
-    // monitor callback still queued could otherwise repopulate them. (The
-    // pure-memory Mostro stores are already cleared, in `reset_account_signals`.)
-    mostro::reset_mostro_state();
+    #[cfg(feature = "mostro")]
+    {
+        mostro::admin_keys::clear();
+        // Storage-backed resets (see the module docs for why these are not in
+        // `reset_account_signals`). The Mostro reset drops the monitor-owned
+        // stores, so `logout` unregisters the monitors before coming here: a
+        // monitor callback still queued could otherwise repopulate them. (The
+        // pure-memory Mostro stores are already cleared, in `reset_account_signals`.)
+        mostro::reset_mostro_state();
+    }
     for key in LEGACY_NIP78_CACHE_KEYS {
         let _ = crate::platform::storage::delete(key);
     }
@@ -97,6 +104,7 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
 /// IndexedDB delete is async) and the search-relay cache, a tokio lock.
 /// Logout calls it after `signer::clear_signer`.
 pub async fn reset_all_account_state_async() {
+    #[cfg(feature = "ai_chat")]
     ai_provider_store::clear_local_credentials().await;
     crate::services::search::search_relays::invalidate_search_relay_cache().await;
 }
@@ -106,7 +114,10 @@ pub async fn reset_all_account_state_async() {
 /// as a whole.
 fn reset_account_signals() {
     // Mostro solver/admin keys (the stored nsec is deleted by the caller).
-    *mostro::admin_keys::ADMIN_KEYS.write() = None;
+    #[cfg(feature = "mostro")]
+    {
+        *mostro::admin_keys::ADMIN_KEYS.write() = None;
+    }
     // Replaceable-list bookkeeping: the rebased-mutation queue, the remembered
     // published events and the mutation locks. Left in place, one account's
     // undelivered change was reconciled — and resolved its base — under the
@@ -157,6 +168,7 @@ fn reset_account_signals() {
     // The Mostro stores whose reset is a pure signal write. The ones that
     // also delete their persisted copies are reset by `reset_all_account_state`
     // (see the module docs); this half is the one the contract test covers.
+    #[cfg(feature = "mostro")]
     mostro::reset_mostro_memory();
     // The mute/block cache generation is bumped (not zeroed): every mounted
     // cache refetches for the logged-out state instead of showing the
@@ -179,9 +191,12 @@ fn reset_nip78_preference_signals() {
     *crate::stores::reactions_store::PREFERRED_REACTIONS.write() =
         crate::stores::reactions_store::default_reactions();
     *crate::stores::reactions_store::REACTIONS_STATE.write() = Nip78LoadState::default();
-    *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() =
-        crate::stores::p2p_settings::MostroSettings::default();
-    *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
+    #[cfg(feature = "mostro")]
+    {
+        *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() =
+            crate::stores::p2p_settings::MostroSettings::default();
+        *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
+    }
     *crate::stores::notifications::UNREAD_COUNT.write() = 0;
     *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 0;
     *crate::stores::notifications::PREVIOUS_CHECKED_AT.write() = 0;
@@ -204,6 +219,7 @@ fn reset_user_prefs_markers() {
     *user_prefs::MOSTRO_PREFS_CREATED_AT.write() = None;
     *user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.write() = None;
     *user_prefs::MOSTRO_PREFS_LOAD_STATE.write() = Nip78LoadState::default();
+    user_prefs::blob::clear_preserved_disabled_fields();
 }
 
 /// Content that belongs to the account: the stories rail, the account's own
@@ -215,6 +231,7 @@ fn reset_per_account_content() {
     crate::stores::feed_cache::clear_optimistic_feed_items();
     crate::stores::ui::emoji_store::reset_custom_emojis();
     crate::stores::draft_store::reset();
+    #[cfg(feature = "podcasts")]
     crate::stores::podcast_subscription::reset();
     crate::stores::audio::music_library::reset();
     crate::stores::webbookmarks::reset();
@@ -232,13 +249,17 @@ fn reset_per_account_content() {
 /// (a nest viewer that outlives the logout must not keep running its room
 /// tasks under the signed-out state; its own unmount reset is idempotent).
 fn reset_caches() {
-    crate::stores::shop_store::clear_caches();
-    crate::stores::shop_store::reset_orders_loaded_flag();
+    #[cfg(feature = "marketplace")]
+    {
+        crate::stores::shop_store::clear_caches();
+        crate::stores::shop_store::reset_orders_loaded_flag();
+    }
     crate::stores::dms::clear_caches();
     crate::stores::ui::search_results_cache::invalidate_all();
     crate::stores::calendar_store::clear_caches();
     crate::stores::profiles::clear_cache();
     crate::components::viewers::profile_viewer::clear_repost_originals();
+    #[cfg(feature = "code_hosting")]
     crate::stores::code_store::clear_caches();
     crate::stores::recipe_store::clear_cache();
     crate::stores::citation_store::clear_cache();
@@ -246,8 +267,12 @@ fn reset_caches() {
     crate::stores::publication_store::clear_cache();
     crate::stores::social::pin_boards_store::clear_cache();
     crate::stores::directory_store::clear_cache();
-    crate::stores::bible_store::clear_store();
-    crate::stores::quran_store::clear_store();
+    #[cfg(feature = "scripture")]
+    {
+        crate::stores::bible_store::clear_store();
+        crate::stores::quran_store::clear_store();
+    }
+    #[cfg(feature = "nests")]
     crate::stores::nest_room_store::reset();
 }
 
@@ -1073,6 +1098,7 @@ mod tests {
     }
 
     use crate::stores::edit_cache::{self, EDIT_CACHE_TEST_LOCK};
+    #[cfg(feature = "mostro")]
     use crate::stores::mostro::admin_keys;
     use crate::stores::relay::coverage;
     use crate::stores::{blossom_store, bookmarks, pinned_communities, pinned_notes};
@@ -1107,7 +1133,9 @@ mod tests {
     // entry — so a signal added to the registry but not here (or vice
     // versa) fails this test, not the next logout.
     const LISTED: &[Check] = &[
+        #[cfg(feature = "mostro")]
         ("mostro::admin_keys::ADMIN_KEYS", seed_admin_keys, admin_keys_cleared),
+        #[cfg(feature = "mostro")]
         (
             "mostro::TRADE_UNREAD, MOSTRO_BACKGROUND_TOASTS, PENDING_CREATE_SUB, creation_ledger::CREATION_LEDGER",
             seed_mostro_memory,
@@ -1173,6 +1201,7 @@ mod tests {
             seed_marmot_messages,
             marmot_messages_cleared,
         ),
+        #[cfg(feature = "nests")]
         (
             "nest_room_store::NEST_ROOM",
             seed_nest_room,
@@ -1275,11 +1304,13 @@ mod tests {
             .copied()
     }
 
+    #[cfg(feature = "mostro")]
     fn seed_admin_keys() {
         *admin_keys::ADMIN_KEYS.write() = Some(admin_keys::AdminKeys {
             keys: Keys::generate(),
         });
     }
+    #[cfg(feature = "mostro")]
     fn admin_keys_cleared() -> bool {
         admin_keys::ADMIN_KEYS.peek().is_none()
     }
@@ -1288,6 +1319,7 @@ mod tests {
     /// registry's memory half. The creation ledger is the one that was
     /// missed: it had no reset, so it survived logout and was merged into the
     /// next account's ledger.
+    #[cfg(feature = "mostro")]
     fn seed_mostro_memory() {
         *mostro::TRADE_UNREAD.write() = 3;
         *mostro::MOSTRO_BACKGROUND_TOASTS.write() = vec![("a".to_string(), "b".to_string())];
@@ -1306,6 +1338,7 @@ mod tests {
             confirmed: true,
         });
     }
+    #[cfg(feature = "mostro")]
     fn mostro_memory_cleared() -> bool {
         *mostro::TRADE_UNREAD.peek() == 0
             && mostro::MOSTRO_BACKGROUND_TOASTS.peek().is_empty()
@@ -1611,11 +1644,15 @@ mod tests {
         *crate::stores::sidebar_store::SIDEBAR_STATE.write() = Nip78LoadState::Loaded;
         crate::stores::reactions_store::PREFERRED_REACTIONS.write().clear();
         *crate::stores::reactions_store::REACTIONS_STATE.write() = Nip78LoadState::Loaded;
-        *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() = crate::stores::p2p_settings::MostroSettings {
-            default_fiat_code: Some("EUR".to_string()),
-            ..Default::default()
-        };
-        *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        #[cfg(feature = "mostro")]
+        {
+            *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() =
+                crate::stores::p2p_settings::MostroSettings {
+                    default_fiat_code: Some("EUR".to_string()),
+                    ..Default::default()
+                };
+            *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        }
         *crate::stores::notifications::UNREAD_COUNT.write() = 3;
         *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 123;
         *crate::stores::notifications::PREVIOUS_CHECKED_AT.write() = 100;
@@ -1633,10 +1670,19 @@ mod tests {
             && *crate::stores::reactions_store::PREFERRED_REACTIONS.peek()
                 == crate::stores::reactions_store::default_reactions()
             && *crate::stores::reactions_store::REACTIONS_STATE.peek() == Nip78LoadState::default()
-            && *crate::stores::p2p_settings::MOSTRO_SETTINGS.peek()
-                == crate::stores::p2p_settings::MostroSettings::default()
-            && *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.peek()
-                == Nip78LoadState::default()
+            && {
+                #[cfg(feature = "mostro")]
+                {
+                    *crate::stores::p2p_settings::MOSTRO_SETTINGS.peek()
+                        == crate::stores::p2p_settings::MostroSettings::default()
+                        && *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.peek()
+                            == Nip78LoadState::default()
+                }
+                #[cfg(not(feature = "mostro"))]
+                {
+                    true
+                }
+            }
             && *crate::stores::notifications::UNREAD_COUNT.peek() == 0
             && *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.peek() == 0
             && *crate::stores::notifications::PREVIOUS_CHECKED_AT.peek() == 0
@@ -1730,7 +1776,10 @@ mod tests {
     }
 
     fn seed_subscriptions_and_bookmarks() {
-        crate::stores::podcast_subscription::PODCAST_SUBS.write().loaded = true;
+        #[cfg(feature = "podcasts")]
+        {
+            crate::stores::podcast_subscription::PODCAST_SUBS.write().loaded = true;
+        }
         let bookmark = EventBuilder::new(nostr::event::Kind::TextNote, "seed")
             .finalize(&Keys::generate())
             .unwrap();
@@ -1741,9 +1790,14 @@ mod tests {
             .push(bookmark);
     }
     fn subscriptions_and_bookmarks_cleared() -> bool {
-        let subs = crate::stores::podcast_subscription::PODCAST_SUBS.read();
-        !subs.loaded
-            && subs.subscriptions.is_empty()
+        #[cfg(feature = "podcasts")]
+        let podcasts_ok = {
+            let subs = crate::stores::podcast_subscription::PODCAST_SUBS.read();
+            !subs.loaded && subs.subscriptions.is_empty()
+        };
+        #[cfg(not(feature = "podcasts"))]
+        let podcasts_ok = true;
+        podcasts_ok
             && crate::stores::webbookmarks::WEB_BOOKMARKS
                 .resolve()
                 .data()
@@ -1764,8 +1818,11 @@ mod tests {
     }
 
     fn seed_interaction_caches() {
-        *crate::stores::shop_store::CART_TOTAL_SATS.write() = 5;
-        *crate::stores::shop_store::SHOP_INITIALIZED.write() = true;
+        #[cfg(feature = "marketplace")]
+        {
+            *crate::stores::shop_store::CART_TOTAL_SATS.write() = 5;
+            *crate::stores::shop_store::SHOP_INITIALIZED.write() = true;
+        }
         *crate::stores::dms::LAST_DM_SYNC.resolve().data().write() =
             nostr::types::Timestamp::from(1_700_000_000);
         crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
@@ -1774,8 +1831,12 @@ mod tests {
             .insert("seed".to_string(), Default::default());
     }
     fn interaction_caches_cleared() -> bool {
-        *crate::stores::shop_store::CART_TOTAL_SATS.peek() == 0
-            && !*crate::stores::shop_store::SHOP_INITIALIZED.peek()
+        #[cfg(feature = "marketplace")]
+        let shop_ok = *crate::stores::shop_store::CART_TOTAL_SATS.peek() == 0
+            && !*crate::stores::shop_store::SHOP_INITIALIZED.peek();
+        #[cfg(not(feature = "marketplace"))]
+        let shop_ok = true;
+        shop_ok
             && *crate::stores::dms::LAST_DM_SYNC.resolve().data().read()
                 == nostr::types::Timestamp::from(0)
             && crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
@@ -1787,20 +1848,34 @@ mod tests {
     /// One sentinel per store: the `*_INITIALIZED` flag each clear function
     /// resets.
     fn seed_content_caches() {
-        *crate::stores::code_store::CODE_INITIALIZED.write() = true;
+        #[cfg(feature = "code_hosting")]
+        {
+            *crate::stores::code_store::CODE_INITIALIZED.write() = true;
+        }
         *crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.write() = true;
         *crate::stores::citation_store::CITATION_STORE_INITIALIZED.write() = true;
         *crate::stores::wiki_store::WIKI_STORE_INITIALIZED.write() = true;
         *crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.write() = true;
-        *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
+        #[cfg(feature = "scripture")]
+        {
+            *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
+        }
     }
     fn content_caches_cleared() -> bool {
-        !*crate::stores::code_store::CODE_INITIALIZED.peek()
+        #[cfg(feature = "code_hosting")]
+        let code_ok = !*crate::stores::code_store::CODE_INITIALIZED.peek();
+        #[cfg(not(feature = "code_hosting"))]
+        let code_ok = true;
+        #[cfg(feature = "scripture")]
+        let quran_ok = !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek();
+        #[cfg(not(feature = "scripture"))]
+        let quran_ok = true;
+        code_ok
             && !*crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.peek()
             && !*crate::stores::citation_store::CITATION_STORE_INITIALIZED.peek()
             && !*crate::stores::wiki_store::WIKI_STORE_INITIALIZED.peek()
             && !*crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.peek()
-            && !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek()
+            && quran_ok
     }
 
     fn seed_marmot_messages() {
@@ -1827,9 +1902,11 @@ mod tests {
         crate::stores::social::marmot_store::peek_group_messages("seed-mls-group").is_empty()
     }
 
+    #[cfg(feature = "nests")]
     fn seed_nest_room() {
         crate::stores::nest_room_store::set_joined(true);
     }
+    #[cfg(feature = "nests")]
     fn nest_room_cleared() -> bool {
         !crate::stores::nest_room_store::NEST_ROOM.read().is_joined
     }
@@ -1895,18 +1972,33 @@ mod tests {
                     rumor: None,
                 },
             );
+        #[cfg(feature = "mostro")]
         mostro::ratings::upsert_rating(
             "aa".repeat(32),
             mostro_core::prelude::Rating::new(1, 5.0, 5, 5, 5),
         );
         crate::components::viewers::profile_viewer::account_reset_test_hooks::seed();
-        *crate::stores::bible_store::BIBLE_STORE_INITIALIZED.write() = true;
+        #[cfg(feature = "scripture")]
+        {
+            *crate::stores::bible_store::BIBLE_STORE_INITIALIZED.write() = true;
+        }
         *crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.write() = true;
         *crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.write() = true;
     }
 
     fn wave10_user_caches_cleared() -> bool {
         use crate::stores::entity_store::EntityStoreExt;
+        #[cfg(feature = "mostro")]
+        let ratings_ok = mostro::ratings::RATINGS
+            .resolve()
+            .snapshot_entries()
+            .is_empty();
+        #[cfg(not(feature = "mostro"))]
+        let ratings_ok = true;
+        #[cfg(feature = "scripture")]
+        let bible_ok = !*crate::stores::bible_store::BIBLE_STORE_INITIALIZED.peek();
+        #[cfg(not(feature = "scripture"))]
+        let bible_ok = true;
         crate::stores::calendar_store::MY_RSVPS_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1935,12 +2027,9 @@ mod tests {
                 .resolve()
                 .snapshot_entries()
                 .is_empty()
-            && mostro::ratings::RATINGS
-                .resolve()
-                .snapshot_entries()
-                .is_empty()
+            && ratings_ok
             && crate::components::viewers::profile_viewer::account_reset_test_hooks::is_cleared()
-            && !*crate::stores::bible_store::BIBLE_STORE_INITIALIZED.peek()
+            && bible_ok
             && !*crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.peek()
             && !*crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.peek()
     }

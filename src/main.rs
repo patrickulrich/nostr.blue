@@ -2,8 +2,11 @@
 use dioxus::prelude::*;
 use stores::{
     auth_store, feed_cache, music_player, nostr_client, nwc_store, reactions_store, relay,
-    settings_store, shop_store, sidebar_store, theme_store,
+    settings_store, sidebar_store, theme_store,
 };
+#[cfg(feature = "marketplace")]
+use stores::shop_store;
+#[cfg(feature = "mostro")]
 use stores::mostro;
 
 mod components;
@@ -181,11 +184,15 @@ const PREFS_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(9
 /// later interactive login gets a fresh `run_post_login_init`.
 fn spawn_unified_prefs_load_retry() {
     use crate::stores::ui::sidebar_store::Nip78LoadState;
-    use crate::stores::user_prefs::{MOSTRO_PREFS_LOAD_STATE, USER_PREFS_STATE};
+    #[cfg(feature = "mostro")]
+    use crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE;
+    use crate::stores::user_prefs::USER_PREFS_STATE;
     crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
         const POLL_MS: u32 = 500;
         let started = instant::Instant::now();
-        let (mut retried_main, mut retried_mostro) = (false, false);
+        let mut retried_main = false;
+        #[cfg(feature = "mostro")]
+        let mut retried_mostro = false;
         loop {
             // Read-only / logged-out restore: `load_*` are no-ops there.
             if !auth_store::is_authenticated() {
@@ -198,6 +205,7 @@ fn spawn_unified_prefs_load_retry() {
                 log::info!("Retrying failed unified prefs load (nostr.blue/prefs, once)");
                 let _ = crate::stores::user_prefs::load::load_user_prefs().await;
             }
+            #[cfg(feature = "mostro")]
             if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
                 retried_mostro = true;
                 log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
@@ -208,17 +216,23 @@ fn spawn_unified_prefs_load_retry() {
                     &*USER_PREFS_STATE.peek(),
                     Nip78LoadState::Pending | Nip78LoadState::Loading
                 );
+            #[cfg(feature = "mostro")]
             let mostro_done = retried_mostro
                 || !matches!(
                     &*MOSTRO_PREFS_LOAD_STATE.peek(),
                     Nip78LoadState::Pending | Nip78LoadState::Loading
                 );
+            #[cfg(not(feature = "mostro"))]
+            let mostro_done = true;
             if main_done && mostro_done {
                 return;
             }
             if started.elapsed() > PREFS_RETRY_WINDOW {
                 let main_state = USER_PREFS_STATE.peek().clone();
+                #[cfg(feature = "mostro")]
                 let p2p_state = MOSTRO_PREFS_LOAD_STATE.peek().clone();
+                #[cfg(not(feature = "mostro"))]
+                let p2p_state = Nip78LoadState::LoadedDefaults;
                 log::info!(
                     "Unified prefs load retry: window elapsed (main={main_state:?}, p2p={p2p_state:?}), giving up"
                 );
@@ -307,16 +321,25 @@ fn App() -> Element {
         reactions_store::init_reactions_from_cache();
         relay::init_local_relays_from_cache();
         settings_store::init_settings_from_cache();
-        stores::code_store::load_watched_repos();
-        stores::code_store::load_forked_repos();
-        stores::weather::location_store::init_from_cache();
-        stores::weather::weather_store::init_from_cache();
-        stores::weather::weather_settings::init_settings();
-        mostro::init_node_config_from_cache();
-        mostro::init();
-        mostro::init_trades_from_cache();
-        mostro::init_restore_from_cache();
-        stores::ui::p2p_settings::init_from_cache();
+        #[cfg(feature = "code_hosting")]
+        {
+            stores::code_store::load_watched_repos();
+            stores::code_store::load_forked_repos();
+        }
+        #[cfg(feature = "weather")]
+        {
+            stores::weather::location_store::init_from_cache();
+            stores::weather::weather_store::init_from_cache();
+            stores::weather::weather_settings::init_settings();
+        }
+        #[cfg(feature = "mostro")]
+        {
+            mostro::init_node_config_from_cache();
+            mostro::init();
+            mostro::init_trades_from_cache();
+            mostro::init_restore_from_cache();
+            stores::ui::p2p_settings::init_from_cache();
+        }
         // Initialize app-wide display locale (saved preference or system/browser auto-detect).
         stores::ui::i18n::init_locale();
         spawn(async move {
@@ -339,6 +362,7 @@ fn App() -> Element {
                     futures::join!(
                         nwc_store::restore_connection(),
                         async {
+                            #[cfg(feature = "marketplace")]
                             if let Err(e) = shop_store::init_shop_store().await {
                                 log::warn!("Failed to initialize shop store: {}", e);
                             }
@@ -409,7 +433,20 @@ fn App() -> Element {
         components::nip46_overlay::Nip46Overlay {}
         components::MediaLightbox {}
         components::GlobalToastDrainer {}
-        components::mostro::MostroBackgroundUpkeep {}
-        components::mostro_deeplink_handler::MostroDeepLinkHandler {}
+        if cfg!(feature = "mostro") {
+            {
+                #[cfg(feature = "mostro")]
+                {
+                    rsx! {
+                        components::mostro::MostroBackgroundUpkeep {}
+                        components::mostro_deeplink_handler::MostroDeepLinkHandler {}
+                    }
+                }
+                #[cfg(not(feature = "mostro"))]
+                {
+                    rsx! {}
+                }
+            }
+        }
     }
 }

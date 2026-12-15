@@ -619,6 +619,7 @@ pub async fn ensure_radio_relay_connected(client: &Client) -> bool {
 /// Non-blocking: adds relays to pool (idempotent) and initiates connections.
 /// Actual connection status is handled by `fetch_events_from` which will
 /// wait for connections as needed.
+#[cfg(feature = "chess")]
 pub async fn ensure_chess_relays_connected(client: &Client) {
     if crate::stores::relay::e2e_override::active_e2e_relay().is_some() {
         log::debug!("E2E mode: skipping external chess relays");

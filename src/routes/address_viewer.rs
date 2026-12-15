@@ -39,30 +39,34 @@ pub fn AddressViewer(address: String) -> Element {
 
     use_effect(move || {
         use crate::stores::ui::back_navigation::ADDRESS_WIDE_MODE;
-        *ADDRESS_WIDE_MODE.write() = matches!(
-            &*state.read(),
+        *ADDRESS_WIDE_MODE.write() = match &*state.read() {
             AddressState::Video { .. }
-                | AddressState::LiveStream { .. }
-                | AddressState::Nest { .. }
-                | AddressState::MusicTrack { .. }
-                | AddressState::Playlist { .. }
-                | AddressState::RadioStation { .. }
-                | AddressState::CodeRepo { .. }
-                | AddressState::CodeIssue { .. }
-                | AddressState::CodePull { .. }
-                | AddressState::CalendarEvent { .. }
-                | AddressState::Badge { .. }
-                | AddressState::Pack { .. }
-                | AddressState::Pinboard { .. }
-                | AddressState::Publication { .. }
-                | AddressState::Wiki { .. }
-                | AddressState::ShopProduct { .. }
-                | AddressState::ShopCollection { .. }
-                | AddressState::P2POrder { .. }
-                | AddressState::Community { .. }
-                | AddressState::Photo { .. }
-                | AddressState::Place { .. }
-        );
+            | AddressState::LiveStream { .. }
+            | AddressState::MusicTrack { .. }
+            | AddressState::Playlist { .. }
+            | AddressState::RadioStation { .. }
+            | AddressState::CalendarEvent { .. }
+            | AddressState::Badge { .. }
+            | AddressState::Pack { .. }
+            | AddressState::Pinboard { .. }
+            | AddressState::Publication { .. }
+            | AddressState::Wiki { .. }
+            | AddressState::Community { .. }
+            | AddressState::Photo { .. } => true,
+            #[cfg(feature = "nests")]
+            AddressState::Nest { .. } => true,
+            #[cfg(feature = "code_hosting")]
+            AddressState::CodeRepo { .. }
+            | AddressState::CodeIssue { .. }
+            | AddressState::CodePull { .. } => true,
+            #[cfg(feature = "marketplace")]
+            AddressState::ShopProduct { .. } | AddressState::ShopCollection { .. } => true,
+            #[cfg(feature = "mostro")]
+            AddressState::P2POrder { .. } => true,
+            #[cfg(feature = "places")]
+            AddressState::Place { .. } => true,
+            _ => false,
+        };
     });
 
     let client_initialized = *CLIENT_INITIALIZED.read();
@@ -164,18 +168,23 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::LiveStream { note_id } => {
             rsx! { LiveStreamViewer { note_id } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodeIssue { note_id } => {
             rsx! { CodeIssueViewer { note_id } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodePull { note_id } => {
             rsx! { CodePullViewer { note_id } }
         }
+        #[cfg(feature = "chess")]
         AddressState::ChessPgn { note_id } => {
             rsx! { ChessPgnViewer { note_id } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodeDiscussion { note_id } => {
             rsx! { CodeDiscussionViewer { note_id } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodeSnippet { note_id } => {
             rsx! { CodeSnippetViewer { note_id } }
         }
@@ -185,6 +194,7 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::LongForm { naddr } => {
             rsx! { LongFormResolver { naddr } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodeRepo { naddr } => {
             rsx! { CodeRepoViewer { naddr } }
         }
@@ -209,21 +219,26 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::CalendarEvent { naddr, from } => {
             rsx! { CalendarEventViewer { naddr, from } }
         }
+        #[cfg(feature = "marketplace")]
         AddressState::ShopProduct { naddr } => {
             rsx! { ShopProductViewer { naddr } }
         }
+        #[cfg(feature = "marketplace")]
         AddressState::ShopCollection { naddr } => {
             rsx! { ShopCollectionViewer { naddr } }
         }
+        #[cfg(feature = "nests")]
         AddressState::Nest { naddr } => {
             rsx! { NestViewer { naddr } }
         }
         AddressState::Community { naddr } => {
             rsx! { CommunityViewer { naddr } }
         }
+        #[cfg(feature = "podcasts")]
         AddressState::PodcastNostr { naddr } => {
             rsx! { PodcastNostrViewer { naddr } }
         }
+        #[cfg(feature = "podcasts")]
         AddressState::PodcastEpisode { naddr } => {
             rsx! { PodcastEpisodeViewer { naddr } }
         }
@@ -236,6 +251,7 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::Citation { naddr } => {
             rsx! { CitationViewer { naddr } }
         }
+        #[cfg(feature = "mostro")]
         AddressState::P2POrder { naddr } => {
             rsx! { P2POrderViewer { naddr } }
         }
@@ -251,12 +267,14 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::Wiki { npub, identifier } => {
             rsx! { WikiViewer { npub, identifier } }
         }
+        #[cfg(feature = "code_hosting")]
         AddressState::CodeUserProfile { pubkey } => {
             rsx! { CodeProfileViewer { pubkey } }
         }
         AddressState::WikiAuthor { pubkey } => {
             rsx! { WikiAuthorViewer { pubkey } }
         }
+        #[cfg(feature = "places")]
         AddressState::Place { naddr } => {
             rsx! { PlaceViewer { naddr } }
         }
@@ -357,14 +375,19 @@ enum AddressState {
     /// NIP-101e exercise template (kind 33401).
     ExerciseTemplate { naddr: String },
     LiveStream { note_id: String },
+    #[cfg(feature = "code_hosting")]
     CodeIssue { note_id: String },
+    #[cfg(feature = "code_hosting")]
     CodePull { note_id: String },
+    #[cfg(feature = "code_hosting")]
     CodeDiscussion { note_id: String },
+    #[cfg(feature = "code_hosting")]
     CodeSnippet { note_id: String },
     Article { naddr: String },
     /// Kind 30023 whose Recipe/Article discrimination requires fetching the
     /// event (cold visit, not in the local DB).
     LongForm { naddr: String },
+    #[cfg(feature = "code_hosting")]
     CodeRepo { naddr: String },
     Badge { naddr: String },
     EmojiPack { naddr: String },
@@ -374,25 +397,34 @@ enum AddressState {
     WebBookmark { naddr: String },
     Publication { naddr: String },
     CalendarEvent { naddr: String, from: Option<String> },
+    #[cfg(feature = "chess")]
     ChessPgn { note_id: String },
+    #[cfg(feature = "marketplace")]
     ShopProduct { naddr: String },
+    #[cfg(feature = "marketplace")]
     ShopCollection { naddr: String },
+    #[cfg(feature = "nests")]
     Nest { naddr: String },
     /// NIP-51 named list (kinds 30000–30004), referenced via naddr or
     /// nevent. Bookmark sets (30003) may be playlist-shaped.
     BookmarkSet { naddr: String },
+    #[cfg(feature = "podcasts")]
     PodcastNostr { naddr: String },
+    #[cfg(feature = "podcasts")]
     PodcastEpisode { naddr: String },
     Playlist { naddr: String },
     Citation { naddr: String },
+    #[cfg(feature = "mostro")]
     P2POrder { naddr: String },
     Recipe { naddr: String },
     RadioStation { naddr: String },
     MusicTrack { track_id: String },
     Community { naddr: String },
     Wiki { npub: String, identifier: String },
+    #[cfg(feature = "code_hosting")]
     CodeUserProfile { pubkey: String },
     WikiAuthor { pubkey: String },
+    #[cfg(feature = "places")]
     Place { naddr: String },
     CustomNip { naddr: String },
 }
@@ -497,14 +529,21 @@ async fn dispatch_naddr(kind: u16, naddr: String, coord: &Nip19Coordinate) -> st
         30009 => Ok(AddressState::Badge { naddr }),
         30023 => dispatch_long_form(naddr, coord).await,
         30040 => Ok(AddressState::Publication { naddr }),
+        #[cfg(feature = "podcasts")]
         30054 => Ok(AddressState::PodcastEpisode { naddr }),
+        #[cfg(feature = "podcasts")]
         30078 => Ok(AddressState::PodcastNostr { naddr }),
         // NIP-F4 podcast metadata (replaceable kind 10154, empty d-tag naddr)
+        #[cfg(feature = "podcasts")]
         10154 => Ok(AddressState::PodcastNostr { naddr }),
         30311 => Ok(AddressState::LiveStream { note_id: naddr }),
+        #[cfg(feature = "nests")]
         30312 => Ok(AddressState::Nest { naddr }),
+        #[cfg(feature = "marketplace")]
         30402 => Ok(AddressState::ShopProduct { naddr }),
+        #[cfg(feature = "marketplace")]
         30405 => Ok(AddressState::ShopCollection { naddr }),
+        #[cfg(feature = "code_hosting")]
         30617 => Ok(AddressState::CodeRepo { naddr }),
         30818 => {
             let npub = coord.coordinate.public_key.to_bech32().unwrap_or_else(|_| coord.coordinate.public_key.to_hex());
@@ -527,9 +566,11 @@ async fn dispatch_naddr(kind: u16, naddr: String, coord: &Nip19Coordinate) -> st
         // coordinate (DB-first) itself.
         39701 => Ok(AddressState::WebBookmark { naddr }),
         30817 => Ok(AddressState::CustomNip { naddr }),
+        #[cfg(feature = "mostro")]
         38383 => Ok(AddressState::P2POrder { naddr }),
         39089 => Ok(AddressState::Pack { naddr }),
         34550 => Ok(AddressState::Community { naddr }),
+        #[cfg(feature = "places")]
         37515 => Ok(AddressState::Place { naddr }),
         33401 => Ok(AddressState::ExerciseTemplate { naddr }),
         _ => Err(format!(
@@ -662,12 +703,15 @@ fn dispatch_by_event_kind(
         1301 => Ok(AddressState::Workout {
             note_id: id_str.to_string(),
         }),
+        #[cfg(feature = "code_hosting")]
         1621 => Ok(AddressState::CodeIssue {
             note_id: id_str.to_string(),
         }),
+        #[cfg(feature = "code_hosting")]
         1622 => Ok(AddressState::CodePull {
             note_id: id_str.to_string(),
         }),
+        #[cfg(feature = "chess")]
         64 => Ok(AddressState::ChessPgn {
             note_id: id_str.to_string(),
         }),
@@ -697,6 +741,7 @@ fn dispatch_by_event_kind(
         // so they arrive here rather than in `dispatch_naddr`.
         30..=33 => Ok(AddressState::Citation { naddr: id_str.to_string() }),
         // NIP-F4 podcast episode (regular kind 54) reached via nevent/note.
+        #[cfg(feature = "podcasts")]
         54 => Ok(AddressState::PodcastEpisode {
             naddr: id_str.to_string(),
         }),

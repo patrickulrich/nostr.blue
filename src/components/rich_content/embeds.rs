@@ -1373,44 +1373,64 @@ pub(super) fn PodcastFeedRenderer(guid: String) -> Element {
                     nostrblue_protocol::identicon::shapes_data_url(&podcast.title)
                 });
             let podcast_id = podcast.id;
-            rsx! {
-                Link {
-                    to: Route::PodcastRssFeedDetail {
-                        podcast_id: podcast_id.to_string(),
-                    },
-                    class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    div { class: "flex items-center gap-4 p-4",
-                        div { class: "relative w-16 h-16 shrink-0 rounded overflow-hidden bg-muted",
-                            img {
-                                src: "{image}",
-                                alt: "Podcast cover",
-                                class: "w-full h-full object-cover",
+            let card_inner = rsx! {
+                div { class: "flex items-center gap-4 p-4",
+                    div { class: "relative w-16 h-16 shrink-0 rounded overflow-hidden bg-muted",
+                        img {
+                            src: "{image}",
+                            alt: "Podcast cover",
+                            class: "w-full h-full object-cover",
+                        }
+                    }
+                    div { class: "flex-1 min-w-0",
+                        div { class: "font-semibold text-sm truncate", "{podcast.title}" }
+                        if let Some(ref author) = podcast.author {
+                            div { class: "text-xs text-muted-foreground truncate",
+                                "{author}"
                             }
                         }
-                        div { class: "flex-1 min-w-0",
-                            div { class: "font-semibold text-sm truncate", "{podcast.title}" }
-                            if let Some(ref author) = podcast.author {
-                                div { class: "text-xs text-muted-foreground truncate",
-                                    "{author}"
-                                }
-                            }
-                            if let Some(count) = podcast.episode_count {
-                                div { class: "text-xs text-muted-foreground/80 mt-1",
-                                    "{count} episodes"
-                                }
+                        if let Some(count) = podcast.episode_count {
+                            div { class: "text-xs text-muted-foreground/80 mt-1",
+                                "{count} episodes"
                             }
                         }
-                        div { class: "flex flex-col items-end gap-1 shrink-0",
-                            div {
-                                class: "flex items-center gap-1 text-xs text-green-500",
-                                icons::PodcastIcon { class: "w-5 h-5" }
-                                "Podcast"
-                            }
-                            if podcast.has_v4v() {
-                                div { class: "text-xs text-amber-500", "V4V" }
-                            }
+                    }
+                    div { class: "flex flex-col items-end gap-1 shrink-0",
+                        div {
+                            class: "flex items-center gap-1 text-xs text-green-500",
+                            icons::PodcastIcon { class: "w-5 h-5" }
+                            "Podcast"
                         }
+                        if podcast.has_v4v() {
+                            div { class: "text-xs text-amber-500", "V4V" }
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "podcasts")]
+            {
+                rsx! {
+                    Link {
+                        to: Route::PodcastRssFeedDetail {
+                            podcast_id: podcast_id.to_string(),
+                        },
+                        class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        {card_inner}
+                    }
+                }
+            }
+            #[cfg(not(feature = "podcasts"))]
+            {
+                let href = format!("https://podcastindex.org/podcast/{podcast_id}");
+                rsx! {
+                    a {
+                        href: "{href}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        {card_inner}
                     }
                 }
             }

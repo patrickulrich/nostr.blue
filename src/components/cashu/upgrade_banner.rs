@@ -97,7 +97,10 @@ pub fn LegacyWalletUpgradeBanner() -> Element {
 #[component]
 fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>) -> Element {
     let open_sig = use_signal(|| true);
+    #[cfg(feature = "mostro")]
     let existing_mostro = crate::stores::mostro::keys::stored_mnemonic();
+    #[cfg(not(feature = "mostro"))]
+    let existing_mostro: Option<String> = None;
     let mut use_existing_mostro = use_signal(|| existing_mostro.is_some());
     let mut mode = use_signal(|| "generate"); // "generate" | "import"
     let generated_phrase = use_signal(|| {
@@ -156,7 +159,11 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
         }
 
         let phrase = if *use_existing_mostro.read() {
-            match crate::stores::mostro::keys::stored_mnemonic() {
+            #[cfg(feature = "mostro")]
+            let stored = crate::stores::mostro::keys::stored_mnemonic();
+            #[cfg(not(feature = "mostro"))]
+            let stored: Option<String> = None;
+            match stored {
                 Some(m) => m,
                 None => {
                     error.set(Some("Mostro recovery phrase not available".to_string()));

@@ -70,6 +70,7 @@ async fn add_specialty_relay(
 /// Add a P2P daemon relay using granular `AddRelay` options (preserving proxy
 /// and disabling idle sleep so persistent GiftWrap subscriptions stay live).
 /// Uses `GOSSIP` capability so public READ/WRITE broadcasts never touch P2P relays.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 async fn add_p2p_relay(
     client: &Client,
     url: RelayUrl,
@@ -581,6 +582,7 @@ pub mod p2p_urls {
 /// never sees — union across pool + these relays measured 1,431 vs 843
 /// unique products (+70%). `nostr.momostr.pw` / `relay.nostr.band` failed
 /// connectivity probes and are excluded.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub mod marketplace_urls {
     /// Conduit's marketplace relay — primary commerce host.
     pub const CONDUIT: &str = "wss://relay.conduit.market";
@@ -591,6 +593,7 @@ pub mod marketplace_urls {
 }
 
 /// Resolve the marketplace commerce relay set.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub fn resolve_marketplace_relay_urls() -> Vec<String> {
     [
         marketplace_urls::CONDUIT,
@@ -621,6 +624,7 @@ pub fn resolve_marketplace_relay_urls() -> Vec<String> {
 /// across client rebuilds). Connections are initiated, not awaited (the SDK
 /// queues REQs until the socket opens; per-relay fetch timeouts bound the
 /// rest).
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String> {
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         log::debug!("E2E mode: routing marketplace relay traffic to {}", e2e_url);
@@ -663,6 +667,7 @@ pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String>
     all_urls
 }
 
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         log::debug!("E2E mode: routing P2P relay traffic to {}", e2e_url);
@@ -715,7 +720,9 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
     all_urls
 }
 
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub fn resolve_p2p_relay_urls() -> Vec<String> {
+    #[cfg(feature = "mostro")]
     if let Some(cfg) = crate::stores::mostro::try_get_node_config()
         && !cfg.relays.is_empty() {
             return cfg.relays;

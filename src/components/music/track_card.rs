@@ -170,17 +170,21 @@ fn artist_route(track: &MusicTrack) -> Option<Route> {
         TrackSource::NostrPodcast { pubkey, .. } => Some(Route::AddressViewer {
             address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
+        #[cfg(feature = "podcasts")]
         TrackSource::RssPodcast { podcast_id, .. } => {
             podcast_id.map(|id| Route::PodcastRssFeedDetail {
                 podcast_id: id.to_string(),
             })
         }
+        #[cfg(not(feature = "podcasts"))]
+        TrackSource::RssPodcast { .. } => None,
         TrackSource::RssMusic { artist, .. } => artist
             .as_ref()
             .map(|a| Route::MusicRssArtist { artist: a.clone() }),
         TrackSource::Radio { pubkey, .. } => Some(Route::AddressViewer {
             address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
+        #[cfg(feature = "scripture")]
         TrackSource::Bible {
             translation, book, chapter, ..
         } => Some(Route::BibleChapter {
@@ -188,7 +192,12 @@ fn artist_route(track: &MusicTrack) -> Option<Route> {
             book: book.clone(),
             chapter: *chapter,
         }),
+        #[cfg(not(feature = "scripture"))]
+        TrackSource::Bible { .. } => None,
+        #[cfg(feature = "scripture")]
         TrackSource::Quran { surah, .. } => Some(Route::QuranSurah { surah: *surah }),
+        #[cfg(not(feature = "scripture"))]
+        TrackSource::Quran { .. } => None,
     }
 }
 

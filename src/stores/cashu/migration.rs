@@ -95,7 +95,10 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
     }
     let schema = *FUNDS_SCHEMA_VERSION.peek();
     let has_unified = onboarding::load_funds_mnemonic().is_some();
+    #[cfg(feature = "mostro")]
     let has_mostro = crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
+    #[cfg(not(feature = "mostro"))]
+    let has_mostro = false;
     let has_cashu = WALLET_STATE
         .peek()
         .as_ref()
@@ -117,13 +120,20 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
 /// Case A: zero-disruption promotion of an existing Mostro mnemonic into the
 /// unified `funds_mnemonic_{pk}` slot (no Cashu proofs exist yet).
 pub async fn promote_mostro_mnemonic_to_funds_key() -> Result<(), String> {
-    let existing = crate::stores::mostro::keys::stored_mnemonic()
-        .ok_or("No existing Mostro recovery phrase found to promote")?;
-    onboarding::store_funds_mnemonic(&existing)?;
-    onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
-    onboarding::set_conversion_stage(ConversionStage::Completed);
-    let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
-    Ok(())
+    #[cfg(feature = "mostro")]
+    {
+        let existing = crate::stores::mostro::keys::stored_mnemonic()
+            .ok_or("No existing Mostro recovery phrase found to promote")?;
+        onboarding::store_funds_mnemonic(&existing)?;
+        onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
+        onboarding::set_conversion_stage(ConversionStage::Completed);
+        let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+        Ok(())
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        Err("Mostro P2P feature is disabled in this build".to_string())
+    }
 }
 
 /// Group all currently spendable proofs in `WALLET_TOKENS` by normalized mint URL.

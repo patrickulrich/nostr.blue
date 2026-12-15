@@ -66,16 +66,22 @@ pub enum Route {
     MusicRssArtist { artist: String },
     #[route("/music/track/:track_id")]
     MusicTrackDetail { track_id: String },
+    #[cfg(feature = "podcasts")]
     #[route("/podcast")]
     PodcastHome {},
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/trending")]
     PodcastTrending {},
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/nostr/:naddr")]
     PodcastNostrDetail { naddr: String },
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/rss/:podcast_id")]
     PodcastRssFeedDetail { podcast_id: String },
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/nostr/episode/:naddr")]
     PodcastNostrEpisodeDetail { naddr: String },
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/rss/episode/:podcast_id/:episode_id")]
     PodcastRssEpisodeDetail { podcast_id: String, episode_id: String },
     #[route("/radio")]
@@ -84,12 +90,16 @@ pub enum Route {
     RadioStationNew { edit_naddr: Option<String> },
     #[route("/radio/:naddr")]
     RadioStation { naddr: String },
+    #[cfg(feature = "nests")]
     #[route("/nests")]
     NestsHome {},
+    #[cfg(feature = "nests")]
     #[route("/nests/new?:naddr")]
     NestCreate { naddr: Option<String> },
+    #[cfg(feature = "nests")]
     #[route("/nests/servers")]
     NestServers {},
+    #[cfg(feature = "nests")]
     #[route("/nests/:naddr")]
     NestDetail { naddr: String },
     #[route("/nips")]
@@ -114,114 +124,165 @@ pub enum Route {
     CitationsHome {},
     #[route("/citations/:naddr")]
     CitationDetail { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code")]
     CodeHome {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/new")]
     CodeNew {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/stars")]
     CodeStars {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/bounties")]
     CodeBounties {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/settings")]
     CodeSettings {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/issues")]
     CodeGlobalIssues {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/pulls")]
     CodeGlobalPulls {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/notifications")]
     CodeNotifications {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/explore")]
     CodeExplore {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repositories")]
     CodeRepositories {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/snippets")]
     CodeSnippets {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/snippets/new")]
     CodeSnippetNew {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/snippet/:note_id")]
     CodeSnippetDetail { note_id: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/import")]
     CodeImport {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/search?:q")]
     CodeSearch { q: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr")]
     CodeRepo { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/commits")]
     CodeRepoCommits { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/commit/:sha")]
     CodeRepoCommit { naddr: String, sha: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/issues")]
     CodeRepoIssues { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/issues/new")]
     CodeIssueNew { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/pulls")]
     CodeRepoPulls { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/pulls/new")]
     CodePullNew { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/settings")]
     CodeRepoSettings { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/insights")]
     CodeRepoInsights { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/projects")]
     CodeRepoProjects { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/blame/:git_ref/:..path")]
     CodeRepoBlame { naddr: String, git_ref: String, path: Vec<String> },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/compare")]
     CodeRepoCompare { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/upload")]
     CodeRepoUpload { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/new-file")]
     CodeRepoNewFile { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/edit/:git_ref/:..path")]
     CodeRepoEditFile { naddr: String, git_ref: String, path: Vec<String> },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/architecture")]
     CodeRepoArchitecture { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/releases")]
     CodeRepoReleases { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/discussions")]
     CodeRepoDiscussions { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/discussions/new")]
     CodeDiscussionNew { naddr: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/tree/:git_ref/:..path")]
     CodeRepoTree { naddr: String, git_ref: String, path: Vec<String> },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/blob/:git_ref/:..path")]
     CodeRepoBlob { naddr: String, git_ref: String, path: Vec<String> },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/issue/:note_id")]
     CodeIssueDetail { note_id: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/pull/:note_id")]
     CodePullDetail { note_id: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/discussion/:note_id")]
     CodeDiscussionDetail { note_id: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/profile/:pubkey")]
     CodeUserProfile { pubkey: String },
+    #[cfg(feature = "code_hosting")]
     #[route("/code/pages")]
     CodePages {},
+    #[cfg(feature = "code_hosting")]
     #[route("/code/repo/:naddr/pages")]
     CodeRepoPages { naddr: String },
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p", || Route::MostroHome {})]
     #[route("/mostro")]
     MostroHome {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/order/:naddr", |naddr: String| Route::MostroOrderDetail { naddr })]
     #[route("/mostro/order/:naddr")]
     MostroOrderDetail { naddr: String },
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/trade/:order_id", |order_id: String| Route::MostroTradeDetail { order_id })]
     #[route("/mostro/trade/:order_id")]
     MostroTradeDetail { order_id: String },
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/create", || Route::MostroCreateOrder {})]
     #[route("/mostro/create")]
     MostroCreateOrder {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/trades", || Route::MostroMyTrades {})]
     #[route("/mostro/trades")]
     MostroMyTrades {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/notifications", || Route::MostroNotifications {})]
     #[route("/mostro/notifications")]
     MostroNotifications {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/admin/disputes", || Route::MostroAdminDisputes {})]
     #[route("/mostro/admin/disputes")]
     MostroAdminDisputes {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/admin/solvers", || Route::MostroAdminSolvers {})]
     #[route("/mostro/admin/solvers")]
     MostroAdminSolvers {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/admin/dispute/:dispute_id", |dispute_id: String| Route::MostroAdminDisputeDetail { dispute_id })]
     #[route("/mostro/admin/dispute/:dispute_id")]
     MostroAdminDisputeDetail { dispute_id: String },
@@ -311,30 +372,43 @@ pub enum Route {
     Calendar {},
     #[route("/calendar/new?:edit_naddr")]
     CalendarEventNew { edit_naddr: Option<String> },
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace")]
     ShopHome {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/product/:naddr")]
     ShopProductDetail { naddr: String },
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/product/new")]
     ShopProductNew {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/product/edit/:naddr")]
     ShopProductEdit { naddr: String },
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/cart")]
     ShopCart {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/checkout")]
     ShopCheckout {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/orders")]
     ShopOrders {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/merchant")]
     ShopMerchant {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/merchant/orders")]
     ShopMerchantOrders {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/collection/:naddr")]
     ShopCollection { naddr: String },
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/collection/new")]
     ShopCollectionNew {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/shipping/new")]
     ShopShippingNew {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/search?:q")]
     ShopSearch { q: String },
     #[route("/notifications")]
@@ -400,24 +474,32 @@ pub enum Route {
     Nip19Handler { identifier: String },
     #[route("/blossom")]
     BlossomPage {},
+    #[cfg(feature = "scripture")]
     #[route("/bible")]
     BibleHome {},
+    #[cfg(feature = "scripture")]
     #[route("/bible/:translation/:book/:chapter")]
     BibleChapter { translation: String, book: String, chapter: u32 },
+    #[cfg(feature = "scripture")]
     #[route("/bible/search")]
     BibleSearch {},
+    #[cfg(feature = "scripture")]
     #[route("/quran")]
     QuranHome {},
+    #[cfg(feature = "scripture")]
     #[route("/quran/search")]
     QuranSearch {},
+    #[cfg(feature = "scripture")]
     #[route("/quran/:surah")]
     QuranSurah { surah: u32 },
     #[route("/highlights")]
     Highlights {},
+    #[cfg(feature = "ai_chat")]
     #[route("/ai-chat")]
     AIChat {},
     #[route("/settings")]
     Settings {},
+    #[cfg(feature = "ai_chat")]
     #[route("/settings/ai")]
     SettingsAi {},
     #[route("/settings/blocklist")]
@@ -426,6 +508,7 @@ pub enum Route {
     SettingsDownloads {},
     #[route("/settings/muted")]
     SettingsMuted {},
+    #[cfg(feature = "mostro")]
     #[redirect("/settings/p2p", || Route::SettingsMostro {})]
     #[route("/settings/mostro")]
     SettingsMostro {},
@@ -451,26 +534,37 @@ pub enum Route {
     ZapGoalsHome {},
     #[route("/zapgoals/new")]
     ZapGoalsNew {},
+    #[cfg(feature = "weather")]
     #[route("/weather")]
     WeatherHome {},
+    #[cfg(feature = "weather")]
     #[route("/weather/search")]
     WeatherSearch {},
+    #[cfg(feature = "weather")]
     #[route("/weather/day/:date")]
     WeatherDetail { date: String },
+    #[cfg(feature = "places")]
     #[route("/places")]
     PlacesHome {},
+    #[cfg(feature = "places")]
     #[route("/places/map")]
     PlacesMap {},
+    #[cfg(feature = "places")]
     #[route("/deflock")]
     DeflockHome {},
+    #[cfg(feature = "chess")]
     #[route("/games")]
     GamesHub {},
+    #[cfg(feature = "chess")]
     #[route("/games/chess")]
     ChessHome {},
+    #[cfg(feature = "chess")]
     #[route("/games/chess/new")]
     ChessGameNew {},
+    #[cfg(feature = "chess")]
     #[route("/games/chess/:game_id")]
     ChessGameDetail { game_id: String },
+    #[cfg(feature = "chess")]
     #[route("/games/chess/pgn/:note_id")]
     ChessPgnViewer { note_id: String },
     #[route("/:address")]
@@ -516,6 +610,7 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
 /// Returns true if `address` is a NIP-19 naddr encoding a kind 30312
 /// (NIP-53 Meeting Space / Nests room). [`Route::fallback_route`] uses it
 /// to send Back to Nests when a room is viewed through `/:address`.
+#[cfg(feature = "nests")]
 fn is_nest_naddr(address: &str) -> bool {
     crate::utils::nips::nip19::parse_naddr(address)
         .ok()
@@ -540,15 +635,19 @@ pub enum Section {
     /// Live streams.
     VideosLive,
     Music,
+    #[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
     Podcast,
     Radio,
+    #[cfg_attr(not(feature = "nests"), allow(dead_code))]
     Nests,
     Nips,
     Badges,
     Packs,
     Citations,
+    #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
     Code,
     /// The peer-to-peer exchange.
+    #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
     Mostro,
     Chats,
     Communities,
@@ -560,6 +659,7 @@ pub enum Section {
     Publications,
     Events,
     Calendar,
+    #[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
     Shop,
     /// Pages with nothing under them.
     Standalone,
@@ -573,16 +673,21 @@ pub enum Section {
     Wallet,
     Lists,
     Blossom,
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
     Bible,
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
     Quran,
     Settings,
     /// The relay pages under settings.
     Relays,
     /// The donate page and the zap goals.
     ZapGoals,
+    #[cfg_attr(not(feature = "weather"), allow(dead_code))]
     Weather,
+    #[cfg_attr(not(feature = "chess"), allow(dead_code))]
     Games,
     /// The chess rooms, under games.
+    #[cfg_attr(not(feature = "chess"), allow(dead_code))]
     Chess,
 }
 
@@ -632,8 +737,9 @@ impl Route {
             | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
             | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
             | Route::About { .. } | Route::Welcome { .. } | Route::AddressViewer { .. } => Section::Home,
-        Route::Explore { .. } | Route::PlacesHome { .. } | Route::PlacesMap { .. }
-            | Route::DeflockHome { .. } => Section::Explore,
+        Route::Explore { .. } => Section::Explore,
+        #[cfg(feature = "places")]
+        Route::PlacesHome { .. } | Route::PlacesMap { .. } | Route::DeflockHome { .. } => Section::Explore,
         Route::Trending { .. } => Section::Trending,
         Route::Articles { .. } | Route::ArticleDetail { .. } | Route::ArticleNew { .. } => Section::Articles,
         Route::Videos { .. } | Route::VideosVerts { .. } | Route::VideoDetail { .. }
@@ -647,16 +753,19 @@ impl Route {
             | Route::MusicPlaylistNew { .. } | Route::MusicPlaylistDetail { .. }
             | Route::MusicRssAlbum { .. } | Route::MusicRssArtist { .. }
             | Route::MusicTrackDetail { .. } => Section::Music,
+        #[cfg(feature = "podcasts")]
         Route::PodcastHome { .. } | Route::PodcastTrending { .. } | Route::PodcastNostrDetail { .. }
             | Route::PodcastRssFeedDetail { .. } | Route::PodcastNostrEpisodeDetail { .. }
             | Route::PodcastRssEpisodeDetail { .. } => Section::Podcast,
         Route::RadioHome { .. } | Route::RadioStationNew { .. } | Route::RadioStation { .. } => Section::Radio,
+        #[cfg(feature = "nests")]
         Route::NestsHome { .. } | Route::NestCreate { .. } | Route::NestServers { .. }
             | Route::NestDetail { .. } => Section::Nests,
         Route::NipsHome { .. } | Route::NipNew { .. } | Route::NipDetail { .. } => Section::Nips,
         Route::BadgesHome { .. } | Route::BadgeNew { .. } | Route::BadgeDetail { .. } => Section::Badges,
         Route::PacksHome { .. } | Route::PackNew { .. } | Route::PackDetail { .. } => Section::Packs,
         Route::CitationsHome { .. } | Route::CitationDetail { .. } => Section::Citations,
+        #[cfg(feature = "code_hosting")]
         Route::CodeHome { .. } | Route::CodeNew { .. } | Route::CodeStars { .. }
             | Route::CodeBounties { .. } | Route::CodeSettings { .. }
             | Route::CodeGlobalIssues { .. } | Route::CodeGlobalPulls { .. }
@@ -676,6 +785,7 @@ impl Route {
             | Route::CodeRepoBlob { .. } | Route::CodeIssueDetail { .. }
             | Route::CodePullDetail { .. } | Route::CodeDiscussionDetail { .. }
             | Route::CodeUserProfile { .. } | Route::CodePages { .. } | Route::CodeRepoPages { .. } => Section::Code,
+        #[cfg(feature = "mostro")]
         Route::MostroHome { .. } | Route::MostroOrderDetail { .. } | Route::MostroTradeDetail { .. }
             | Route::MostroCreateOrder { .. } | Route::MostroMyTrades { .. }
             | Route::MostroNotifications { .. } | Route::MostroAdminDisputes { .. }
@@ -697,6 +807,7 @@ impl Route {
             | Route::PublicationSearch { .. } | Route::PublicationDetail { .. } => Section::Publications,
         Route::Events { .. } => Section::Events,
         Route::CalendarEventDetail { .. } | Route::Calendar { .. } | Route::CalendarEventNew { .. } => Section::Calendar,
+        #[cfg(feature = "marketplace")]
         Route::ShopHome { .. } | Route::ShopProductDetail { .. } | Route::ShopProductNew { .. }
             | Route::ShopProductEdit { .. } | Route::ShopCart { .. } | Route::ShopCheckout { .. }
             | Route::ShopOrders { .. } | Route::ShopMerchant { .. }
@@ -704,8 +815,9 @@ impl Route {
             | Route::ShopCollectionNew { .. } | Route::ShopShippingNew { .. }
             | Route::ShopSearch { .. } => Section::Shop,
         Route::Notifications { .. } | Route::PublishQueue { .. } | Route::Bookmarks { .. }
-            | Route::WebBookmarks { .. } | Route::DVM { .. } | Route::Highlights { .. }
-            | Route::AIChat { .. } => Section::Standalone,
+            | Route::WebBookmarks { .. } | Route::DVM { .. } | Route::Highlights { .. } => Section::Standalone,
+        #[cfg(feature = "ai_chat")]
+        Route::AIChat { .. } => Section::Standalone,
         Route::DMs { .. } => Section::DMs,
         Route::Photos { .. } | Route::PhotoDetail { .. } | Route::PhotoNew { .. }
             | Route::StoryNew { .. } => Section::Photos,
@@ -717,15 +829,24 @@ impl Route {
         Route::CashuWallet { .. } => Section::Wallet,
         Route::Lists { .. } | Route::ListDetail { .. } => Section::Lists,
         Route::BlossomPage { .. } => Section::Blossom,
+        #[cfg(feature = "scripture")]
         Route::BibleHome { .. } | Route::BibleChapter { .. } | Route::BibleSearch { .. } => Section::Bible,
+        #[cfg(feature = "scripture")]
         Route::QuranHome { .. } | Route::QuranSearch { .. } | Route::QuranSurah { .. } => Section::Quran,
-        Route::Settings { .. } | Route::SettingsAi { .. } | Route::SettingsBlocklist { .. }
+        Route::Settings { .. } | Route::SettingsBlocklist { .. }
             | Route::SettingsDownloads { .. } | Route::SettingsMuted { .. }
-            | Route::SettingsMostro { .. } | Route::SettingsRelays { .. } => Section::Settings,
+            | Route::SettingsRelays { .. } => Section::Settings,
+        #[cfg(feature = "ai_chat")]
+        Route::SettingsAi { .. } => Section::Settings,
+        #[cfg(feature = "mostro")]
+        Route::SettingsMostro { .. } => Section::Settings,
         Route::RelayExplorer { .. } | Route::RelayDetail { .. } => Section::Relays,
         Route::AboutDonate { .. } | Route::ZapGoalsHome { .. } | Route::ZapGoalsNew { .. } => Section::ZapGoals,
+        #[cfg(feature = "weather")]
         Route::WeatherHome { .. } | Route::WeatherSearch { .. } | Route::WeatherDetail { .. } => Section::Weather,
+        #[cfg(feature = "chess")]
         Route::GamesHub { .. } => Section::Games,
+        #[cfg(feature = "chess")]
         Route::ChessHome { .. } | Route::ChessGameNew { .. } | Route::ChessGameDetail { .. }
             | Route::ChessPgnViewer { .. } => Section::Chess,
         }
@@ -758,13 +879,16 @@ impl Route {
             // A 30312 naddr viewed through `/:address` is a nest: back goes
             // to Nests. Decode is cheap (a sync bech32 parse). Other kinds
             // are pages over the home feed.
+            #[cfg(feature = "nests")]
             Route::AddressViewer { address } if is_nest_naddr(address) => {
                 return Some(Route::NestsHome {});
             }
+            #[cfg(feature = "places")]
             Route::PlacesMap { .. } => return Some(Route::PlacesHome {}),
             // Tabs that stand level with the root of their section.
             Route::MusicRadio {} | Route::MusicLeaderboard {} => return None,
             Route::AboutDonate {} | Route::ZapGoalsHome {} => return Some(Route::About {}),
+            #[cfg(feature = "chess")]
             Route::ChessHome {} => return Some(Route::GamesHub {}),
             _ => {}
         }
@@ -777,15 +901,27 @@ impl Route {
             Section::Videos => Route::Videos {},
             Section::VideosLive => Route::VideosLive {},
             Section::Music => Route::MusicHome {},
+            #[cfg(feature = "podcasts")]
             Section::Podcast => Route::PodcastHome {},
+            #[cfg(not(feature = "podcasts"))]
+            Section::Podcast => return None,
             Section::Radio => Route::RadioHome {},
+            #[cfg(feature = "nests")]
             Section::Nests => Route::NestsHome {},
+            #[cfg(not(feature = "nests"))]
+            Section::Nests => return None,
             Section::Nips => Route::NipsHome {},
             Section::Badges => Route::BadgesHome {},
             Section::Packs => Route::PacksHome {},
             Section::Citations => Route::CitationsHome {},
+            #[cfg(feature = "code_hosting")]
             Section::Code => Route::CodeHome {},
+            #[cfg(not(feature = "code_hosting"))]
+            Section::Code => return None,
+            #[cfg(feature = "mostro")]
             Section::Mostro => Route::MostroHome {},
+            #[cfg(not(feature = "mostro"))]
+            Section::Mostro => return None,
             Section::Chats => Route::Chats {},
             Section::Communities => Route::Communities {},
             Section::Groups => Route::Groups {},
@@ -795,19 +931,34 @@ impl Route {
             Section::Wiki => Route::WikiHome {},
             Section::Publications => Route::PublicationsHome {},
             Section::Calendar => Route::Calendar {},
+            #[cfg(feature = "marketplace")]
             Section::Shop => Route::ShopHome {},
+            #[cfg(not(feature = "marketplace"))]
+            Section::Shop => return None,
             Section::Photos => Route::Photos {},
             Section::VoiceMessages => Route::VoiceMessages {},
             Section::Polls => Route::Polls {},
             Section::Workouts => Route::Workouts {},
             Section::Lists => Route::Lists {},
+            #[cfg(feature = "scripture")]
             Section::Bible => Route::BibleHome {},
+            #[cfg(not(feature = "scripture"))]
+            Section::Bible => return None,
+            #[cfg(feature = "scripture")]
             Section::Quran => Route::QuranHome {},
+            #[cfg(not(feature = "scripture"))]
+            Section::Quran => return None,
             Section::Settings => Route::Settings {},
             Section::Relays => Route::SettingsRelays {},
             Section::ZapGoals => Route::ZapGoalsHome {},
+            #[cfg(feature = "weather")]
             Section::Weather => Route::WeatherHome {},
+            #[cfg(not(feature = "weather"))]
+            Section::Weather => return None,
+            #[cfg(feature = "chess")]
             Section::Chess => Route::ChessHome {},
+            #[cfg(not(feature = "chess"))]
+            Section::Chess => return None,
             // Pages that are their whole section: nothing is behind them.
             Section::Trending
             | Section::Events
@@ -832,6 +983,7 @@ mod tests {
             (Route::Home { list: String::new() }).fallback_route(),
             None
         );
+        #[cfg(feature = "code_hosting")]
         assert_eq!((Route::CodeHome {}).fallback_route(), None);
     }
 
@@ -841,6 +993,7 @@ mod tests {
             (Route::ArticleDetail { naddr: "article".to_string(), }).fallback_route(),
             Some(Route::Articles {})
         );
+        #[cfg(feature = "ai_chat")]
         assert_eq!(
             (Route::SettingsAi {}).fallback_route(),
             Some(Route::Settings {})
@@ -857,6 +1010,7 @@ mod tests {
             (Route::RelayExplorer {}).fallback_route(),
             Some(Route::SettingsRelays {})
         );
+        #[cfg(feature = "marketplace")]
         assert_eq!(
             (Route::ShopProductDetail { naddr: "product".to_string(), }).fallback_route(),
             Some(Route::ShopHome {})
@@ -882,6 +1036,7 @@ mod tests {
     fn every_page_of_a_section_shares_its_layout_and_its_back_target() {
         assert!(Route::CommunityNew {}.is_wide_layout());
         assert!(Route::CalendarEventNew { edit_naddr: None }.is_wide_layout());
+        #[cfg(feature = "mostro")]
         for page in [Route::MostroAdminDisputes {}, Route::MostroAdminSolvers {}] {
             assert_eq!(page.fallback_route(), Some(Route::MostroHome {}));
         }
@@ -912,24 +1067,23 @@ mod tests {
         for page in [
             Route::Home { list: String::new() },
             Route::Search { q: String::new() },
-            Route::SettingsAi {},
             Route::Notifications {},
         ] {
             assert!(!page.is_wide_layout());
         }
+        #[cfg(feature = "ai_chat")]
+        assert!(!Route::SettingsAi {}.is_wide_layout());
     }
 
     /// A family is one section: its root, its pages, and the pages of a
     /// family nested in it.
     #[test]
     fn a_family_is_one_section() {
-        for page in [
-            Route::Settings {},
-            Route::SettingsAi {},
-            Route::SettingsMostro {},
-        ] {
-            assert_eq!(page.section(), Section::Settings);
-        }
+        assert_eq!(Route::Settings {}.section(), Section::Settings);
+        #[cfg(feature = "ai_chat")]
+        assert_eq!(Route::SettingsAi {}.section(), Section::Settings);
+        #[cfg(feature = "mostro")]
+        assert_eq!(Route::SettingsMostro {}.section(), Section::Settings);
         for page in [
             Route::RelayExplorer {},
             Route::RelayDetail { relay_id: String::new() },
@@ -956,13 +1110,20 @@ mod tests {
             (Route::CalendarEventNew { edit_naddr: None }, Route::Calendar {}),
             (Route::RelayDetail { relay_id: String::new() }, Route::SettingsRelays {}),
             (Route::RelayExplorer {}, Route::SettingsRelays {}),
-            (Route::ChessGameNew {}, Route::ChessHome {}),
-            (Route::ChessHome {}, Route::GamesHub {}),
-            (Route::PlacesMap {}, Route::PlacesHome {}),
-            (Route::PlacesHome {}, Route::Explore {}),
             (Route::Search { q: String::new() }, Route::Home { list: String::new() }),
         ] {
             assert_eq!(page.fallback_route(), Some(root), "{page:?}");
+        }
+        #[cfg(feature = "chess")]
+        {
+            assert_eq!(Route::ChessGameNew {}.fallback_route(), Some(Route::ChessHome {}));
+            assert_eq!(Route::ChessHome {}.fallback_route(), Some(Route::GamesHub {}));
+            assert!(Route::GamesHub {}.fallback_route().is_none());
+        }
+        #[cfg(feature = "places")]
+        {
+            assert_eq!(Route::PlacesMap {}.fallback_route(), Some(Route::PlacesHome {}));
+            assert_eq!(Route::PlacesHome {}.fallback_route(), Some(Route::Explore {}));
         }
         for root in [
             Route::MusicHome {},
@@ -970,7 +1131,6 @@ mod tests {
             Route::Calendar {},
             Route::Settings {},
             Route::Explore {},
-            Route::GamesHub {},
         ] {
             assert!(root.fallback_route().is_none(), "{root:?}");
         }

@@ -52,6 +52,7 @@ pub enum FetchProfile {
     /// Cross-relay content with sparse coverage: 15s.
     Slow,
     /// Large feed backfills: 30s, raised event ceiling (no 10k error).
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     Backfill,
     /// NIP-50 full-text search: 5s; validation relaxes nip50 matching (R1).
     Search,

@@ -345,10 +345,13 @@ pub async fn logout() -> Result<(), String> {
     // Captured up front: the account-state registry (called after
     // `clear_auth` below) needs the pubkey for its per-pubkey cache deletes.
     let account = AUTH_STATE.read().pubkey.clone();
-    let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
-    crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key)
-        .await
-        .map_err(|e| format!("Failed to clear AI chat history during logout: {}", e))?;
+    #[cfg(feature = "ai_chat")]
+    {
+        let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
+        crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key)
+            .await
+            .map_err(|e| format!("Failed to clear AI chat history during logout: {}", e))?;
+    }
     // Invalidate any in-flight post-login pipeline first, so a load that is
     // mid-fetch cannot apply the previous account's state after this point.
     // (After the fallible step above: a failed clear keeps the user signed
@@ -393,6 +396,7 @@ pub async fn logout() -> Result<(), String> {
     // queued could otherwise repopulate them for the signed-out state.
     // It is the one Mostro step that cannot live in the synchronous
     // registry, because it awaits.
+    #[cfg(feature = "mostro")]
     crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();
     // Every account-scoped in-memory reset and the per-pubkey cache deletes,
@@ -419,6 +423,7 @@ pub async fn logout() -> Result<(), String> {
 pub(super) fn clear_auth() {
     write_auth_state(AuthState::default());
     *KEYS.write() = None;
+    #[cfg(feature = "ai_chat")]
     crate::stores::ai_provider_store::clear_relay_state();
 }
 /// Restore session by decrypting stored ncryptsec with password

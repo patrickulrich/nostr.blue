@@ -329,6 +329,7 @@ pub async fn fetch_lnurl_pay_info_simple(url: &str) -> Result<LnUrlPayResponse, 
 }
 /// Request a simple invoice (non-zap) from LNURL callback
 /// Used for merchant payments where we don't need a zap receipt
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
 pub async fn request_simple_invoice(
     callback_url: &str,
     amount_msats: u64,
@@ -351,6 +352,7 @@ fn msats_within_limits(pay_info: &LnUrlPayResponse, amount_sats: u64) -> Result<
 
 /// Get a Lightning invoice from a lud16 address for a specific amount
 /// Returns the bolt11 invoice string
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
 pub async fn get_invoice_from_lud16(
     lud16: &str,
     amount_sats: u64,
@@ -367,6 +369,7 @@ pub async fn get_invoice_from_lud16(
 /// Check whether a Lightning Address (lud16) is reachable by fetching its
 /// LNURL-pay metadata without generating an invoice. Returns `Ok(())` if
 /// the address resolves and the pay endpoint responds.
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
 pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     let url = lud16_to_url(lud16).map_err(|e| e.to_string())?;
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;

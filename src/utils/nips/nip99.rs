@@ -10,6 +10,7 @@
 //!
 //! This module provides data structures and parsing functions for a full
 //! decentralized marketplace implementation on Nostr.
+#![cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};

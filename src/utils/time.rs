@@ -3,6 +3,7 @@ use nostr::types::time::Timestamp;
 
 /// Format a commit date string (typically RFC 3339) to a relative time.
 /// Falls back to the date portion if parsing fails.
+#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
 pub fn format_commit_date(date_str: &str) -> String {
     if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
         let ts = dt.timestamp();
@@ -116,6 +117,7 @@ pub fn format_time_ago(timestamp: u64) -> String {
 /// assert_eq!(safe_duration_millis(-1.0), 0);
 /// assert_eq!(safe_duration_millis(5_000_000.0), u32::MAX); // Clamped
 /// ```
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn safe_duration_millis(seconds: f64) -> u32 {
     if seconds <= 0.0 {
         return 0;

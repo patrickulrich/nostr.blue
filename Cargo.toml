@@ -48,28 +48,28 @@ full = [
     "podcasts",
     "nests",
 ]
-mostro = []
-code_hosting = []
+mostro = ["dep:mostro-core", "dep:nostrblue-mostro"]
+code_hosting = ["dep:git2", "nostrblue-services-api/code_hosting"]
 marketplace = []
 scripture = []
 ai_chat = []
-chess = ["nostrblue-protocol/chess"]
-weather = []
+chess = ["dep:rschess", "dep:nostrblue-chess", "nostrblue-protocol/chess"]
+weather = ["dep:nostrblue-weather"]
 places = []
 podcasts = []
-nests = []
+nests = ["dep:nostrblue-nests-audio"]
 # Opt-in E2E test harness override: allows pointing the web client at a local
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
 e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
-mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather/mobile_platform"]
-playstore = ["full", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore", "nostrblue-weather/playstore"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform"]
+playstore = ["full", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore", "nostrblue-weather?/playstore"]
 web = [
     "nostrblue-platform/web",
     "nostrblue-services-api/web",
-    "nostrblue-weather/web",
+    "nostrblue-weather?/web",
     "dioxus/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
     "dep:web-sys", "dep:indexed_db_futures",
@@ -83,14 +83,14 @@ web = [
     "dep:getrandom_04",
     "cashu",
 ]
-native_audio = ["nostrblue-nests-audio/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
+native_audio = ["nostrblue-nests-audio?/native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native"]
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
-    "nostrblue-weather/native",
-    "dep:nostr-ndb", "dep:nostrdb", "dep:git2",
+    "nostrblue-weather?/native",
+    "dep:nostr-ndb", "dep:nostrdb",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
     "dep:dirs", "dep:env_logger", "dep:rusqlite",
     "tokio/rt-multi-thread", "tokio/fs", "getrandom/std",
@@ -118,20 +118,20 @@ nostr-sdk = { version = "0.45.4", features = ["local-relay"] }
 wasm-bindgen-test = "0.3"
 
 [dependencies]
-nostrblue-protocol = { path = "crates/protocol" }
+nostrblue-protocol = { path = "crates/protocol", default-features = false }
 nostrblue-marmot = { path = "crates/marmot" }
-nostrblue-chess = { path = "crates/chess" }
-nostrblue-mostro = { path = "crates/mostro" }
+nostrblue-chess = { path = "crates/chess", optional = true }
+nostrblue-mostro = { path = "crates/mostro", optional = true }
 nostrblue-platform = { path = "crates/platform", default-features = false }
 nostrblue-services-api = { path = "crates/services-api", default-features = false }
 nostrblue-icons = { path = "crates/icons" }
 nostrblue-ui = { path = "crates/ui" }
-nostrblue-nests-audio = { path = "crates/nests-audio" }
-nostrblue-weather = { path = "crates/weather", default-features = false }
+nostrblue-nests-audio = { path = "crates/nests-audio", optional = true }
+nostrblue-weather = { path = "crates/weather", default-features = false, optional = true }
 zeroize = "1.8"
 
 # Chess engine
-rschess = { version = "2.0.5", features = ["pgn"] }
+rschess = { version = "2.0.5", features = ["pgn"], optional = true }
 
 # Dioxus web framework
 # NOTE: do NOT enable dioxus's "logger" feature here. `dioxus::launch` would
@@ -165,7 +165,7 @@ nostr = { version = "0.45.5", default-features = false, features = ["std", "nip0
 nostr-sdk = "0.45.4"
 
 # Mostro P2P exchange protocol (matches mostro-core 0.17.5 / mostrod 0.20.4)
-mostro-core = { version = "0.17.5", default-features = true }
+mostro-core = { version = "0.17.5", default-features = true, optional = true }
 nostr-database = { version = "0.45.2", default-features = false }
 # Web event store: nostr-sqlite over sqlite-wasm (OPFS SAHPool -> relaxed-IDB
 # VFS fallback, registered at runtime; symbols for libsqlite3-sys are provided
@@ -367,7 +367,6 @@ emojis = "0.9"
 # Native-only utilities
 dirs = { version = "6.0.0", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"], optional = true }
-git2 = { version = "0.19", optional = true }
 arboard = { version = "3.4", optional = true }
 rfd = { version = "0.15", optional = true }
 webbrowser = { version = "1.0", optional = true }
@@ -393,6 +392,9 @@ dioxus-primitives = { git = "https://github.com/DioxusLabs/components", branch =
 quick-xml = "0.39"
 strum = { version = "0.27.2", features = ["derive"] }
 geohash = "0.13"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+git2 = { version = "0.19", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # sqlite-wasm-rs compiles SQLite's C sources against a WASM shim — it cannot

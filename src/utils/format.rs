@@ -55,6 +55,7 @@ pub fn format_relative_time_or(timestamp: u64, default: &str) -> String {
 /// # Security
 /// This function uses cryptographically secure random number generation
 /// suitable for order IDs, review IDs, and other security-sensitive identifiers.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn generate_unique_id() -> String {
     #[cfg(feature = "web")]
     {

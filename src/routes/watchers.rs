@@ -59,9 +59,11 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     });
 
     // Global Mostro session subscription across all routes.
+    #[cfg(feature = "mostro")]
     crate::hooks::use_mostro_session::use_mostro_session();
 
     // Persist Mostro creation ledger to the unified NIP-78 p2p blob.
+    #[cfg(feature = "mostro")]
     {
         let ledger_version =
             *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
@@ -88,6 +90,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     }
 
     // Back up Mostro mnemonic to the main NIP-78 encrypted blob when keys change.
+    #[cfg(feature = "mostro")]
     {
         let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
         use_effect(use_reactive(
@@ -143,6 +146,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
+    #[cfg(feature = "mostro")]
     let _mostro_restore = use_future(move || async move {
         use crate::stores::mostro::restore::RestoreStage;
         let mut done = false;

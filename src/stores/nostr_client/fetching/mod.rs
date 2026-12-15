@@ -27,6 +27,7 @@ pub use quorum::*;
 pub(crate) async fn ensure_relays_ready(client: &Client) {
     relay::connection::ensure_relays_ready(client).await;
 }
+#[cfg(feature = "chess")]
 pub(crate) async fn ensure_chess_relays_connected(client: &Client) {
     relay::connection::ensure_chess_relays_connected(client).await;
 }
@@ -105,6 +106,7 @@ pub(super) async fn fetch_events_aggregated_with_client(
 /// 2. Always fetch fresh from chess relays (wss://relay.damus.io, etc.)
 /// 3. Merge new relay events with DB events
 /// 4. Return combined result (new events auto-saved to DB by nostr-sdk)
+#[cfg(feature = "chess")]
 pub async fn fetch_chess_events(
     filter: Filter,
     timeout: Duration,
@@ -297,6 +299,7 @@ pub async fn fetch_custom_nip_events(
 /// renders cached rooms instantly while [`fetch_nest_events`] refreshes from
 /// relays. Mirrors the DB half of `fetch_nest_events` so both phases see the
 /// same data.
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub async fn query_nest_db_cache(
     filter: Filter,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
@@ -307,6 +310,7 @@ pub async fn query_nest_db_cache(
     }
 }
 
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub async fn fetch_nest_events(
     filter: Filter,
     timeout: Duration,

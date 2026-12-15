@@ -1,5 +1,6 @@
 pub mod calendar_draft_store;
 pub mod citation_store;
+#[cfg(feature = "code_hosting")]
 pub mod code_store;
 pub mod draft_store;
 pub mod local_draft_store;
