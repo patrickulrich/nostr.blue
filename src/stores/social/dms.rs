@@ -422,12 +422,12 @@ pub fn mark_all_conversations_read() {
             }
         }
         for group in crate::stores::social::marmot_store::MARMOT_GROUPS.peek().iter() {
-            let newest = crate::stores::social::marmot_store::MARMOT_MESSAGES
-                .peek()
-                .get(&group.mls_group_id_hex)
-                .and_then(|msgs| msgs.last())
-                .map(|m| m.created_at)
-                .unwrap_or(0);
+            let newest = crate::stores::social::marmot_store::peek_group_messages(
+                &group.mls_group_id_hex,
+            )
+            .last()
+            .map(|m| m.created_at)
+            .unwrap_or(0);
             let cursor = now.max(newest);
             let entry = map.entry(mls_read_key(&group.mls_group_id_hex)).or_insert(0);
             if cursor > *entry {
@@ -441,10 +441,8 @@ pub fn mark_all_conversations_read() {
 
 /// Mark a Marmot MLS group read up to `max(now, newest_message_ts)`.
 pub fn mark_mls_group_read(mls_group_id_hex: &str) {
-    let newest = crate::stores::social::marmot_store::MARMOT_MESSAGES
-        .peek()
-        .get(mls_group_id_hex)
-        .and_then(|msgs| msgs.last())
+    let newest = crate::stores::social::marmot_store::peek_group_messages(mls_group_id_hex)
+        .last()
         .map(|m| m.created_at)
         .unwrap_or(0);
     let cursor = crate::platform::timestamp::now_secs().max(newest);
@@ -459,7 +457,7 @@ pub fn mark_mls_group_read(mls_group_id_hex: &str) {
     persist_read_state(&snapshot);
 }
 
-/// Unread message count for a single Marmot MLS group.
+/// Unread message count for a single Marmot MLS group (O(1) per-group tracking).
 pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
     let our_hex = auth_store::AUTH_STATE
         .read()
@@ -472,17 +470,12 @@ pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
         .get(&mls_read_key(mls_group_id_hex))
         .copied()
         .unwrap_or(0);
-    crate::stores::social::marmot_store::MARMOT_MESSAGES
-        .read()
-        .get(mls_group_id_hex)
-        .map(|msgs| {
-            msgs.iter()
-                .filter(|m| {
-                    !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
-                })
-                .count()
+    crate::stores::social::marmot_store::get_group_messages_tracked(mls_group_id_hex)
+        .iter()
+        .filter(|m| {
+            !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
         })
-        .unwrap_or(0)
+        .count()
 }
 
 /// Total unread count across all DM conversations, pending MLS Welcomes, and
@@ -506,16 +499,22 @@ pub fn total_unread_count() -> usize {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let last_read_map = DM_LAST_READ.read();
-    let mls_msgs = crate::stores::social::marmot_store::MARMOT_MESSAGES.read();
-    let mls_unread: usize = mls_msgs
+    let groups = crate::stores::social::marmot_store::MARMOT_GROUPS.read();
+    let mls_unread: usize = groups
         .iter()
-        .map(|(gid, msgs)| {
-            let last_read = last_read_map.get(&mls_read_key(gid)).copied().unwrap_or(0);
-            msgs.iter()
-                .filter(|m| {
-                    !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
-                })
-                .count()
+        .map(|group| {
+            let last_read = last_read_map
+                .get(&mls_read_key(&group.mls_group_id_hex))
+                .copied()
+                .unwrap_or(0);
+            crate::stores::social::marmot_store::get_group_messages_tracked(
+                &group.mls_group_id_hex,
+            )
+            .iter()
+            .filter(|m| {
+                !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
+            })
+            .count()
         })
         .sum();
     dm_unread

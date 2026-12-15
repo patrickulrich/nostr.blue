@@ -1,9 +1,10 @@
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 use instant::Instant;
-use lru::LruCache;
-use std::num::NonZeroUsize;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Nip05Status {
     Unknown,
     Verifying,
@@ -12,40 +13,74 @@ pub enum Nip05Status {
     Error,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CacheEntry {
-    status: Nip05Status,
-    checked_at: Instant,
-}
-
 const CACHE_TTL_SECS: u64 = 8 * 60 * 60;
 const NIP05_CACHE_CAPACITY: usize = 2_048;
 /// Hard ceiling on `.well-known/nostr.json` responses (256 KiB).
 const MAX_NIP05_RESPONSE_BYTES: usize = 256 * 1024;
 
-pub(super) static NIP05_CACHE: GlobalSignal<LruCache<String, CacheEntry>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(NIP05_CACHE_CAPACITY).unwrap()));
+/// O(1) per-key reactive NIP-05 verification cache so each `Nip05Badge`
+/// subscribes strictly to its own `(pubkey, nip05)` key with zero polling.
+pub(super) static NIP05_CACHE: GlobalEntityStore<String, Nip05Status> =
+    Global::new(|| EntityMap::new(NIP05_CACHE_CAPACITY));
+
+static NIP05_TIMESTAMPS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cache_key(pubkey: &str, nip05: &str) -> String {
     format!("{}:{}", pubkey, nip05.to_lowercase())
 }
 
-pub fn get_nip05_status(pubkey: &str, nip05: &str) -> Nip05Status {
-    let key = cache_key(pubkey, nip05);
-    let cache = NIP05_CACHE.peek();
-    if let Some(entry) = cache.peek(&key) {
-        match &entry.status {
-            Nip05Status::Verified | Nip05Status::Impersonator => return entry.status.clone(),
-            Nip05Status::Error => {
-                if entry.checked_at.elapsed().as_secs() < CACHE_TTL_SECS {
-                    return entry.status.clone();
-                }
-            }
-            Nip05Status::Verifying => return entry.status.clone(),
-            Nip05Status::Unknown => {}
-        }
+fn is_error_fresh(key: &str) -> bool {
+    NIP05_TIMESTAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .is_some_and(|checked_at| checked_at.elapsed().as_secs() < CACHE_TTL_SECS)
+}
+
+fn resolve_status(key: &str, cached: Option<Nip05Status>) -> Nip05Status {
+    match cached {
+        Some(Nip05Status::Verified) => Nip05Status::Verified,
+        Some(Nip05Status::Impersonator) => Nip05Status::Impersonator,
+        Some(Nip05Status::Verifying) => Nip05Status::Verifying,
+        Some(Nip05Status::Error) if is_error_fresh(key) => Nip05Status::Error,
+        _ => Nip05Status::Unknown,
     }
-    Nip05Status::Unknown
+}
+
+fn record_status(key: String, status: Nip05Status) {
+    {
+        let mut ts = NIP05_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+        if ts.len() >= NIP05_CACHE_CAPACITY && !ts.contains_key(&key) {
+            ts.retain(|_, t| t.elapsed().as_secs() < CACHE_TTL_SECS);
+            if ts.len() >= NIP05_CACHE_CAPACITY {
+                ts.clear();
+            }
+        }
+        ts.insert(key.clone(), Instant::now());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        NIP05_CACHE.resolve().insert_entry(key, status);
+    }
+}
+
+/// Untracked snapshot of NIP-05 status for `(pubkey, nip05)`.
+pub fn get_nip05_status(pubkey: &str, nip05: &str) -> Nip05Status {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Nip05Status::Unknown;
+    }
+    let key = cache_key(pubkey, nip05);
+    let cached = NIP05_CACHE.resolve().peek_entry(&key);
+    resolve_status(&key, cached)
+}
+
+/// O(1) reactive lookup for UI components (`Nip05Badge`): subscribes strictly
+/// to `(pubkey, nip05)`'s hashed child slot so verification updates wake ONLY
+/// matching badges without any polling timer.
+pub fn get_nip05_status_tracked(pubkey: &str, nip05: &str) -> Nip05Status {
+    let key = cache_key(pubkey, nip05);
+    let cached = NIP05_CACHE.resolve().get_tracked(&key);
+    resolve_status(&key, cached)
 }
 
 pub fn verify_nip05(pubkey: &str, nip05: &str) {
@@ -60,42 +95,21 @@ pub fn verify_nip05(pubkey: &str, nip05: &str) {
 
 fn verify_nip05_inner(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
-    {
-        let cache = NIP05_CACHE.peek();
-        if let Some(entry) = cache.peek(&key) {
-            match &entry.status {
-                Nip05Status::Verified | Nip05Status::Impersonator => return,
-                Nip05Status::Verifying => return,
-                Nip05Status::Error => {
-                    if entry.checked_at.elapsed().as_secs() < CACHE_TTL_SECS {
-                        return;
-                    }
-                }
-                Nip05Status::Unknown => {}
-            }
-        }
+    if !matches!(
+        resolve_status(&key, NIP05_CACHE.resolve().peek_entry(&key)),
+        Nip05Status::Unknown
+    ) {
+        return;
     }
 
-    NIP05_CACHE.write().put(
-        key.clone(),
-        CacheEntry {
-            status: Nip05Status::Verifying,
-            checked_at: Instant::now(),
-        },
-    );
+    record_status(key.clone(), Nip05Status::Verifying);
 
     let pubkey_hex = pubkey.to_string();
     let nip05_str = nip05.to_string();
     let key_clone = key.clone();
     spawn(async move {
         let result = do_verify(&pubkey_hex, &nip05_str).await;
-        NIP05_CACHE.write().put(
-            key_clone,
-            CacheEntry {
-                status: result,
-                checked_at: Instant::now(),
-            },
-        );
+        record_status(key_clone, result);
     });
 }
 
@@ -187,6 +201,12 @@ async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
 
 pub fn retry_nip05(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
-    NIP05_CACHE.write().pop(&key);
+    NIP05_TIMESTAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    if dioxus::core::Runtime::try_current().is_some() {
+        NIP05_CACHE.resolve().remove_entry(&key);
+    }
     verify_nip05_inner(pubkey, nip05);
 }

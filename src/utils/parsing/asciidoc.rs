@@ -789,4 +789,42 @@ mod tests {
             "chapter-1-introduction"
         );
     }
+    #[test]
+    fn test_asciidoc_and_auto_pipeline_blocks_adversarial_xss() {
+        let payload = concat!(
+            "= Heading\n\n",
+            "link:javascript:alert(1)[BadJS]\n\n",
+            "link:data:text/html,<script>alert(1)</script>[BadData]\n\n",
+            "image::javascript:alert(1)[Alt]\n\n",
+            "link:https://example.com[Safe]\n\n",
+            "<a href=\"javascript:alert(1)\">RawJS</a>",
+            "<a href=\"data:text/html,<script>alert(1)</script>\">RawData</a>",
+            "<script>alert(1)</script>",
+            "<img src=x onerror=alert(1)>",
+            "<svg onload=alert(1)><script>alert(2)</script></svg>",
+            "<math><mtext><img src=x onerror=alert(1)></mtext></math>",
+        );
+        let rendered = crate::utils::markdown::sanitize_html(&render_content_auto_with_options(
+            payload, true,
+        ));
+        let lower = rendered.to_ascii_lowercase();
+        assert!(!lower.contains("<script"), "script tag leaked: {rendered}");
+        assert!(
+            !lower.contains("href=\"javascript:") && !lower.contains("src=\"javascript:"),
+            "javascript URI attribute leaked: {rendered}"
+        );
+        assert!(
+            !lower.contains("href=\"data:") && !lower.contains("src=\"data:"),
+            "data URI attribute leaked: {rendered}"
+        );
+        assert!(!lower.contains("onerror"), "onerror handler leaked: {rendered}");
+        assert!(!lower.contains("onload"), "onload handler leaked: {rendered}");
+        assert!(!lower.contains("<svg"), "svg element leaked: {rendered}");
+        assert!(!lower.contains("<math"), "math element leaked: {rendered}");
+        assert!(
+            rendered.contains("href=\"https://example.com\"")
+                && rendered.contains("rel=\"noopener noreferrer\""),
+            "safe link must retain rel=noopener noreferrer: {rendered}"
+        );
+    }
 }

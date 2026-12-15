@@ -109,6 +109,9 @@ pub trait EntityStoreExt<K, V> {
     /// Clear all entries and mark the root selector dirty recursively so every
     /// live subscriber re-renders.
     fn clear_entries(&self);
+
+    /// Untracked snapshot of all stored entries (e.g. for encrypted persistence).
+    fn snapshot_entries(&self) -> std::collections::HashMap<K, V>;
 }
 
 impl<K, V> EntityStoreExt<K, V> for Store<EntityMap<K, V>>
@@ -215,6 +218,16 @@ where
         if had_any {
             self.selector().mark_dirty();
         }
+    }
+
+    fn snapshot_entries(&self) -> std::collections::HashMap<K, V> {
+        self.selector()
+            .peek()
+            .entries
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 }
 

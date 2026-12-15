@@ -20,8 +20,15 @@ export interface FixtureAccounts {
 }
 
 export class RelayControl {
-  async reset(): Promise<void> {
-    const res = await fetch(`${CONTROL_URL}/reset`, { method: 'POST' });
+  async reset(opts?: { nip42?: boolean; auth_dm?: boolean }): Promise<void> {
+    const init: RequestInit = opts
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(opts),
+        }
+      : { method: 'POST' };
+    const res = await fetch(`${CONTROL_URL}/reset`, init);
     if (!res.ok) throw new Error(`relay /reset failed: ${res.status}`);
   }
 

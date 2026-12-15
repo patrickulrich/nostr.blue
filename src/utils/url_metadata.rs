@@ -1,10 +1,16 @@
-use dioxus::prelude::*;
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 
-pub static URL_METADATA_CACHE: GlobalSignal<LruCache<String, UrlMetadata>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(200).unwrap()));
+/// Process-wide non-reactive LRU cache for fetched Open Graph metadata.
+///
+/// Each `LinkPreview` owns its own local `Signal<Option<UrlMetadata>>`; keeping
+/// the shared cache outside Dioxus signals avoids O(N) fan-out re-renders
+/// across every mounted link preview whenever any single URL resolves, and
+/// lets background tasks / unit tests access it without a Dioxus runtime.
+static URL_METADATA_CACHE: LazyLock<Mutex<LruCache<String, UrlMetadata>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(200).unwrap())));
 
 /// Metadata extracted from a URL
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -22,11 +28,18 @@ pub struct UrlMetadata {
 }
 
 pub fn get_cached_url_metadata(url: &str) -> Option<UrlMetadata> {
-    URL_METADATA_CACHE.read().peek(url).cloned()
+    URL_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(url)
+        .cloned()
 }
 
 pub fn cache_url_metadata(url: &str, meta: &UrlMetadata) {
-    URL_METADATA_CACHE.write().put(url.to_string(), meta.clone());
+    URL_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(url.to_string(), meta.clone());
 }
 
 /// Maximum bytes of an HTML document read for metadata extraction.

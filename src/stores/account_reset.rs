@@ -424,7 +424,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/marmot_store.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
-    ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
     ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES_SYNC_STATUS", "stores/social/pinned_communities.rs"),
     ("stores/social/pinned_notes.rs", "PINNED_SYNC_STATUS", "stores/social/pinned_notes.rs"),
@@ -476,7 +475,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("feeds/repost_hydration.rs", "HYDRATION_EXHAUSTED"),
     ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("hooks/use_viewport_engagement.rs", "ENGAGED_IDS"),
-    ("services/nip05.rs", "NIP05_CACHE"),
     ("services/payments/btc_price.rs", "BTC_PRICES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES_FETCHED_AT"),
@@ -1008,6 +1006,11 @@ mod tests {
             "code_store, recipe_store, citation_store, wiki_store, publication_store, quran_store (*_INITIALIZED)",
             seed_content_caches,
             content_caches_cleared,
+        ),
+        (
+            "marmot_store::MARMOT_MESSAGES",
+            seed_marmot_messages,
+            marmot_messages_cleared,
         ),
         (
             "nest_room_store::NEST_ROOM",
@@ -1599,6 +1602,30 @@ mod tests {
             && !*crate::stores::wiki_store::WIKI_STORE_INITIALIZED.peek()
             && !*crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.peek()
             && !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek()
+    }
+
+    fn seed_marmot_messages() {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::social::marmot_store::MARMOT_MESSAGES
+            .resolve()
+            .insert_entry(
+                "seed-mls-group".to_string(),
+                vec![nostrblue_marmot::marmot::DecryptedMarmotMessage {
+                    event_id: "seed-event".to_string(),
+                    outer_event_id: "seed-outer".to_string(),
+                    mls_group_id_hex: "seed-mls-group".to_string(),
+                    nostr_group_id_hex: "seed-nostr-group".to_string(),
+                    sender_pubkey_hex: "seed-sender".to_string(),
+                    kind: 9,
+                    tags: Vec::new(),
+                    content: "seed".to_string(),
+                    created_at: 1,
+                    epoch: 0,
+                }],
+            );
+    }
+    fn marmot_messages_cleared() -> bool {
+        crate::stores::social::marmot_store::peek_group_messages("seed-mls-group").is_empty()
     }
 
     fn seed_nest_room() {

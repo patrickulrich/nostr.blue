@@ -1159,4 +1159,49 @@ mod tests {
         assert_eq!(retry_backoff_secs(4), 16);
         assert_eq!(retry_backoff_secs(10), MAX_BACKOFF_SECS);
     }
+
+    #[test]
+    fn should_gossip_propagate_blocks_private_lists_and_nip29_groups() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+        use nostr::key::Keys;
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Kind 1 with no `p` tags -> no gossip targets.
+        let plain_note = EventBuilder::new(Kind::TextNote, "no mentions")
+            .finalize(&alice)
+            .unwrap();
+        assert!(!should_gossip_propagate(&plain_note));
+
+        // Kind 1 mentioning Bob -> SHOULD gossip-propagate.
+        let reply_note = EventBuilder::new(Kind::TextNote, "hi bob")
+            .tag(Tag::public_key(bob.public_key()))
+            .finalize(&alice)
+            .unwrap();
+        assert!(should_gossip_propagate(&reply_note));
+
+        // NIP-29 group-scoped event (`h` tag) with `p` tag -> MUST NOT gossip-propagate.
+        let group_msg = EventBuilder::new(Kind::Custom(9), "group chat")
+            .tag(Tag::custom("h", ["my-group"]))
+            .tag(Tag::public_key(bob.public_key()))
+            .finalize(&alice)
+            .unwrap();
+        assert!(!should_gossip_propagate(&group_msg));
+
+        // Personal lists, NIP-78 prefs, NIP-37 drafts, private DMs/MLS/Cashu -> MUST NOT propagate.
+        for suppressed_kind in [
+            3u16, 4, 13, 443, 445, 1_059, 7_375, 10_000, 10_002, 10_050, 17_375, 30_000, 30_078,
+            31_234,
+        ] {
+            let ev = EventBuilder::new(Kind::from(suppressed_kind), "private")
+                .tag(Tag::public_key(bob.public_key()))
+                .finalize(&alice)
+                .unwrap();
+            assert!(
+                !should_gossip_propagate(&ev),
+                "kind {suppressed_kind} must never gossip-propagate to tagged users' relays"
+            );
+        }
+    }
 }

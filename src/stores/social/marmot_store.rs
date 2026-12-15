@@ -9,6 +9,7 @@
 //! group events.
 
 use crate::platform::{os_notify, secure_storage, spawn as platform_spawn, timestamp};
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::{auth_store, dms, nostr_client, publish_queue, relay, signer};
 use dioxus::prelude::*;
@@ -42,9 +43,30 @@ pub struct PendingMarmotWelcome {
 /// Active MLS groups for the signed-in account.
 pub static MARMOT_GROUPS: GlobalSignal<Vec<MarmotGroupSummary>> = Signal::global(Vec::new);
 
-/// Decrypted MLS group messages keyed by `mls_group_id_hex`.
-pub static MARMOT_MESSAGES: GlobalSignal<HashMap<String, Vec<DecryptedMarmotMessage>>> =
-    Signal::global(HashMap::new);
+/// O(1) per-group reactive store of decrypted MLS group messages keyed by
+/// `mls_group_id_hex`. Using [`GlobalEntityStore`] ensures incoming messages
+/// in one group never re-render or recompute timelines in other MLS groups.
+pub static MARMOT_MESSAGES: GlobalEntityStore<String, Vec<DecryptedMarmotMessage>> =
+    Global::new(|| EntityMap::new(256));
+
+/// Read one MLS group's decrypted messages with O(1) per-group reactivity.
+pub fn get_group_messages_tracked(mls_group_id_hex: &str) -> Vec<DecryptedMarmotMessage> {
+    MARMOT_MESSAGES
+        .resolve()
+        .get_tracked(mls_group_id_hex)
+        .unwrap_or_default()
+}
+
+/// Untracked read of one MLS group's decrypted messages.
+pub fn peek_group_messages(mls_group_id_hex: &str) -> Vec<DecryptedMarmotMessage> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    MARMOT_MESSAGES
+        .resolve()
+        .peek_entry(mls_group_id_hex)
+        .unwrap_or_default()
+}
 
 /// Incoming kind-444 Welcomes waiting to be accepted.
 pub static MARMOT_PENDING_WELCOMES: GlobalSignal<Vec<PendingMarmotWelcome>> =
@@ -160,7 +182,7 @@ fn spawn_persist_engine_snapshot(key: String, snapshot: String) {
 
 fn capture_messages_snapshot() -> Option<(String, String)> {
     let pubkey_hex = active_pubkey_hex().ok()?;
-    let map = MARMOT_MESSAGES.peek().clone();
+    let map = MARMOT_MESSAGES.resolve().snapshot_entries();
     let json = serde_json::to_string(&map).ok()?;
     Some((messages_storage_key(&pubkey_hex), json))
 }
@@ -265,7 +287,9 @@ pub fn reset() {
         pending.clear();
     }
     *MARMOT_GROUPS.write() = Vec::new();
-    *MARMOT_MESSAGES.write() = HashMap::new();
+    if dioxus::core::Runtime::try_current().is_some() {
+        MARMOT_MESSAGES.resolve().clear_entries();
+    }
     *MARMOT_PENDING_WELCOMES.write() = Vec::new();
     *MARMOT_KEY_PACKAGE_REF.write() = None;
     *ACTIVE_MLS_GROUP.write() = None;
@@ -359,10 +383,10 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
     };
 
     if !restored_messages.is_empty() {
-        let mut map = MARMOT_MESSAGES.write();
+        let store = MARMOT_MESSAGES.resolve();
         let mut seen_guard = seen_events_lock().lock().ok();
         for (gid, msgs) in restored_messages {
-            let entry = map.entry(gid).or_default();
+            let mut entry = store.peek_entry(&gid).unwrap_or_default();
             for msg in msgs {
                 if let Some(ref mut seen) = seen_guard {
                     seen.insert(msg.event_id.clone());
@@ -379,6 +403,7 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
                 let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
                 entry.drain(0..excess);
             }
+            store.insert_entry(gid, entry);
         }
     }
 
@@ -1200,7 +1225,7 @@ pub async fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), Strin
         refresh_group_signal_locked(engine);
         pair
     };
-    MARMOT_MESSAGES.write().remove(mls_group_id_hex);
+    MARMOT_MESSAGES.resolve().remove_entry(mls_group_id_hex);
     if ACTIVE_MLS_GROUP.peek().as_deref() == Some(mls_group_id_hex) {
         *ACTIVE_MLS_GROUP.write() = None;
     }
@@ -1692,8 +1717,9 @@ async fn sync_group_messages() -> Result<usize, String> {
 }
 
 fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {
-    let mut map = MARMOT_MESSAGES.write();
-    let entry = map.entry(msg.mls_group_id_hex.clone()).or_default();
+    let store = MARMOT_MESSAGES.resolve();
+    let gid = msg.mls_group_id_hex.clone();
+    let mut entry = store.peek_entry(&gid).unwrap_or_default();
     if entry.iter().any(|m| m.event_id == msg.event_id) {
         return false;
     }
@@ -1703,5 +1729,6 @@ fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {
         let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
         entry.drain(0..excess);
     }
+    store.insert_entry(gid, entry);
     true
 }

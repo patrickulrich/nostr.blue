@@ -382,10 +382,19 @@ pub fn resolve_auth_request(key_or_url: &str, decision: RelayAuthDecision) {
             decision,
             RelayAuthDecision::AllowAlways | RelayAuthDecision::DenyAlways
         ) {
-            state
-                .active_pubkey
-                .clone()
-                .map(|pk| (pk, state.persisted.clone()))
+            let resolved_pk = state.active_pubkey.clone().or_else(|| {
+                if dioxus::core::Runtime::try_current().is_some() {
+                    crate::stores::auth_store::get_pubkey()
+                        .map(|pk| pk.trim().to_ascii_lowercase())
+                        .filter(|pk| !pk.is_empty())
+                } else {
+                    None
+                }
+            });
+            if state.active_pubkey.is_none() {
+                state.active_pubkey = resolved_pk.clone();
+            }
+            resolved_pk.map(|pk| (pk, state.persisted.clone()))
         } else {
             None
         };

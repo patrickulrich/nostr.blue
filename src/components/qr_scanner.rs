@@ -360,6 +360,7 @@ pub struct QrLiveScannerProps {
 
 #[component]
 pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
+    let open = use_signal(|| true);
     let mut status = use_signal(String::new);
     let mut progress = use_signal(|| Option::<(usize, Option<usize>)>::None);
     let mut live_error = use_signal(|| Option::<String>::None);
@@ -423,40 +424,45 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
         });
 
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm",
-                    video {
-                        id: "qr-live-video",
-                        class: "w-full rounded-lg bg-black",
-                        autoplay: true,
-                        playsinline: true,
-                        muted: true,
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4".to_string()),
+                on_close: move |_| {
+                    stop_camera();
+                    props.on_close.call(());
+                },
+                video {
+                    id: "qr-live-video",
+                    class: "w-full rounded-lg bg-black",
+                    autoplay: true,
+                    playsinline: true,
+                    muted: true,
+                }
+                div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
+                if !progress_label.is_empty() {
+                    div { class: "text-center text-xs text-muted-foreground",
+                        "animated QR: {progress_label}"
                     }
-                    div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
-                    if !progress_label.is_empty() {
-                        div { class: "text-center text-xs text-muted-foreground",
-                            "animated QR: {progress_label}"
-                        }
-                    }
-                    match (&status(), live_error().as_ref()) {
-                        (s, None) if !s.is_empty() => rsx! {
-                            div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
-                        },
-                        (_, Some(err)) => rsx! {
-                            div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
-                        },
-                        _ => rsx! {},
-                    }
-                    button {
-                        class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| {
-                            stop_camera();
-                            props.on_close.call(());
-                        },
-                        "Close"
-                    }
+                }
+                match (&status(), live_error().as_ref()) {
+                    (s, None) if !s.is_empty() => rsx! {
+                        div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
+                    },
+                    (_, Some(err)) => rsx! {
+                        div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
+                    },
+                    _ => rsx! {},
+                }
+                button {
+                    r#type: "button",
+                    class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| {
+                        stop_camera();
+                        props.on_close.call(());
+                    },
+                    "Close"
                 }
             }
         }
@@ -507,42 +513,49 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
             );
         });
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm",
-                    video {
-                        id: "qr-live-video",
-                        class: "w-full rounded-lg bg-black",
-                        autoplay: true,
-                        playsinline: true,
-                        muted: true,
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4".to_string()),
+                on_close: move |_| {
+                    if let Some(handle) = *close_handle.read() {
+                        let _ = handle.send("stop");
                     }
-                    div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
-                    if !progress_label.read().is_empty() {
-                        div { class: "text-center text-xs text-muted-foreground",
-                            "animated QR: {progress_label}"
+                    props.on_close.call(());
+                },
+                video {
+                    id: "qr-live-video",
+                    class: "w-full rounded-lg bg-black",
+                    autoplay: true,
+                    playsinline: true,
+                    muted: true,
+                }
+                div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
+                if !progress_label.read().is_empty() {
+                    div { class: "text-center text-xs text-muted-foreground",
+                        "animated QR: {progress_label}"
+                    }
+                }
+                match (&status(), live_error().as_ref()) {
+                    (s, None) if !s.is_empty() => rsx! {
+                        div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
+                    },
+                    (_, Some(err)) => rsx! {
+                        div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
+                    },
+                    _ => rsx! {},
+                }
+                button {
+                    r#type: "button",
+                    class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| {
+                        if let Some(handle) = *close_handle.read() {
+                            let _ = handle.send("stop");
                         }
-                    }
-                    match (&status(), live_error().as_ref()) {
-                        (s, None) if !s.is_empty() => rsx! {
-                            div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
-                        },
-                        (_, Some(err)) => rsx! {
-                            div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
-                        },
-                        _ => rsx! {},
-                    }
-                    button {
-                        class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| {
-                            if let Some(handle) = *close_handle.read() {
-                                let _ = handle.send("stop");
-                            }
-                            props.on_close.call(());
-                        },
-                        "Close"
-                    }
+                        props.on_close.call(());
+                    },
+                    "Close"
                 }
             }
         }
@@ -564,24 +577,26 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
             &progress_label,
         );
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm text-center space-y-3",
-                    p { class: "text-sm text-muted-foreground",
-                        "Live camera scanning is available on web and Android. Pick an image file instead:"
-                    }
-                    QrScanner {
-                        label: "Pick QR image".to_string(),
-                        on_scan: move |decoded| {
-                            props.on_scan.call(decoded);
-                        },
-                    }
-                    button {
-                        class: "w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| props.on_close.call(()),
-                        "Close"
-                    }
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4 text-center space-y-3".to_string()),
+                on_close: move |_| props.on_close.call(()),
+                p { class: "text-sm text-muted-foreground",
+                    "Live camera scanning is available on web and Android. Pick an image file instead:"
+                }
+                QrScanner {
+                    label: "Pick QR image".to_string(),
+                    on_scan: move |decoded| {
+                        props.on_scan.call(decoded);
+                    },
+                }
+                button {
+                    r#type: "button",
+                    class: "w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| props.on_close.call(()),
+                    "Close"
                 }
             }
         }

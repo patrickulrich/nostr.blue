@@ -319,7 +319,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         spec_type: SpecType::Nip,
         number: "EE",
         title: "E2EE MLS Protocol",
-        kinds: Some("443, 444, 445, 10051"),
+        kinds: Some("30443, 443, 444, 445, 10051"),
         upstream_url: NIP_URL_BASE,
         notes_file: None,
         naddr: None,

@@ -1359,19 +1359,32 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     // race a stale logged-out mirror.
     let prev_has_signer = *HAS_SIGNER.peek();
     let prev_signer = CURRENT_SIGNER.peek().clone();
-    let cached_pubkey_hex = crate::stores::auth_store::get_pubkey();
+    // Prefer `SIGNER_INFO` (populated immediately beforehand by
+    // `set_signer_with_pubkey`) over `AUTH_STATE` (which `auth_store` writes
+    // right after `set_signer` returns) so fresh logins and account switches
+    // always load the incoming account's NIP-42 AUTH decisions and give
+    // `BlueAuthenticator` a cached pubkey immediately.
+    let cached_pubkey_hex = crate::stores::signer::SIGNER_INFO
+        .peek()
+        .as_ref()
+        .map(|info| info.public_key.clone())
+        .or_else(crate::stores::auth_store::get_pubkey);
     let cached_pk = cached_pubkey_hex
         .as_deref()
         .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
-    if let Some(ref pk_hex) = cached_pubkey_hex {
-        crate::stores::relay::auth_coordinator::load_for_account(pk_hex);
+    let nostr_signer = signer.as_nostr_signer();
+    let cached_pk = match cached_pk {
+        Some(pk) => Some(pk),
+        None => nostr_signer.get_public_key().await.ok(),
+    };
+    if let Some(pk) = cached_pk {
+        crate::stores::relay::auth_coordinator::load_for_account(&pk.to_hex());
     }
     *HAS_SIGNER.write() = true;
     *CURRENT_SIGNER.write() = Some(signer.clone());
     notify_readiness_gates();
     crate::services::admission_policy::refresh_relay_mirrors();
 
-    let nostr_signer = signer.as_nostr_signer();
     if let Err(e) = rebuild_client(Some(crate::stores::signer::BlueAuthenticator::new(
         nostr_signer,
         cached_pk,

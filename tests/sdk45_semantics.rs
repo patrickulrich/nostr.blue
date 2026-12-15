@@ -233,3 +233,240 @@ async fn sync_with_explicit_targets_reconciles_down_without_growing_pool() {
     );
     client.shutdown().await;
 }
+
+// ============================================================================
+// NIP-42 AUTH integration tests against real LocalRelay (0.45.4)
+// ============================================================================
+
+#[derive(Debug)]
+struct StaticAuthPolicy {
+    allow_auth: bool,
+    auth_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nostr_sdk::policy::AdmitPolicy for StaticAuthPolicy {
+    fn admit_auth<'a>(
+        &'a self,
+        _relay_url: &'a nostr::types::url::RelayUrl,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<nostr_sdk::policy::AdmitStatus, nostr_sdk::error::Error>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.auth_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let allow = self.allow_auth;
+        Box::pin(async move {
+            if allow {
+                Ok(nostr_sdk::policy::AdmitStatus::success())
+            } else {
+                Ok(nostr_sdk::policy::AdmitStatus::rejected(
+                    "relay not approved for NIP-42 AUTH",
+                ))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn nip42_approved_client_authenticates_and_reads_writes_protected_relay() {
+    use nostr_sdk::authenticator::SignerAuthenticator;
+    use nostr_sdk::local_relay::{LocalRelayBuilder, LocalRelayBuilderNip42};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let relay = LocalRelayBuilder::default()
+        .nip42(LocalRelayBuilderNip42::read_and_write())
+        .build();
+    relay.run().await.unwrap();
+    let url = relay.url().await;
+
+    let alice = Keys::generate();
+    let seeded = signed_note(&alice, "protected relay event");
+    relay.add_event(seeded.clone()).await.unwrap();
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(alice.clone()))
+        .admit_policy(StaticAuthPolicy {
+            allow_auth: true,
+            auth_calls: Arc::clone(&auth_calls),
+        })
+        .build();
+    client.add_relay(url.clone()).await.unwrap();
+    client.connect().await;
+
+    // Fetch protected event — triggers NIP-42 AUTH handshake, policy approves,
+    // client signs kind-22242 and receives the event.
+    let filter = Filter::new().kind(Kind::TextNote).limit(10);
+    let events = client
+        .fetch_events(filter)
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        auth_calls.load(Ordering::SeqCst) >= 1,
+        "approved client should have evaluated admit_auth"
+    );
+    assert!(
+        events.iter().any(|e| e.id == seeded.id),
+        "authenticated client must receive protected events"
+    );
+
+    // Publish a new event to the write-protected relay after authenticating.
+    let outbound = signed_note(&alice, "outbound after nip42 auth");
+    let send_out = client
+        .send_event(&outbound)
+        .to([url])
+        .ok_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        send_out.success.len(),
+        1,
+        "authenticated client must be allowed to publish"
+    );
+    client.shutdown().await;
+    relay.shutdown();
+}
+
+#[tokio::test]
+async fn nip42_rejected_policy_blocks_auth_without_leaking_identity() {
+    use nostr_sdk::authenticator::SignerAuthenticator;
+    use nostr_sdk::local_relay::{LocalRelayBuilder, LocalRelayBuilderNip42};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let relay = LocalRelayBuilder::default()
+        .nip42(LocalRelayBuilderNip42::read_and_write())
+        .build();
+    relay.run().await.unwrap();
+    let url = relay.url().await;
+
+    let alice = Keys::generate();
+    let seeded = signed_note(&alice, "secret note behind nip42");
+    relay.add_event(seeded.clone()).await.unwrap();
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(alice.clone()))
+        .admit_policy(StaticAuthPolicy {
+            allow_auth: false,
+            auth_calls: Arc::clone(&auth_calls),
+        })
+        .build();
+    client.add_relay(url.clone()).await.unwrap();
+    client.connect().await;
+
+    // Reading from a NIP-42 read-protected relay when admit_auth rejects must
+    // NOT return the protected event.
+    let filter = Filter::new().kind(Kind::TextNote).limit(10);
+    let fetched = client
+        .fetch_events(filter)
+        .timeout(Duration::from_secs(3))
+        .await;
+    if let Ok(events) = fetched {
+        assert!(
+            events.is_empty(),
+            "unauthenticated client must not receive read-protected events"
+        );
+    }
+    assert!(
+        auth_calls.load(Ordering::SeqCst) >= 1,
+        "policy admit_auth must be consulted on AUTH challenge"
+    );
+
+    // Writing must also be rejected (`auth-required:`) without authenticating.
+    let outbound = signed_note(&alice, "should be rejected");
+    let send_out = client
+        .send_event(&outbound)
+        .to([url])
+        .ok_timeout(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        send_out.success.is_empty(),
+        "unauthenticated write must not succeed on a NIP-42 relay"
+    );
+    assert!(
+        !send_out.failed.is_empty(),
+        "relay must report auth-required failure for unauthenticated write"
+    );
+    client.shutdown().await;
+    relay.shutdown();
+}
+
+#[tokio::test]
+async fn nip42_auth_dm_restricts_gift_wraps_to_authenticated_recipient() {
+    use nostr::event::Tag;
+    use nostr_sdk::authenticator::SignerAuthenticator;
+    use nostr_sdk::local_relay::{LocalRelayBuilder, LocalRelayBuilderNip42};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let relay = LocalRelayBuilder::default()
+        .nip42(LocalRelayBuilderNip42::read_and_write())
+        .auth_dm(true)
+        .build();
+    relay.run().await.unwrap();
+    let url = relay.url().await;
+
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+    let ephemeral = Keys::generate();
+    let gift_wrap_for_alice = EventBuilder::new(Kind::GiftWrap, "encrypted-payload")
+        .tag(Tag::public_key(alice.public_key()))
+        .finalize(&ephemeral)
+        .unwrap();
+    relay.add_event(gift_wrap_for_alice.clone()).await.unwrap();
+
+    // Bob authenticates as Bob and queries Alice's gift wraps -> must see 0!
+    let bob_client = Client::builder()
+        .authenticator(SignerAuthenticator::new(bob.clone()))
+        .admit_policy(StaticAuthPolicy {
+            allow_auth: true,
+            auth_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .build();
+    bob_client.add_relay(url.clone()).await.unwrap();
+    bob_client.connect().await;
+    let dm_filter = Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(alice.public_key())
+        .limit(10);
+    let bob_seen = bob_client
+        .fetch_events(dm_filter.clone())
+        .timeout(Duration::from_secs(3))
+        .await
+        .unwrap_or_default();
+    assert!(
+        bob_seen.is_empty(),
+        "auth_dm relay must not return Alice's kind-1059 gift wrap to Bob"
+    );
+    bob_client.shutdown().await;
+
+    // Alice authenticates as Alice -> receives her gift wrap.
+    let alice_client = Client::builder()
+        .authenticator(SignerAuthenticator::new(alice.clone()))
+        .admit_policy(StaticAuthPolicy {
+            allow_auth: true,
+            auth_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .build();
+    alice_client.add_relay(url.clone()).await.unwrap();
+    alice_client.connect().await;
+    let alice_seen = alice_client
+        .fetch_events(dm_filter)
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        alice_seen.iter().any(|e| e.id == gift_wrap_for_alice.id),
+        "authenticated recipient Alice must receive her kind-1059 gift wrap"
+    );
+    alice_client.shutdown().await;
+    relay.shutdown();
+}

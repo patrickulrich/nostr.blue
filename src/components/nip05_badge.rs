@@ -9,39 +9,16 @@ pub struct Nip05BadgeProps {
 
 #[component]
 pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
-    let mut status = use_signal(|| Nip05Status::Unknown);
-    let pubkey_for_effect = props.pubkey.clone();
-    let nip05_for_effect = props.nip05.clone();
-
     use_effect(use_reactive(
         (&props.pubkey, &props.nip05),
         move |(pubkey, nip05)| {
-            let current = nip05::get_nip05_status(&pubkey, &nip05);
-            status.set(current.clone());
-            if matches!(current, Nip05Status::Unknown) {
+            if matches!(nip05::get_nip05_status(&pubkey, &nip05), Nip05Status::Unknown) {
                 nip05::verify_nip05(&pubkey, &nip05);
             }
         },
     ));
 
-    use_future(move || {
-        let pk = pubkey_for_effect.clone();
-        let nip = nip05_for_effect.clone();
-        async move {
-            loop {
-                crate::platform::timer::sleep_ms(200).await;
-                let current = nip05::get_nip05_status(&pk, &nip);
-                if *status.read() != current {
-                    status.set(current.clone());
-                }
-                if matches!(&current, Nip05Status::Verified | Nip05Status::Impersonator) {
-                    break;
-                }
-            }
-        }
-    });
-
-    let s = status.read().clone();
+    let s = nip05::get_nip05_status_tracked(&props.pubkey, &props.nip05);
     match s {
         Nip05Status::Verified => rsx! {
             span {

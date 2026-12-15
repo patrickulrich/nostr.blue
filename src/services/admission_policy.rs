@@ -249,14 +249,28 @@ pub fn refresh_relay_mirrors() {
     if signed_in {
         let has_user_nip65 = user_metadata
             .as_ref()
-            .is_some_and(|m| !m.relays.is_empty());
+            .is_some_and(|m| m.updated_at > 0 && !m.relays.is_empty());
+        let has_user_dm_relays = user_metadata
+            .as_ref()
+            .is_some_and(|m| m.dm_relays_updated_at > 0 && !m.dm_relays.is_empty());
         if let Some(metadata) = user_metadata.as_ref() {
-            approved.extend(metadata.relays.iter().map(|relay| relay_key(&relay.url)));
-            approved.extend(metadata.dm_relays.iter().map(|url| relay_key(url)));
+            if metadata.updated_at > 0 {
+                approved.extend(metadata.relays.iter().map(|relay| relay_key(&relay.url)));
+            }
+            if metadata.dm_relays_updated_at > 0 {
+                approved.extend(metadata.dm_relays.iter().map(|url| relay_key(url)));
+            }
         }
         if !has_user_nip65 {
             approved.extend(
                 crate::stores::relay::pool::DEFAULT_RELAYS
+                    .iter()
+                    .map(|url| relay_key(url)),
+            );
+        }
+        if !has_user_dm_relays {
+            approved.extend(
+                crate::stores::relay::nip65::DEFAULT_DM_RELAYS
                     .iter()
                     .map(|url| relay_key(url)),
             );

@@ -206,6 +206,42 @@ mod tests {
         assert!(!safe.contains("<script"));
         assert!(safe.contains("<p>"));
     }
+
+    #[test]
+    fn test_sanitize_blocks_adversarial_xss_vectors_and_preserves_link_rel() {
+        let vectors = [
+            r#"<a href="javascript:alert(1)">click</a>"#,
+            r#"<a href="vbscript:msgbox(1)">vb</a>"#,
+            r#"<a href="data:text/html,<script>alert(1)</script>">data</a>"#,
+            r#"<img src="https://example.com/a.png" onerror="alert(1)" onload="alert(2)">"#,
+            r#"<svg onload="alert(1)"><script>alert(2)</script></svg>"#,
+            r#"<math><mtext><script>alert(1)</script></mtext></math>"#,
+            r#"<div style="background:url(javascript:alert(1))">styled</div>"#,
+            r#"<iframe src="https://evil.example"></iframe>"#,
+        ];
+        for payload in vectors {
+            let cleaned = sanitize_html(payload);
+            let lc = cleaned.to_ascii_lowercase();
+            assert!(!lc.contains("<script"), "script survived in {cleaned}");
+            assert!(!lc.contains("javascript:"), "javascript: survived in {cleaned}");
+            assert!(!lc.contains("vbscript:"), "vbscript: survived in {cleaned}");
+            assert!(!lc.contains("data:text/html"), "data: survived in {cleaned}");
+            assert!(!lc.contains("onerror"), "onerror survived in {cleaned}");
+            assert!(!lc.contains("onload"), "onload survived in {cleaned}");
+            assert!(!lc.contains("style="), "style survived in {cleaned}");
+            assert!(!lc.contains("<iframe"), "iframe survived in {cleaned}");
+            assert!(!lc.contains("<svg"), "svg survived in {cleaned}");
+        }
+
+        let md_attack = "[bad](javascript:alert(1)) and [ok](https://nostr.blue)";
+        let rendered = render_markdown(md_attack);
+        assert!(!rendered.to_ascii_lowercase().contains("javascript:"));
+        assert!(rendered.contains("href=\"https://nostr.blue\""));
+        assert!(
+            rendered.contains("rel=\"noopener noreferrer\""),
+            "sanitized links must always carry rel=\"noopener noreferrer\": {rendered}"
+        );
+    }
     #[test]
     fn test_render_links() {
         let md = "[Click here](https://example.com)";

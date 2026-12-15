@@ -923,4 +923,91 @@ mod tests {
             assert!(res.iter().any(|e| &e.id == id));
         }
     }
+
+    #[tokio::test]
+    async fn sidecar_persists_nip09_nip62_and_wipe_across_reopen() {
+        let base = std::env::temp_dir().join(format!(
+            "nostr_blue_policy_sidecar_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let ndb_dir = base.join("ndb");
+        std::fs::create_dir_all(&ndb_dir).unwrap();
+        std::fs::write(ndb_dir.join("dummy.mdb"), b"data").unwrap();
+        let sidecar = base.join("policy_sidecar.sqlite");
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let past_ts = Timestamp::now().as_secs().saturating_sub(30);
+
+        let alice_deleted = EventBuilder::new(Kind::TextNote, "delete me")
+            .custom_created_at(Timestamp::from(past_ts))
+            .finalize(&alice)
+            .unwrap();
+        let alice_wiped = EventBuilder::new(Kind::TextNote, "wipe me")
+            .custom_created_at(Timestamp::from(past_ts))
+            .finalize(&alice)
+            .unwrap();
+        let bob_vanished = EventBuilder::new(Kind::TextNote, "vanish me")
+            .custom_created_at(Timestamp::from(past_ts))
+            .finalize(&bob)
+            .unwrap();
+
+        {
+            let db = PolicyNdbDatabase::open(MemoryDatabase::unbounded(), &sidecar);
+            assert!(db.save_event(&alice_deleted).await.unwrap().is_success());
+            assert!(db.save_event(&alice_wiped).await.unwrap().is_success());
+            assert!(db.save_event(&bob_vanished).await.unwrap().is_success());
+
+            // NIP-09 delete
+            let del = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(alice_deleted.id))
+                .finalize(&alice)
+                .unwrap();
+            db.save_event(&del).await.unwrap();
+
+            // NIP-62 global vanish
+            let vanish = EventBuilder::new(Kind::Custom(KIND_REQUEST_TO_VANISH), "bye")
+                .tag(Tag::custom("relay", ["ALL_RELAYS"]))
+                .finalize(&bob)
+                .unwrap();
+            db.save_event(&vanish).await.unwrap();
+
+            // Allow background sidecar persistence tasks to flush, then wipe()
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            db.wipe().await.unwrap();
+        }
+
+        // Reopen with a pre-populated inner store (simulating NdbDatabase ignoring wipe):
+        // deleted, vanished, and wiped IDs must all stay suppressed from the sidecar!
+        {
+            let inner = MemoryDatabase::unbounded();
+            inner.save_event(&alice_deleted).await.unwrap();
+            inner.save_event(&alice_wiped).await.unwrap();
+            inner.save_event(&bob_vanished).await.unwrap();
+            let reopened = PolicyNdbDatabase::open(inner, &sidecar);
+            assert!(
+                reopened.event_by_id(&alice_deleted.id).await.unwrap().is_none(),
+                "persisted NIP-09 deletion must survive sidecar reopen"
+            );
+            assert!(
+                reopened.event_by_id(&bob_vanished.id).await.unwrap().is_none(),
+                "persisted NIP-62 vanish must survive sidecar reopen"
+            );
+            assert!(
+                reopened.event_by_id(&alice_wiped.id).await.unwrap().is_none(),
+                "persisted wiped_ids must survive sidecar reopen"
+            );
+        }
+
+        // Cold-start pending wipe cleanup removes ndb_dir cleanly.
+        assert!(ndb_dir.exists());
+        PolicyNdbDatabase::<MemoryDatabase>::apply_pending_wipe_before_open(&ndb_dir, &sidecar);
+        assert!(
+            !ndb_dir.exists(),
+            "apply_pending_wipe_before_open must remove the stale NDB directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

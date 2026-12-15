@@ -81,8 +81,18 @@ mod native {
     static DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
     static FLUSHED_GEN: AtomicU64 = AtomicU64::new(0);
     static FLUSHER_RUNNING: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    static TEST_QUEUE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
     fn queue_path() -> std::path::PathBuf {
+        #[cfg(test)]
+        if let Some(path) = TEST_QUEUE_PATH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return path;
+        }
         crate::platform::storage::data_dir()
             .join("nostr-blue")
             .join("publish_queue.json")
@@ -161,29 +171,26 @@ mod native {
         {
             return;
         }
-        crate::platform::spawn::spawn_forever_catch_unwind(
-            "publish_queue_batched_flush",
-            async move {
-                loop {
-                    crate::platform::timer::sleep(BATCH_FLUSH_DELAY).await;
-                    if let Err(e) = flush_snapshot_once().await {
-                        log::warn!("Batched publish_queue persistence flush failed: {e}");
-                    }
-                    if FLUSHED_GEN.load(Ordering::Acquire) >= DIRTY_GEN.load(Ordering::Acquire) {
-                        FLUSHER_RUNNING.store(false, Ordering::Release);
-                        // Re-check after releasing the running bit to close the race window.
-                        if FLUSHED_GEN.load(Ordering::Acquire) < DIRTY_GEN.load(Ordering::Acquire)
-                            && FLUSHER_RUNNING
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                        {
-                            continue;
-                        }
-                        break;
-                    }
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(BATCH_FLUSH_DELAY).await;
+                if let Err(e) = flush_snapshot_once().await {
+                    log::warn!("Batched publish_queue persistence flush failed: {e}");
                 }
-            },
-        );
+                if FLUSHED_GEN.load(Ordering::Acquire) >= DIRTY_GEN.load(Ordering::Acquire) {
+                    FLUSHER_RUNNING.store(false, Ordering::Release);
+                    // Re-check after releasing the running bit to close the race window.
+                    if FLUSHED_GEN.load(Ordering::Acquire) < DIRTY_GEN.load(Ordering::Acquire)
+                        && FLUSHER_RUNNING
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
     }
 
     fn mutate_cache(f: impl FnOnce(&mut Vec<QueuedEvent>)) {
@@ -245,6 +252,65 @@ mod native {
                 log::warn!("Forced publish_queue flush failed: {e}");
                 break;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::stores::publish_queue::types::{QueueEventStatus, QueueEventType};
+        use std::collections::HashMap;
+
+        #[tokio::test]
+        async fn batched_flush_persists_mutations_immediately_on_flush_pending_writes() {
+            let dir = std::env::temp_dir().join(format!(
+                "nostr_blue_pq_persist_test_{}",
+                uuid::Uuid::new_v4()
+            ));
+            let path = dir.join("publish_queue.json");
+
+            // Point native persistence at the temp file and reset cache.
+            *TEST_QUEUE_PATH.lock().unwrap() = Some(path.clone());
+            *QUEUE_CACHE.lock().unwrap() = None;
+
+            let ev = QueuedEvent {
+                id: "pq-flush-1".to_string(),
+                event_json: "{}".to_string(),
+                event_type: QueueEventType::Note,
+                event_id: "ev-1".to_string(),
+                pubkey: "pk-1".to_string(),
+                status: QueueEventStatus::Pending,
+                target_relays: None,
+                created_at: 100,
+                retry_count: 0,
+                max_retries: 3,
+                last_retry_at: None,
+                metadata: HashMap::new(),
+                kind: None,
+                d_tag: None,
+            };
+            add_queued_event(&ev).await.unwrap();
+
+            let mut updated = ev.clone();
+            updated.status = QueueEventStatus::Success;
+            update_queued_event(&updated).await.unwrap();
+
+            // Force immediate flush (as called by drain_before_shutdown).
+            flush_pending_writes().await;
+
+            // Reload directly from disk to verify atomic persistence completed.
+            let persisted = load_queue_from_disk();
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].id, "pq-flush-1");
+            assert_eq!(persisted[0].status, QueueEventStatus::Success);
+
+            remove_queued_event("pq-flush-1").await.unwrap();
+            flush_pending_writes().await;
+            assert!(load_queue_from_disk().is_empty());
+
+            *QUEUE_CACHE.lock().unwrap() = None;
+            *TEST_QUEUE_PATH.lock().unwrap() = None;
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

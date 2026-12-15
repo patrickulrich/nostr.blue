@@ -26,8 +26,9 @@ use nostr::key::{Keys, PublicKey, SecretKey};
 use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip44;
 use nostr::types::Timestamp;
+use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::Client;
-use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, LocalRelayBuilderNip42};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -114,10 +115,17 @@ impl RelayState {
         })
     }
 
-    async fn reset(&mut self) -> Result<(), String> {
+    async fn reset(&mut self, nip42: bool, auth_dm: bool) -> Result<(), String> {
         self.relay.shutdown();
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let fresh = LocalRelayBuilder::default().port(self.port).build();
+        let mut builder = LocalRelayBuilder::default().port(self.port);
+        if nip42 {
+            builder = builder.nip42(LocalRelayBuilderNip42::read_and_write());
+        }
+        if auth_dm {
+            builder = builder.auth_dm(true);
+        }
+        let fresh = builder.build();
         fresh
             .run()
             .await
@@ -144,7 +152,9 @@ impl RelayState {
 
     async fn query_events(&self, kind: Option<u16>, limit: usize) -> Result<Vec<Event>, String> {
         let url = self.relay_url().await;
-        let client = Client::default();
+        let client = Client::builder()
+            .authenticator(SignerAuthenticator::new(self.accounts.alice.clone()))
+            .build();
         client
             .add_relay(&url)
             .await
@@ -397,6 +407,14 @@ fn build_long_feed_scenario(accounts: &TestAccounts, count: usize) -> Vec<Event>
     events
 }
 
+#[derive(Deserialize, Default)]
+struct ResetRequest {
+    #[serde(default)]
+    nip42: bool,
+    #[serde(default)]
+    auth_dm: bool,
+}
+
 #[derive(Deserialize)]
 struct SeedRequest {
     scenario: Option<String>,
@@ -518,12 +536,19 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<RelayState>>)
             write_http_response(&mut stream, 200, "OK", &resp).await;
         }
         ("POST", "/reset") => {
+            let req: ResetRequest = if body.trim().is_empty() {
+                ResetRequest::default()
+            } else {
+                serde_json::from_str(&body).unwrap_or_default()
+            };
             let mut guard = state.lock().await;
-            match guard.reset().await {
+            match guard.reset(req.nip42, req.auth_dm).await {
                 Ok(()) => {
                     let resp = serde_json::json!({
                         "ok": true,
                         "relay_url": guard.relay_url().await,
+                        "nip42": req.nip42,
+                        "auth_dm": req.auth_dm,
                     })
                     .to_string();
                     write_http_response(&mut stream, 200, "OK", &resp).await;

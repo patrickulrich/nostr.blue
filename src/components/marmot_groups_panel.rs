@@ -3,7 +3,7 @@
 use crate::components::chat_message_text::{
     aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
 };
-use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::modal::ModalSize;
 use crate::components::{CardErrorBoundary, Modal};
 use crate::hooks::{compute_chat_tail_window, use_file_picker, FilePicked, FileSpec};
 use crate::stores::social::marmot_store;
@@ -435,11 +435,7 @@ pub fn MarmotGroupChatView(
 
     let gid_for_timeline = mls_group_id_hex.clone();
     let timeline_memo = use_memo(use_reactive(&gid_for_timeline, move |gid| {
-        let raw_messages = marmot_store::MARMOT_MESSAGES
-            .read()
-            .get(&gid)
-            .cloned()
-            .unwrap_or_default();
+        let raw_messages = marmot_store::get_group_messages_tracked(&gid);
         let timeline = build_mls_timeline(&raw_messages);
         let content_lookup: HashMap<String, String> = timeline
             .iter()
@@ -1181,7 +1177,7 @@ fn MarmotGroupInfoModal(
             on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between gap-2 border-b border-border pb-3",
                 div {
-                    DialogTitle { class: "font-bold text-base", "{group.name}" }
+                    h3 { class: "font-bold text-base", "{group.name}" }
                     p { class: "text-xs text-muted-foreground",
                         "Epoch {group.epoch} · {group.members.len()} member(s)"
                         if is_disbanded { " · Disbanded" }
