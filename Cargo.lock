@@ -6793,6 +6793,7 @@ dependencies = [
  "nostr-sdk",
  "nostr-sqlite",
  "nostrblue-chess",
+ "nostrblue-icons",
  "nostrblue-marmot",
  "nostrblue-mostro",
  "nostrblue-platform",
@@ -6855,6 +6856,13 @@ dependencies = [
  "rschess",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nostrblue-icons"
+version = "0.8.24"
+dependencies = [
+ "dioxus",
 ]
 
 [[package]]

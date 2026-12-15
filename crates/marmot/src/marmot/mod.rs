@@ -1,0 +1,160 @@
+//! Pure-Rust RFC 9420 (MLS) + Marmot Nostr transport engine (`nostrblue-protocol`).
+//!
+//! Implements the current Marmot protocol profile on top of OpenMLS (`0.10.0-rc.2`
+//! with `extensions-draft`), compiling identically across Web (WASM), Linux Desktop,
+//! and Android:
+//!
+//! - **Identity & Proofs**: Raw 32-byte x-only secp256k1 `BasicCredential` +
+//!   mandatory `0x8009` (`marmot.member.account-identity-proof.v2`) 104-byte
+//!   Schnorr authorization over an unpublished canonical `kind 450` event.
+//! - **KeyPackages (`kind 30443`)**: Addressable slots advertising non-default
+//!   MLS extensions (`0x0006`), proposals (`0x0008`, `0x000a`), private-use
+//!   application components (`0x8001`..`0x800c`), and draft-10 `0x0004`
+//!   last-resort support.
+//! - **GroupContext State (`AppDataDictionary` `0x0006`)**: Canonical RFC 9000
+//!   QUIC-varint components `0x0001` (required components), `0x8001` (group
+//!   profile), `0x8003` (admin policy), `0x8004` (Nostr routing), `0x800c`
+//!   (group lifecycle), plus read-only compatibility fallback for legacy
+//!   `0xF2EE` groups.
+//! - **Welcomes (`kind 444` inside NIP-59 `1059`)**: Strict `e` XOR `i` tag
+//!   validation + required `relays` tag.
+//! - **Group Events (`kind 445`)**: `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` for MLS
+//!   handshakes (enabling `SelfRemove`), `PrivateMessage` for application events,
+//!   outer `ChaCha20-Poly1305` keyed by `MLS-Exporter("marmot", b"group-event", 32)`
+//!   with fresh ephemeral secp256k1 keys per event, strict `["h", ...]` (+ opt
+//!   `["expiration", ...]`) tags, past-epoch exporter key retention, and strict
+//!   6-field inner `MarmotAppEvent` (`kind 9`/`7`/`5`/`1009`) verification.
+//! - **Publish-Before-Apply**: Commits are staged without advancing local epoch
+//!   state until ≥1 group relay confirms `OK`, with clean rollback via
+//!   `abort_pending_commit`.
+
+
+use openmls::prelude::{Ciphersuite, CredentialWithKey};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use std::collections::HashMap;
+use zeroize::Zeroizing;
+
+mod groups;
+mod messages;
+mod storage;
+#[cfg(test)]
+mod tests;
+mod types;
+mod welcomes;
+
+pub use nostrblue_protocol::local_blob::{open_local_blob, seal_local_blob, LOCAL_BLOB_PREFIX};
+pub use types::*;
+
+/// Addressable Marmot KeyPackage kind (MIP-00).
+pub const KIND_KEY_PACKAGE: u16 = 30443;
+
+/// Legacy regular Marmot KeyPackage kind accepted read-only when reading older peers.
+pub const KIND_LEGACY_KEY_PACKAGE: u16 = 443;
+
+/// Marmot Welcome rumor kind delivered inside a NIP-59 kind-1059 gift wrap (MIP-02).
+pub const KIND_WELCOME_RUMOR: u16 = 444;
+
+/// Marmot encrypted group event kind (MIP-03).
+pub const KIND_GROUP_MESSAGE: u16 = 445;
+
+/// Unpublished canonical event kind signed to produce `0x8009` AccountIdentityProofV2.
+pub const KIND_ACCOUNT_IDENTITY_PROOF: u16 = 450;
+
+/// Inner application event kinds encrypted inside MLS ApplicationMessages.
+pub const KIND_INNER_CHAT_RUMOR: u16 = 9;
+pub const KIND_INNER_REACTION: u16 = 7;
+pub const KIND_INNER_DELETE: u16 = 5;
+pub const KIND_INNER_EDIT: u16 = 1009;
+pub const KIND_INNER_SYSTEM: u16 = 1210;
+
+/// Legacy custom MLS GroupContext extension ID (read-only backwards compatibility).
+pub const MARMOT_GROUP_DATA_EXT_TYPE: u16 = 0xF2EE;
+
+/// MLS `AppDataDictionary` component IDs (`0x0006`).
+pub const COMP_APP_COMPONENTS: u16 = 0x0001;
+pub const COMP_GROUP_PROFILE: u16 = 0x8001;
+pub const COMP_GROUP_ADMIN_POLICY: u16 = 0x8003;
+pub const COMP_NOSTR_ROUTING: u16 = 0x8004;
+pub const COMP_MESSAGE_RETENTION: u16 = 0x8005;
+pub const COMP_ENCRYPTED_MEDIA_V1: u16 = 0x8008;
+pub const COMP_ACCOUNT_IDENTITY_PROOF_V2: u16 = 0x8009;
+pub const COMP_ENCRYPTED_MEDIA_V2: u16 = 0x800b;
+pub const COMP_GROUP_LIFECYCLE: u16 = 0x800c;
+
+/// Private-use components advertised by `nostr.blue` LeafNodes and kind-30443 KeyPackages.
+pub const SUPPORTED_PRIVATE_APP_COMPONENTS: &[u16] = &[
+    COMP_GROUP_PROFILE,
+    COMP_GROUP_ADMIN_POLICY,
+    COMP_NOSTR_ROUTING,
+    COMP_ENCRYPTED_MEDIA_V1,
+    COMP_ACCOUNT_IDENTITY_PROOF_V2,
+    COMP_ENCRYPTED_MEDIA_V2,
+    COMP_GROUP_LIFECYCLE,
+];
+
+/// Private-use components required in newly created GroupContexts.
+pub const REQUIRED_GROUP_APP_COMPONENTS: &[u16] = &[
+    COMP_GROUP_PROFILE,
+    COMP_GROUP_ADMIN_POLICY,
+    COMP_NOSTR_ROUTING,
+    COMP_ACCOUNT_IDENTITY_PROOF_V2,
+    COMP_ENCRYPTED_MEDIA_V2,
+    COMP_GROUP_LIFECYCLE,
+];
+
+/// MLS Exporter label & contexts for Marmot.
+pub const EXPORTER_LABEL: &str = "marmot";
+pub const EXPORTER_CONTEXT: &[u8] = b"group-event";
+pub const EXPORTER_MEDIA_CONTEXT: &[u8] = b"encrypted-media";
+
+/// Default Marmot ciphersuite (`0x0001`).
+pub const DEFAULT_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+const ACCOUNT_IDENTITY_PROOF_DOMAIN: &str = "marmot.account-identity-proof.v2";
+const ACCOUNT_IDENTITY_PROOF_CONTENT: &str = "Authorize this MLS leaf key for my Marmot account";
+const ACCOUNT_IDENTITY_PROOF_V2_LEN: usize = 32 + 8 + 64;
+const MAX_NIP01_TIMESTAMP: u64 = (1_u64 << 53) - 1;
+
+const GROUP_PROFILE_NAME_MAX_LEN: usize = 256;
+const GROUP_PROFILE_DESCRIPTION_MAX_LEN: usize = 4096;
+const NOSTR_ROUTING_MAX_RELAYS: usize = 16;
+const NOSTR_RELAY_URL_MAX_LEN: usize = 512;
+const NOSTR_RELAY_VECTOR_MAX_LEN: usize = NOSTR_ROUTING_MAX_RELAYS * (NOSTR_RELAY_URL_MAX_LEN + 2);
+
+const NONCE_LEN: usize = 12;
+const AEAD_TAG_LEN: usize = 16;
+const MIN_SEALED_GROUP_BYTES: usize = NONCE_LEN + AEAD_TAG_LEN;
+const GROUP_DATA_VERSION: u16 = 1;
+
+const DEFAULT_MAX_PAST_EPOCHS: usize = 16;
+const DEFAULT_OUT_OF_ORDER_TOLERANCE: u32 = 100;
+const DEFAULT_MAX_FORWARD_DISTANCE: u32 = 1000;
+const MAX_RETAINED_EXPORTER_EPOCHS: usize = 16;
+
+/// Maximum integer representable as an RFC 9000 QUIC variable-length integer (`2^62 - 1`).
+pub const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
+
+
+/// Pair of `(epoch, 32-byte zeroizing exporter secret)` for media encryption/decryption.
+pub type EpochSecretEntry = (u64, Zeroizing<[u8; 32]>);
+
+/// Core RFC 9420 OpenMLS + Marmot Nostr transport engine for one Nostr identity.
+pub struct MarmotEngine {
+    identity_pubkey_hex: String,
+    identity_pubkey_bytes: [u8; 32],
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    credential_with_key: CredentialWithKey,
+    /// Signed 104-byte `0x8009` AccountIdentityProofV2 binding this leaf key to
+    /// `identity_pubkey_bytes`.
+    account_identity_proof_v2: Option<Vec<u8>>,
+    /// Map from `mls_group_id_hex` -> `MarmotGroupData`.
+    group_index: HashMap<String, MarmotGroupData>,
+    /// Retained past-epoch `"group-event"` 32-byte exporter keys per group.
+    retained_group_event_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
+    /// Retained past-epoch `"encrypted-media"` 32-byte exporter secrets per group.
+    retained_media_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
+}
+

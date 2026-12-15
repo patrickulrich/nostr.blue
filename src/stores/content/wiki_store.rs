@@ -63,8 +63,8 @@ pub struct WikiEngagement {
     pub views: usize,
 }
 /// Wiki page cache (keyed by a_tag: "30818:pubkey:identifier")
-pub static WIKI_CACHE: GlobalSignal<LruCache<String, CachedWikiPage>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap()));
+pub static WIKI_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedWikiPage>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap())));
 /// Backlinks cache (keyed by identifier -> list of linking identifiers)
 pub static BACKLINKS_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
     GlobalSignal::new(HashMap::new);
@@ -79,7 +79,7 @@ pub static LOADING_BACKLINKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static WIKI_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a wiki page from cache by identifier (scans all entries)
 pub fn get_cached_wiki_page(identifier: &str) -> Option<CachedWikiPage> {
-    let cache = WIKI_CACHE.read();
+    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, p)| p.article.identifier == identifier)
@@ -87,7 +87,7 @@ pub fn get_cached_wiki_page(identifier: &str) -> Option<CachedWikiPage> {
 }
 /// Get a wiki page by a_tag (direct lookup)
 pub fn get_cached_wiki_page_by_a_tag(a_tag: &str) -> Option<CachedWikiPage> {
-    WIKI_CACHE.read().peek(a_tag).cloned()
+    WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Get a wiki page by npub and identifier
 pub fn get_cached_wiki_page_by_npub(npub: &str, identifier: &str) -> Option<CachedWikiPage> {
@@ -97,7 +97,7 @@ pub fn get_cached_wiki_page_by_npub(npub: &str, identifier: &str) -> Option<Cach
 }
 /// Get a wiki page by naddr (scans all entries)
 pub fn get_cached_wiki_page_by_naddr(naddr: &str) -> Option<CachedWikiPage> {
-    let cache = WIKI_CACHE.read();
+    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, p)| p.naddr == naddr)
@@ -105,7 +105,7 @@ pub fn get_cached_wiki_page_by_naddr(naddr: &str) -> Option<CachedWikiPage> {
 }
 /// Get all cached wiki pages for a given identifier (multiple authors)
 pub fn get_cached_wiki_pages_by_identifier(identifier: &str) -> Vec<CachedWikiPage> {
-    let cache = WIKI_CACHE.read();
+    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter(|(_, p)| p.article.identifier == identifier)
@@ -115,11 +115,11 @@ pub fn get_cached_wiki_pages_by_identifier(identifier: &str) -> Vec<CachedWikiPa
 /// Cache a wiki page (keyed by a_tag)
 pub fn cache_wiki_page(page: CachedWikiPage) {
     let a_tag = page.a_tag.clone();
-    WIKI_CACHE.write().put(a_tag, page);
+    WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(a_tag, page);
 }
 /// Cache multiple wiki pages
 pub fn cache_wiki_pages(pages: &[CachedWikiPage]) {
-    let mut cache = WIKI_CACHE.write();
+    let mut cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for page in pages {
         cache.put(page.a_tag.clone(), page.clone());
     }
@@ -153,12 +153,12 @@ pub fn cache_redirect(source: &str, target: &str) {
 }
 /// Get all cached wiki pages
 pub fn get_all_cached_wiki_pages() -> Vec<CachedWikiPage> {
-    let cache = WIKI_CACHE.read();
+    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, p)| p.clone()).collect()
 }
 /// Clear all caches
 pub fn clear_cache() {
-    WIKI_CACHE.write().clear();
+    WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BACKLINKS_CACHE.write().clear();
     REDIRECTS_CACHE.write().clear();
     *RECENT_WIKI_PAGES.write() = Vec::new();

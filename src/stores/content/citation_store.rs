@@ -91,8 +91,8 @@ impl CitationGroup {
     }
 }
 /// Citation cache (keyed by event ID)
-pub static CITATIONS_CACHE: GlobalSignal<LruCache<String, CachedCitation>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(CITATION_CACHE_SIZE).unwrap()));
+pub static CITATIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedCitation>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(CITATION_CACHE_SIZE).unwrap())));
 /// User's citations (grouped by type)
 pub static USER_CITATIONS: GlobalSignal<CitationGroup> = GlobalSignal::new(CitationGroup::default);
 /// Loading state
@@ -101,29 +101,29 @@ pub static LOADING_CITATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static CITATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a citation from cache by event ID
 pub fn get_cached_citation(event_id: &str) -> Option<CachedCitation> {
-    CITATIONS_CACHE.read().peek(event_id).cloned()
+    CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Cache a citation
 pub fn cache_citation(citation: CachedCitation) {
     CITATIONS_CACHE
-        .write()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .put(citation.event.id.to_hex(), citation);
 }
 /// Cache multiple citations
 pub fn cache_citations(citations: &[CachedCitation]) {
-    let mut cache = CITATIONS_CACHE.write();
+    let mut cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for citation in citations {
         cache.put(citation.event.id.to_hex(), citation.clone());
     }
 }
 /// Get all cached citations
 pub fn get_all_cached_citations() -> Vec<CachedCitation> {
-    let cache = CITATIONS_CACHE.read();
+    let cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, c)| c.clone()).collect()
 }
 /// Clear cache
 pub fn clear_cache() {
-    CITATIONS_CACHE.write().clear();
+    CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *USER_CITATIONS.write() = CitationGroup::default();
     *CITATION_STORE_INITIALIZED.write() = false;
 }
@@ -333,7 +333,7 @@ pub async fn fetch_citations_by_identifiers(
     let mut to_fetch: Vec<(String, CitationLookup)> = Vec::new();
     for identifier in identifiers {
         let cached = {
-            let cache = CITATIONS_CACHE.read();
+            let cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache
                 .iter()
                 .find(|(_, c)| {

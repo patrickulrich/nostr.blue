@@ -630,12 +630,12 @@ const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
         "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
     ),
     (
-        "routes/mod.rs",
+        "routes/layout.rs",
         "android_back_nonce",
         "is the back-button nonce the platform publishes",
     ),
     (
-        "routes/mod.rs",
+        "routes/layout.rs",
         "last_handled_android_back_nonce",
         "remembers the last back-button nonce it handled",
     ),
@@ -912,7 +912,7 @@ fn a_bracketed_body_stops_at_its_own_close() {
 
 const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
     "crates/platform/src/timestamp.rs",
-    "src/stores/nostr_client/fetching.rs",
+    "src/stores/nostr_client/fetching/quorum.rs",
     "src/stores/audio/radio_cache.rs",
 ];
 

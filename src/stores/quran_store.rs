@@ -45,8 +45,8 @@ pub static GROUPED_EDITIONS: GlobalSignal<BTreeMap<String, Vec<Edition>>> =
     GlobalSignal::new(BTreeMap::new);
 pub static CURRENT_TRANSLATION: GlobalSignal<String> =
     GlobalSignal::new(|| DEFAULT_TRANSLATION_EDITION.to_string());
-pub static SURAH_CACHE: GlobalSignal<LruCache<String, CachedSurah>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SURAH_CACHE_SIZE).unwrap()));
+pub static SURAH_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedSurah>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(SURAH_CACHE_SIZE).unwrap())));
 pub static USER_HIGHLIGHTS: GlobalSignal<Vec<QuranHighlight>> = GlobalSignal::new(Vec::new);
 pub static CURRENT_SURAH_HIGHLIGHTS: GlobalSignal<Vec<QuranHighlight>> =
     GlobalSignal::new(Vec::new);
@@ -72,28 +72,28 @@ fn surah_cache_key(surah: u32, translation: &str) -> String {
 
 pub fn get_cached_surah(surah: u32, translation: &str) -> Option<CachedSurah> {
     let key = surah_cache_key(surah, translation);
-    SURAH_CACHE.write().get(&key).cloned()
+    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
 }
 
 pub fn cache_surah(surah: u32, translation: &str, cached: CachedSurah) {
     let key = surah_cache_key(surah, translation);
-    SURAH_CACHE.write().put(key, cached);
+    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(key, cached);
 }
 
 pub fn get_all_cached_surahs() -> Vec<CachedSurah> {
     SURAH_CACHE
-        .read()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, c)| c.clone())
         .collect()
 }
 
 pub fn cached_surah_count() -> usize {
-    SURAH_CACHE.read().len()
+    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 pub fn clear_surah_cache() {
-    SURAH_CACHE.write().clear();
+    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub async fn initialize() -> StdResult<(), String> {
@@ -349,7 +349,7 @@ pub fn search_cached_ayahs(query: &str, limit: usize) -> Vec<QuranSearchResult> 
         return Vec::new();
     }
     let query_lower = query.to_lowercase();
-    let cache = SURAH_CACHE.read();
+    let cache = SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut results = Vec::new();
     for (key, cached) in cache.iter() {
         let surah_num = cached.arabic.number;
@@ -474,7 +474,7 @@ pub fn get_juz_surahs(juz: u32) -> Vec<(u32, u32, u32)> {
 }
 
 pub fn clear_store() {
-    SURAH_CACHE.write().clear();
+    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *USER_HIGHLIGHTS.write() = Vec::new();
     *CURRENT_SURAH_HIGHLIGHTS.write() = Vec::new();
     *LAST_POSITION.write() = None;

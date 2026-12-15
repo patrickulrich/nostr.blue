@@ -209,11 +209,11 @@ const TRACK_CACHE_CAPACITY: usize = 2000;
 /// Maximum playlists in cache
 const PLAYLIST_CACHE_CAPACITY: usize = 500;
 /// Global LRU cache for nostr tracks (coordinate -> CachedTrack)
-pub static NOSTR_TRACK_CACHE: GlobalSignal<LruCache<String, CachedTrack>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(TRACK_CACHE_CAPACITY).unwrap()));
+pub static NOSTR_TRACK_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedTrack>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(TRACK_CACHE_CAPACITY).unwrap())));
 /// Global LRU cache for nostr playlists (coordinate -> NostrPlaylist)
-pub static NOSTR_PLAYLIST_CACHE: GlobalSignal<LruCache<String, NostrPlaylist>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(PLAYLIST_CACHE_CAPACITY).unwrap()));
+pub static NOSTR_PLAYLIST_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, NostrPlaylist>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PLAYLIST_CACHE_CAPACITY).unwrap())));
 /// Filter for music feed source selection
 #[expect(dead_code)]
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -527,7 +527,7 @@ pub async fn fetch_nostr_tracks(
             tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
             tracks.truncate(limit);
             for track in &tracks {
-                NOSTR_TRACK_CACHE.write().put(
+                NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
                     track.coordinate.clone(),
                     CachedTrack {
                         track: track.clone(),
@@ -551,7 +551,7 @@ pub async fn fetch_nostr_tracks(
         .collect();
     tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     for track in &tracks {
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
@@ -585,7 +585,7 @@ pub async fn fetch_nostr_track_by_coordinate(
     relay_hints: Vec<String>,
 ) -> Result<Option<NostrTrack>, String> {
     let cache_key = format!("{}:{}:{}", KIND_MUSIC_TRACK, pubkey, d_tag);
-    if let Some(cached) = NOSTR_TRACK_CACHE.read().peek(&cache_key) {
+    if let Some(cached) = NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(&cache_key) {
         let age = Utc::now().signed_duration_since(cached.fetched_at);
         if age.num_seconds() < CACHE_TTL_SECONDS {
             return Ok(Some(cached.track.clone()));
@@ -601,7 +601,7 @@ pub async fn fetch_nostr_track_by_coordinate(
     .map_err(|e| format!("Failed to fetch track: {}", e))?;
     if let Some(event) = event {
         let track = parse_track_event(&event)?;
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
@@ -809,7 +809,7 @@ pub async fn fetch_artist_tracks(pubkey: &str, limit: usize) -> Result<Vec<Nostr
         .collect();
     tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     for track in &tracks {
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
@@ -845,7 +845,7 @@ pub async fn fetch_playlists(
     playlists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     for playlist in &playlists {
         NOSTR_PLAYLIST_CACHE
-            .write()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .put(playlist.coordinate.clone(), playlist.clone());
     }
     Ok(playlists)
@@ -871,7 +871,7 @@ pub async fn fetch_playlist_by_coordinate_with_kind(
     if let Some(event) = event {
         let playlist = parse_playlist_event(&event)?;
         NOSTR_PLAYLIST_CACHE
-            .write()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .put(playlist.coordinate.clone(), playlist.clone());
         Ok(Some(playlist))
     } else {
@@ -891,7 +891,7 @@ pub async fn resolve_playlist_tracks(playlist: &NostrPlaylist) -> Result<Vec<Nos
     let mut tracks: Vec<(String, Option<NostrTrack>)> = Vec::new();
     let mut missing_refs: Vec<String> = Vec::new();
     for track_ref in &playlist.track_refs {
-        if let Some(cached) = NOSTR_TRACK_CACHE.read().peek(track_ref) {
+        if let Some(cached) = NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(track_ref) {
             let age = Utc::now().signed_duration_since(cached.fetched_at);
             if age.num_seconds() < CACHE_TTL_SECONDS {
                 tracks.push((track_ref.clone(), Some(cached.track.clone())));

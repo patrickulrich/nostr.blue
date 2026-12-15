@@ -44,8 +44,8 @@ pub struct PopularChef {
     pub recipe_count: usize,
 }
 /// Recipe cache (keyed by a_tag: "30023:pubkey:d_tag")
-pub static RECIPES_CACHE: GlobalSignal<LruCache<String, CachedRecipe>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(RECIPE_CACHE_SIZE).unwrap()));
+pub static RECIPES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedRecipe>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(RECIPE_CACHE_SIZE).unwrap())));
 /// Popular chefs cache
 pub static POPULAR_CHEFS: GlobalSignal<Vec<PopularChef>> = GlobalSignal::new(Vec::new);
 /// Trending recipes cache (recent recipes with high engagement)
@@ -57,11 +57,11 @@ pub static LOADING_CHEFS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static RECIPE_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a recipe from cache by a_tag
 pub fn get_cached_recipe(a_tag: &str) -> Option<CachedRecipe> {
-    RECIPES_CACHE.read().peek(a_tag).cloned()
+    RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Get a recipe from cache by naddr
 pub fn get_cached_recipe_by_naddr(naddr: &str) -> Option<CachedRecipe> {
-    let cache = RECIPES_CACHE.read();
+    let cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, r)| r.naddr == naddr)
@@ -69,23 +69,23 @@ pub fn get_cached_recipe_by_naddr(naddr: &str) -> Option<CachedRecipe> {
 }
 /// Cache a recipe
 pub fn cache_recipe(recipe: CachedRecipe) {
-    RECIPES_CACHE.write().put(recipe.a_tag.clone(), recipe);
+    RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(recipe.a_tag.clone(), recipe);
 }
 /// Cache multiple recipes
 pub fn cache_recipes(recipes: &[CachedRecipe]) {
-    let mut cache = RECIPES_CACHE.write();
+    let mut cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for recipe in recipes {
         cache.put(recipe.a_tag.clone(), recipe.clone());
     }
 }
 /// Get all cached recipes
 pub fn get_all_cached_recipes() -> Vec<CachedRecipe> {
-    let cache = RECIPES_CACHE.read();
+    let cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, r)| r.clone()).collect()
 }
 /// Clear recipe cache
 pub fn clear_cache() {
-    RECIPES_CACHE.write().clear();
+    RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *TRENDING_RECIPES.write() = Vec::new();
     *POPULAR_CHEFS.write() = Vec::new();
     *RECIPE_STORE_INITIALIZED.write() = false;
@@ -718,7 +718,7 @@ pub async fn delete_recipe(recipe: &CachedRecipe) -> StdResult<String, String> {
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
     let event_id = event.id.to_hex();
-    RECIPES_CACHE.write().pop(&recipe.a_tag);
+    RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).pop(&recipe.a_tag);
     Ok(event_id)
 }
 /// Post a comment on a recipe

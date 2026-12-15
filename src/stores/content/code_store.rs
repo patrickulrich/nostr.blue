@@ -26,29 +26,29 @@ const BOUNTY_CACHE_SIZE: usize = 200;
 const REVIEW_CACHE_SIZE: usize = 200;
 const PAGES_CACHE_SIZE: usize = 100;
 /// Repository cache (keyed by coordinate string "30617:pubkey:d-tag")
-pub static CODE_REPOS_CACHE: GlobalSignal<LruCache<String, Repository>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(REPO_CACHE_SIZE).unwrap()));
+pub static CODE_REPOS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Repository>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(REPO_CACHE_SIZE).unwrap())));
 /// Issue cache (keyed by event ID hex)
-pub static CODE_ISSUES_CACHE: GlobalSignal<LruCache<String, Issue>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(ISSUE_CACHE_SIZE).unwrap()));
+pub static CODE_ISSUES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Issue>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(ISSUE_CACHE_SIZE).unwrap())));
 /// Pull Request cache (keyed by event ID hex)
-pub static CODE_PRS_CACHE: GlobalSignal<LruCache<String, PullRequest>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PR_CACHE_SIZE).unwrap()));
+pub static CODE_PRS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, PullRequest>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PR_CACHE_SIZE).unwrap())));
 /// Code Snippet cache (keyed by event ID hex)
-pub static CODE_SNIPPETS_CACHE: GlobalSignal<LruCache<String, DisplaySnippet>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SNIPPET_CACHE_SIZE).unwrap()));
+pub static CODE_SNIPPETS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, DisplaySnippet>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(SNIPPET_CACHE_SIZE).unwrap())));
 /// Discussion cache (keyed by event ID hex)
-pub static CODE_DISCUSSIONS_CACHE: GlobalSignal<LruCache<String, Discussion>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(DISCUSSION_CACHE_SIZE).unwrap()));
+pub static CODE_DISCUSSIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Discussion>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(DISCUSSION_CACHE_SIZE).unwrap())));
 /// Release cache (keyed by event ID hex)
-pub static CODE_RELEASES_CACHE: GlobalSignal<LruCache<String, Release>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(RELEASE_CACHE_SIZE).unwrap()));
+pub static CODE_RELEASES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Release>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(RELEASE_CACHE_SIZE).unwrap())));
 /// Bounty cache (keyed by issue_event_id, stores Vec<Bounty>)
-pub static CODE_BOUNTIES_CACHE: GlobalSignal<LruCache<String, Vec<Bounty>>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(BOUNTY_CACHE_SIZE).unwrap()));
+pub static CODE_BOUNTIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Vec<Bounty>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(BOUNTY_CACHE_SIZE).unwrap())));
 /// Persisted review cache (keyed by pr_event_id, stores Vec<PersistedReview>)
-pub static CODE_REVIEWS_CACHE: GlobalSignal<LruCache<String, Vec<PersistedReview>>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(REVIEW_CACHE_SIZE).unwrap()));
+pub static CODE_REVIEWS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Vec<PersistedReview>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(REVIEW_CACHE_SIZE).unwrap())));
 /// Pages manifest cache (keyed by "pubkey:d_tag")
 pub static PAGES_MANIFESTS_CACHE: GlobalSignal<LruCache<String, SiteManifest>> =
     GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PAGES_CACHE_SIZE).unwrap()));
@@ -66,7 +66,7 @@ pub static LOADING_REPOS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_SNIPPETS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a repository from cache by coordinate string
 pub fn get_cached_repo(coordinate: &str) -> Option<Repository> {
-    CODE_REPOS_CACHE.read().peek(coordinate).cloned()
+    CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(coordinate).cloned()
 }
 /// Cache a repository
 pub fn cache_repo(repo: Repository) {
@@ -76,11 +76,11 @@ pub fn cache_repo(repo: Repository) {
         repo.pubkey,
         repo.id,
     );
-    CODE_REPOS_CACHE.write().put(coord_str, repo);
+    CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(coord_str, repo);
 }
 /// Parse and cache repositories from events
 pub fn cache_repo_events(events: &[NostrEvent]) {
-    let mut cache = CODE_REPOS_CACHE.write();
+    let mut cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(repo) = Repository::from_event(event) {
             for domain in repo.extract_grasp_domains() {
@@ -129,7 +129,7 @@ pub fn cache_pages_manifests(manifests: &[SiteManifest]) {
 /// Get user's repositories
 pub fn get_user_repos() -> Vec<Repository> {
     let coords = USER_REPOS.read();
-    let cache = CODE_REPOS_CACHE.read();
+    let cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     coords
         .iter()
         .filter_map(|c| cache.peek(c).cloned())
@@ -137,15 +137,15 @@ pub fn get_user_repos() -> Vec<Repository> {
 }
 /// Get an issue from cache by event ID
 pub fn get_cached_issue(event_id: &str) -> Option<Issue> {
-    CODE_ISSUES_CACHE.read().peek(event_id).cloned()
+    CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Cache an issue
 pub fn cache_issue(issue: Issue) {
-    CODE_ISSUES_CACHE.write().put(issue.event_id.clone(), issue);
+    CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(issue.event_id.clone(), issue);
 }
 /// Parse and cache issues from events
 pub fn cache_issue_events(events: &[NostrEvent]) {
-    let mut cache = CODE_ISSUES_CACHE.write();
+    let mut cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(issue) = Issue::from_event(event) {
             cache.put(issue.event_id.clone(), issue);
@@ -154,7 +154,7 @@ pub fn cache_issue_events(events: &[NostrEvent]) {
 }
 /// Update issue status from status events (Kind 1630-1633)
 pub fn update_issue_statuses(status_events: &[NostrEvent]) {
-    let mut cache = CODE_ISSUES_CACHE.write();
+    let mut cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in status_events {
         if let Some(status) = IssueStatus::from_kind(event.kind) {
             for tag in event.tags.iter() {
@@ -171,7 +171,7 @@ pub fn update_issue_statuses(status_events: &[NostrEvent]) {
 }
 /// Get issues for a repository by naddr
 pub fn get_repo_issues(repo_naddr: &str) -> Vec<Issue> {
-    let cache = CODE_ISSUES_CACHE.read();
+    let cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter_map(|(_, issue)| {
@@ -185,15 +185,15 @@ pub fn get_repo_issues(repo_naddr: &str) -> Vec<Issue> {
 }
 /// Get a PR from cache by event ID
 pub fn get_cached_pr(event_id: &str) -> Option<PullRequest> {
-    CODE_PRS_CACHE.read().peek(event_id).cloned()
+    CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Cache a PR
 pub fn cache_pr(pr: PullRequest) {
-    CODE_PRS_CACHE.write().put(pr.event_id.clone(), pr);
+    CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(pr.event_id.clone(), pr);
 }
 /// Parse and cache PRs from events
 pub fn cache_pr_events(events: &[NostrEvent]) {
-    let mut cache = CODE_PRS_CACHE.write();
+    let mut cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(pr) = PullRequest::from_event(event) {
             cache.put(pr.event_id.clone(), pr);
@@ -202,7 +202,7 @@ pub fn cache_pr_events(events: &[NostrEvent]) {
 }
 /// Update PR status from status events
 pub fn update_pr_statuses(status_events: &[NostrEvent]) {
-    let mut cache = CODE_PRS_CACHE.write();
+    let mut cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in status_events {
         if let Some(status) = IssueStatus::from_kind(event.kind) {
             for tag in event.tags.iter() {
@@ -219,7 +219,7 @@ pub fn update_pr_statuses(status_events: &[NostrEvent]) {
 }
 /// Get PRs for a repository by naddr
 pub fn get_repo_prs(repo_naddr: &str) -> Vec<PullRequest> {
-    let cache = CODE_PRS_CACHE.read();
+    let cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter_map(|(_, pr)| {
@@ -233,17 +233,17 @@ pub fn get_repo_prs(repo_naddr: &str) -> Vec<PullRequest> {
 }
 /// Get a snippet from cache by event ID
 pub fn get_cached_snippet(event_id: &str) -> Option<DisplaySnippet> {
-    CODE_SNIPPETS_CACHE.read().peek(event_id).cloned()
+    CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Cache a snippet
 pub fn cache_snippet(snippet: DisplaySnippet) {
     CODE_SNIPPETS_CACHE
-        .write()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .put(snippet.event_id.clone(), snippet);
 }
 /// Parse and cache snippets from events
 pub fn cache_snippet_events(events: &[NostrEvent]) {
-    let mut cache = CODE_SNIPPETS_CACHE.write();
+    let mut cache = CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(snippet) = DisplaySnippet::from_event(event) {
             cache.put(snippet.event_id.clone(), snippet);
@@ -253,18 +253,18 @@ pub fn cache_snippet_events(events: &[NostrEvent]) {
 /// Get user's snippets
 pub fn get_user_snippets() -> Vec<DisplaySnippet> {
     let ids = USER_SNIPPETS.read();
-    let cache = CODE_SNIPPETS_CACHE.read();
+    let cache = CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     ids.iter()
         .filter_map(|id| cache.peek(id).cloned())
         .collect()
 }
 /// Get a discussion from cache by event ID
 pub fn get_cached_discussion(event_id: &str) -> Option<Discussion> {
-    CODE_DISCUSSIONS_CACHE.read().peek(event_id).cloned()
+    CODE_DISCUSSIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Parse and cache discussions from events
 pub fn cache_discussion_events(events: &[NostrEvent]) {
-    let mut cache = CODE_DISCUSSIONS_CACHE.write();
+    let mut cache = CODE_DISCUSSIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(discussion) = Discussion::from_event(event) {
             cache.put(discussion.event_id.clone(), discussion);
@@ -273,11 +273,11 @@ pub fn cache_discussion_events(events: &[NostrEvent]) {
 }
 /// Get a release from cache by event ID
 pub fn get_cached_release(event_id: &str) -> Option<Release> {
-    CODE_RELEASES_CACHE.read().peek(event_id).cloned()
+    CODE_RELEASES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
 }
 /// Parse and cache releases from events
 pub fn cache_release_events(events: &[NostrEvent]) {
-    let mut cache = CODE_RELEASES_CACHE.write();
+    let mut cache = CODE_RELEASES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Some(release) = Release::from_event(event) {
             cache.put(release.event_id.clone(), release);
@@ -286,7 +286,7 @@ pub fn cache_release_events(events: &[NostrEvent]) {
 }
 /// Get cached bounties for an issue by issue event ID
 pub fn get_cached_bounties(issue_event_id: &str) -> Option<Vec<Bounty>> {
-    CODE_BOUNTIES_CACHE.read().peek(issue_event_id).cloned()
+    CODE_BOUNTIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(issue_event_id).cloned()
 }
 fn dedup_by_event_id<T>(items: &mut Vec<T>, key: impl Fn(&T) -> &str) {
     let mut seen = HashSet::with_capacity(items.len());
@@ -305,7 +305,7 @@ pub fn cache_bounty_events(events: &[NostrEvent]) {
                 .push(bounty);
         }
     }
-    let mut cache = CODE_BOUNTIES_CACHE.write();
+    let mut cache = CODE_BOUNTIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for (issue_id, new_bounties) in grouped {
         let mut merged = cache.peek(&issue_id).cloned().unwrap_or_default();
         merged.extend(new_bounties);
@@ -325,7 +325,7 @@ pub fn cache_persisted_review_events(events: &[NostrEvent]) {
                 .push(review);
         }
     }
-    let mut cache = CODE_REVIEWS_CACHE.write();
+    let mut cache = CODE_REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for (pr_id, new_reviews) in grouped {
         let mut merged = cache.peek(&pr_id).cloned().unwrap_or_default();
         merged.extend(new_reviews);
@@ -335,7 +335,7 @@ pub fn cache_persisted_review_events(events: &[NostrEvent]) {
 }
 /// Get snippets by language
 pub fn get_snippets_by_language(language: &str) -> Vec<DisplaySnippet> {
-    let cache = CODE_SNIPPETS_CACHE.read();
+    let cache = CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .filter_map(|(_, snippet)| {
@@ -362,7 +362,7 @@ pub fn unstar_repo(coordinate: &str) {
 /// Get starred repos
 pub fn get_starred_repos() -> Vec<Repository> {
     let starred = STARRED_REPOS.read();
-    let cache = CODE_REPOS_CACHE.read();
+    let cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     starred
         .iter()
         .filter_map(|c| cache.peek(c).cloned())
@@ -387,7 +387,7 @@ pub fn unwatch_repo(coordinate: &str) {
 /// Get watched repos
 pub fn get_watched_repos() -> Vec<Repository> {
     let watched = WATCHED_REPOS.read();
-    let cache = CODE_REPOS_CACHE.read();
+    let cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     watched
         .iter()
         .filter_map(|c| cache.peek(c).cloned())
@@ -550,14 +550,14 @@ pub async fn initialize_for_user(pubkey: &PublicKey) {
 }
 /// Clear all caches (e.g., on logout)
 pub fn clear_caches() {
-    CODE_REPOS_CACHE.write().clear();
-    CODE_ISSUES_CACHE.write().clear();
-    CODE_PRS_CACHE.write().clear();
-    CODE_SNIPPETS_CACHE.write().clear();
-    CODE_DISCUSSIONS_CACHE.write().clear();
-    CODE_RELEASES_CACHE.write().clear();
-    CODE_BOUNTIES_CACHE.write().clear();
-    CODE_REVIEWS_CACHE.write().clear();
+    CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_DISCUSSIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_RELEASES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_BOUNTIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     USER_REPOS.write().clear();
     USER_SNIPPETS.write().clear();
     STARRED_REPOS.write().clear();
@@ -633,7 +633,7 @@ mod tests {
             cache_persisted_review_events(&[r_c.clone(), r_a.clone()]);
 
             let cached_reviews = CODE_REVIEWS_CACHE
-                .read()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .peek(&unique_pr.to_hex())
                 .cloned()
                 .unwrap();

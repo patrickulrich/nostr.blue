@@ -58,7 +58,7 @@ pub mod external_content_card;
 pub mod external_identities;
 pub mod gif_picker;
 pub mod gif_upload_modal;
-pub mod icons;
+pub use nostrblue_icons as icons;
 pub mod live;
 pub mod login_modal;
 pub mod login_section;

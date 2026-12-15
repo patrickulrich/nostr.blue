@@ -42,8 +42,8 @@ const SHIPPING_CACHE_SIZE: usize = 100;
 const PROCESSED_EVENTS_CACHE_SIZE: usize = 1000;
 
 /// Product cache (keyed by naddr string)
-pub static PRODUCTS_CACHE: GlobalSignal<LruCache<String, Product>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PRODUCT_CACHE_SIZE).unwrap()));
+pub static PRODUCTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Product>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PRODUCT_CACHE_SIZE).unwrap())));
 
 /// Whether the shop store has been initialized
 pub static SHOP_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
@@ -96,12 +96,12 @@ pub static LOADING_MY_COLLECTIONS: GlobalSignal<bool> = GlobalSignal::new(|| fal
 
 /// Get a product from cache by naddr
 pub fn get_cached_product(naddr: &str) -> Option<Product> {
-    PRODUCTS_CACHE.read().peek(naddr).cloned()
+    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(naddr).cloned()
 }
 
 /// Cache a product
 pub fn cache_product(product: Product) {
-    let mut cache = PRODUCTS_CACHE.write();
+    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // Addressable event (kind 30402): newest `created_at` wins (replaceable semantics).
     // Guards against a stale DB-cached copy winning over a fresher relay copy.
     if let Some(existing) = cache.peek(&product.naddr)
@@ -113,7 +113,7 @@ pub fn cache_product(product: Product) {
 
 /// Parse and cache products from events
 pub fn cache_product_events(events: &[NostrEvent]) {
-    let mut cache = PRODUCTS_CACHE.write();
+    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
         if let Ok(product) = parse_product(event) {
             if let Some(existing) = cache.peek(&product.naddr)
@@ -415,7 +415,7 @@ pub async fn fetch_product_reviews(product_coordinate: &str) -> Result<Vec<Produ
 
 /// Clear all shop caches (e.g., on logout)
 pub fn clear_caches() {
-    PRODUCTS_CACHE.write().clear();
+    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SHIPPING_CACHE.write().clear();
     REVIEWS_CACHE.write().clear();
     CART_ITEMS.write().clear();
@@ -439,7 +439,7 @@ pub struct ShopStats {
 
 /// Calculate statistics from cached products
 pub fn get_shop_stats() -> ShopStats {
-    let cache = PRODUCTS_CACHE.read();
+    let cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut digital_count = 0;
     let mut physical_count = 0;
     let mut categories = HashSet::new();
@@ -1092,7 +1092,7 @@ pub async fn delete_product(product_naddr: &str, d_tag: &str) -> Result<()> {
     .await
     .map_err(|e| format!("Failed to sign deletion event: {}", e))?;
     MY_PRODUCTS.write().retain(|p| p.naddr != product_naddr);
-    PRODUCTS_CACHE.write().pop(&product_naddr.to_string());
+    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).pop(&product_naddr.to_string());
     Ok(())
 }
 

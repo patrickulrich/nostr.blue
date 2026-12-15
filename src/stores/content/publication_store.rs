@@ -225,11 +225,11 @@ impl PublicationTree {
     }
 }
 /// Publication index cache (keyed by a_tag)
-pub static PUBLICATIONS_CACHE: GlobalSignal<LruCache<String, PublicationIndex>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PUBLICATION_CACHE_SIZE).unwrap()));
+pub static PUBLICATIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, PublicationIndex>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PUBLICATION_CACHE_SIZE).unwrap())));
 /// Section cache (keyed by a_tag)
-pub static SECTIONS_CACHE: GlobalSignal<LruCache<String, PublicationSection>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap()));
+pub static SECTIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, PublicationSection>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap())));
 /// Active publication tree (for reader view)
 pub static ACTIVE_PUBLICATION: GlobalSignal<Option<PublicationTree>> = GlobalSignal::new(|| None);
 /// Loading states
@@ -239,11 +239,11 @@ pub static LOADING_SECTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static PUBLICATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a publication index from cache
 pub fn get_cached_publication(a_tag: &str) -> Option<PublicationIndex> {
-    PUBLICATIONS_CACHE.read().peek(a_tag).cloned()
+    PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Get a publication by naddr
 pub fn get_cached_publication_by_naddr(naddr: &str) -> Option<PublicationIndex> {
-    let cache = PUBLICATIONS_CACHE.read();
+    let cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, p)| p.naddr == naddr)
@@ -252,40 +252,40 @@ pub fn get_cached_publication_by_naddr(naddr: &str) -> Option<PublicationIndex> 
 /// Cache a publication index
 pub fn cache_publication(publication: PublicationIndex) {
     PUBLICATIONS_CACHE
-        .write()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .put(publication.a_tag.clone(), publication);
 }
 /// Cache multiple publications
 pub fn cache_publications(publications: &[PublicationIndex]) {
-    let mut cache = PUBLICATIONS_CACHE.write();
+    let mut cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pub_ in publications {
         cache.put(pub_.a_tag.clone(), pub_.clone());
     }
 }
 /// Get a section from cache
 pub fn get_cached_section(a_tag: &str) -> Option<PublicationSection> {
-    SECTIONS_CACHE.read().peek(a_tag).cloned()
+    SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Cache a section
 pub fn cache_section(section: PublicationSection) {
-    SECTIONS_CACHE.write().put(section.a_tag.clone(), section);
+    SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(section.a_tag.clone(), section);
 }
 /// Cache multiple sections
 pub fn cache_sections(sections: &[PublicationSection]) {
-    let mut cache = SECTIONS_CACHE.write();
+    let mut cache = SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for section in sections {
         cache.put(section.a_tag.clone(), section.clone());
     }
 }
 /// Get all cached publications
 pub fn get_all_cached_publications() -> Vec<PublicationIndex> {
-    let cache = PUBLICATIONS_CACHE.read();
+    let cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, p)| p.clone()).collect()
 }
 
 /// Check whether the publication cache currently has any entries without subscribing to updates.
 pub fn has_cached_publications_snapshot() -> bool {
-    !PUBLICATIONS_CACHE.peek().is_empty()
+    !PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 fn filter_publications_by_query(
@@ -319,8 +319,8 @@ fn filter_publications_by_query(
 }
 /// Clear all caches
 pub fn clear_cache() {
-    PUBLICATIONS_CACHE.write().clear();
-    SECTIONS_CACHE.write().clear();
+    PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *ACTIVE_PUBLICATION.write() = None;
     *PUBLICATION_STORE_INITIALIZED.write() = false;
 }

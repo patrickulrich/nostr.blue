@@ -172,7 +172,8 @@ pub async fn delete_snippet(event_id: EventId) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
     crate::stores::code_store::CODE_SNIPPETS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .pop(&event_id.to_hex());
     Ok(())
 }

@@ -38,6 +38,7 @@ pub mod errors;
 pub mod events;
 pub mod fees;
 pub mod history;
+pub mod idb;
 pub mod init;
 pub mod keyset;
 pub mod lightning;

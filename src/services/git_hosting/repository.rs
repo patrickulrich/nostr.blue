@@ -239,7 +239,8 @@ pub async fn delete_repository(coordinate: &Coordinate) -> Result<(), String> {
         coordinate.identifier,
     );
     crate::stores::code_store::CODE_REPOS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .pop(&coord_str);
     Ok(())
 }

@@ -1,0 +1,806 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::stores::nostr_client;
+use crate::stores::signer::{set_signer_with_pubkey, SignerType};
+use dioxus::prelude::*;
+use dioxus::signals::ReadableExt;
+use nostr::key::{Keys, PublicKey};
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+use nostr::nips::nip06::FromMnemonic;
+#[cfg(target_family = "wasm")]
+use nostr_browser_signer::BrowserSigner;
+use nostr::nips::nip19::ToBech32;
+use nostr_connect::client::NostrConnect;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn start_google_sign_in() {
+    use crate::services::cloud_backup;
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::SigningIn;
+
+    let auth = match cloud_backup::google_sign_in().await {
+        Ok(a) => a,
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(e);
+            return;
+        }
+    };
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::CheckingDrive;
+
+    let mut entries = match cloud_backup::list_cloud_backups(&auth).await {
+        Ok(e) => e,
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(e);
+            return;
+        }
+    };
+
+    if !entries.is_empty() {
+        enrich_backup_entries(&mut entries).await;
+    }
+
+    if entries.is_empty() {
+        *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::NoBackup(auth);
+    } else {
+        *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Choose { entries, auth };
+    }
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+async fn enrich_backup_entries(entries: &mut [crate::services::cloud_backup::BackupEntry]) {
+    let npubs: Vec<String> = entries.iter().map(|e| e.npub.clone()).collect();
+
+    let profiles = if crate::stores::nostr_client::get_client().is_some() {
+        crate::stores::profiles::fetch_profiles_batch(npubs.clone())
+            .await
+            .ok()
+    } else {
+        enrich_with_temp_client(&npubs).await
+    };
+
+    if let Some(profiles) = profiles {
+        for entry in entries.iter_mut() {
+            if let Some(profile) = profiles.get(&entry.npub) {
+                let name = profile.get_display_name();
+                let pic = profile.get_avatar_url();
+                if !name.starts_with("npub1") && !name.contains("...") {
+                    entry.display_name = Some(name);
+                }
+                if !pic.contains("dicebear") {
+                    entry.picture = Some(pic);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+async fn enrich_with_temp_client(
+    npubs: &[String],
+) -> Option<std::collections::HashMap<String, crate::stores::profiles::Profile>> {
+    let authors: Vec<nostr::key::PublicKey> = npubs
+        .iter()
+        .filter_map(|npub| nostr::key::PublicKey::parse(npub).ok())
+        .collect();
+    if authors.is_empty() {
+        return None;
+    }
+
+    let indexer_urls = crate::stores::relay::nip65::get_indexer_relay_urls();
+    let relay_urls: Vec<String> = indexer_urls;
+
+    let ephemeral_keys = nostr::key::Keys::generate();
+    let Ok(client) = nostr_client::ephemeral::ephemeral_client(
+        ephemeral_keys,
+        &relay_urls,
+        nostr_sdk::relay::RelayCapabilities::READ,
+    )
+    .await
+    else {
+        return None;
+    };
+    let filter = nostr::filter::Filter::new()
+        .kind(nostr::event::Kind::Metadata)
+        .authors(authors);
+
+    let events = match nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(vec![filter]),
+        nostr_client::FetchProfile::Slow,
+    )
+    .await
+    {
+        Ok(events) => events,
+        Err(e) => {
+            log::warn!("Profile enrichment fetch failed: {}", e);
+            return None;
+        }
+    };
+
+    let mut profiles = std::collections::HashMap::new();
+    for event in events.into_iter() {
+        let pubkey_bech32 = event.pubkey.to_bech32().unwrap_or_else(|_| event.pubkey.to_hex());
+        if let Ok(profile) = crate::stores::profiles::parse_profile_event(&event) {
+            profiles.insert(pubkey_bech32, profile);
+        }
+    }
+
+    Some(profiles)
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn restore_google_backup(file_id: &str, passphrase: &str) {
+    use crate::services::cloud_backup;
+
+    let state = GOOGLE_BACKUP_STATE.read().clone();
+    let auth = match state {
+        cloud_backup::GoogleBackupState::Choose { auth, .. } => auth,
+        _ => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error("Invalid state for restore".to_string());
+            return;
+        }
+    };
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
+
+    match cloud_backup::restore_from_cloud_with_passphrase(file_id, &auth, passphrase).await {
+        Ok(restored) => {
+            if restored.legacy {
+                log::warn!(
+                    "Restored a legacy (passphrase-less) backup; re-encrypt it from \
+                     Settings → Cloud Backup"
+                );
+            }
+            let bundle = restored.bundle;
+            match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
+                .await
+            {
+            Ok(()) => {
+                *GOOGLE_BACKUP_STATE.write() =
+                    cloud_backup::GoogleBackupState::Done { is_new_account: false };
+            }
+                Err(e) => {
+                    *GOOGLE_BACKUP_STATE.write() =
+                        cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                }
+            }
+        }
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Failed to restore: {}", e));
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn import_key_to_google(nsec: &str, passphrase: &str) {
+    use crate::services::cloud_backup;
+
+
+    let state = GOOGLE_BACKUP_STATE.read().clone();
+    let auth = match state {
+        cloud_backup::GoogleBackupState::ImportKey { auth, .. }
+        | cloud_backup::GoogleBackupState::NoBackup(auth) => auth,
+        _ => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error("Invalid state for import".to_string());
+            return;
+        }
+    };
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
+
+    let keys = match nostr::key::Keys::parse(nsec) {
+        Ok(k) => k,
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Invalid nsec: {}", e));
+            return;
+        }
+    };
+    let nsec_hex = keys.secret_key().to_secret_hex();
+
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, passphrase).await
+    {
+        *GOOGLE_BACKUP_STATE.write() =
+            cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
+        return;
+    }
+
+    match store_key_from_google_restore(&nsec_hex, None).await {
+        Ok(()) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Done { is_new_account: false };
+        }
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn create_key_with_google(passphrase: &str) {
+    use crate::services::cloud_backup;
+
+
+    let state = GOOGLE_BACKUP_STATE.read().clone();
+    let auth = match state {
+        cloud_backup::GoogleBackupState::NoBackup(auth)
+        | cloud_backup::GoogleBackupState::Choose { auth, .. } => auth,
+        _ => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
+            return;
+        }
+    };
+
+    let (words, _keys) = match cloud_backup::crypto::generate_mnemonic_and_keys() {
+        Ok(r) => r,
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Mnemonic generation failed: {}", e));
+            return;
+        }
+    };
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::ShowMnemonic {
+        auth,
+        words,
+        acknowledged: false,
+        passphrase: crate::utils::zeroize_string::ZeroizeString(passphrase.to_string()),
+    };
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn confirm_mnemonic_and_create() {
+    use crate::services::cloud_backup;
+
+
+    let state = GOOGLE_BACKUP_STATE.read().clone();
+    let (auth, words, passphrase) = match state {
+        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, passphrase, .. } => {
+            (auth, words, passphrase)
+        }
+        _ => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
+            return;
+        }
+    };
+
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
+
+    let keys = match nostr::key::Keys::from_mnemonic(&words, None) {
+        Ok(k) => k,
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Key derivation failed: {}", e));
+            return;
+        }
+    };
+    let nsec_hex = keys.secret_key().to_secret_hex();
+
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, &passphrase).await
+    {
+        *GOOGLE_BACKUP_STATE.write() =
+            cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
+        return;
+    }
+
+    match store_key_from_google_restore(&nsec_hex, None).await {
+        Ok(()) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Done { is_new_account: true };
+        }
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub fn reset_google_backup_state() {
+
+    *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
+}
+
+
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+async fn store_key_from_google_restore(
+    nsec_hex: &str,
+    nwc_uri: Option<&str>,
+) -> Result<(), String> {
+    let secret_key = nostr::key::SecretKey::from_hex(nsec_hex).map_err(|e| e.to_string())?;
+    let keys = nostr::key::Keys::new(secret_key);
+    let auto_password = crate::services::cloud_backup::crypto::generate_auto_password();
+
+    let ncryptsec = crate::utils::nip49::encrypt_secret_key(keys.secret_key(), &auto_password)
+        .map_err(|e| format!("Encryption failed: {}", e))?;
+
+    let pubkey_str = keys.public_key().to_string();
+    prepare_for_login_transition(&pubkey_str, true).await;
+    crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
+    // S8: the auto password is deliberately NOT persisted. Stored beside
+    // its ncryptsec it decrypts the key without the user — the key is then
+    // effectively plaintext at rest. It lives only in this call frame: the
+    // session runs on `KEYS` below, and the next boot sends a Google-backup
+    // user back through "Sign in with Google" (the unlock prompt's Cancel
+    // returns to the login page) instead of silently resuming.
+    crate::platform::storage::set(STORAGE_KEY_GOOGLE_BACKUP_USER, "true")?;
+    crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
+    crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
+    crate::platform::storage::delete(STORAGE_KEY_NSEC)?;
+
+    if let Some(uri) = nwc_uri {
+        let _ = crate::stores::nwc_store::save_nwc_uri_secure(uri);
+    }
+
+    *KEYS.write() = Some(keys.clone());
+    let signer = SignerType::Keys(keys);
+    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| e.to_string())?;
+    set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    nostr_client::set_signer(signer).await?;
+    write_auth_state(AuthState {
+        pubkey: Some(pubkey_str),
+        is_authenticated: true,
+        login_method: Some(LoginMethod::PrivateKey),
+    });
+    run_post_login_init();
+    Ok(())
+}
+
+/// Cleanly tear down a previous account session when signing into a different
+/// account directly (e.g. from ReadOnly mode or `LoginModal`), and remove stale
+/// unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
+pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google_marker: bool) {
+    if !preserve_google_marker {
+        let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
+    }
+    let prev_account = AUTH_STATE.peek().pubkey.clone();
+    if let Some(ref prev) = prev_account
+        && !prev.eq_ignore_ascii_case(incoming_pubkey_hex) {
+            log::info!(
+                "Transitioning active session from {} to {}; resetting previous account state",
+                prev,
+                incoming_pubkey_hex
+            );
+            let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
+            if let Err(e) = crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await
+            {
+                log::warn!("Failed to clear AI chat history during account switch: {}", e);
+            }
+            supersede_session();
+            crate::stores::notifications::stop_realtime_subscription().await;
+            crate::stores::relay::stop_relay_list_subscription().await;
+            crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+            crate::stores::user_prefs::sidecar::flush_all().await;
+            crate::stores::user_prefs::save::discard_pending();
+            let _ = nostr_client::set_read_only().await;
+            for storage_key in [
+                STORAGE_KEY_NSEC,
+                STORAGE_KEY_NCRYPTSEC,
+                STORAGE_KEY_NPUB,
+                STORAGE_KEY_METHOD,
+                STORAGE_KEY_BUNKER_URI,
+                STORAGE_KEY_APP_KEYS,
+                STORAGE_KEY_SIGNER_PACKAGE,
+                STORAGE_KEY_AUTO_PASSWORD,
+            ] {
+                let _ = crate::platform::storage::delete(storage_key);
+            }
+            let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+            set_bunker_reconnect_error(None);
+            clear_nip46_auth_url();
+            crate::stores::nwc_store::disconnect_nwc(false);
+            crate::stores::mostro::client::unregister_monitors().await;
+            clear_auth();
+            crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
+            crate::stores::signer::clear_signer();
+            crate::stores::account_reset::reset_all_account_state_async().await;
+        }
+}
+
+/// Login with private key (nsec) and encrypt with password (NIP-49)
+///
+/// The nsec will be encrypted with the provided password before storage.
+/// On subsequent logins, the password will be required to decrypt.
+pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
+    log::info!("Logging in with private key...");
+    if let Some(err) = crate::utils::nip49::validate_password(password) {
+        return Err(err);
+    }
+    let keys = Keys::parse(nsec).map_err(|e| format!("Invalid private key: {}", e))?;
+    let pubkey = keys.public_key();
+    let pubkey_str = pubkey.to_hex();
+    let ncryptsec = crate::utils::nip49::encrypt_secret_key(keys.secret_key(), password)
+        .map_err(|e| format!("Encryption failed: {}", e))?;
+    prepare_for_login_transition(&pubkey_str, false).await;
+    // Write credential keys BEFORE `write_auth_state` so `record_active_account`
+    // mirrors this account's ncryptsec rather than missing it or copying a prior
+    // account's ciphertext.
+    crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
+    crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
+    crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
+    let _ = crate::platform::storage::delete(STORAGE_KEY_NSEC);
+    *KEYS.write() = Some(keys.clone());
+    let signer = SignerType::Keys(keys);
+    set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    nostr_client::set_signer(signer).await?;
+    write_auth_state(AuthState {
+        pubkey: Some(pubkey_str.clone()),
+        is_authenticated: true,
+        login_method: Some(LoginMethod::PrivateKey),
+    });
+    log::info!(
+        "Successfully logged in with encrypted key, pubkey: {}",
+        pubkey
+    );
+    run_post_login_init();
+    Ok(())
+}
+/// Login with private key without password (internal use only for session restore)
+pub(super) async fn login_with_keys_internal(keys: Keys) -> Result<(), String> {
+    let pubkey = keys.public_key();
+    let pubkey_str = pubkey.to_string();
+    *KEYS.write() = Some(keys.clone());
+    let signer = SignerType::Keys(keys);
+    set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    nostr_client::set_signer(signer).await?;
+    write_auth_state(AuthState {
+        pubkey: Some(pubkey_str.clone()),
+        is_authenticated: true,
+        login_method: Some(LoginMethod::PrivateKey),
+    });
+    log::info!("Session restored with pubkey: {}", pubkey_str);
+    run_post_login_init();
+    Ok(())
+}
+/// Login with public key only (read-only mode)
+pub async fn login_with_npub(npub: &str) -> Result<(), String> {
+    log::info!("Logging in with public key (read-only)...");
+    let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
+    let pubkey_str = pubkey.to_string();
+    let prev_account = AUTH_STATE.read().pubkey.clone();
+    // Switching sessions (e.g. from a signed-in account to read-only):
+    // invalidate any in-flight post-login pipeline, stop live subscriptions,
+    // flush pending preference snapshots while the old signer is still attached,
+    // clear KEYS and stored secret credentials, and reset all account-scoped
+    // state so nothing from the prior session leaks into read-only mode.
+    supersede_session();
+    crate::stores::notifications::stop_realtime_subscription().await;
+    crate::stores::relay::stop_relay_list_subscription().await;
+    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+    crate::stores::user_prefs::sidecar::flush_all().await;
+    crate::stores::user_prefs::save::discard_pending();
+    nostr_client::set_read_only().await?;
+    for storage_key in [
+        STORAGE_KEY_NSEC,
+        STORAGE_KEY_NCRYPTSEC,
+        STORAGE_KEY_BUNKER_URI,
+        STORAGE_KEY_APP_KEYS,
+        STORAGE_KEY_SIGNER_PACKAGE,
+        STORAGE_KEY_AUTO_PASSWORD,
+        STORAGE_KEY_GOOGLE_BACKUP_USER,
+    ] {
+        let _ = crate::platform::storage::delete(storage_key);
+    }
+    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+    set_bunker_reconnect_error(None);
+    clear_nip46_auth_url();
+    crate::stores::nwc_store::disconnect_nwc(false);
+    crate::stores::mostro::client::unregister_monitors().await;
+    clear_auth();
+    crate::stores::account_reset::reset_all_account_state(prev_account.as_deref());
+    crate::stores::signer::clear_signer();
+    crate::stores::account_reset::reset_all_account_state_async().await;
+    write_auth_state(AuthState {
+        pubkey: Some(pubkey_str.clone()),
+        is_authenticated: false,
+        login_method: Some(LoginMethod::ReadOnly),
+    });
+    crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
+    crate::platform::storage::set(STORAGE_KEY_METHOD, "read_only")?;
+    log::info!("Loaded read-only mode with pubkey: {}", pubkey_str);
+    if let Some(client) = nostr_client::get_client() {
+        let client_for_relays = client.clone();
+        let generation = session_generation();
+        dioxus::prelude::spawn(async move {
+            if !session_current(generation) {
+                return;
+            }
+            if let Err(e) = crate::stores::relay::nip65::init_read_only_relay_lists(
+                pubkey,
+                client_for_relays,
+            )
+            .await
+            {
+                log::debug!("Read-only: failed to load NIP-65 relay list ({})", e);
+            }
+        });
+        match crate::utils::sdk_compat::db_contact_profiles(&client, pubkey).await {
+            Ok(db_contacts) => {
+                let mut inserted = 0u32;
+                crate::stores::profiles::PROFILE_CACHE.with_mut(|cache| {
+                    for (contact_pk, metadata, created_at) in &db_contacts {
+                        let pk_hex = contact_pk.to_hex();
+                        if cache.peek(&pk_hex).is_some() {
+                            continue;
+                        }
+                        let mut profile = crate::stores::profiles::metadata_to_profile(
+                            pk_hex.clone(),
+                            metadata,
+                        );
+                        // Stamp the source event's created_at so
+                        // `needs_revalidation` anchors on the snapshot's
+                        // DATA age, not this insertion moment (see
+                        // `warmup_profiles_from_db`).
+                        profile.event_created_at = *created_at;
+                        cache.put(pk_hex, profile);
+                        inserted += 1;
+                    }
+                });
+                log::info!(
+                    "Read-only: loaded {}/{} profiles from SDK database",
+                    inserted,
+                    db_contacts.len()
+                );
+            }
+            Err(e) => {
+                log::debug!("Read-only: no contacts in SDK database ({})", e);
+            }
+        }
+    }
+    Ok(())
+}
+/// Login with NIP-07 browser extension (official implementation)
+pub async fn login_with_browser_extension() -> Result<(), String> {
+    #[cfg(target_family = "wasm")]
+    {
+        log::info!("Attempting browser extension login...");
+        let browser_signer = BrowserSigner::new()
+            .map_err(|e| format!("Failed to initialize browser signer: {}", e))?;
+        let signer = SignerType::BrowserExtension(Arc::new(browser_signer));
+        let pubkey = signer
+            .public_key()
+            .await
+            .map_err(|e| format!("Failed to get public key from extension: {}", e))?;
+        let pubkey_str = pubkey.to_hex();
+        prepare_for_login_transition(&pubkey_str, false).await;
+        crate::platform::storage::set(STORAGE_KEY_METHOD, "extension")?;
+        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
+        set_signer_with_pubkey(signer.clone(), pubkey).await?;
+        nostr_client::set_signer(signer).await?;
+        write_auth_state(AuthState {
+            pubkey: Some(pubkey_str.clone()),
+            is_authenticated: true,
+            login_method: Some(LoginMethod::BrowserExtension),
+        });
+        log::info!(
+            "Successfully logged in via browser extension with pubkey: {}",
+            pubkey_str
+        );
+        run_post_login_init();
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Err("Browser extension login is only available in browser".to_string())
+    }
+}
+/// Check if browser extension (NIP-07) is available
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+pub fn is_browser_extension_available() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        BrowserSigner::new().is_ok()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        false
+    }
+}
+
+/// Result of the auto-detection flow for Android signer login.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub enum AndroidSignerAutoResult {
+    /// Successfully logged in; contains the signer package name.
+    LoggedIn(String),
+    /// An error occurred during auto-detection.
+    Error(String),
+}
+
+/// Check if an Android signer (NIP-55) is available
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+pub fn is_android_signer_available() -> bool {
+    #[cfg(feature = "mobile_platform")]
+    {
+        crate::platform::Nip55Signer::is_signer_installed()
+    }
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        false
+    }
+}
+/// Login with Android signer (NIP-55)
+///
+/// `npub` can be bech32 npub or hex public key.
+/// `signer_package` overrides the default Amber package if provided.
+#[cfg(feature = "mobile_platform")]
+pub async fn login_with_android_signer(
+    npub: &str,
+    signer_package: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(feature = "mobile_platform")]
+    {
+        use crate::platform::Nip55Signer;
+
+        log::info!("Attempting Android signer login...");
+
+        let public_key =
+            PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
+        let pubkey_hex = public_key.to_hex();
+
+        let package = signer_package
+            .unwrap_or_else(|| Nip55Signer::default_package())
+            .to_string();
+        prepare_for_login_transition(&pubkey_hex, false).await;
+        // Write signer package & storage keys BEFORE `write_auth_state` so
+        // `record_active_account` snapshots the right package for this account.
+        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_hex)?;
+        crate::platform::storage::set(STORAGE_KEY_METHOD, "android_signer")?;
+        crate::platform::storage::set(STORAGE_KEY_SIGNER_PACKAGE, &package)?;
+
+        let signer = Nip55Signer::new(public_key, package.clone());
+        let signer_type = SignerType::AndroidSigner(Arc::new(signer));
+
+        set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+        nostr_client::set_signer(signer_type).await?;
+
+        write_auth_state(AuthState {
+            pubkey: Some(pubkey_hex.clone()),
+            is_authenticated: true,
+            login_method: Some(LoginMethod::AndroidSigner),
+        });
+
+        log::info!(
+            "Successfully logged in via Android signer with pubkey: {}",
+            pubkey_hex
+        );
+        run_post_login_init();
+        Ok(())
+    }
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        let _ = (npub, signer_package);
+        Err("Android signer is only available on mobile".to_string())
+    }
+}
+
+/// Auto-detect and login with Android signer (NIP-55)
+///
+/// Implements a 3-phase detection flow with automatic polling:
+/// 1. **Poll**: Check for pending Intent result from a previous launch
+/// 2. **ContentResolver**: Try to get pubkey from already-approved signers
+/// 3. **Intent**: Launch get_public_key Intent, then auto-poll until the user
+///    approves in the signer app and returns. No manual confirmation needed.
+#[cfg(feature = "mobile_platform")]
+pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult, String> {
+    use crate::platform::{IntentPollResult, Nip55Signer};
+
+    async fn poll_until_login() -> Result<AndroidSignerAutoResult, String> {
+        use crate::platform::{IntentPollResult, Nip55Signer};
+
+        const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+        const LOGIN_POLL_TIMEOUT: Duration = Duration::from_secs(120);
+
+        let start = instant::Instant::now();
+        loop {
+            crate::platform::timer::sleep(LOGIN_POLL_INTERVAL).await;
+            match Nip55Signer::poll_intent_result() {
+                IntentPollResult::Ready { pubkey, package } => {
+                    let pubkey_hex = pubkey.to_hex();
+                    log::info!("NIP-55 auto-poll: got result from {}: {}", package, pubkey_hex);
+                    Nip55Signer::clear_pending_result();
+                    login_with_android_signer(&pubkey_hex, Some(&package)).await?;
+                    return Ok(AndroidSignerAutoResult::LoggedIn(package));
+                }
+                IntentPollResult::Error(e) => {
+                    log::warn!("NIP-55 auto-poll: error: {}", e);
+                    Nip55Signer::clear_pending_result();
+                    return Ok(AndroidSignerAutoResult::Error(e));
+                }
+                IntentPollResult::InFlight | IntentPollResult::None => {
+                    if start.elapsed() >= LOGIN_POLL_TIMEOUT {
+                        log::warn!("NIP-55 auto-poll: timed out after {:?}", LOGIN_POLL_TIMEOUT);
+                        Nip55Signer::clear_pending_result();
+                        return Ok(AndroidSignerAutoResult::Error(
+                            "Timed out waiting for signer approval".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    log::info!("NIP-55 auto-detect: starting 3-phase flow");
+
+    // Phase 1: Poll for pending Intent result from previous launch
+    log::info!("NIP-55 auto-detect: phase 1 — polling for pending Intent result");
+    match Nip55Signer::poll_intent_result() {
+        IntentPollResult::Ready { pubkey, package } => {
+            let pubkey_hex = pubkey.to_hex();
+            log::info!(
+                "NIP-55 auto-detect: found pending result from {}: {}",
+                package,
+                pubkey_hex
+            );
+            Nip55Signer::clear_pending_result();
+            login_with_android_signer(&pubkey_hex, Some(&package)).await?;
+            return Ok(AndroidSignerAutoResult::LoggedIn(package));
+        }
+        IntentPollResult::InFlight => {
+            log::info!("NIP-55 auto-detect: Intent still in flight, auto-polling");
+            return poll_until_login().await;
+        }
+        IntentPollResult::Error(e) => {
+            log::warn!("NIP-55 auto-detect: previous Intent error: {}", e);
+            Nip55Signer::clear_pending_result();
+        }
+        IntentPollResult::None => {
+            log::debug!("NIP-55 auto-detect: no pending Intent result");
+        }
+    }
+
+    // Phase 2: Try ContentResolver for already-approved signers
+    log::info!("NIP-55 auto-detect: phase 2 — trying ContentResolver");
+    let packages = Nip55Signer::get_signer_packages();
+    if packages.is_empty() {
+        return Err("No NIP-55 signer apps installed".to_string());
+    }
+
+    for package in &packages {
+        log::info!("NIP-55 auto-detect: trying ContentResolver for {}", package);
+        if let Some(pubkey) = Nip55Signer::request_public_key(package) {
+            let pubkey_hex = pubkey.to_hex();
+            log::info!(
+                "NIP-55 auto-detect: ContentResolver success from {}: {}",
+                package,
+                pubkey_hex
+            );
+            login_with_android_signer(&pubkey_hex, Some(package)).await?;
+            return Ok(AndroidSignerAutoResult::LoggedIn(package.clone()));
+        }
+    }
+
+    // Phase 3: Launch Intent for first-time approval, then auto-poll
+    log::info!("NIP-55 auto-detect: phase 3 — launching get_public_key Intent");
+    match Nip55Signer::launch_get_public_key() {
+        Ok(_) => {
+            log::info!("NIP-55 auto-detect: Intent launched, auto-polling for result");
+            poll_until_login().await
+        }
+        Err(e) => {
+            log::error!("NIP-55 auto-detect: failed to launch Intent: {}", e);
+            Ok(AndroidSignerAutoResult::Error(e))
+        }
+    }
+}
+
+/// Auto-detect and login with Android signer (NIP-55) — non-mobile stub.
+#[cfg(not(feature = "mobile_platform"))]
+#[allow(dead_code)]
+pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult, String> {
+    Err("Android signer is only available on mobile".to_string())
+}
+

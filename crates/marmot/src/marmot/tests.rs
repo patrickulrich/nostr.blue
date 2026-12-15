@@ -1,0 +1,511 @@
+use super::groups::extract_basic_credential_identity;
+use super::*;
+use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag, UnsignedEvent};
+use nostr::key::Keys;
+use openmls_traits::OpenMlsProvider;
+use std::collections::BTreeSet;
+use tls_codec::Serialize as TlsSerializeTrait;
+
+fn sign_builder(builder: EventBuilder, keys: &Keys) -> Event {
+    builder.finalize(keys).expect("sign event")
+}
+
+fn sign_unsigned(unsigned: UnsignedEvent, keys: &Keys) -> Event {
+    use nostr::event::SignEvent;
+    keys.sign_event(unsigned).expect("sign unsigned event")
+}
+
+fn init_signed_engine(keys: &Keys, now: u64) -> MarmotEngine {
+    let mut engine = MarmotEngine::new(keys.public_key().to_hex()).unwrap();
+    let req = engine.account_identity_proof_request(now).unwrap();
+    let signed = sign_unsigned(req, keys);
+    engine.set_signed_account_identity_proof(&signed).unwrap();
+    engine
+}
+
+#[test]
+fn quic_varint_and_app_component_codecs_roundtrip() {
+    for v in [0u64, 1, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824] {
+        let mut buf = Vec::new();
+        encode_quic_varint(v, &mut buf).unwrap();
+        let (dec, used) = decode_quic_varint(&buf).unwrap();
+        assert_eq!(dec, v);
+        assert_eq!(used, buf.len());
+    }
+    // Non-canonical 2-byte encoding of 5 must be rejected
+    assert!(decode_quic_varint(&[0x40, 0x05]).is_err());
+
+    let ids: BTreeSet<u16> = [0x8001, 0x8003, 0x8004, 0x8009].into_iter().collect();
+    let comp_bytes = encode_components_list(&ids);
+    assert_eq!(decode_components_list(&comp_bytes).unwrap(), ids);
+
+    let prof = encode_group_profile_v1("MLS Squad", "Private room").unwrap();
+    assert_eq!(
+        decode_group_profile_v1(&prof).unwrap(),
+        ("MLS Squad".to_string(), "Private room".to_string())
+    );
+
+    let a = Keys::generate().public_key().to_bytes();
+    let b = Keys::generate().public_key().to_bytes();
+    let admins = encode_admin_policy_v1(&[b, a, a]).unwrap();
+    let dec_admins = decode_admin_policy_v1(&admins).unwrap();
+    assert_eq!(dec_admins.len(), 2);
+    assert!(dec_admins[0] < dec_admins[1]);
+
+    let gid = [0x42u8; 32];
+    let routing = encode_nostr_routing_v1(
+        gid,
+        &[
+            "wss://relay.b.example".to_string(),
+            "wss://relay.a.example".to_string(),
+            "wss://relay.a.example".to_string(),
+        ],
+    )
+    .unwrap();
+    let (dec_gid, dec_relays) = decode_nostr_routing_v1(&routing).unwrap();
+    assert_eq!(dec_gid, gid);
+    assert_eq!(
+        dec_relays,
+        vec!["wss://relay.a.example", "wss://relay.b.example"]
+    );
+
+    assert_eq!(
+        decode_group_lifecycle_v1(&encode_group_lifecycle_v1(GroupLifecycle::Active)).unwrap(),
+        GroupLifecycle::Active
+    );
+    assert_eq!(
+        decode_group_lifecycle_v1(&encode_group_lifecycle_v1(GroupLifecycle::Disbanded))
+            .unwrap(),
+        GroupLifecycle::Disbanded
+    );
+}
+
+#[test]
+fn account_identity_proof_v2_is_104_bytes_and_rejects_forgery() {
+    let alice = Keys::generate();
+    let mallory = Keys::generate();
+    let leaf_sig_pk = vec![0x77u8; 32];
+    let now = 1_770_000_000;
+
+    let req = build_account_identity_proof_event(alice.public_key(), &leaf_sig_pk, now).unwrap();
+    assert_eq!(req.kind.as_u16(), KIND_ACCOUNT_IDENTITY_PROOF);
+    assert_eq!(req.content, ACCOUNT_IDENTITY_PROOF_CONTENT);
+    let signed = sign_unsigned(req, &alice);
+    let proof = encode_account_identity_proof_v2(&signed, &leaf_sig_pk).unwrap();
+    assert_eq!(proof.len(), 104);
+
+    let verified_ts =
+        verify_account_identity_proof_v2(&proof, &alice.public_key().to_bytes(), &leaf_sig_pk)
+            .unwrap();
+    assert_eq!(verified_ts, now);
+
+    // Wrong account pubkey or wrong leaf key must fail
+    assert!(verify_account_identity_proof_v2(
+        &proof,
+        &mallory.public_key().to_bytes(),
+        &leaf_sig_pk
+    )
+    .is_err());
+    assert!(verify_account_identity_proof_v2(
+        &proof,
+        &alice.public_key().to_bytes(),
+        &[0x88u8; 32]
+    )
+    .is_err());
+}
+
+#[test]
+fn marmot_group_data_legacy_tls_roundtrip() {
+    let alice = Keys::generate().public_key().to_hex();
+    let data = MarmotGroupData {
+        version: 1,
+        nostr_group_id: [0xAB; 32],
+        name: "Core Devs".to_string(),
+        description: "Encrypted MLS room".to_string(),
+        admin_pubkeys: vec![alice],
+        relays: vec!["wss://relay.damus.io".to_string()],
+        lifecycle: GroupLifecycle::Active,
+        encrypted_media_v2: false,
+    };
+    let encoded = data.encode_tls().expect("encode tls");
+    let decoded = MarmotGroupData::decode_tls(&encoded).expect("decode tls");
+    assert_eq!(decoded, data);
+}
+
+#[test]
+fn full_current_profile_lifecycle_roundtrip() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let charlie_keys = Keys::generate();
+    let now = 1_770_000_000;
+
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+    let mut charlie = init_signed_engine(&charlie_keys, now);
+
+    // 1. Bob & Charlie publish current-profile kind-30443 KeyPackages
+    let (bob_kp_builder, _kp_ref) = bob.create_key_package_event("slot-bob", now).unwrap();
+    let bob_kp_event = sign_builder(bob_kp_builder, &bob_keys);
+    assert_eq!(bob_kp_event.kind.as_u16(), KIND_KEY_PACKAGE);
+    // Verify exact current-profile tag shape (no `encoding`, no `relays`, has `mls_proposals` + `app_components`)
+    assert!(!bob_kp_event
+        .tags
+        .iter()
+        .any(|t| matches!(t.as_slice().first().map(String::as_str), Some("encoding" | "relays"))));
+    assert!(bob_kp_event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().map(String::as_str) == Some("mls_proposals")));
+    assert!(bob_kp_event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().map(String::as_str) == Some("app_components")));
+
+    let (charlie_kp_builder, _) = charlie
+        .create_key_package_event("slot-charlie", now)
+        .unwrap();
+    let charlie_kp_event = sign_builder(charlie_kp_builder, &charlie_keys);
+
+    // 2. Alice creates a current-profile group (AppDataDictionary 0x0006)
+    let group = alice
+        .create_group(
+            "Marmot Squad".to_string(),
+            "Forward-secret chat".to_string(),
+            vec!["wss://relay.example".to_string()],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(group.epoch, 0);
+    assert!(group.encrypted_media_v2);
+    assert_eq!(group.lifecycle, GroupLifecycle::Active);
+    assert_eq!(group.members, vec![alice_keys.public_key().to_hex()]);
+
+    // 3. Publish-before-apply abort check: stage an add, abort it, verify epoch stays 0!
+    let _aborted = alice
+        .stage_add_member(&group.mls_group_id_hex, &bob_kp_event, now + 1)
+        .unwrap();
+    alice.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+    assert_eq!(alice.group_summary(&group.mls_group_id_hex).unwrap().epoch, 0);
+
+    // 4. Stage & commit adding Bob -> strict Welcome (`e` ONLY, never both `e` & `i`)
+    let bundle = alice
+        .stage_add_member(&group.mls_group_id_hex, &bob_kp_event, now + 2)
+        .unwrap();
+    assert!(validate_kind_444_welcome_tags(&bundle.welcome_rumor_444).is_ok());
+    assert!(!bundle
+        .welcome_rumor_444
+        .tags
+        .iter()
+        .any(|t| matches!(t.as_slice().first().map(String::as_str), Some("i" | "encoding"))));
+    let updated = alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert_eq!(updated.epoch, 1);
+
+    // 5. Bob joins from Welcome
+    let bob_group = bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+    assert_eq!(bob_group.mls_group_id_hex, group.mls_group_id_hex);
+    assert_eq!(bob_group.nostr_group_id_hex, group.nostr_group_id_hex);
+    assert_eq!(bob_group.name, "Marmot Squad");
+    assert_eq!(bob_group.epoch, 1);
+    assert_eq!(bob_group.members.len(), 2);
+
+    // 6. Alice sends a kind-9 message in epoch 1 (delayed), then rotates to epoch 2!
+    let (delayed_ep1_msg, local_msg1) = alice
+        .encrypt_group_message(&group.mls_group_id_hex, "Delayed epoch-1 msg", now + 3)
+        .unwrap();
+    assert_eq!(delayed_ep1_msg.created_at.as_secs(), now + 3);
+    assert_eq!(local_msg1.kind, KIND_INNER_CHAT_RUMOR);
+
+    // Rotate to epoch 2 and apply on Bob FIRST
+    let (rot_commit, new_ep) = alice
+        .stage_self_update(&group.mls_group_id_hex, now + 4)
+        .unwrap();
+    assert_eq!(new_ep, 2);
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    match bob.process_group_event(&rot_commit).unwrap() {
+        MarmotProcessedEvent::EpochAdvanced { new_epoch, .. } => assert_eq!(new_epoch, 2),
+        other => panic!("expected EpochAdvanced, got {other:?}"),
+    }
+
+    // Bob STILL decrypts the delayed epoch-1 message thanks to max_past_epochs + retained exporter keys!
+    match bob.process_group_event(&delayed_ep1_msg).unwrap() {
+        MarmotProcessedEvent::ApplicationMessage(dec) => {
+            assert_eq!(dec.event_id, local_msg1.event_id);
+            assert_eq!(dec.content, "Delayed epoch-1 msg");
+            assert_eq!(dec.epoch, 1);
+        }
+        other => panic!("expected delayed ApplicationMessage, got {other:?}"),
+    }
+
+    // 7. Snapshot v2 roundtrip preserves proof + retained keys
+    let snap = bob.export_snapshot().unwrap();
+    let mut bob_reloaded = MarmotEngine::import_snapshot(&snap).unwrap();
+    assert!(bob_reloaded.has_account_identity_proof());
+
+    // 8. Admin metadata edit (AppDataUpdate 0x8001) propagates to Bob
+    let (meta_commit, _) = alice
+        .stage_update_group_metadata(
+            &group.mls_group_id_hex,
+            Some("Renamed Squad".to_string()),
+            None,
+            None,
+            None,
+            false,
+            now + 5,
+        )
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    bob_reloaded.process_group_event(&meta_commit).unwrap();
+    assert_eq!(
+        bob_reloaded
+            .group_summary(&group.mls_group_id_hex)
+            .unwrap()
+            .name,
+        "Renamed Squad"
+    );
+
+    // 9. Add Charlie, then Bob leaves via SelfRemove (works because PURE_PLAINTEXT_WIRE_FORMAT_POLICY!)
+    let bundle_c = alice
+        .add_member(&group.mls_group_id_hex, &charlie_kp_event, now + 6)
+        .unwrap();
+    bob_reloaded
+        .process_group_event(&bundle_c.commit_event_445)
+        .unwrap();
+    let _ = charlie
+        .join_from_welcome(&bundle_c.welcome_rumor_444)
+        .unwrap();
+
+    let bob_self_remove = bob_reloaded
+        .create_self_remove(&group.mls_group_id_hex, now + 7)
+        .unwrap();
+    match alice.process_group_event(&bob_self_remove).unwrap() {
+        MarmotProcessedEvent::ProposalQueued { .. } => {}
+        other => panic!("expected ProposalQueued for SelfRemove, got {other:?}"),
+    }
+
+    // 10. Admin removes Charlie, then disbands group (`0x800c`)
+    let (remove_c, _) = alice
+        .stage_remove_member(
+            &group.mls_group_id_hex,
+            &charlie_keys.public_key().to_hex(),
+            now + 8,
+        )
+        .unwrap();
+    let after_rm = alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert!(!after_rm.members.contains(&charlie_keys.public_key().to_hex()));
+    let _ = remove_c;
+
+    let (_disband_commit, _) = alice
+        .stage_update_group_metadata(
+            &group.mls_group_id_hex,
+            None,
+            None,
+            None,
+            None,
+            true,
+            now + 9,
+        )
+        .unwrap();
+    let disbanded = alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert_eq!(disbanded.lifecycle, GroupLifecycle::Disbanded);
+    assert!(alice
+        .encrypt_group_message(&group.mls_group_id_hex, "blocked", now + 10)
+        .is_err());
+}
+
+#[test]
+fn strict_validation_rejects_malformed_welcome_and_inner_app_event() {
+    let sender = Keys::generate();
+    let mut bad_welcome = EventBuilder::new(Kind::Custom(KIND_WELCOME_RUMOR), "AAAA")
+        .tag(Tag::custom("e", ["a".repeat(64)]))
+        .tag(Tag::custom("i", ["b".repeat(64)]))
+        .finalize_unsigned(sender.public_key());
+    bad_welcome.ensure_id();
+    assert!(validate_kind_444_welcome_tags(&bad_welcome).is_err());
+
+    // Inner MarmotAppEvent MUST reject `sig` / unknown fields and missing `id`
+    let with_sig = r#"{"id":"0000000000000000000000000000000000000000000000000000000000000000","pubkey":"0000000000000000000000000000000000000000000000000000000000000000","created_at":1,"kind":9,"tags":[],"content":"hi","sig":"00"}"#;
+    assert!(serde_json::from_str::<MarmotAppEvent>(with_sig).is_err());
+
+    let missing_id = r#"{"pubkey":"0000000000000000000000000000000000000000000000000000000000000000","created_at":1,"kind":9,"tags":[],"content":"hi"}"#;
+    assert!(serde_json::from_str::<MarmotAppEvent>(missing_id).is_err());
+
+    // Forged KeyPackage impersonation MUST fail
+    let alice = init_signed_engine(&sender, 1_770_000_000);
+    let mallory = Keys::generate();
+    let (kp_b, _) = alice.create_key_package_event("default", 1_770_000_000).unwrap();
+    let forged = sign_builder(kp_b, &mallory);
+    assert!(alice.parse_and_validate_key_package(&forged).is_err());
+
+    // Local at-rest blob encryption binds AAD to the storage key
+    let mk = [0x33u8; 32];
+    let sealed = seal_local_blob(&mk, "slot-a", "top secret mls history").unwrap();
+    assert!(sealed.starts_with(LOCAL_BLOB_PREFIX));
+    assert_eq!(
+        open_local_blob(&mk, "slot-a", &sealed).unwrap(),
+        "top secret mls history"
+    );
+    assert!(open_local_blob(&mk, "slot-b", &sealed).is_err());
+    assert!(open_local_blob(&[0x44u8; 32], "slot-a", &sealed).is_err());
+}
+
+#[test]
+fn incoming_commits_enforce_admin_auth_and_allow_non_admin_self_update_and_self_remove() {
+    let now = 1_770_000_000;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let charlie_keys = Keys::generate();
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+    let charlie = init_signed_engine(&charlie_keys, now);
+
+    let group = alice
+        .create_group(
+            "Authz Group".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let (bob_kp_b, _) = bob.create_key_package_event("default", now + 1).unwrap();
+    let bob_kp_ev = sign_builder(bob_kp_b, &bob_keys);
+    let bundle = alice
+        .add_member(&group.mls_group_id_hex, &bob_kp_ev, now + 2)
+        .unwrap();
+    bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+
+    // 1. Non-admin Bob CAN perform a PCS SelfUpdate commit (carrying valid 0x8009 leaf).
+    let (bob_self_update, _) = bob
+        .self_update(&group.mls_group_id_hex, now + 3)
+        .unwrap();
+    let res = alice.process_group_event(&bob_self_update).unwrap();
+    assert!(matches!(res, MarmotProcessedEvent::EpochAdvanced { .. }));
+
+    // 2. Non-admin Bob tries to craft a forged MLS Remove commit kicking admin Alice.
+    let forged_remove = {
+        let mut bob_group = bob.load_group(&group.mls_group_id_hex).unwrap();
+        let pre_key = bob.export_group_event_key(&bob_group).unwrap();
+        let alice_leaf = bob_group
+            .members()
+            .find(|m| {
+                extract_basic_credential_identity(&m.credential)
+                    .is_ok_and(|id| id == alice_keys.public_key().to_hex())
+            })
+            .unwrap()
+            .index;
+        let commit_bundle = bob_group
+            .commit_builder()
+            .propose_removals(vec![alice_leaf])
+            .load_psks(bob.provider.storage())
+            .unwrap()
+            .build(
+                bob.provider.rand(),
+                bob.provider.crypto(),
+                &bob.signer,
+                |_| true,
+            )
+            .unwrap()
+            .stage_commit(&bob.provider)
+            .unwrap();
+        let bytes = commit_bundle.into_commit().tls_serialize_detached().unwrap();
+        bob.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+        bob.seal_kind_445(&group.nostr_group_id_hex, &pre_key, &bytes, now + 4)
+            .unwrap()
+    };
+    let err = alice.process_group_event(&forged_remove).unwrap_err();
+    assert!(
+        err.contains("non-admin"),
+        "expected non-admin rejection, got: {err}"
+    );
+
+    // 3. Non-admin Bob tries to craft a forged MLS Add commit adding Charlie.
+    let (charlie_kp_b, _) = charlie
+        .create_key_package_event("default", now + 4)
+        .unwrap();
+    let charlie_kp_ev = sign_builder(charlie_kp_b, &charlie_keys);
+    let (charlie_kp, _) = alice.parse_and_validate_key_package(&charlie_kp_ev).unwrap();
+    let forged_add = {
+        let mut bob_group = bob.load_group(&group.mls_group_id_hex).unwrap();
+        let pre_key = bob.export_group_event_key(&bob_group).unwrap();
+        let (commit_out, _, _) = bob_group
+            .add_members(&bob.provider, &bob.signer, &[charlie_kp])
+            .unwrap();
+        let bytes = commit_out.tls_serialize_detached().unwrap();
+        bob.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+        bob.seal_kind_445(&group.nostr_group_id_hex, &pre_key, &bytes, now + 5)
+            .unwrap()
+    };
+    let err = alice.process_group_event(&forged_add).unwrap_err();
+    assert!(
+        err.contains("non-admin"),
+        "expected non-admin Add rejection, got: {err}"
+    );
+
+    // 4. Non-admin Bob CAN send a SelfRemove proposal, and Alice accepts & queues it.
+    let self_rm = bob
+        .create_self_remove(&group.mls_group_id_hex, now + 6)
+        .unwrap();
+    let queued = alice.process_group_event(&self_rm).unwrap();
+    assert!(matches!(queued, MarmotProcessedEvent::ProposalQueued { .. }));
+
+    // 5. When admin Alice removes Bob, Bob's engine evicts the group from group_index.
+    let (rm_bob_commit, _) = alice
+        .stage_remove_member(
+            &group.mls_group_id_hex,
+            &bob_keys.public_key().to_hex(),
+            now + 7,
+        )
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    let bob_res = bob.process_group_event(&rm_bob_commit).unwrap();
+    assert!(matches!(bob_res, MarmotProcessedEvent::EpochAdvanced { .. }));
+    assert!(
+        bob.list_groups().is_empty(),
+        "removed member must evict inactive group from group_index"
+    );
+}
+
+#[test]
+fn incoming_welcome_rejects_missing_or_forged_0x8009_proof() {
+    let now = 1_770_000_000;
+    let victim_keys = Keys::generate();
+    let attacker_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let mut bob = init_signed_engine(&bob_keys, now);
+
+    // Attacker builds an engine claiming victim_keys' Nostr pubkey with a forged/wrong 0x8009 proof.
+    let mut forged_attacker = MarmotEngine::new(victim_keys.public_key().to_hex()).unwrap();
+    let fake_req = forged_attacker.account_identity_proof_request(now).unwrap();
+    // Sign with attacker_keys instead of victim_keys, then stuff wrong pubkey bytes.
+    let attacker_sig = sign_unsigned(
+        EventBuilder::new(Kind::Custom(KIND_ACCOUNT_IDENTITY_PROOF), "fake")
+            .finalize_unsigned(attacker_keys.public_key()),
+        &attacker_keys,
+    );
+    let mut bogus_proof = Vec::with_capacity(104);
+    bogus_proof.extend_from_slice(&victim_keys.public_key().to_bytes());
+    bogus_proof.extend_from_slice(&now.to_be_bytes());
+    bogus_proof.extend_from_slice(&attacker_sig.sig.to_bytes());
+    let _ = fake_req;
+    forged_attacker.account_identity_proof_v2 = Some(bogus_proof);
+
+    let group = forged_attacker
+        .create_group(
+            "Impersonated".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let (bob_kp_b, _) = bob.create_key_package_event("default", now + 1).unwrap();
+    let bob_kp_ev = sign_builder(bob_kp_b, &bob_keys);
+    let bundle = forged_attacker
+        .add_member(&group.mls_group_id_hex, &bob_kp_ev, now + 2)
+        .unwrap();
+
+    let err = bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap_err();
+    assert!(
+        err.contains("0x8009"),
+        "expected 0x8009 rejection on forged Welcome, got: {err}"
+    );
+    assert!(bob.list_groups().is_empty());
+}

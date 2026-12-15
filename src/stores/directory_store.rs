@@ -159,11 +159,11 @@ impl DriveTree {
     }
 }
 /// Drive cache (keyed by a_tag)
-pub static DRIVES_CACHE: GlobalSignal<LruCache<String, DriveEvent>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(DRIVE_CACHE_SIZE).unwrap()));
+pub static DRIVES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, DriveEvent>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(DRIVE_CACHE_SIZE).unwrap())));
 /// Directory cache (keyed by a_tag)
-pub static DIRECTORIES_CACHE: GlobalSignal<LruCache<String, DirectoryEvent>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(DIRECTORY_CACHE_SIZE).unwrap()));
+pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, DirectoryEvent>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(DIRECTORY_CACHE_SIZE).unwrap())));
 /// Active drive tree
 pub static ACTIVE_DRIVE: GlobalSignal<Option<DriveTree>> = GlobalSignal::new(|| None);
 /// Current path (for breadcrumb navigation)
@@ -175,11 +175,11 @@ pub static LOADING_DIRECTORY: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static DIRECTORY_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a drive from cache
 pub fn get_cached_drive(a_tag: &str) -> Option<DriveEvent> {
-    DRIVES_CACHE.read().peek(a_tag).cloned()
+    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Get a drive by naddr
 pub fn get_cached_drive_by_naddr(naddr: &str) -> Option<DriveEvent> {
-    let cache = DRIVES_CACHE.read();
+    let cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, d)| d.naddr == naddr)
@@ -187,41 +187,41 @@ pub fn get_cached_drive_by_naddr(naddr: &str) -> Option<DriveEvent> {
 }
 /// Cache a drive
 pub fn cache_drive(drive: DriveEvent) {
-    DRIVES_CACHE.write().put(drive.a_tag.clone(), drive);
+    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(drive.a_tag.clone(), drive);
 }
 /// Cache multiple drives
 pub fn cache_drives(drives: &[DriveEvent]) {
-    let mut cache = DRIVES_CACHE.write();
+    let mut cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for drive in drives {
         cache.put(drive.a_tag.clone(), drive.clone());
     }
 }
 /// Get a directory from cache
 pub fn get_cached_directory(a_tag: &str) -> Option<DirectoryEvent> {
-    DIRECTORIES_CACHE.read().peek(a_tag).cloned()
+    DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
 /// Cache a directory
 pub fn cache_directory(directory: DirectoryEvent) {
     DIRECTORIES_CACHE
-        .write()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .put(directory.a_tag.clone(), directory);
 }
 /// Cache multiple directories
 pub fn cache_directories(directories: &[DirectoryEvent]) {
-    let mut cache = DIRECTORIES_CACHE.write();
+    let mut cache = DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for dir in directories {
         cache.put(dir.a_tag.clone(), dir.clone());
     }
 }
 /// Get all cached drives
 pub fn get_all_cached_drives() -> Vec<DriveEvent> {
-    let cache = DRIVES_CACHE.read();
+    let cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, d)| d.clone()).collect()
 }
 /// Clear all caches
 pub fn clear_cache() {
-    DRIVES_CACHE.write().clear();
-    DIRECTORIES_CACHE.write().clear();
+    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *ACTIVE_DRIVE.write() = None;
     *CURRENT_PATH.write() = Vec::new();
     *DIRECTORY_STORE_INITIALIZED.write() = false;
