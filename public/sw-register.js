@@ -39,8 +39,11 @@ if ('serviceWorker' in navigator) {
                 })
                 .catch(err => console.error('[PWA] Service Worker registration failed:', err));
 
-            // Auto-reload when new service worker takes control
+            // Auto-reload once when a new service worker takes control
+            let reloading = false;
             navigator.serviceWorker.addEventListener('controllerchange', () => {
+                if (reloading) return;
+                reloading = true;
                 console.log('[PWA] Controller changed, reloading for update...');
                 window.location.reload();
             });

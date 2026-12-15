@@ -1,6 +1,16 @@
 // nostr.blue Service Worker
-const CACHE_NAME = 'nostr-blue-v2';
-const DEFAULT_NOTIFICATION_PATH = '/#/p2p/my-trades';
+const CACHE_NAME = 'nostr-blue-v3';
+const DEFAULT_NOTIFICATION_PATH = '/notifications';
+const ROOT_NETWORK_FIRST = new Set([
+  '/git-worker.js',
+  '/moq-nest.js',
+  '/hls-manager.js',
+  '/google-drive.js',
+  '/voice-recorder.js',
+  '/spa-redirect.js',
+  '/sw-register.js',
+  '/tailwind.css',
+]);
 
 // True only when `url` parses and has exactly this origin. Comparing origins
 // (not string prefixes or substrings) is what keeps look-alike hosts such as
@@ -106,13 +116,19 @@ self.addEventListener('fetch', (event) => {
   // Skip cross-origin requests (relay connections, APIs, etc.)
   if (!isSameOriginUrl(event.request.url)) return;
 
-  // For build artifacts (CSS/JS/WASM in /assets/ or /wasm/), use network-first
-  // with cache fallback. The WASM bundles are not hash-named — serving them
-  // cache-first would run the previous build's app until a second reload
-  // (and would poison local dev across `dx serve` restarts).
-  const url = event.request.url;
-  const isBuildArtifact = (url.includes('/assets/') || url.includes('/wasm/')) &&
-      (url.endsWith('.css') || url.endsWith('.js') || url.endsWith('.wasm'));
+  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, or root JS
+  // workers and compiled stylesheets), use network-first with cache fallback so
+  // deploys never pair fresh WASM with stale workers/bundles (and local dev is
+  // never poisoned across rebuilds).
+  const pathname = new URL(event.request.url).pathname;
+  const isBuildArtifact =
+    ROOT_NETWORK_FIRST.has(pathname) ||
+    ((pathname.startsWith('/assets/') ||
+      pathname.startsWith('/wasm/') ||
+      pathname.startsWith('/vendor/')) &&
+      (pathname.endsWith('.css') ||
+        pathname.endsWith('.js') ||
+        pathname.endsWith('.wasm')));
   if (isBuildArtifact) {
     event.respondWith(
       fetch(event.request)
@@ -253,23 +269,26 @@ self.addEventListener('push', (event) => {
     try { payload.body = event.data.text(); } catch {}
   }
 
-  // Wake any open tabs to trigger backfill.
-  clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-    for (const client of clientList) {
-      client.postMessage({ type: 'mostro-wake' });
-    }
+  // Wake any open tabs to trigger backfill and show the notification inside
+  // the same waitUntil lifecycle so the worker is not terminated mid-wake.
+  const wakeClients = clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((clientList) => {
+      for (const client of clientList) {
+        client.postMessage({ type: 'mostro-wake' });
+      }
+    });
+
+  const showNotice = self.registration.showNotification(payload.title, {
+    body: payload.body,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    tag: payload.tag || 'nostr-general',
+    data: payload.data || { url: DEFAULT_NOTIFICATION_PATH },
+    requireInteraction: false,
   });
 
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: '/icons/192.png',
-      badge: '/icons/badge-72.png',
-      tag: payload.tag || 'nostr-general',
-      data: payload.data || { url: '/notifications' },
-      requireInteraction: false,
-    })
-  );
+  event.waitUntil(Promise.all([wakeClients, showNotice]));
 });
 
 // Notification click — focus or open the app to the trades page.
