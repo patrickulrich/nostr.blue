@@ -922,6 +922,8 @@ fn VideoInfo(
             )
             .await
             {
+                let events_vec: Vec<Event> = events.into_iter().collect();
+                crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -930,43 +932,23 @@ fn VideoInfo(
                 let mut likes = 0;
                 let mut total_sats = 0u64;
                 let mut user_has_liked = false;
-                for event in events {
+                for event in events_vec {
                     match event.kind {
                         Kind::TextNote | Kind::Comment => replies += 1,
                         Kind::Reaction => {
                             likes += 1;
                             if let Some(ref user_pk) = current_user_pubkey
-                                && event.pubkey.to_string() == *user_pk {
-                                    user_has_liked = true;
-                                }
+                                && event.pubkey.to_string() == *user_pk
+                            {
+                                user_has_liked = true;
+                            }
                         }
                         Kind::ZapReceipt => {
-                            if let Some(amount) = event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.first()?.as_str() == "description" {
-                                    let zap_request_json = tag_vec.get(1)?.as_str();
-                                    if let Ok(zap_request) =
-                                        serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                        && let Some(tags) =
-                                            zap_request.get("tags").and_then(|t| t.as_array())
-                                        {
-                                            for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array()
-                                                    && tag_vals.first().and_then(|v| v.as_str())
-                                                        == Some("amount")
-                                                        && let Some(amount_str) =
-                                                            tag_vals.get(1).and_then(|v| v.as_str())
-                                                            && let Ok(millisats) =
-                                                                amount_str.parse::<u64>()
-                                                            {
-                                                                return Some(millisats / 1000);
-                                                            }
-                                            }
-                                        }
-                                }
-                                None
-                            }) {
-                                total_sats += amount;
+                            if let Some(zap) = crate::services::aggregation::verified_zap(
+                                &event,
+                                Some(&event_id_parsed),
+                            ) {
+                                total_sats += zap.amount_sats();
                             }
                         }
                         _ => {}
@@ -1320,6 +1302,8 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
             )
             .await
             {
+                let events_vec: Vec<Event> = events.into_iter().collect();
+                crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -1328,43 +1312,23 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
                 let mut likes = 0;
                 let mut total_sats = 0u64;
                 let mut user_has_liked = false;
-                for event in events {
+                for event in events_vec {
                     match event.kind {
                         Kind::TextNote | Kind::Comment => replies += 1,
                         Kind::Reaction => {
                             likes += 1;
                             if let Some(ref user_pk) = current_user_pubkey
-                                && event.pubkey.to_string() == *user_pk {
-                                    user_has_liked = true;
-                                }
+                                && event.pubkey.to_string() == *user_pk
+                            {
+                                user_has_liked = true;
+                            }
                         }
                         Kind::ZapReceipt => {
-                            if let Some(amount) = event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.first()?.as_str() == "description" {
-                                    let zap_request_json = tag_vec.get(1)?.as_str();
-                                    if let Ok(zap_request) =
-                                        serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                        && let Some(tags) =
-                                            zap_request.get("tags").and_then(|t| t.as_array())
-                                        {
-                                            for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array()
-                                                    && tag_vals.first().and_then(|v| v.as_str())
-                                                        == Some("amount")
-                                                        && let Some(amount_str) =
-                                                            tag_vals.get(1).and_then(|v| v.as_str())
-                                                            && let Ok(millisats) =
-                                                                amount_str.parse::<u64>()
-                                                            {
-                                                                return Some(millisats / 1000);
-                                                            }
-                                            }
-                                        }
-                                }
-                                None
-                            }) {
-                                total_sats += amount;
+                            if let Some(zap) = crate::services::aggregation::verified_zap(
+                                &event,
+                                Some(&event_id_parsed),
+                            ) {
+                                total_sats += zap.amount_sats();
                             }
                         }
                         _ => {}

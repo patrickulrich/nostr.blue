@@ -615,27 +615,94 @@ fn attribution_empty_set_first_e_tag() {
     assert_eq!(refs, vec![ReferencedEvent { id: first, quote: false }]);
 }
 
-/// Non-reply kinds attribute to every e-tagged anchor (reactions,
-/// reposts and zap receipts carry no thread markers).
+/// NIP-25 reactions attribute ONLY to the last `e` tag (the reacted-to event,
+/// not ancestor thread `e` tags), including 4-element tags carrying a pubkey hint.
 #[test]
-fn attribution_reactions_attribute_all_e_tags() {
+fn attribution_reactions_attribute_only_last_e_tag() {
     let (_, a) = attribution::anchor();
-    let (_, b) = attribution::anchor();
+    let (b_keys, b) = attribution::anchor();
     let event = EventBuilder::new(Kind::Reaction, "+")
         .tags(vec![
             attribution::e_positional(a),
-            attribution::e_positional(b),
+            Tag::parse([
+                "e",
+                b.to_hex().as_str(),
+                "wss://relay.example.com",
+                b_keys.public_key().to_hex().as_str(),
+            ])
+            .unwrap(),
         ])
         .finalize(&Keys::generate())
         .unwrap();
     let refs = attribute_referenced_events(&event, &attribution::requested(&[a, b]));
-    assert_eq!(
-        refs,
-        vec![
-            ReferencedEvent { id: a, quote: false },
-            ReferencedEvent { id: b, quote: false },
-        ]
+    assert_eq!(refs, vec![ReferencedEvent { id: b, quote: false }]);
+    // When only ancestor `a` is requested, the reaction to `b` must not credit `a`.
+    assert!(attribute_referenced_events(&event, &attribution::requested(&[a])).is_empty());
+}
+
+/// Repeated NIP-25 reactions from the same author count at most once per
+/// anchor (newest wins), and a newer `-` unlike cancels an older `+`.
+#[test]
+fn fold_dedups_reactions_per_author_newest_wins() {
+    let (_, anchor) = attribution::anchor();
+    let reactor1 = Keys::generate();
+    let reactor2 = Keys::generate();
+
+    let r1_old = EventBuilder::new(Kind::Reaction, "+")
+        .tag(attribution::e_positional(anchor))
+        .custom_created_at(Timestamp::from(100))
+        .finalize(&reactor1)
+        .unwrap();
+    let r1_new = EventBuilder::new(Kind::Reaction, "🔥")
+        .tag(attribution::e_positional(anchor))
+        .custom_created_at(Timestamp::from(200))
+        .finalize(&reactor1)
+        .unwrap();
+    let r2_like = EventBuilder::new(Kind::Reaction, "+")
+        .tag(attribution::e_positional(anchor))
+        .custom_created_at(Timestamp::from(100))
+        .finalize(&reactor2)
+        .unwrap();
+    let r2_unlike = EventBuilder::new(Kind::Reaction, "-")
+        .tag(attribution::e_positional(anchor))
+        .custom_created_at(Timestamp::from(250))
+        .finalize(&reactor2)
+        .unwrap();
+
+    let mut result = HashMap::from([(anchor.to_hex(), InteractionCounts::default())]);
+    // Pass out-of-order to verify newest-first sorting inside `fold_interaction_events`.
+    fold_interaction_events(
+        vec![r1_old, r2_like, r1_new, r2_unlike],
+        &attribution::requested(&[anchor]),
+        &mut result,
+        Some(reactor1.public_key()),
     );
+    let counts = &result[&anchor.to_hex()];
+    assert_eq!(counts.likes, 1, "reactor1 counts once and reactor2 unliked");
+    assert_eq!(counts.user_liked, Some(true));
+    assert_eq!(counts.user_reaction.as_deref(), Some("🔥"));
+}
+
+/// Forged or unverified zap receipts must not increment `counts.zaps` or sats.
+#[test]
+fn unverified_zap_receipt_does_not_increment_zap_count() {
+    let (_, anchor) = attribution::anchor();
+    let forged = EventBuilder::new(Kind::ZapReceipt, "")
+        .tag(attribution::e_positional(anchor))
+        .finalize(&Keys::generate())
+        .unwrap();
+    let mut counts = InteractionCounts::default();
+    let mut reactions_seen = HashSet::new();
+    apply_count_for_reference(
+        &forged,
+        false,
+        &mut counts,
+        &mut reactions_seen,
+        &anchor.to_hex(),
+        None,
+    );
+    assert_eq!(counts.zaps, 0);
+    assert_eq!(counts.zap_amount_sats, 0);
 }
 
 #[test]

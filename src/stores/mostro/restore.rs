@@ -100,9 +100,11 @@ pub fn init_from_cache() {
                     last_error: parsed.last_error.take(),
                     started_at: 0,
                 };
+                *RESTORE_STATE.write() = parsed;
                 persist_state();
+            } else {
+                *RESTORE_STATE.write() = parsed;
             }
-            *RESTORE_STATE.write() = parsed;
         }
 }
 

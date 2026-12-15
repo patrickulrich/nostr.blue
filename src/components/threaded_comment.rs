@@ -220,50 +220,29 @@ pub fn ThreadedComment(
                 )
                 .await
                 {
+                    let events_vec: Vec<nostr::event::Event> = events.into_iter().collect();
+                    crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
                     let mut replies = 0usize;
                     let mut reposts = 0usize;
                     let mut total_sats = 0u64;
                     let mut user_has_reposted = false;
-                    for event in events {
+                    for event in events_vec {
                         match event.kind {
                             Kind::TextNote => replies += 1,
                             Kind::Repost => {
                                 reposts += 1;
                                 if let Some(ref user_pk) = current_user_pubkey
-                                    && event.pubkey.to_string() == *user_pk {
-                                        user_has_reposted = true;
-                                    }
+                                    && event.pubkey.to_string() == *user_pk
+                                {
+                                    user_has_reposted = true;
+                                }
                             }
                             Kind::ZapReceipt => {
-                                if let Some(amount) = event.tags.iter().find_map(|tag| {
-                                    let slice = tag.as_slice();
-                                    if slice.first()?.as_str() == "description" {
-                                        let zap_request_json = slice.get(1)?.as_str();
-                                        if let Ok(zap_request) =
-                                            serde_json::from_str::<serde_json::Value>(
-                                                zap_request_json,
-                                            )
-                                            && let Some(tags) =
-                                                zap_request.get("tags").and_then(|t| t.as_array())
-                                            {
-                                                for tag_array in tags {
-                                                    if let Some(tag_vals) = tag_array.as_array()
-                                                        && tag_vals.first().and_then(|v| v.as_str())
-                                                            == Some("amount")
-                                                            && let Some(amount_str) = tag_vals
-                                                                .get(1)
-                                                                .and_then(|v| v.as_str())
-                                                                && let Ok(millisats) =
-                                                                    amount_str.parse::<u64>()
-                                                                {
-                                                                    return Some(millisats / 1000);
-                                                                }
-                                                }
-                                            }
-                                    }
-                                    None
-                                }) {
-                                    total_sats += amount;
+                                if let Some(zap) = crate::services::aggregation::verified_zap(
+                                    &event,
+                                    Some(&event_id_parsed),
+                                ) {
+                                    total_sats += zap.amount_sats();
                                 }
                             }
                             _ => {}

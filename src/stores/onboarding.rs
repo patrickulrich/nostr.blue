@@ -368,10 +368,11 @@ pub fn store_funds_mnemonic(words: &str) -> Result<(), String> {
     *FUNDS_KEY_READY.write() = true;
     // If Mostro doesn't already have its own distinct mnemonic, hydrate it from
     // the unified phrase without disturbing any existing trade index.
-    if crate::stores::mostro::keys::stored_mnemonic().is_none()
-        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid) {
-            log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
-        }
+    if !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
+        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid)
+    {
+        log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
+    }
     Ok(())
 }
 
@@ -567,7 +568,8 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
 
     init_for_active_account();
     result.has_funds_key = *FUNDS_KEY_READY.peek() || load_funds_mnemonic().is_some();
-    result.has_legacy_mostro_mnemonic = crate::stores::mostro::keys::stored_mnemonic().is_some();
+    result.has_legacy_mostro_mnemonic =
+        crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
 
     // Check kind 10002 / 10050 / 10063 already hydrated by bootstrap.
     result.has_nip65_relays = crate::stores::relay::nip65::USER_RELAY_METADATA

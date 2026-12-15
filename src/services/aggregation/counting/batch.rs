@@ -386,7 +386,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         .read()
         .as_ref()
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
-    let mut user_reactions_seen: std::collections::HashSet<String> =
+    let mut reactions_seen: std::collections::HashSet<(String, nostr::key::PublicKey)> =
         std::collections::HashSet::new();
     // R5b: yield to the event loop every INGEST_YIELD_EVERY events so a
     // 300-event parse+count burst cannot hold the single wasm thread for
@@ -410,7 +410,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
                 &event,
                 referenced.quote,
                 counts,
-                &mut user_reactions_seen,
+                &mut reactions_seen,
                 &event_key,
                 current_user_pk,
             );

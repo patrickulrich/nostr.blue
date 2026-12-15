@@ -119,9 +119,21 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
             os_notify::send(kind, title, body, Some("/notifications"), false);
         }
         Kind::ZapReceipt => {
-            let body = match crate::services::aggregation::verified_zap(event, None) {
-                Some(z) if z.amount_sats() > 0 => format!("You received {} sats ⚡", z.amount_sats()),
-                _ => "You received a zap ⚡".to_string(),
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+            else {
+                return;
+            };
+            let Some(z) = crate::services::aggregation::verified_zap(event, None) else {
+                return;
+            };
+            if z.recipient != my_pk {
+                return;
+            }
+            let body = if z.amount_sats() > 0 {
+                format!("You received {} sats ⚡", z.amount_sats())
+            } else {
+                "You received a zap ⚡".to_string()
             };
             os_notify::send(
                 NotifyKind::Zap,

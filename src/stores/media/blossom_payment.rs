@@ -101,6 +101,44 @@ pub fn dismiss_prompt() {
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
 }
 
+/// Clear all in-memory Blossom BUD-07 payment prompts, proofs, and session
+/// answer records on logout so bearer payment proofs never leak across accounts.
+pub fn reset() {
+    *BLOSSOM_PAYMENT_PROMPT.write() = None;
+    BLOSSOM_PAYMENT_PROOFS.write().clear();
+    ANSWERED_PROMPTS.write().clear();
+}
+
+#[cfg(test)]
+pub(crate) mod account_reset_test_hooks {
+    use super::*;
+
+    pub fn seed() {
+        *BLOSSOM_PAYMENT_PROMPT.write() = Some(PaymentPrompt {
+            server: "https://blossom.example".to_string(),
+            sha256: "aa".repeat(32),
+            requests: Vec::new(),
+            reason: None,
+        });
+        BLOSSOM_PAYMENT_PROOFS.write().insert(
+            "https://blossom.example|seed".to_string(),
+            BlossomPaymentProof {
+                method: "lightning".to_string(),
+                proof: "00".repeat(32),
+            },
+        );
+        ANSWERED_PROMPTS
+            .write()
+            .insert("https://blossom.example|seed".to_string());
+    }
+
+    pub fn is_cleared() -> bool {
+        BLOSSOM_PAYMENT_PROMPT.peek().is_none()
+            && BLOSSOM_PAYMENT_PROOFS.peek().is_empty()
+            && ANSWERED_PROMPTS.peek().is_empty()
+    }
+}
+
 /// Wait (poll) for a proof to appear, up to [`PAYMENT_WAIT_SECS`]. Used by
 /// upload/download tasks that have surfaced a prompt; returns the proof or
 /// None on timeout/dismissal.

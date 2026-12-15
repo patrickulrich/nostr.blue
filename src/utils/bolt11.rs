@@ -1,7 +1,6 @@
-//! Bolt11 (Lightning invoice) parsing and pre-payment validation.
+//! Bolt11 (Lightning invoice) pre-payment validation.
 //!
-//! [`parse_bolt11`] / [`parse_bolt11_amount_msats`] only read fields. A
-//! payment site must instead hand the invoice it is about to pay to
+//! Every payment site hands the invoice it is about to pay to
 //! [`validate_invoice`] together with an [`InvoiceExpectation`] describing
 //! what the user approved: the payee chooses the invoice string, so its
 //! currency, expiry, amount and — for zaps — description hash are
@@ -9,13 +8,6 @@
 
 use bitcoin::hashes::{Hash as _, sha256::Hash as Sha256};
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency};
-
-
-
-pub fn parse_bolt11_amount_msats(bolt11: &str) -> Option<u64> {
-    let parsed: Bolt11Invoice = bolt11.parse().ok()?;
-    parsed.amount_milli_satoshis()
-}
 
 /// Seconds cut off an invoice's remaining lifetime when deciding whether it
 /// is expired: the payment itself (wallet round trip, forwarding of the NWC

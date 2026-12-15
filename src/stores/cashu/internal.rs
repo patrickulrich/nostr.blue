@@ -707,12 +707,12 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     // Secrets the mint has confirmed spent. Only these may cost a proof its
     // place in the wallet and its original event a NIP-09 deletion.
     let mut spent_secrets = std::collections::HashSet::new();
-    for ((state, proof), local_proof) in states
-        .iter()
-        .zip(cdk_proofs.iter())
-        .zip(all_mint_proofs.iter())
-    {
-        match state.state {
+    let aligned = super::utils::align_cdk_proof_states(&cdk_proofs, &states);
+    for ((proof, state_opt), local_proof) in aligned.into_iter().zip(all_mint_proofs.iter()) {
+        let Some(state) = state_opt else {
+            continue;
+        };
+        match state {
             State::Spent => {
                 spent_secrets.insert(proof.secret.to_string());
                 unavailable_secrets.insert(proof.secret.to_string());
@@ -982,17 +982,41 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
                 continue;
             }
         };
+        let unit = <CurrencyUnit as std::str::FromStr>::from_str(&token.unit)
+            .unwrap_or(CurrencyUnit::Sat);
+        // Preserve any non-Unspent state already tracked in CDK (Pending,
+        // PendingSpent, Reserved, Spent) so NIP-60 injection cannot unlock
+        // in-flight or spent proofs.
+        let non_unspent_ys: std::collections::HashSet<cdk::nuts::PublicKey> = match localstore
+            .get_proofs(Some(mint_url.clone()), None, None, None)
+            .await
+        {
+            Ok(existing) => existing
+                .into_iter()
+                .filter(|info| info.state != State::Unspent)
+                .map(|info| info.y)
+                .collect(),
+            Err(e) => {
+                log::debug!(
+                    "Could not read existing CDK proof states for {}: {}",
+                    token.mint,
+                    e
+                );
+                std::collections::HashSet::new()
+            }
+        };
         let proof_infos: Vec<ProofInfo> = token
             .proofs
             .iter()
             .filter_map(|p| match proof_data_to_cdk_proof(p) {
-                Ok(cdk_proof) => ProofInfo::new(
-                    cdk_proof,
-                    mint_url.clone(),
-                    State::Unspent,
-                    CurrencyUnit::Sat,
-                )
-                .ok(),
+                Ok(cdk_proof) => {
+                    if let Ok(y) = cdk_proof.y()
+                        && non_unspent_ys.contains(&y)
+                    {
+                        return None;
+                    }
+                    ProofInfo::new(cdk_proof, mint_url.clone(), State::Unspent, unit.clone()).ok()
+                }
                 Err(e) => {
                     log::warn!("Failed to convert proof: {}", e);
                     None
@@ -1141,8 +1165,11 @@ async fn sync_proofs_with_mint_after_failure(
         .map_err(|e| format!("Failed to check proof states: {}", e))?;
     let mut spent_count = 0;
     let mut pending_count = 0;
-    for (state, proof) in states.iter().zip(proofs.iter()) {
-        match state.state {
+    for (proof, state_opt) in super::utils::align_cdk_proof_states(proofs, &states) {
+        let Some(state) = state_opt else {
+            continue;
+        };
+        match state {
             State::Spent => {
                 spent_count += 1;
                 super::proofs::move_proofs_to_spent(&[proof.secret.to_string()]);

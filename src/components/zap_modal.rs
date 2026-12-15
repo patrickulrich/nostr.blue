@@ -91,7 +91,33 @@ async fn zap_with_nwc(
             Ok(true)
         }
         Err(e) => {
-            log::warn!("NWC payment failed: {}", e);
+            log::warn!("NWC payment error (checking lookup_invoice before fallback): {}", e);
+            // Guard against double-paying when an NWC request timed out after
+            // the wallet already settled or accepted the invoice.
+            if let Ok(status) = nwc_store::lookup_invoice(Some(invoice.to_string()), None).await {
+                use nostr::nips::nip47::TransactionState;
+                match status.state {
+                    Some(TransactionState::Settled | TransactionState::Accepted) => {
+                        log::info!("NWC lookup_invoice confirmed payment settled/accepted");
+                        loading.set(false);
+                        zap_sent(&toast, "Nostr Wallet Connect");
+                        return Ok(true);
+                    }
+                    Some(TransactionState::Pending) => {
+                        loading.set(false);
+                        return Err(
+                            "NWC payment is still pending at your wallet; refusing to retry with another wallet to prevent double payment."
+                                .to_string(),
+                        );
+                    }
+                    Some(TransactionState::Failed | TransactionState::Expired) | None => {}
+                }
+            } else if e.to_ascii_lowercase().contains("timeout") {
+                loading.set(false);
+                return Err(format!(
+                    "NWC payment timed out and status could not be confirmed ({e}). Check your wallet before retrying to avoid double payment."
+                ));
+            }
             Ok(false)
         }
     }

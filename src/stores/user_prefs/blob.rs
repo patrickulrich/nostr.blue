@@ -353,7 +353,9 @@ impl PrefsBlob for UserPrefsBlob {
         // identity, after which the Mostro blob + daemon restore can proceed
         // with the correct identity. `restore_mnemonic` preserves the existing
         // trade index (the daemon's LastTradeIndex syncs it during restore).
-        if let Some(ref remote_mnemonic) = self.mostro_mnemonic {
+        if !matches!(source, BlobSource::Cache)
+            && let Some(ref remote_mnemonic) = self.mostro_mnemonic
+        {
             let local_mnemonic = crate::stores::mostro::keys::stored_mnemonic();
             if local_mnemonic.as_deref() != Some(remote_mnemonic.as_str()) {
                 // Surface the replacement: 'last relay write wins' can confuse a
@@ -427,12 +429,7 @@ impl PrefsBlob for UserPrefsBlob {
 /// Every write path keeps the cache current: the settings panels call
 /// `cache_provider_state` before queuing a save.
 fn snapshot_ai_state() -> AiProviderState {
-    ai_state_from_cache(
-        crate::platform::storage::get::<AiProviderState>(
-            crate::stores::ui::ai_provider_store::STORAGE_KEY,
-        )
-        .ok(),
-    )
+    ai_state_from_cache(crate::stores::ui::ai_provider_store::load_cached_provider_state())
 }
 
 /// Pure: the cached AI state, or defaults when nothing is cached yet

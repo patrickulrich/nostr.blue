@@ -93,6 +93,9 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
     if let Err(e) = init_multi_mint_wallet(&wallet_data.mints).await {
         log::error!("Failed to initialize WalletRepository: {}", e);
     }
+    if let Err(e) = load_pending_events().await {
+        log::warn!("Failed to load pending events after localstore init: {}", e);
+    }
     if let Err(e) = fetch_tokens().await {
         log::error!("Failed to fetch tokens: {}", e);
     }
@@ -348,7 +351,9 @@ pub async fn init_wallet() -> Result<(), String> {
         .author(pubkey)
         .kind(Kind::from(17375))
         .limit(1);
-    if let Err(e) = load_pending_events().await {
+    if super::signals::SHARED_LOCALSTORE.peek().is_some()
+        && let Err(e) = load_pending_events().await
+    {
         log::warn!("Failed to load pending events: {}", e);
     }
     let pending_wallet_event = latest_pending_wallet_snapshot_event();

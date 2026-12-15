@@ -1,4 +1,12 @@
-use crate::platform::http::http_client;
+use crate::platform::http::{
+    http_client, read_response_json_bounded, read_response_text_bounded, send_with_timeout,
+    validate_outbound_url,
+};
+
+/// Hard ceiling on LNURL JSON responses (256 KiB).
+const MAX_LNURL_JSON_BYTES: usize = 256 * 1024;
+/// Hard ceiling on LNURL HTTP error bodies (4 KiB).
+const MAX_LNURL_ERROR_BYTES: usize = 4 * 1024;
 // `instant`, NOT `std::time`: wasm32-unknown-unknown has no std clock
 // (`std::time::Instant::now` panics there with "time not implemented on
 // this platform"); the `instant` crate polyfills to `performance.now()` on
@@ -75,21 +83,35 @@ impl std::fmt::Display for LnUrlError {
         }
     }
 }
-/// Validate that a URL is safe for LNURL requests
-/// Validates scheme and blocks private/local IP addresses to prevent SSRF attacks
+/// Validate that a URL is safe for LNURL requests.
+///
+/// Requires `https://` on clearnet (allowing `http://` only for `.onion` hosts
+/// when a native Tor/SOCKS5 proxy is configured), forbids embedded credentials,
+/// and blocks private/local/CGNAT/link-local/single-label hosts (SSRF).
 pub(crate) fn validate_url(url: &str) -> Result<(), LnUrlError> {
-    if !crate::utils::validation::is_valid_http_url(url) {
-        return Err(LnUrlError::InvalidUrl(format!(
-            "URL must be a valid HTTP/HTTPS URL: {}",
-            url
-        )));
-    }
-    let parsed = url::Url::parse(url)
+    let parsed = url::Url::parse(url.trim())
         .map_err(|e| LnUrlError::InvalidUrl(format!("Failed to parse URL: {}", e)))?;
-    // Host rules live in `utils::validation::is_public_host` (loopback,
-    // unspecified, private, CGNAT, link-local, IPv4-mapped IPv6). The prefix
-    // list that used to live here missed `0.0.0.0`, `100.64/10` and
-    // `::ffff:127.0.0.1`.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LnUrlError::InvalidUrl(
+            "Embedded credentials in LNURL are not allowed".to_string(),
+        ));
+    }
+    let is_onion = parsed.host_str().is_some_and(|h| {
+        h.strip_suffix('.')
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+            .ends_with(".onion")
+    });
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_onion && crate::platform::http::is_proxy_active() => {}
+        other => {
+            return Err(LnUrlError::InvalidUrl(format!(
+                "URL must use HTTPS (got '{other}'): {}",
+                url
+            )));
+        }
+    }
     if !crate::utils::validation::is_public_host(&parsed) {
         return Err(LnUrlError::UntrustedDomain(format!(
             "Private/local addresses not allowed: {}",
@@ -122,21 +144,28 @@ async fn ensure_success_response(
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = read_response_text_bounded(response, MAX_LNURL_ERROR_BYTES)
+        .await
+        .unwrap_or_default();
     Err(LnUrlError::FetchError(format!("HTTP {}: {}", status, body)))
 }
 /// Convert lud16 (Lightning Address) to LNURL endpoint
 /// Example: username@domain.com -> https://domain.com/.well-known/lnurlp/username
 pub fn lud16_to_url(lud16: &str) -> Result<String, LnUrlError> {
-    let parts: Vec<&str> = lud16.split('@').collect();
+    let parts: Vec<&str> = lud16.trim().split('@').collect();
     if parts.len() != 2 {
         return Err(LnUrlError::InvalidLud16("Invalid format".to_string()));
     }
-    let username = parts[0];
-    let domain = parts[1];
+    let username = parts[0].trim();
+    if username.is_empty() || username.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'\\') {
+        return Err(LnUrlError::InvalidLud16("Invalid username".to_string()));
+    }
+    let domain = crate::utils::validation::validate_public_domain(parts[1])
+        .map_err(LnUrlError::UntrustedDomain)?;
     Ok(format!(
         "https://{}/.well-known/lnurlp/{}",
-        domain, username
+        domain,
+        urlencoding::encode(username)
     ))
 }
 /// Decode lud06 (bech32-encoded LNURL) to URL
@@ -151,18 +180,16 @@ pub fn decode_lud06(lud06: &str) -> Result<String, LnUrlError> {
 /// GET `url` — validated by the caller — and parse its JSON: the request
 /// every call here makes of a pay point.
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, LnUrlError> {
+    validate_outbound_url(url, true).map_err(LnUrlError::InvalidUrl)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
-    let response = client
-        .get(url)
-        .send()
+    let response = send_with_timeout(client.get(url), "fetch LNURL metadata")
         .await
-        .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
+        .map_err(LnUrlError::FetchError)?;
     let response = ensure_success_response(response).await?;
-    response
-        .json()
+    read_response_json_bounded(response, MAX_LNURL_JSON_BYTES)
         .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))
+        .map_err(LnUrlError::ParseError)
 }
 
 /// Fetch LNURL pay information, for a zap: the pay point must accept them.
@@ -229,14 +256,9 @@ pub fn build_callback_url(
     callback_url: &str,
     params: &[(&str, &str)],
 ) -> Result<Url, LnUrlError> {
-    let mut url = Url::parse(callback_url)
+    validate_url(callback_url)?;
+    let mut url = Url::parse(callback_url.trim())
         .map_err(|e| LnUrlError::InvalidUrl(format!("Invalid LNURL callback URL: {e}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(LnUrlError::InvalidUrl(format!(
-            "Unsupported LNURL callback scheme: {}",
-            url.scheme()
-        )));
-    }
     {
         let mut query = url.query_pairs_mut();
         for (key, value) in params {
@@ -590,11 +612,11 @@ mod callback_url_tests {
     }
 
     #[test]
-    fn non_http_schemes_and_garbage_are_rejected() {
+    fn non_https_schemes_and_garbage_are_rejected() {
         assert!(build_callback_url("ws://relay.example/x", &[("amount", "1")]).is_err());
         assert!(build_callback_url("javascript:alert(1)", &[("amount", "1")]).is_err());
         assert!(build_callback_url("not a url", &[("amount", "1")]).is_err());
-        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_ok());
+        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_err());
     }
 }
 
@@ -603,9 +625,12 @@ mod validate_url_tests {
     use super::*;
 
     #[test]
-    fn public_http_hosts_are_accepted() {
+    fn public_https_hosts_are_accepted() {
         assert!(validate_url("https://lnurl.example/.well-known/lnurlp/alice").is_ok());
-        assert!(validate_url("http://lnurl.example/cb").is_ok());
+        assert!(matches!(
+            validate_url("http://lnurl.example/cb"),
+            Err(LnUrlError::InvalidUrl(_))
+        ));
         // Just outside the private ranges is public.
         assert!(validate_url("https://172.15.0.1/cb").is_ok());
         assert!(validate_url("https://172.32.0.1/cb").is_ok());

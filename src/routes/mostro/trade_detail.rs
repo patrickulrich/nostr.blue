@@ -1259,6 +1259,10 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                     updated_at: Some(t.updated_at),
                                     is_bond: t.is_bond_invoice.unwrap_or(false),
                                     bond_payout_deadline: t.bond_payout_deadline,
+                                    expected_order_sats: t
+                                        .sats_amount
+                                        .and_then(|s| u64::try_from(s).ok())
+                                        .filter(|&s| s > 0),
                                 }
                             }
                         }

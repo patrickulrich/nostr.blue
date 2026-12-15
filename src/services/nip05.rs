@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 use instant::Instant;
-use std::collections::HashMap;
+use lru::LruCache;
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Nip05Status {
@@ -18,9 +19,12 @@ pub(crate) struct CacheEntry {
 }
 
 const CACHE_TTL_SECS: u64 = 8 * 60 * 60;
+const NIP05_CACHE_CAPACITY: usize = 2_048;
+/// Hard ceiling on `.well-known/nostr.json` responses (256 KiB).
+const MAX_NIP05_RESPONSE_BYTES: usize = 256 * 1024;
 
-pub(super) static NIP05_CACHE: GlobalSignal<HashMap<String, CacheEntry>> =
-    Signal::global(HashMap::new);
+pub(super) static NIP05_CACHE: GlobalSignal<LruCache<String, CacheEntry>> =
+    Signal::global(|| LruCache::new(NonZeroUsize::new(NIP05_CACHE_CAPACITY).unwrap()));
 
 fn cache_key(pubkey: &str, nip05: &str) -> String {
     format!("{}:{}", pubkey, nip05.to_lowercase())
@@ -29,7 +33,7 @@ fn cache_key(pubkey: &str, nip05: &str) -> String {
 pub fn get_nip05_status(pubkey: &str, nip05: &str) -> Nip05Status {
     let key = cache_key(pubkey, nip05);
     let cache = NIP05_CACHE.peek();
-    if let Some(entry) = cache.get(&key) {
+    if let Some(entry) = cache.peek(&key) {
         match &entry.status {
             Nip05Status::Verified | Nip05Status::Impersonator => return entry.status.clone(),
             Nip05Status::Error => {
@@ -48,7 +52,7 @@ pub fn verify_nip05(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
     {
         let cache = NIP05_CACHE.peek();
-        if let Some(entry) = cache.get(&key) {
+        if let Some(entry) = cache.peek(&key) {
             match &entry.status {
                 Nip05Status::Verified | Nip05Status::Impersonator => return,
                 Nip05Status::Verifying => return,
@@ -62,7 +66,7 @@ pub fn verify_nip05(pubkey: &str, nip05: &str) {
         }
     }
 
-    NIP05_CACHE.write().insert(
+    NIP05_CACHE.write().put(
         key.clone(),
         CacheEntry {
             status: Nip05Status::Verifying,
@@ -75,7 +79,7 @@ pub fn verify_nip05(pubkey: &str, nip05: &str) {
     let key_clone = key.clone();
     spawn(async move {
         let result = do_verify(&pubkey_hex, &nip05_str).await;
-        NIP05_CACHE.write().insert(
+        NIP05_CACHE.write().put(
             key_clone,
             CacheEntry {
                 status: result,
@@ -86,32 +90,42 @@ pub fn verify_nip05(pubkey: &str, nip05: &str) {
 }
 
 async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
-    let (name, domain) = match nip05.split_once('@') {
-        Some((n, d)) => (n, d),
+    let (name, raw_domain) = match nip05.split_once('@') {
+        Some((n, d)) => (n.trim(), d.trim()),
         None => return Nip05Status::Error,
     };
 
-    if name.is_empty() || domain.is_empty() {
+    if name.is_empty() || raw_domain.is_empty() {
         return Nip05Status::Error;
     }
+
+    let domain = match crate::utils::validation::validate_public_domain(raw_domain) {
+        Ok(d) => d,
+        Err(reason) => {
+            log::debug!("NIP-05 rejected unsafe domain '{}': {}", raw_domain, reason);
+            return Nip05Status::Error;
+        }
+    };
 
     let url = format!(
         "https://{}/.well-known/nostr.json?name={}",
         domain,
         urlencoding::encode(name)
     );
+    if crate::platform::http::validate_outbound_url(&url, false).is_err() {
+        return Nip05Status::Error;
+    }
 
     let client = match crate::platform::http::http_client() {
         Ok(c) => c,
         Err(_) => return Nip05Status::Error,
     };
 
-    let resp = match client
-        .get(&url)
-        .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
+    let resp = match crate::platform::http::send_with_timeout(
+        client.get(&url).header("Accept", "application/json"),
+        &format!("verify NIP-05 {nip05}"),
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -125,13 +139,16 @@ async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
         return Nip05Status::Error;
     }
 
-    let body: serde_json::Value = match resp.json().await {
-        Ok(b) => b,
-        Err(e) => {
-            log::debug!("NIP-05 parse failed for {}: {}", nip05, e);
-            return Nip05Status::Error;
-        }
-    };
+    let body: serde_json::Value =
+        match crate::platform::http::read_response_json_bounded(resp, MAX_NIP05_RESPONSE_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                log::debug!("NIP-05 parse failed for {}: {}", nip05, e);
+                return Nip05Status::Error;
+            }
+        };
 
     let names = match body.get("names").and_then(|n| n.as_object()) {
         Some(m) => m,
@@ -160,6 +177,6 @@ async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
 
 pub fn retry_nip05(pubkey: &str, nip05: &str) {
     let key = cache_key(pubkey, nip05);
-    NIP05_CACHE.write().remove(&key);
+    NIP05_CACHE.write().pop(&key);
     verify_nip05(pubkey, nip05);
 }

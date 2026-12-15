@@ -1245,6 +1245,18 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         .write()
         .retain(|w| w.wrap_event_id != wrap_event_id);
 
+    // Rotate our published KeyPackage after consuming one in a Welcome so
+    // future invitations never reuse single-use init keys (forward secrecy).
+    let rotate_session = auth_store::session_generation();
+    crate::platform::spawn::spawn_forever_catch_unwind("marmot_rotate_kp", async move {
+        if !auth_store::session_current(rotate_session) {
+            return;
+        }
+        if let Err(e) = publish_key_package().await {
+            log::warn!("Post-Welcome KeyPackage rotation failed: {e}");
+        }
+    });
+
     let _ = sync_group_messages().await;
     Ok(summary)
 }
@@ -1363,18 +1375,48 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
 }
 
 /// Process a live `kind 445` group event arriving over the always-on
-/// subscription: decrypts/advances epoch, marks active-room messages read,
-/// fires a privacy-preserving OS notification for background inbound chat
-/// messages, and persists both MLS state and decrypted message history.
-pub fn process_live_group_event(event: Event) -> usize {
-    process_incoming_group_events_inner(vec![event], true)
+/// subscription: serialized per-group under `group_commit_lock` and gated on
+/// `auth_store::session_current` so incoming events never race with outbound
+/// commits or apply across an account switch.
+pub fn process_live_group_event(event: Event) {
+    let session_gen = auth_store::session_generation();
+    crate::platform::spawn::spawn_forever_catch_unwind("marmot_live_group_event", async move {
+        let _ = process_incoming_group_events_locked(vec![event], true, session_gen).await;
+    });
 }
 
-/// Process a batch of incoming `kind 445` group events (from batch sync),
-/// buffering undecryptable future-epoch events and replaying them automatically
-/// whenever an intervening Commit advances the epoch.
-pub fn process_incoming_group_events(ordered: Vec<Event>) -> usize {
-    process_incoming_group_events_inner(ordered, false)
+async fn process_incoming_group_events_locked(
+    ordered: Vec<Event>,
+    notify_live: bool,
+    session_gen: u64,
+) -> usize {
+    if ordered.is_empty() || !auth_store::session_current(session_gen) {
+        return 0;
+    }
+    let h_to_mls: HashMap<String, String> = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .map(|g| (g.nostr_group_id_hex.clone(), g.mls_group_id_hex.clone()))
+        .collect();
+    let mut by_group: std::collections::BTreeMap<String, Vec<Event>> =
+        std::collections::BTreeMap::new();
+    for ev in ordered {
+        let key = validate_kind_445_tags(&ev)
+            .ok()
+            .and_then(|h| h_to_mls.get(&h).cloned())
+            .unwrap_or_else(|| "__unknown__".to_string());
+        by_group.entry(key).or_default().push(ev);
+    }
+    let mut total = 0usize;
+    for (group_key, events) in by_group {
+        let lock = group_commit_lock(&group_key);
+        let _guard = lock.lock().await;
+        if !auth_store::session_current(session_gen) {
+            return total;
+        }
+        total += process_incoming_group_events_inner(events, notify_live);
+    }
+    total
 }
 
 fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: bool) -> usize {
@@ -1440,18 +1482,31 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
                     }
                 }
                 Err(e) => {
-                    // Buffer future-epoch / undecryptable outer events up to 64 per group.
+                    // Isolate & rate-limit unverified future-epoch buffering:
+                    // only buffer events targeting a joined group, cap per-author
+                    // slots so one spammer cannot evict legitimate peers' commits,
+                    // and bound both per-group and global buffer sizes.
+                    const MAX_PENDING_PER_AUTHOR_PER_GROUP: usize = 4;
+                    const MAX_PENDING_TOTAL: usize = 256;
                     if let Ok(h_tag) = validate_kind_445_tags(&event)
-                        && let Ok(mut pending_map) = pending_future_lock().lock() {
-                            let buf = pending_map.entry(h_tag).or_default();
-                            if !buf.iter().any(|existing| existing.id == event.id) {
-                                buf.push(event);
-                                if buf.len() > MAX_PENDING_FUTURE_PER_GROUP {
-                                    let excess = buf.len() - MAX_PENDING_FUTURE_PER_GROUP;
-                                    buf.drain(0..excess);
-                                }
+                        && engine.list_groups().iter().any(|g| g.nostr_group_id_hex == h_tag)
+                        && let Ok(mut pending_map) = pending_future_lock().lock()
+                    {
+                        let total_buffered: usize = pending_map.values().map(Vec::len).sum();
+                        let buf = pending_map.entry(h_tag).or_default();
+                        let author_count =
+                            buf.iter().filter(|existing| existing.pubkey == event.pubkey).count();
+                        if !buf.iter().any(|existing| existing.id == event.id)
+                            && author_count < MAX_PENDING_PER_AUTHOR_PER_GROUP
+                            && total_buffered < MAX_PENDING_TOTAL
+                        {
+                            buf.push(event);
+                            if buf.len() > MAX_PENDING_FUTURE_PER_GROUP {
+                                let excess = buf.len() - MAX_PENDING_FUTURE_PER_GROUP;
+                                buf.drain(0..excess);
                             }
                         }
+                    }
                     log::debug!("Buffered/skipped kind-445 event {eid}: {e}");
                 }
             }
@@ -1576,6 +1631,7 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
 }
 
 async fn sync_group_messages() -> Result<usize, String> {
+    let session_gen = auth_store::session_generation();
     let groups = MARMOT_GROUPS.peek().clone();
     if groups.is_empty() {
         return Ok(0);
@@ -1589,6 +1645,9 @@ async fn sync_group_messages() -> Result<usize, String> {
     let default_relays = fallback_group_relays();
 
     for group in &groups {
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
         let target_relays = if group.relays.is_empty() {
             default_relays.clone()
         } else {
@@ -1611,6 +1670,9 @@ async fn sync_group_messages() -> Result<usize, String> {
         .await
         {
             Ok(events) => {
+                if !auth_store::session_current(session_gen) {
+                    return Ok(0);
+                }
                 for ev in events {
                     if seen_fetch_ids.insert(ev.id) {
                         all_events.push(ev);
@@ -1626,7 +1688,7 @@ async fn sync_group_messages() -> Result<usize, String> {
         }
     }
 
-    Ok(process_incoming_group_events(all_events))
+    Ok(process_incoming_group_events_locked(all_events, false, session_gen).await)
 }
 
 fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {

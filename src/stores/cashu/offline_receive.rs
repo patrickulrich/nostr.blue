@@ -1,4 +1,4 @@
-use crate::platform::storage;
+use crate::platform::{secure_storage, storage};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -14,16 +14,55 @@ pub struct PendingOfflineToken {
 pub static PENDING_OFFLINE_TOKENS: GlobalSignal<Vec<PendingOfflineToken>> =
     Signal::global(Vec::new);
 
-const STORAGE_KEY: &str = "pending_offline_tokens";
+const LEGACY_STORAGE_KEY: &str = "pending_offline_tokens";
+const STORAGE_KEY_PREFIX: &str = "pending_offline_tokens/";
+
+fn scoped_storage_key() -> Option<String> {
+    crate::stores::auth_store::get_pubkey().map(|pk| format!("{STORAGE_KEY_PREFIX}{pk}"))
+}
 
 fn persist_tokens(tokens: &[PendingOfflineToken]) -> Result<(), String> {
-    storage::set(STORAGE_KEY, tokens)
+    let key = scoped_storage_key()
+        .ok_or_else(|| "Cannot persist offline tokens without an active account".to_string())?;
+    if tokens.is_empty() {
+        let _ = secure_storage::delete_secret(&key);
+        return Ok(());
+    }
+    let json = serde_json::to_string(tokens)
+        .map_err(|e| format!("Failed to serialize pending offline tokens: {e}"))?;
+    secure_storage::set_secret(&key, &json)
+}
+
+/// Clear in-memory pending offline tokens on logout so bearer ecash tokens
+/// never leak into a subsequent account's session.
+pub fn clear_pending_offline_tokens() {
+    PENDING_OFFLINE_TOKENS.write().clear();
 }
 
 pub fn load_pending_offline_tokens() {
-    if let Ok(tokens) = storage::get::<Vec<PendingOfflineToken>>(STORAGE_KEY) {
-        *PENDING_OFFLINE_TOKENS.write() = tokens;
+    let Some(key) = scoped_storage_key() else {
+        PENDING_OFFLINE_TOKENS.write().clear();
+        return;
+    };
+    let mut loaded: Vec<PendingOfflineToken> = secure_storage::get_secret(&key)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    // One-time migration from the pre-scoping plaintext key.
+    if let Ok(legacy) = storage::get::<Vec<PendingOfflineToken>>(LEGACY_STORAGE_KEY) {
+        if !legacy.is_empty() {
+            for item in legacy {
+                if !loaded.iter().any(|existing| existing.id == item.id) {
+                    loaded.push(item);
+                }
+            }
+            if persist_tokens(&loaded).is_ok() {
+                let _ = storage::delete(LEGACY_STORAGE_KEY);
+            }
+        } else {
+            let _ = storage::delete(LEGACY_STORAGE_KEY);
+        }
     }
+    *PENDING_OFFLINE_TOKENS.write() = loaded;
 }
 
 pub async fn store_offline_token(
@@ -58,7 +97,11 @@ async fn remove_offline_token(id: &str) {
 }
 
 pub async fn redeem_offline_tokens() {
-    let tokens_to_redeem = PENDING_OFFLINE_TOKENS.read().clone();
+    if !crate::stores::auth_store::is_authenticated() {
+        return;
+    }
+    let session_gen = crate::stores::auth_store::session_generation();
+    let tokens_to_redeem = PENDING_OFFLINE_TOKENS.peek().clone();
     if tokens_to_redeem.is_empty() {
         return;
     }
@@ -67,6 +110,9 @@ pub async fn redeem_offline_tokens() {
         tokens_to_redeem.len()
     );
     for token in tokens_to_redeem {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         match super::receive::receive_tokens(token.token_string.clone()).await {
             Ok(received) => {
                 log::info!(
@@ -74,7 +120,9 @@ pub async fn redeem_offline_tokens() {
                     received,
                     token.mint_url
                 );
-                remove_offline_token(&token.id).await;
+                if crate::stores::auth_store::session_current(session_gen) {
+                    remove_offline_token(&token.id).await;
+                }
             }
             Err(e) => {
                 log::warn!(
@@ -102,17 +150,22 @@ pub fn start_offline_redemption_watcher() {
         log::debug!("offline redemption watcher already running; not starting another");
         return;
     };
-    spawn(async move {
-        let _flight = flight;
-        let mut was_online = *crate::stores::ui::online_status::ONLINE_STATUS.read();
-        loop {
-            crate::platform::timer::sleep_ms(5000).await;
-            let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.read();
-            if !was_online && is_online {
-                log::info!("Online status changed: offline -> online, redeeming offline tokens");
-                redeem_offline_tokens().await;
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "cashu_offline_redemption_watcher",
+        async move {
+            let _flight = flight;
+            let mut was_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+            loop {
+                crate::platform::timer::sleep_ms(5000).await;
+                let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+                if !was_online && is_online && crate::stores::auth_store::is_authenticated() {
+                    log::info!(
+                        "Online status changed: offline -> online, redeeming offline tokens"
+                    );
+                    redeem_offline_tokens().await;
+                }
+                was_online = is_online;
             }
-            was_online = is_online;
-        }
-    });
+        },
+    );
 }

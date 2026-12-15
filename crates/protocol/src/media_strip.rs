@@ -1,5 +1,6 @@
-//! Pure-Rust lossless metadata stripping for media uploads (JPEG EXIF/XMP/IPTC/COM,
-//! PNG eXIf/tEXt/zTXt/iTXt/tIME, MP4/MOV `udta`/`meta`, and MP3 ID3v1/ID3v2).
+//! Pure-Rust lossless metadata stripping for media uploads (JPEG EXIF/XMP/IPTC/COM
+//! and post-EOI trailers, PNG eXIf/tEXt/zTXt/iTXt/tIME, WebP EXIF/XMP,
+//! MP4/MOV `udta`/`meta`/`uuid` and `mvhd`/`tkhd`/`mdhd` timestamps, and MP3 ID3v1/ID3v2).
 //!
 //! Ensures GPS coordinates, camera serial numbers, timestamps, and author tags
 //! are scrubbed even when the user selects 100% lossless upload quality or
@@ -18,6 +19,12 @@ pub fn strip_media_metadata(data: &[u8], mime_type: &str) -> Vec<u8> {
         }
     } else if lower.contains("png") || data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         if let Some(stripped) = strip_png_metadata(data) {
+            return stripped;
+        }
+    } else if lower.contains("webp")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+    {
+        if let Some(stripped) = strip_webp_metadata(data) {
             return stripped;
         }
     } else if lower.contains("mp4")
@@ -71,11 +78,52 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
 
-        // SOS (0xDA): copy header + entire remaining entropy-coded stream through EOI verbatim.
+        // SOS (0xDA): copy SOS header and entropy-coded scan bytes up to the
+        // next real marker (supporting multi-scan progressive JPEGs, stripping
+        // any inter-scan APPn/COM, and truncating post-EOI trailers at 0xFF 0xD9).
         if marker == 0xDA {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > data.len() {
+                return None;
+            }
             out.extend_from_slice(&[0xFF, marker]);
-            out.extend_from_slice(&data[pos..]);
-            return Some(out);
+            out.extend_from_slice(&data[pos..pos + seg_len]);
+            pos += seg_len;
+
+            let scan_start = pos;
+            while pos < data.len() {
+                if data[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let ff_pos = pos;
+                while pos < data.len() && data[pos] == 0xFF {
+                    pos += 1;
+                }
+                if pos >= data.len() {
+                    out.extend_from_slice(&data[scan_start..]);
+                    return Some(out);
+                }
+                let next = data[pos];
+                // 0x00 is byte-stuffed literal 0xFF; 0xD0..=0xD7 are restart markers.
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    pos += 1;
+                    continue;
+                }
+                // Any other marker terminates this scan: copy scan bytes up to
+                // `ff_pos` and let the outer loop process the marker (including EOI).
+                out.extend_from_slice(&data[scan_start..ff_pos]);
+                pos = ff_pos;
+                break;
+            }
+            if pos >= data.len() {
+                out.extend_from_slice(&data[scan_start..]);
+                return Some(out);
+            }
+            continue;
         }
 
         if pos + 2 > data.len() {
@@ -130,15 +178,85 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Scrub ISO-BMFF (MP4/MOV/M4A) `udta` and `meta` metadata boxes in-place by
-/// overwriting their box type to `free` and zeroing their payloads.
+/// Losslessly strip WebP `EXIF` and `XMP ` chunks while clearing the
+/// corresponding VP8X extended-header feature bits (bit 3 = EXIF, bit 2 = XMP)
+/// and updating the top-level RIFF container size.
+pub fn strip_webp_metadata(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let riff_end = 8usize.checked_add(riff_size)?.min(data.len());
+    if riff_end < 12 {
+        return None;
+    }
+
+    let mut body = Vec::with_capacity(riff_end - 12);
+    let mut pos = 12usize;
+    while pos + 8 <= riff_end {
+        let fourcc = &data[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]) as usize;
+        let padded_len = chunk_len.checked_add(chunk_len & 1)?;
+        let chunk_end = pos.checked_add(8)?.checked_add(padded_len)?;
+        if chunk_end > riff_end {
+            return None;
+        }
+
+        if fourcc == b"EXIF" || fourcc == b"XMP " {
+            pos = chunk_end;
+            continue;
+        }
+
+        let start_in_body = body.len();
+        body.extend_from_slice(&data[pos..chunk_end]);
+        // Clear VP8X EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) flags so
+        // decoders do not expect stripped metadata chunks.
+        if fourcc == b"VP8X" && chunk_len >= 10 {
+            body[start_in_body + 8] &= !(0x08 | 0x04);
+        }
+        pos = chunk_end;
+    }
+
+    let new_riff_size = u32::try_from(4usize.checked_add(body.len())?).ok()?;
+    let mut out = Vec::with_capacity(12 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&new_riff_size.to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Scrub ISO-BMFF (MP4/MOV/M4A) metadata boxes in-place:
+/// - Converts `udta`, `meta`, and `uuid` boxes to `free` with zeroed payloads.
+/// - Zeroes `creation_time` and `modification_time` in `mvhd`, `tkhd`, and
+///   `mdhd` full-boxes (both version 0 32-bit and version 1 64-bit).
 ///
-/// Converting to `free` preserves exact file byte offsets so `stco`/`co64`
+/// Editing in-place preserves exact file byte offsets so `stco`/`co64`
 /// media chunk offset tables remain 100% valid without rewriting the container.
 pub fn strip_mp4_metadata(data: &[u8]) -> Vec<u8> {
     let mut out = data.to_vec();
     scrub_mp4_range(&mut out, 0, data.len(), 0);
     out
+}
+
+/// Zero `creation_time` and `modification_time` in an ISO-BMFF FullBox payload
+/// (`mvhd`, `tkhd`, `mdhd`): version 0 stores two u32 timestamps at payload
+/// offsets `4..12`; version 1 stores two u64 timestamps at offsets `4..20`.
+fn zero_mp4_fullbox_timestamps(payload: &mut [u8]) {
+    if payload.len() < 12 {
+        return;
+    }
+    let version = payload[0];
+    if version == 0 {
+        payload[4..12].fill(0);
+    } else if version == 1 && payload.len() >= 20 {
+        payload[4..20].fill(0);
+    }
 }
 
 fn scrub_mp4_range(buf: &mut [u8], start: usize, end: usize, depth: usize) {
@@ -180,11 +298,13 @@ fn scrub_mp4_range(buf: &mut [u8], start: usize, end: usize, depth: usize) {
             break;
         }
 
-        if &box_type == b"udta" || &box_type == b"meta" {
+        if matches!(&box_type, b"udta" | b"meta" | b"uuid") {
             buf[pos + 4..pos + 8].copy_from_slice(b"free");
             for b in &mut buf[pos + header_len..box_end] {
                 *b = 0;
             }
+        } else if matches!(&box_type, b"mvhd" | b"tkhd" | b"mdhd") {
+            zero_mp4_fullbox_timestamps(&mut buf[pos + header_len..box_end]);
         } else if matches!(&box_type, b"moov" | b"trak" | b"mdia" | b"edts") {
             scrub_mp4_range(buf, pos + header_len, box_end, depth + 1);
         }
@@ -291,5 +411,88 @@ mod tests {
 
         let stripped = strip_id3_metadata(&mp3);
         assert_eq!(stripped, vec![0xFF, 0xFB, 0x90, 0x00]);
+    }
+
+    #[test]
+    fn jpeg_stripper_truncates_post_eoi_trailing_payload() {
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // SOS header (len=4: 2 len bytes + 2 header bytes) + scan data with stuffed 0xFF 0x00 + EOI
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD9]);
+        // Trailing EXIF/XMP trailer appended past EOI
+        jpeg.extend_from_slice(b"SECRET_TRAILER_GPS");
+
+        let stripped = strip_jpeg_metadata(&jpeg).expect("valid jpeg");
+        assert!(stripped.ends_with(&[0xFF, 0xD9]));
+        assert!(!stripped.windows(6).any(|w| w == b"SECRET"));
+        assert!(stripped.windows(4).any(|w| w == [0xAA, 0xFF, 0x00, 0xBB]));
+    }
+
+    #[test]
+    fn webp_stripper_removes_exif_and_xmp_and_clears_vp8x_flags() {
+        let mut body = Vec::new();
+        // VP8X chunk (10 bytes): flags byte has EXIF (0x08) | XMP (0x04) | Alpha (0x10)
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x1C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // VP8 image payload (4 bytes)
+        body.extend_from_slice(b"VP8 ");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b"IMG!");
+        // EXIF chunk (odd length 5 -> padded to 6)
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&5u32.to_le_bytes());
+        body.extend_from_slice(b"GPS12\0");
+        // XMP chunk (4 bytes)
+        body.extend_from_slice(b"XMP ");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b"<x/>");
+
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+
+        let stripped = strip_media_metadata(&webp, "image/webp");
+        assert!(&stripped[0..4] == b"RIFF" && &stripped[8..12] == b"WEBP");
+        assert!(!stripped.windows(4).any(|w| w == b"EXIF"));
+        assert!(!stripped.windows(4).any(|w| w == b"XMP "));
+        assert!(!stripped.windows(5).any(|w| w == b"GPS12"));
+        assert!(stripped.windows(4).any(|w| w == b"IMG!"));
+        // VP8X flags byte is at offset 12 (RIFF+WEBP) + 8 (chunk hdr) = 20: Alpha (0x10) kept, EXIF/XMP cleared.
+        assert_eq!(stripped[20], 0x10);
+        let new_size = u32::from_le_bytes([stripped[4], stripped[5], stripped[6], stripped[7]]) as usize;
+        assert_eq!(new_size + 8, stripped.len());
+    }
+
+    #[test]
+    fn mp4_stripper_zeroes_mvhd_timestamps_and_uuid_boxes_in_place() {
+        let mut moov_body = Vec::new();
+        // mvhd version 0 box: 8 hdr + 4 (ver/flags) + 4 (ctime) + 4 (mtime) + 4 (timescale) = 24
+        moov_body.extend_from_slice(&24u32.to_be_bytes());
+        moov_body.extend_from_slice(b"mvhd");
+        moov_body.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
+        moov_body.extend_from_slice(&0x1234_5678u32.to_be_bytes()); // creation_time
+        moov_body.extend_from_slice(&0x9ABC_DEF0u32.to_be_bytes()); // modification_time
+        moov_body.extend_from_slice(&1000u32.to_be_bytes()); // timescale (must survive)
+        // uuid box: 8 hdr + 8 payload = 16
+        moov_body.extend_from_slice(&16u32.to_be_bytes());
+        moov_body.extend_from_slice(b"uuid");
+        moov_body.extend_from_slice(b"XMP_UUID");
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&((8 + moov_body.len()) as u32).to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&moov_body);
+
+        let stripped = strip_mp4_metadata(&mp4);
+        assert_eq!(stripped.len(), mp4.len());
+        // mvhd creation_time and modification_time zeroed, timescale preserved.
+        assert_eq!(&stripped[20..28], &[0u8; 8]);
+        assert_eq!(&stripped[28..32], &1000u32.to_be_bytes());
+        // uuid box converted to free and zeroed.
+        assert_eq!(&stripped[36..40], b"free");
+        assert!(!stripped.windows(8).any(|w| w == b"XMP_UUID"));
     }
 }

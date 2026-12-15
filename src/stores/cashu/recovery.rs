@@ -695,14 +695,14 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
                         }
                         continue;
                     }
-                    for (proof, state) in chunk.iter().zip(states.iter()) {
-                        if state.state == cdk::nuts::State::Unspent {
+                    for (proof, state_opt) in super::utils::align_cdk_proof_states(chunk, &states) {
+                        if state_opt == Some(cdk::nuts::State::Unspent) {
                             confirmed_orphaned.push(proof.clone());
                         } else {
                             log::debug!(
                                 "Proof Y={} is {:?} at mint, skipping (not truly orphaned)",
                                 proof.y().map(|y| y.to_string()).unwrap_or_default(),
-                                state.state
+                                state_opt
                             );
                         }
                     }
@@ -1156,22 +1156,16 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 let cdk_proofs: Vec<_> =
                     valid_pairs.iter().map(|(_, cdk_p)| cdk_p.clone()).collect();
                 if let Ok(states) = wallet.check_proofs_spent(cdk_proofs.clone()).await {
-                    if states.len() != valid_pairs.len() {
-                        log::warn!(
-                            "Proof state count mismatch: {} states for {} proofs, skipping spent check",
-                            states.len(), valid_pairs.len()
-                        );
-                    } else {
-                        let spent_secrets: Vec<_> = valid_pairs
-                            .iter()
-                            .zip(states.iter())
-                            .filter(|(_, s)| s.state == State::Spent)
-                            .map(|((original, _), _)| original.secret.clone())
-                            .collect();
-                        if !spent_secrets.is_empty() {
-                            move_proofs_to_spent(&spent_secrets);
-                            remove_from_pending_at_mint(&spent_secrets);
-                        }
+                    let aligned = super::utils::align_cdk_proof_states(&cdk_proofs, &states);
+                    let spent_secrets: Vec<_> = valid_pairs
+                        .iter()
+                        .zip(aligned.iter())
+                        .filter(|(_, (_, s))| *s == Some(State::Spent))
+                        .map(|((original, _), _)| original.secret.clone())
+                        .collect();
+                    if !spent_secrets.is_empty() {
+                        move_proofs_to_spent(&spent_secrets);
+                        remove_from_pending_at_mint(&spent_secrets);
                     }
                 }
             }
@@ -1276,7 +1270,7 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 }
                 let cdk_proofs: Vec<_> =
                     valid_pairs.iter().map(|(_, cdk_p)| cdk_p.clone()).collect();
-                let proof_states = match wallet.check_proofs_spent(cdk_proofs).await {
+                let proof_states = match wallet.check_proofs_spent(cdk_proofs.clone()).await {
                     Ok(states) => states,
                     Err(e) => {
                         log::warn!("NUT-07 check failed for {}: {}", request.mint_url, e);
@@ -1287,29 +1281,17 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                         continue;
                     }
                 };
-                if proof_states.len() != valid_pairs.len() {
-                    log::warn!(
-                        "Proof state count mismatch: {} states for {} proofs, skipping categorization",
-                        proof_states.len(), valid_pairs.len()
-                    );
-                    result.errors.push(format!(
-                        "State count mismatch for {}: {} states vs {} proofs",
-                        request.mint_url,
-                        proof_states.len(),
-                        valid_pairs.len(),
-                    ));
-                    continue;
-                }
+                let aligned = super::utils::align_cdk_proof_states(&cdk_proofs, &proof_states);
                 let mut unspent_secrets = Vec::new();
                 let mut spent_secrets = Vec::new();
                 let mut pending_count = 0;
-                for ((original_proof, _), state_info) in valid_pairs.iter().zip(proof_states.iter())
+                for ((original_proof, _), (_, state_opt)) in valid_pairs.iter().zip(aligned.iter())
                 {
-                    match state_info.state {
-                        State::Unspent => unspent_secrets.push(original_proof.secret.clone()),
-                        State::Spent => spent_secrets.push(original_proof.secret.clone()),
-                        State::Pending | State::PendingSpent => pending_count += 1,
-                        State::Reserved => {}
+                    match state_opt {
+                        Some(State::Unspent) => unspent_secrets.push(original_proof.secret.clone()),
+                        Some(State::Spent) => spent_secrets.push(original_proof.secret.clone()),
+                        Some(State::Pending | State::PendingSpent) => pending_count += 1,
+                        Some(State::Reserved) | None => {}
                     }
                 }
                 if !spent_secrets.is_empty() {
@@ -1959,8 +1941,8 @@ pub async fn revert_failed_transaction(
         .map_err(|e| format!("Failed to check proof states: {}", e))?;
     let mut recovered_amount: u64 = 0;
     let mut recovered_secrets = Vec::new();
-    for (state, proof) in states.iter().zip(cdk_proofs.iter()) {
-        if matches!(state.state, State::Unspent) {
+    for (proof, state_opt) in super::utils::align_cdk_proof_states(&cdk_proofs, &states) {
+        if matches!(state_opt, Some(State::Unspent)) {
             recovered_amount += u64::from(proof.amount);
             recovered_secrets.push(proof.secret.to_string());
         }
@@ -2633,6 +2615,7 @@ mod tests {
             c: TEST_C_POINT.to_string(),
             witness: None,
             dleq: None,
+            p2pk_e: None,
             state: ProofState::Unspent,
             transaction_id: None,
             state_set_at: None,

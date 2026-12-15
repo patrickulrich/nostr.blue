@@ -95,7 +95,7 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
     }
     let schema = *FUNDS_SCHEMA_VERSION.peek();
     let has_unified = onboarding::load_funds_mnemonic().is_some();
-    let has_mostro = crate::stores::mostro::keys::stored_mnemonic().is_some();
+    let has_mostro = crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
     let has_cashu = WALLET_STATE
         .peek()
         .as_ref()

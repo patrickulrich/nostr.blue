@@ -69,25 +69,19 @@ pub async fn decrypt_private_tags(event: &Event) -> Result<Vec<Tag>, String> {
         .ok_or("Client not initialized")?
         .as_nostr_signer();
     // Legacy NIP-51 private lists encrypted with NIP-04 carry `?iv=`;
-    // modern lists use NIP-44. Try the matching format first and fall back
-    // to the other so older clients' private mutes/lists remain readable.
+    // modern lists use NIP-44. Never fall back to NIP-04 when `?iv=` is absent
+    // (avoids unnecessary legacy decrypt prompts and downgrade behavior).
     let is_legacy_nip04 = event.content.contains("?iv=");
     let decrypted = if is_legacy_nip04 {
-        match signer.nip04_decrypt(&event.pubkey, &event.content).await {
-            Ok(plain) => plain,
-            Err(e04) => signer
-                .nip44_decrypt(&event.pubkey, &event.content)
-                .await
-                .map_err(|e44| format!("Failed to decrypt (NIP-04: {e04}; NIP-44: {e44})"))?,
-        }
+        signer
+            .nip04_decrypt(&event.pubkey, &event.content)
+            .await
+            .map_err(|e04| format!("Failed to decrypt legacy NIP-04 list: {e04}"))?
     } else {
-        match signer.nip44_decrypt(&event.pubkey, &event.content).await {
-            Ok(plain) => plain,
-            Err(e44) => signer
-                .nip04_decrypt(&event.pubkey, &event.content)
-                .await
-                .map_err(|e04| format!("Failed to decrypt (NIP-44: {e44}; NIP-04: {e04})"))?,
-        }
+        signer
+            .nip44_decrypt(&event.pubkey, &event.content)
+            .await
+            .map_err(|e44| format!("Failed to decrypt NIP-44 list: {e44}"))?
     };
     if decrypted.is_empty() || decrypted == "[]" {
         return Ok(Vec::new());

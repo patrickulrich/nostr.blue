@@ -247,6 +247,7 @@ pub async fn sync_wallet_state() -> Result<(), String> {
                     s: d.s.to_secret_hex(),
                     r: d.r.to_secret_hex(),
                 }),
+                p2pk_e: p.p2pk_e.map(|pk| pk.to_hex()),
                 state: ProofState::Unspent,
                 transaction_id: None,
                 state_set_at: None,

@@ -761,7 +761,19 @@ fn determine_partner_pubkey(
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
     } else {
-        Some(event.pubkey.to_string())
+        // Incoming NIP-04 event: require an explicit `p` tag addressed to our
+        // pubkey so unrelated/eavesdropped kind-4 events are never admitted.
+        let addressed_to_us = event.tags.iter().any(|tag| {
+            tag.kind() == "p"
+                && tag
+                    .content()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(our_pubkey))
+        });
+        if addressed_to_us {
+            Some(event.pubkey.to_string())
+        } else {
+            None
+        }
     }
 }
 

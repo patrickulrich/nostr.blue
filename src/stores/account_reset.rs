@@ -131,8 +131,10 @@ fn reset_account_signals() {
     // Relay coverage map (pubkey → relays) and the account's relay lists.
     relay::coverage::clear_coverage();
     reset_relay_list_signals();
-    // Blossom: the kind-10063 server list and the media listing.
+    // Blossom: the kind-10063 server list, media listing, and BUD-07 payment prompts/proofs.
     crate::stores::blossom_store::clear_in_memory_state();
+    crate::stores::media::blossom_payment::reset();
+    crate::utils::nips::dip03::clear_private_zap_cache();
     // Cashu wallet: the repository, derived seed, NIP-44 decrypt cache and
     // every wallet signal (which also drops the shared localstore).
     #[cfg(feature = "cashu")]
@@ -140,6 +142,7 @@ fn reset_account_signals() {
         crate::stores::cashu_cdk_bridge::clear_multi_wallet();
         crate::stores::cashu::internal::clear_seed_cache();
         crate::stores::cashu::internal::clear_nip44_decrypt_cache();
+        crate::stores::cashu::offline_receive::clear_pending_offline_tokens();
         crate::stores::cashu::signals::reset_wallet_state();
     }
     reset_nip78_preference_signals();
@@ -347,12 +350,16 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/cashu/signals.rs", "TRANSFER_PROGRESS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "WALLET_STATE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "WALLET_STATUS", "stores/cashu/signals.rs"),
+    ("stores/cashu/offline_receive.rs", "PENDING_OFFLINE_TOKENS", "stores/cashu/offline_receive.rs"),
     ("stores/cashu_cdk_bridge.rs", "MULTI_WALLET", "stores/cashu_cdk_bridge.rs"),
     ("stores/cashu_cdk_bridge.rs", "WALLET_BALANCES", "stores/cashu/signals.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS", "stores/content/draft_store.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS_LOADED", "stores/content/draft_store.rs"),
     ("stores/edit_cache.rs", "EDIT_HISTORY", "stores/edit_cache.rs"),
     ("stores/feed_cache.rs", "OPTIMISTIC_FEED_INSERTS", "stores/feed_cache.rs"),
+    ("stores/media/blossom_payment.rs", "ANSWERED_PROMPTS", "stores/media/blossom_payment.rs"),
+    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT", "stores/media/blossom_payment.rs"),
+    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROOFS", "stores/media/blossom_payment.rs"),
     ("stores/media/blossom_store.rs", "LAST_FETCH_TIME", "stores/media/blossom_store.rs"),
     ("stores/media/blossom_store.rs", "MEDIA_ERROR", "stores/media/blossom_store.rs"),
     ("stores/media/blossom_store.rs", "MEDIA_ITEMS", "stores/media/blossom_store.rs"),
@@ -478,7 +485,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/bible_store.rs", "FAVORITE_TRANSLATIONS"),
     ("stores/cashu/mpp.rs", "MINT_MPP_CACHE"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
-    ("stores/cashu/offline_receive.rs", "PENDING_OFFLINE_TOKENS"),
     ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
     ("stores/deflock_store.rs", "CAMERAS"),
     ("stores/deflock_store.rs", "CAMERAS_LOADING"),
@@ -495,9 +501,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER"),
     ("stores/edit_cache.rs", "EDIT_VERSION"),
     ("stores/grasp_servers.rs", "GRASP_SERVERS"),
-    ("stores/media/blossom_payment.rs", "ANSWERED_PROMPTS"),
-    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT"),
-    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROOFS"),
     ("stores/media/blossom_store.rs", "MEDIA_OPTIMIZATION_ENABLED"),
     ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS"),
     ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS_GEN"),
@@ -1063,6 +1066,11 @@ mod tests {
             seed_blossom,
             blossom_cleared,
         ),
+        (
+            "blossom_payment::BLOSSOM_PAYMENT_PROMPT, BLOSSOM_PAYMENT_PROOFS, ANSWERED_PROMPTS",
+            crate::stores::media::blossom_payment::account_reset_test_hooks::seed,
+            crate::stores::media::blossom_payment::account_reset_test_hooks::is_cleared,
+        ),
     ];
 
     #[cfg(feature = "cashu")]
@@ -1357,6 +1365,15 @@ mod tests {
             mint_url: "https://mint.example".to_string(),
             expiry: None,
         }];
+        cashu::offline_receive::PENDING_OFFLINE_TOKENS.write().push(
+            cashu::offline_receive::PendingOfflineToken {
+                id: "offline-seed".to_string(),
+                token_string: "cashuAseed".to_string(),
+                mint_url: "https://mint.example".to_string(),
+                value: 1,
+                stored_at: 1,
+            },
+        );
     }
     #[cfg(feature = "cashu")]
     fn cashu_cleared() -> bool {
@@ -1372,6 +1389,7 @@ mod tests {
             && cashu::WALLET_HISTORY.resolve().data().peek().is_empty()
             && cashu::PENDING_MINT_QUOTES.resolve().data().peek().is_empty()
             && cashu::PENDING_MELT_QUOTES.resolve().data().peek().is_empty()
+            && cashu::offline_receive::PENDING_OFFLINE_TOKENS.peek().is_empty()
     }
 
     // ── Seeds for the entries added with the Phase 1 registry completion ──

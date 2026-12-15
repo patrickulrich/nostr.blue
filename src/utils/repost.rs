@@ -3,12 +3,74 @@ use nostr::event::{Event, Kind};
 pub fn is_repost(event: &Event) -> bool {
     event.kind == Kind::Repost || event.kind == Kind::GenericRepost
 }
+/// Validate that `original` is a permissible, signature-valid, unexpired target
+/// for `repost` (used by both inline NIP-18 unwrapping and empty-content relay
+/// hydration so both paths enforce identical rules).
+pub fn validate_repost_target(repost: &Event, original: &Event) -> Result<(), String> {
+    if !is_repost(repost) {
+        return Err(format!(
+            "Event is not a repost (kind {})",
+            repost.kind.as_u16()
+        ));
+    }
+    original
+        .verify()
+        .map_err(|e| format!("Reposted event failed signature verification: {}", e))?;
+    let now = nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs());
+    if original.is_expired_at(now) {
+        return Err("Reposted event has expired (NIP-40)".to_string());
+    }
+    if let Some(expected_id) = repost_original_ref(repost)
+        && original.id != expected_id
+    {
+        return Err(format!(
+            "Reposted event id {} does not match repost e-tag {}",
+            original.id, expected_id
+        ));
+    }
+    if repost.kind == Kind::Repost && original.kind != Kind::TextNote {
+        return Err(format!(
+            "Kind 6 repost referenced non-text-note kind {}",
+            original.kind.as_u16()
+        ));
+    }
+    if repost.kind == Kind::GenericRepost {
+        // Reject private/sensitive event kinds from being unwrapped as public reposts.
+        match original.kind.as_u16() {
+            4 | 13 | 1059 | 7375 | 17375 | 30078 => {
+                return Err(format!(
+                    "Kind 16 repost cannot reference sensitive kind {}",
+                    original.kind.as_u16()
+                ));
+            }
+            _ => {}
+        }
+        // Per NIP-18, if a `k` tag is present, it must match the target event's kind.
+        if let Some(k_str) = repost
+            .tags
+            .iter()
+            .find(|t| t.kind() == "k")
+            .and_then(|t| t.content())
+            && let Ok(expected_kind) = k_str.parse::<u16>()
+            && original.kind.as_u16() != expected_kind
+        {
+            return Err(format!(
+                "Kind 16 repost k-tag ({}) does not match target kind ({})",
+                expected_kind,
+                original.kind.as_u16()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extract and cryptographically verify the original event embedded in a
 /// NIP-18 repost's content field.
 ///
-/// Rejects forged or corrupted embedded JSON (via `Event::verify`) and any
-/// embedded event whose ID disagrees with the repost's `e` tag. Callers fall
-/// back to hydrating by [`repost_original_ref`] when extraction fails.
+/// Rejects forged or corrupted embedded JSON (via `Event::verify`), expired
+/// NIP-40 originals, kind/k-tag mismatches, sensitive kinds, and any embedded
+/// event whose ID disagrees with the repost's `e` tag. Callers fall back to
+/// hydrating by [`repost_original_ref`] when extraction fails.
 pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
     if !is_repost(repost) {
         return Err(format!(
@@ -18,48 +80,7 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
     }
     let original = Event::from_json(&repost.content)
         .map_err(|e| format!("Failed to parse repost content as event JSON: {}", e))?;
-    original
-        .verify()
-        .map_err(|e| format!("Embedded reposted event failed signature verification: {}", e))?;
-    if let Some(expected_id) = repost_original_ref(repost)
-        && original.id != expected_id {
-            return Err(format!(
-                "Embedded reposted event id {} does not match repost e-tag {}",
-                original.id, expected_id
-            ));
-        }
-    if repost.kind == Kind::Repost && original.kind != Kind::TextNote {
-        return Err(format!(
-            "Kind 6 repost embedded non-text-note kind {}",
-            original.kind.as_u16()
-        ));
-    }
-    if repost.kind == Kind::GenericRepost {
-        // Reject private/sensitive event kinds from being unwrapped as public reposts.
-        match original.kind.as_u16() {
-            4 | 13 | 1059 | 7375 | 17375 | 30078 => {
-                return Err(format!(
-                    "Kind 16 repost cannot embed sensitive kind {}",
-                    original.kind.as_u16()
-                ));
-            }
-            _ => {}
-        }
-        // Per NIP-18, if a `k` tag is present, it must match the embedded event's kind.
-        if let Some(k_str) = repost
-            .tags
-            .iter()
-            .find(|t| t.kind() == "k")
-            .and_then(|t| t.content())
-            && let Ok(expected_kind) = k_str.parse::<u16>()
-                && original.kind.as_u16() != expected_kind {
-                    return Err(format!(
-                        "Kind 16 repost k-tag ({}) does not match embedded kind ({})",
-                        expected_kind,
-                        original.kind.as_u16()
-                    ));
-                }
-    }
+    validate_repost_target(repost, &original)?;
     Ok(original)
 }
 /// The `e`-tag reference to the original event of a repost whose `content`

@@ -733,11 +733,15 @@ pub async fn import_legacy_database(
         return Ok(false);
     }
     let account = IndexedDbDatabase::new_with_name(account_name).await?;
-    for store in ALL_STORES {
+    let mut snapshot: Vec<(&str, Vec<(JsValue, JsValue)>)> = Vec::with_capacity(ALL_STORES.len());
+    for &store in ALL_STORES {
         let pairs = legacy.read_all_raw(store).await?;
         if !pairs.is_empty() {
-            account.write_all_raw(store, &pairs).await?;
+            snapshot.push((store, pairs));
         }
+    }
+    if !snapshot.is_empty() {
+        account.write_all_stores_atomic(&snapshot).await?;
     }
     // Reconciliation: the import counts only if every store matches.
     let mut mismatches = Vec::new();
@@ -883,9 +887,13 @@ impl IndexedDbDatabase {
         Ok(count)
     }
 
-    /// Every `(key, value)` pair of `store_name`, as the raw strings they
-    /// are stored as (values are JSON, keys are the record ids).
-    async fn read_all_raw(&self, store_name: &str) -> Result<Vec<(String, String)>, database::Error> {
+    /// Every `(key, value)` pair of `store_name`, preserving raw `JsValue`
+    /// types (JSON strings as well as `f64` counters in `STORE_KEYSET_COUNTERS`
+    /// and `STORE_DERIVATION_COUNTERS`).
+    async fn read_all_raw(
+        &self,
+        store_name: &str,
+    ) -> Result<Vec<(JsValue, JsValue)>, database::Error> {
         let tx = self
             .db
             .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
@@ -903,45 +911,55 @@ impl IndexedDbDatabase {
             .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
             .await
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+        if keys.length() != values.length() {
+            return Err(Self::make_error(format!(
+                "Key/value count mismatch in {store_name}: {} vs {}",
+                keys.length(),
+                values.length()
+            )));
+        }
         let mut pairs = Vec::with_capacity(keys.length() as usize);
         for (key, value) in keys.iter().zip(values.iter()) {
-            let (Some(key), Some(value)) = (key.as_string(), value.as_string()) else {
+            if key.is_undefined() || key.is_null() {
                 return Err(Self::make_error(format!(
-                    "Unexpected non-string record in {store_name}"
+                    "Unexpected null/undefined key in {store_name}"
                 )));
-            };
+            }
             pairs.push((key, value));
         }
         Ok(pairs)
     }
 
-    /// Write raw `(key, value)` pairs into `store_name` in one transaction,
-    /// overwriting by key, and wait for the transaction to complete.
-    async fn write_all_raw(
+    /// Atomically write raw `(key, value)` pairs across all provided stores in
+    /// a single IndexedDB readwrite transaction, aborting on any error and
+    /// awaiting the transaction commit result before returning.
+    async fn write_all_stores_atomic(
         &self,
-        store_name: &str,
-        pairs: &[(String, String)],
+        snapshot: &[(&str, Vec<(JsValue, JsValue)>)],
     ) -> Result<(), database::Error> {
+        let store_names: Vec<&str> = snapshot.iter().map(|(name, _)| *name).collect();
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .transaction_on_multi_with_mode(&store_names, IdbTransactionMode::Readwrite)
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
-        let store = tx
-            .object_store(store_name)
-            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        for (key, value) in pairs {
-            store
-                .put_key_val(&JsValue::from_str(key), &JsValue::from_str(value))
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+        for (store_name, pairs) in snapshot {
+            let store = match tx.object_store(store_name) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.abort();
+                    return Err(Self::make_error(format!("Store error ({store_name}): {:?}", e)));
+                }
+            };
+            for (key, value) in pairs {
+                if let Err(e) = store.put_key_val(key, value) {
+                    let _ = tx.abort();
+                    return Err(Self::make_error(format!("Put error ({store_name}): {:?}", e)));
+                }
+            }
         }
-        // Requests inside a transaction complete in order: awaiting a trailing
-        // count means every put before it has been processed. The transaction
-        // commits when it drops out of scope.
-        store
-            .count()
-            .map_err(|e| Self::make_error(format!("Count error: {:?}", e)))?
-            .await
-            .map_err(|e| Self::make_error(format!("Transaction await error: {:?}", e)))?;
+        tx.await
+            .into_result()
+            .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
 
@@ -1348,251 +1366,259 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let old_url_str = old_mint_url.to_string();
         let new_url_str = new_mint_url.to_string();
-        {
-            let new_key = JsValue::from_str(&new_url_str);
-            let mints_store = tx
-                .object_store(STORE_MINTS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            if mints_store
-                .get(&new_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
-                .is_some()
-            {
-                return Err(Self::make_error(format!(
-                    "Cannot migrate: destination mint URL {} already exists in STORE_MINTS. \
-                    This would overwrite existing mint data.",
-                    new_url_str,
-                )));
-            }
-            let keysets_store = tx
-                .object_store(STORE_KEYSETS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            if keysets_store
-                .get(&new_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
-                .is_some()
-            {
-                return Err(Self::make_error(format!(
-                    "Cannot migrate: destination mint URL {} already exists in STORE_KEYSETS. \
-                    This would overwrite existing keyset data.",
-                    new_url_str,
-                )));
-            }
-            log::debug!(
-                "Destination mint URL validation passed - no existing data will be overwritten"
-            );
-        }
-        {
-            let store = tx
-                .object_store(STORE_MINTS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let old_key = JsValue::from_str(&old_url_str);
-            if let Some(value) = store
-                .get(&old_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+        let migrate_result: Result<(), database::Error> = async {
             {
                 let new_key = JsValue::from_str(&new_url_str);
-                store
-                    .put_key_val(&new_key, &value)
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                store
-                    .delete(&old_key)
-                    .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
-                log::debug!("Migrated mint info");
+                let mints_store = tx
+                    .object_store(STORE_MINTS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                if mints_store
+                    .get(&new_key)
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .is_some()
+                {
+                    return Err(Self::make_error(format!(
+                        "Cannot migrate: destination mint URL {} already exists in STORE_MINTS. \
+                        This would overwrite existing mint data.",
+                        new_url_str,
+                    )));
+                }
+                let keysets_store = tx
+                    .object_store(STORE_KEYSETS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                if keysets_store
+                    .get(&new_key)
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .is_some()
+                {
+                    return Err(Self::make_error(format!(
+                        "Cannot migrate: destination mint URL {} already exists in STORE_KEYSETS. \
+                        This would overwrite existing keyset data.",
+                        new_url_str,
+                    )));
+                }
+                log::debug!(
+                    "Destination mint URL validation passed - no existing data will be overwritten"
+                );
             }
-        }
-        {
-            let store = tx
-                .object_store(STORE_KEYSETS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let old_key = JsValue::from_str(&old_url_str);
-            if let Some(value) = store
-                .get(&old_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
             {
-                let new_key = JsValue::from_str(&new_url_str);
-                store
-                    .put_key_val(&new_key, &value)
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                store
-                    .delete(&old_key)
-                    .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
-                log::debug!("Migrated keysets");
-            }
-        }
-        {
-            let store = tx
-                .object_store(STORE_PROOFS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let get_all_request = store
-                .get_all()
-                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
-            let all_values = get_all_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-            let get_all_keys_request = store
-                .get_all_keys()
-                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-            let all_keys = get_all_keys_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-            let mut migrated_count = 0;
-            for (i, value) in all_values.iter().enumerate() {
-                let key = all_keys.get(i as u32);
-                if !key.is_undefined() && !key.is_null() {
-                    let json_str = value
-                        .as_string()
-                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
-                    let proof_info: ProofInfo = serde_json::from_str(&json_str).map_err(|e| {
-                        Self::make_error(format!("JSON deserialization error: {}", e))
-                    })?;
-                    if proof_info.mint_url == old_mint_url {
-                        let mut updated_proof = proof_info;
-                        updated_proof.mint_url = new_mint_url.clone();
-                        let json = serde_json::to_string(&updated_proof).map_err(|e| {
-                            Self::make_error(format!("JSON serialization error: {}", e))
-                        })?;
-                        store
-                            .put_key_val(&key, &JsValue::from_str(&json))
-                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                        migrated_count += 1;
-                    }
+                let store = tx
+                    .object_store(STORE_MINTS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let old_key = JsValue::from_str(&old_url_str);
+                if let Some(value) = store
+                    .get(&old_key)
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                {
+                    let new_key = JsValue::from_str(&new_url_str);
+                    store
+                        .put_key_val(&new_key, &value)
+                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                    store
+                        .delete(&old_key)
+                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
+                    log::debug!("Migrated mint info");
                 }
             }
-            log::debug!("Migrated {} proofs", migrated_count);
-        }
-        {
-            let store = tx
-                .object_store(STORE_MINT_QUOTES)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let get_all_request = store
-                .get_all()
-                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
-            let all_values = get_all_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-            let get_all_keys_request = store
-                .get_all_keys()
-                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-            let all_keys = get_all_keys_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-            let mut migrated_count = 0;
-            for (i, value) in all_values.iter().enumerate() {
-                let key = all_keys.get(i as u32);
-                if !key.is_undefined() && !key.is_null() {
-                    let json_str = value
-                        .as_string()
-                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
-                    let mint_quote: MintQuote = serde_json::from_str(&json_str).map_err(|e| {
-                        Self::make_error(format!("JSON deserialization error: {}", e))
-                    })?;
-                    if mint_quote.mint_url == old_mint_url {
-                        let mut updated_quote = mint_quote;
-                        updated_quote.mint_url = new_mint_url.clone();
-                        let json = serde_json::to_string(&updated_quote).map_err(|e| {
-                            Self::make_error(format!("JSON serialization error: {}", e))
-                        })?;
-                        store
-                            .put_key_val(&key, &JsValue::from_str(&json))
-                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                        migrated_count += 1;
-                    }
+            {
+                let store = tx
+                    .object_store(STORE_KEYSETS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let old_key = JsValue::from_str(&old_url_str);
+                if let Some(value) = store
+                    .get(&old_key)
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                {
+                    let new_key = JsValue::from_str(&new_url_str);
+                    store
+                        .put_key_val(&new_key, &value)
+                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                    store
+                        .delete(&old_key)
+                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
+                    log::debug!("Migrated keysets");
                 }
             }
-            log::debug!("Migrated {} mint quotes", migrated_count);
-        }
-        {
-            // Melt quotes carry the mint URL too; without this pass they
-            // stayed under the old URL and in-flight melts became invisible.
-            let store = tx
-                .object_store(STORE_MELT_QUOTES)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let get_all_request = store
-                .get_all()
-                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
-            let all_values = get_all_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-            let get_all_keys_request = store
-                .get_all_keys()
-                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-            let all_keys = get_all_keys_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-            let mut migrated_count = 0;
-            for (i, value) in all_values.iter().enumerate() {
-                let key = all_keys.get(i as u32);
-                if !key.is_undefined() && !key.is_null() {
-                    let json_str = value
-                        .as_string()
-                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
-                    let mut melt_quote: MeltQuote = serde_json::from_str(&json_str).map_err(|e| {
-                        Self::make_error(format!("JSON deserialization error: {}", e))
-                    })?;
-                    if melt_quote.mint_url.as_ref() == Some(&old_mint_url) {
-                        melt_quote.mint_url = Some(new_mint_url.clone());
-                        let json = serde_json::to_string(&melt_quote).map_err(|e| {
-                            Self::make_error(format!("JSON serialization error: {}", e))
-                        })?;
-                        store
-                            .put_key_val(&key, &JsValue::from_str(&json))
-                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                        migrated_count += 1;
-                    }
-                }
-            }
-            log::debug!("Migrated {} melt quotes", migrated_count);
-        }
-        {
-            let store = tx
-                .object_store(STORE_TRANSACTIONS)
-                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-            let get_all_request = store
-                .get_all()
-                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
-            let all_values = get_all_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-            let get_all_keys_request = store
-                .get_all_keys()
-                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-            let all_keys = get_all_keys_request
-                .await
-                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-            let mut migrated_count = 0;
-            for (i, value) in all_values.iter().enumerate() {
-                let key = all_keys.get(i as u32);
-                if !key.is_undefined() && !key.is_null() {
-                    let json_str = value
-                        .as_string()
-                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
-                    let transaction: Transaction =
-                        serde_json::from_str(&json_str).map_err(|e| {
+            {
+                let store = tx
+                    .object_store(STORE_PROOFS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let get_all_request = store
+                    .get_all()
+                    .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let all_values = get_all_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+                let all_keys = get_all_keys_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                let mut migrated_count = 0;
+                for (i, value) in all_values.iter().enumerate() {
+                    let key = all_keys.get(i as u32);
+                    if !key.is_undefined() && !key.is_null() {
+                        let json_str = value
+                            .as_string()
+                            .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                        let proof_info: ProofInfo = serde_json::from_str(&json_str).map_err(|e| {
                             Self::make_error(format!("JSON deserialization error: {}", e))
                         })?;
-                    if transaction.mint_url == old_mint_url {
-                        let mut updated_tx = transaction;
-                        updated_tx.mint_url = new_mint_url.clone();
-                        let json = serde_json::to_string(&updated_tx).map_err(|e| {
-                            Self::make_error(format!("JSON serialization error: {}", e))
-                        })?;
-                        store
-                            .put_key_val(&key, &JsValue::from_str(&json))
-                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                        migrated_count += 1;
+                        if proof_info.mint_url == old_mint_url {
+                            let mut updated_proof = proof_info;
+                            updated_proof.mint_url = new_mint_url.clone();
+                            let json = serde_json::to_string(&updated_proof).map_err(|e| {
+                                Self::make_error(format!("JSON serialization error: {}", e))
+                            })?;
+                            store
+                                .put_key_val(&key, &JsValue::from_str(&json))
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            migrated_count += 1;
+                        }
                     }
                 }
+                log::debug!("Migrated {} proofs", migrated_count);
             }
-            log::debug!("Migrated {} transactions", migrated_count);
+            {
+                let store = tx
+                    .object_store(STORE_MINT_QUOTES)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let get_all_request = store
+                    .get_all()
+                    .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let all_values = get_all_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+                let all_keys = get_all_keys_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                let mut migrated_count = 0;
+                for (i, value) in all_values.iter().enumerate() {
+                    let key = all_keys.get(i as u32);
+                    if !key.is_undefined() && !key.is_null() {
+                        let json_str = value
+                            .as_string()
+                            .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                        let mint_quote: MintQuote = serde_json::from_str(&json_str).map_err(|e| {
+                            Self::make_error(format!("JSON deserialization error: {}", e))
+                        })?;
+                        if mint_quote.mint_url == old_mint_url {
+                            let mut updated_quote = mint_quote;
+                            updated_quote.mint_url = new_mint_url.clone();
+                            let json = serde_json::to_string(&updated_quote).map_err(|e| {
+                                Self::make_error(format!("JSON serialization error: {}", e))
+                            })?;
+                            store
+                                .put_key_val(&key, &JsValue::from_str(&json))
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            migrated_count += 1;
+                        }
+                    }
+                }
+                log::debug!("Migrated {} mint quotes", migrated_count);
+            }
+            {
+                // Melt quotes carry the mint URL too; without this pass they
+                // stayed under the old URL and in-flight melts became invisible.
+                let store = tx
+                    .object_store(STORE_MELT_QUOTES)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let get_all_request = store
+                    .get_all()
+                    .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let all_values = get_all_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+                let all_keys = get_all_keys_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                let mut migrated_count = 0;
+                for (i, value) in all_values.iter().enumerate() {
+                    let key = all_keys.get(i as u32);
+                    if !key.is_undefined() && !key.is_null() {
+                        let json_str = value
+                            .as_string()
+                            .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                        let mut melt_quote: MeltQuote = serde_json::from_str(&json_str).map_err(|e| {
+                            Self::make_error(format!("JSON deserialization error: {}", e))
+                        })?;
+                        if melt_quote.mint_url.as_ref() == Some(&old_mint_url) {
+                            melt_quote.mint_url = Some(new_mint_url.clone());
+                            let json = serde_json::to_string(&melt_quote).map_err(|e| {
+                                Self::make_error(format!("JSON serialization error: {}", e))
+                            })?;
+                            store
+                                .put_key_val(&key, &JsValue::from_str(&json))
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            migrated_count += 1;
+                        }
+                    }
+                }
+                log::debug!("Migrated {} melt quotes", migrated_count);
+            }
+            {
+                let store = tx
+                    .object_store(STORE_TRANSACTIONS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let get_all_request = store
+                    .get_all()
+                    .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let all_values = get_all_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+                let all_keys = get_all_keys_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                let mut migrated_count = 0;
+                for (i, value) in all_values.iter().enumerate() {
+                    let key = all_keys.get(i as u32);
+                    if !key.is_undefined() && !key.is_null() {
+                        let json_str = value
+                            .as_string()
+                            .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                        let transaction: Transaction =
+                            serde_json::from_str(&json_str).map_err(|e| {
+                                Self::make_error(format!("JSON deserialization error: {}", e))
+                            })?;
+                        if transaction.mint_url == old_mint_url {
+                            let mut updated_tx = transaction;
+                            updated_tx.mint_url = new_mint_url.clone();
+                            let json = serde_json::to_string(&updated_tx).map_err(|e| {
+                                Self::make_error(format!("JSON serialization error: {}", e))
+                            })?;
+                            store
+                                .put_key_val(&key, &JsValue::from_str(&json))
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            migrated_count += 1;
+                        }
+                    }
+                }
+                log::debug!("Migrated {} transactions", migrated_count);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = migrate_result {
+            let _ = tx.abort();
+            return Err(err);
         }
         tx.await
             .into_result()

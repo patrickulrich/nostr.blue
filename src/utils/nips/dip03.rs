@@ -400,7 +400,7 @@ pub async fn decrypt_private_zap(
             // failure and a dismissed/unavailable signer are
             // indistinguishable, so classify as transient (retryable).
             .map_err(|e| PrivateZapError::Signer(e.to_string()))?;
-            decode_inner_event(&decrypted)
+            decode_inner_event(&decrypted, zap_request)
         }
     };
 
@@ -429,15 +429,30 @@ fn decrypt_with_keys(
 ) -> Result<DecryptedPrivateZap, PrivateZapError> {
     let inner = nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
         .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
-    validate_inner_event(inner)
+    validate_inner_event(inner, zap_request)
 }
 
-fn decode_inner_event(json: &str) -> Result<DecryptedPrivateZap, PrivateZapError> {
+fn decode_inner_event(
+    json: &str,
+    zap_request: &Event,
+) -> Result<DecryptedPrivateZap, PrivateZapError> {
     let inner = Event::from_json(json).map_err(|e| PrivateZapError::Malformed(e.to_string()))?;
-    validate_inner_event(inner)
+    validate_inner_event(inner, zap_request)
 }
 
-fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapError> {
+fn first_p_tag_pubkey(event: &Event) -> Option<PublicKey> {
+    event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "p")
+        .and_then(|t| t.content())
+        .and_then(|hex| PublicKey::from_hex(hex).ok())
+}
+
+fn validate_inner_event(
+    inner: Event,
+    zap_request: &Event,
+) -> Result<DecryptedPrivateZap, PrivateZapError> {
     if inner.kind != Kind::ZapPrivateMessage {
         return Err(PrivateZapError::Malformed(format!(
             "expected kind 9733, found {}",
@@ -448,6 +463,14 @@ fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapE
         return Err(PrivateZapError::Crypto(
             "inner event signature invalid".to_string(),
         ));
+    }
+    if let Some(outer_p) = first_p_tag_pubkey(zap_request) {
+        let inner_p = first_p_tag_pubkey(&inner);
+        if inner_p != Some(outer_p) {
+            return Err(PrivateZapError::Malformed(
+                "inner kind-9733 recipient p-tag does not match outer zap request".to_string(),
+            ));
+        }
     }
     let message = {
         let trimmed = inner.content.trim();
@@ -461,6 +484,18 @@ fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapE
         sender_pubkey: inner.pubkey,
         message,
     })
+}
+
+/// Clear the DIP-03 private zap decryption outcome and cooldown caches.
+/// Called on logout / account switch so a failure under Account A does not
+/// poison decryption for Account B.
+pub fn clear_private_zap_cache() {
+    if let Ok(mut cache) = private_zap_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut attempts) = transient_attempts().lock() {
+        attempts.clear();
+    }
 }
 
 fn private_zap_cache() -> &'static Mutex<LruCache<String, Option<DecryptedPrivateZap>>> {
@@ -617,7 +652,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        let decrypted = decode_inner_event(&decrypted_json).unwrap();
+        let decrypted = decode_inner_event(&decrypted_json, &outer).unwrap();
 
         assert_eq!(decrypted.sender_pubkey, alice.public_key());
         assert_eq!(decrypted.message.as_deref(), Some("hi bob"));

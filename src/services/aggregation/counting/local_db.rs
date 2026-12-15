@@ -120,17 +120,21 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
     result: &mut HashMap<String, InteractionCounts>,
     current_user_pk: Option<nostr::key::PublicKey>,
 ) {
-    let mut user_reactions_seen: HashSet<String> = HashSet::new();
+    let mut reactions_seen: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
     let mut attributed: HashSet<EventId> = HashSet::new();
-    for event in events {
-        if !attributed.insert(event.id) {
-            continue;
-        }
+    let mut ordered: Vec<Event> = events
+        .into_iter()
+        .filter(|e| attributed.insert(e.id))
+        .collect();
+    // Process newest-first so NIP-25 reaction deduplication keeps each
+    // author's latest reaction per target anchor (matching `batch.rs`).
+    ordered.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    for event in &ordered {
         fold_interaction_event(
-            &event,
+            event,
             requested_ids,
             result,
-            &mut user_reactions_seen,
+            &mut reactions_seen,
             current_user_pk,
         );
     }
@@ -145,7 +149,7 @@ pub(super) fn fold_interaction_event(
     event: &Event,
     requested_ids: &HashSet<String>,
     result: &mut HashMap<String, InteractionCounts>,
-    user_reactions_seen: &mut HashSet<String>,
+    reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     current_user_pk: Option<nostr::key::PublicKey>,
 ) {
     for referenced in attribute_referenced_events(event, requested_ids) {
@@ -155,7 +159,7 @@ pub(super) fn fold_interaction_event(
             event,
             referenced.quote,
             counts,
-            user_reactions_seen,
+            reactions_seen,
             &event_key,
             current_user_pk,
         );

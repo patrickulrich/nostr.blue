@@ -238,3 +238,46 @@ pub async fn read_response_bytes_bounded(
         Ok(bytes.to_vec())
     }
 }
+
+/// Whether a native SOCKS5/HTTP proxy is currently configured.
+pub fn is_proxy_active() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        PROXY_CLIENT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+/// Validate a remote outbound HTTP(S) URL against SSRF, embedded credentials,
+/// and scheme downgrade. Allows `http://*.onion` only when `allow_onion_http`
+/// is true AND a native proxy is currently configured.
+pub fn validate_outbound_url(raw: &str, allow_onion_http: bool) -> Result<reqwest::Url, String> {
+    nostrblue_protocol::validation::validate_public_outbound_url(
+        raw,
+        allow_onion_http && is_proxy_active(),
+    )
+}
+
+/// Read an HTTP response body as UTF-8 text while enforcing a hard byte ceiling.
+pub async fn read_response_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_bounded(resp, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|e| format!("Response body is not valid UTF-8: {e}"))
+}
+
+/// Read and deserialize an HTTP JSON response body while enforcing a hard byte ceiling.
+pub async fn read_response_json_bounded<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let bytes = read_response_bytes_bounded(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {e}"))
+}

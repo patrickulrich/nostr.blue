@@ -378,6 +378,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                                 c: p.c.clone(),
                                 witness: p.witness.clone(),
                                 dleq: p.dleq.clone(),
+                                p2pk_e: p.p2pk_e.clone(),
                                 state: ProofState::Unspent,
                                 transaction_id: None,
                                 state_set_at: None,

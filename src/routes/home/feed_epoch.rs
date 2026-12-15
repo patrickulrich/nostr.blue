@@ -327,6 +327,18 @@ fn spawn_repost_hydration_buffer(
                 if rt_stale.is_stale(rt_token) {
                     return;
                 }
+                if let Err(reason) =
+                    crate::utils::repost::validate_repost_target(&repost, &original)
+                {
+                    log::debug!(
+                        "Rejecting realtime hydrated repost {} -> {}: {}",
+                        repost.id,
+                        original_ref,
+                        reason
+                    );
+                    crate::feeds::repost_hydration::record_hydration_failure(original_ref);
+                    return;
+                }
                 buffer_new_item(
                     FeedItem::Repost {
                         original,

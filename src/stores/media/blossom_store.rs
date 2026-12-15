@@ -604,6 +604,8 @@ async fn upload_blob_with_auth(
         nostr_client::get_signer().ok_or("Not authenticated. Please sign in to upload.")?;
     set_progress_if_gen_matches(generation, Some(start_progress));
     let server_url = server_url.unwrap_or_else(get_primary_server);
+    let server_url = crate::utils::validation::validate_blossom_server_url(&server_url)
+        .map_err(|e| format!("Unsafe Blossom server URL: {}", e))?;
     let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {}", e))?;
     log::info!("Uploading {} bytes to {} (BUD pipeline)", data.len(), server_url);
     set_progress_if_gen_matches(generation, Some(start_progress + 25.0));
@@ -1008,6 +1010,7 @@ pub async fn upload_audio(
 ) -> Result<String, String> {
     let generation = next_upload_gen();
     let mut progress_guard = UploadProgressGuard::new(generation);
+    let data = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
     log::info!(
         "Uploading audio: {} bytes, type: {}",
         data.len(),
@@ -1138,6 +1141,8 @@ pub async fn upload_raw_blob_with_signer(
     signer: &nostr::key::Keys,
 ) -> Result<String, String> {
     let server_url = server_url.unwrap_or_else(get_primary_server);
+    let server_url = crate::utils::validation::validate_blossom_server_url(&server_url)
+        .map_err(|e| format!("Unsafe Blossom server URL: {}", e))?;
     let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {}", e))?;
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(url, http);

@@ -229,6 +229,20 @@ impl PrefsBlob for MostroPrefsBlob {
         Box::pin(async move { encrypt::decrypt_from_self_mostro(&content) })
     }
 
+    /// Strip sensitive P2P trade history, invoices, and creation ledger before
+    /// writing the plaintext `platform::storage` cache; retain only UI settings,
+    /// node config, and the archive cursor.
+    fn sanitized_for_local_cache(&self) -> Self {
+        Self {
+            version: self.version,
+            settings: self.settings.clone(),
+            node_config: self.node_config.clone(),
+            recent_trades: Vec::new(),
+            archive_cursor: self.archive_cursor.clone(),
+            creation_ledger: Vec::new(),
+        }
+    }
+
     fn queue() -> Queue<Self> {
         &QUEUE
     }

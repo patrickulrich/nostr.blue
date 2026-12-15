@@ -643,12 +643,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         let gs = game_state.read();
                                         let fen = gs.fen();
                                         let history = gs.san_list().to_vec();
-                                        let last_san = history.last().cloned().unwrap_or_default();
                                         drop(gs);
 
-                                        let content = JesterContent::new_end(
+                                        let content = JesterContent::new_terminal(
                                             &fen,
-                                            &last_san,
                                             &history,
                                             "1/2-1/2",
                                             "draw_agreement",
@@ -759,12 +757,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         let gs = game_state.read();
                                         let fen = gs.fen();
                                         let history = gs.san_list().to_vec();
-                                        let last_san = history.last().cloned().unwrap_or_default();
                                         drop(gs);
 
-                                        let end_content = JesterContent::new_end(
+                                        let end_content = JesterContent::new_terminal(
                                             &fen,
-                                            &last_san,
                                             &history,
                                             result,
                                             "resignation",

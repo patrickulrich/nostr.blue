@@ -92,7 +92,11 @@ pub async fn connect_nwc(
         *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
         error_msg
     })?;
-    let nwc = NostrWalletConnect::new(uri);
+    // Use a 60-second NWC request timeout so multi-hop Lightning routes and
+    // Mostro hold invoices don't spuriously time out at the 10-second default.
+    let nwc = NostrWalletConnect::builder(uri)
+        .timeout(std::time::Duration::from_secs(60))
+        .build();
     match nwc.get_info().await {
         Ok(info) => {
             log::info!(
@@ -105,14 +109,20 @@ pub async fn connect_nwc(
                 delete_nwc_uri_secure();
                 delete_nwc_uri();
             }
-            *NWC_CLIENT.write() = Some(Arc::new(nwc));
+            let prev = NWC_CLIENT.write().replace(Arc::new(nwc));
+            if let Some(old) = prev {
+                crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
+                    old.shutdown().await;
+                });
+            }
             *NWC_STATUS.write() = ConnectionStatus::Connected;
-            spawn(async {
+            crate::platform::spawn::spawn_forever_catch_unwind("nwc_refresh_balance", async {
                 let _ = refresh_balance().await;
             });
             Ok(())
         }
         Err(e) => {
+            nwc.shutdown().await;
             let error_msg = format!("Failed to connect to wallet: {}", e);
             *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
             Err(error_msg)
@@ -122,7 +132,12 @@ pub async fn connect_nwc(
 /// Disconnect from NWC
 /// If preserve_storage is true, the stored URI is kept for reconnection
 pub fn disconnect_nwc(preserve_storage: bool) {
-    *NWC_CLIENT.write() = None;
+    let prev = NWC_CLIENT.write().take();
+    if let Some(old) = prev {
+        crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
+            old.shutdown().await;
+        });
+    }
     *NWC_STATUS.write() = ConnectionStatus::Disconnected;
     *NWC_BALANCE.write() = None;
     if !preserve_storage {
@@ -253,7 +268,6 @@ pub async fn list_transactions(
 }
 
 /// Look up a single Lightning invoice or payment hash via NIP-47 `lookup_invoice`.
-#[allow(dead_code)]
 pub async fn lookup_invoice(
     invoice: Option<String>,
     payment_hash: Option<String>,

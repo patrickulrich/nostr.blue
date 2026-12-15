@@ -184,6 +184,17 @@ pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
         };
         match by_id.get(&ref_id) {
             Some(original) => {
+                if let Err(reason) = crate::utils::repost::validate_repost_target(&repost, original)
+                {
+                    log::debug!(
+                        "Skipping hydrated repost {} -> {}: {}",
+                        repost.id,
+                        ref_id,
+                        reason
+                    );
+                    record_hydration_failure(ref_id);
+                    continue;
+                }
                 clear_hydration_exhaustion(&ref_id);
                 pairs.push((repost, original.clone()));
             }

@@ -567,6 +567,91 @@ pub fn verify_account_identity_proof_v2(
 // Group metadata & inner MarmotAppEvent types
 // ---------------------------------------------------------------------------
 
+/// Legacy Marmot leaf account-identity-proof extension type (`0xF2F1`).
+pub const LEGACY_ACCOUNT_IDENTITY_PROOF_EXT_TYPE: u16 = 0xF2F1;
+/// Legacy `0xF2F1` account identity proof format version.
+const LEGACY_ACCOUNT_IDENTITY_PROOF_VERSION: u8 = 2;
+
+/// Protocol profile of a Marmot group or leaf (`0x0006` current vs `0xF2EE` legacy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupProtocolProfile {
+    Current,
+    Legacy,
+}
+
+/// Verify a legacy `0xF2F1` account-identity-proof extension payload against
+/// the leaf's 32-byte account pubkey and MLS Ed25519 signature public key.
+///
+/// Format: `version(1: 2) || ciphersuite(2 BE) || signature_scheme(2 BE) ||
+/// account_identity(32) || mls_sig_key_len(2 BE) || mls_sig_key || sig(64)`.
+pub fn verify_legacy_account_identity_proof_f2f1(
+    proof_bytes: &[u8],
+    expected_account_pk: &[u8; 32],
+    mls_signature_public_key: &[u8],
+) -> Result<(), String> {
+    if proof_bytes.len() < 1 + 2 + 2 + 32 + 2 + 64 {
+        return Err(format!(
+            "0xF2F1 legacy proof truncated ({} bytes)",
+            proof_bytes.len()
+        ));
+    }
+    let version = proof_bytes[0];
+    if version != LEGACY_ACCOUNT_IDENTITY_PROOF_VERSION {
+        return Err(format!(
+            "0xF2F1 legacy proof unsupported version {version}"
+        ));
+    }
+    let ciphersuite = u16::from_be_bytes([proof_bytes[1], proof_bytes[2]]);
+    let sig_scheme = u16::from_be_bytes([proof_bytes[3], proof_bytes[4]]);
+    if &proof_bytes[5..37] != expected_account_pk {
+        return Err(
+            "0xF2F1 legacy proof pubkey does not match leaf BasicCredential identity".into(),
+        );
+    }
+    let key_len = u16::from_be_bytes([proof_bytes[37], proof_bytes[38]]) as usize;
+    let expected_len = 39 + key_len + 64;
+    if proof_bytes.len() != expected_len {
+        return Err(format!(
+            "0xF2F1 legacy proof length mismatch (expected {expected_len}, got {})",
+            proof_bytes.len()
+        ));
+    }
+    let key_slice = &proof_bytes[39..39 + key_len];
+    if key_slice != mls_signature_public_key {
+        return Err("0xF2F1 legacy proof MLS signature key does not match leaf key".into());
+    }
+    let sig = Signature::from_slice(&proof_bytes[39 + key_len..expected_len])
+        .map_err(|e| format!("invalid Schnorr signature bytes in 0xF2F1 proof: {e}"))?;
+    let account_pk = PublicKey::from_slice(expected_account_pk)
+        .map_err(|e| format!("invalid account pubkey in 0xF2F1 proof: {e}"))?;
+    let tags = [
+        Tag::custom("d", [ACCOUNT_IDENTITY_PROOF_DOMAIN.to_string()]),
+        Tag::custom(
+            "extension",
+            [format!("0x{LEGACY_ACCOUNT_IDENTITY_PROOF_EXT_TYPE:04x}")],
+        ),
+        Tag::custom(
+            "version",
+            [LEGACY_ACCOUNT_IDENTITY_PROOF_VERSION.to_string()],
+        ),
+        Tag::custom("ciphersuite", [ciphersuite.to_string()]),
+        Tag::custom("signature_scheme", [sig_scheme.to_string()]),
+        Tag::custom("mls_signature_key", [hex::encode(mls_signature_public_key)]),
+    ];
+    let mut unsigned = EventBuilder::new(Kind::Custom(KIND_ACCOUNT_IDENTITY_PROOF), "")
+        .tags(tags)
+        .custom_created_at(Timestamp::zero())
+        .finalize_unsigned(account_pk);
+    unsigned.ensure_id();
+    let signed = unsigned
+        .add_signature(sig)
+        .map_err(|e| format!("0xF2F1 assemble kind-450 event for verification: {e}"))?;
+    signed
+        .verify()
+        .map_err(|e| format!("0xF2F1 legacy account identity proof verification failed: {e}"))?;
+    Ok(())
+}
+
 /// Group metadata decoded from current `AppDataDictionary` (`0x0006`) or legacy `0xF2EE`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarmotGroupData {
@@ -1281,28 +1366,21 @@ impl MarmotEngine {
             ));
         }
 
-        // Verify 0x8009 account identity proof in LeafNode AppDataDictionary.
-        let dict = kp
+        // Verify account identity proof in LeafNode (0x8009 for current kind-30443;
+        // 0x8009 or 0xF2F1 for legacy kind-443; reject hybrid or carrier-free leaves).
+        let expected_profile = if kind == KIND_KEY_PACKAGE {
+            GroupProtocolProfile::Current
+        } else if kp
             .leaf_node()
             .extensions()
-            .app_data_dictionary()
-            .map(|e| e.dictionary());
-        match dict.and_then(|d| d.get(&COMP_ACCOUNT_IDENTITY_PROOF_V2)) {
-            Some(proof_bytes) => {
-                verify_account_identity_proof_v2(
-                    proof_bytes,
-                    &event.pubkey.to_bytes(),
-                    kp.leaf_node().signature_key().as_slice(),
-                )?;
-            }
-            None if kind == KIND_KEY_PACKAGE => {
-                return Err(
-                    "kind-30443 KeyPackage is missing mandatory 0x8009 account identity proof"
-                        .to_string(),
-                );
-            }
-            None => {}
-        }
+            .unknown(LEGACY_ACCOUNT_IDENTITY_PROOF_EXT_TYPE)
+            .is_some()
+        {
+            GroupProtocolProfile::Legacy
+        } else {
+            GroupProtocolProfile::Current
+        };
+        verify_leaf_account_identity_proof(kp.leaf_node(), expected_profile)?;
 
         let kp_ref = kp
             .hash_ref(self.provider.crypto())
@@ -1553,20 +1631,26 @@ impl MarmotEngine {
             .build();
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config, welcome, None)
             .map_err(|e| format!("stage MLS Welcome: {e:?}"))?;
-        let require_proof = staged
-            .group_context()
-            .extensions()
-            .app_data_dictionary()
-            .is_some();
+        let group_profile = classify_group_profile(staged.group_context().extensions())?;
         let welcome_group_data =
             extract_group_data_from_extensions(staged.group_context().extensions())?;
-        // Verify the Welcome sender's leaf 0x8009 proof AND admin authorization
-        // BEFORE accepting the Welcome into local storage.
+        // Verify the Welcome sender's leaf identity proof, NIP-59 rumor pubkey
+        // binding, AND admin authorization BEFORE accepting into local storage.
         let welcome_sender_leaf = staged
             .welcome_sender()
             .map_err(|e| format!("Welcome missing sender leaf: {e:?}"))?;
-        verify_leaf_account_identity_proof(welcome_sender_leaf, require_proof)?;
+        verify_leaf_account_identity_proof(welcome_sender_leaf, group_profile)?;
         let welcome_sender_pk = extract_basic_credential_identity(welcome_sender_leaf.credential())?;
+        if !welcome_rumor
+            .pubkey
+            .to_hex()
+            .eq_ignore_ascii_case(&welcome_sender_pk)
+        {
+            return Err(format!(
+                "Welcome rumor pubkey `{}` does not match MLS Welcome sender leaf `{welcome_sender_pk}`",
+                welcome_rumor.pubkey.to_hex()
+            ));
+        }
         if !is_admin_pubkey(&welcome_group_data, &welcome_sender_pk) {
             return Err(format!(
                 "Welcome sender `{welcome_sender_pk}` is not an authorized group admin"
@@ -1576,8 +1660,8 @@ impl MarmotEngine {
             .into_group(&self.provider)
             .map_err(|e| format!("join MLS group from Welcome: {e:?}"))?;
         // Verify every existing member leaf in the ratchet tree carries a valid
-        // 0x8009 Schnorr binding to its claimed Nostr BasicCredential.
-        if let Err(e) = verify_all_ratchet_tree_leaves(&group, require_proof) {
+        // profile-matched Schnorr binding to its claimed Nostr BasicCredential.
+        if let Err(e) = verify_all_ratchet_tree_leaves(&group, group_profile) {
             let _ = group.delete(self.provider.storage());
             return Err(e);
         }
@@ -2058,6 +2142,14 @@ impl MarmotEngine {
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => {
+                // Disbanded is terminal: reject new messages at or beyond the
+                // disbanded epoch (delayed messages from strictly earlier epochs
+                // are still readable via retained exporters).
+                if current_group_data.lifecycle == GroupLifecycle::Disbanded
+                    && msg_epoch >= group.epoch().as_u64()
+                {
+                    return Err("rejecting application message in permanently disbanded MLS group".into());
+                }
                 let raw_bytes = app_msg.into_bytes();
                 let app_event: MarmotAppEvent = serde_json::from_slice(&raw_bytes)
                     .map_err(|e| format!("parse inner MarmotAppEvent JSON: {e}"))?;
@@ -2116,11 +2208,14 @@ impl MarmotEngine {
                 })
             }
             ProcessedMessageContent::ProposalMessage(proposal) => {
-                let require_proof = group.extensions().app_data_dictionary().is_some();
+                if current_group_data.lifecycle == GroupLifecycle::Disbanded {
+                    return Err("rejecting MLS proposal in permanently disbanded group".into());
+                }
+                let group_profile = classify_group_profile(group.extensions())?;
                 validate_proposal_authorization(
                     &group,
                     &current_group_data,
-                    require_proof,
+                    group_profile,
                     proposal.proposal(),
                     proposal.sender(),
                     None,
@@ -2131,6 +2226,11 @@ impl MarmotEngine {
                 Ok(MarmotProcessedEvent::ProposalQueued { mls_group_id_hex })
             }
             ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
+                if current_group_data.lifecycle == GroupLifecycle::Disbanded {
+                    return Err(
+                        "rejecting AppDataUpdate commit in permanently disbanded MLS group".into(),
+                    );
+                }
                 if !is_admin_pubkey(&current_group_data, &sender_identity) {
                     return Err(format!(
                         "rejecting AppDataUpdate commit from non-admin `{sender_identity}`"
@@ -2463,7 +2563,28 @@ fn allow_safe_pending_proposal(qp: &QueuedProposal) -> bool {
         || matches!(qp.proposal(), Proposal::SelfRemove | Proposal::Update(_))
 }
 
-fn verify_leaf_account_identity_proof(leaf: &LeafNode, require_proof: bool) -> Result<(), String> {
+fn classify_group_profile(
+    extensions: &Extensions<GroupContext>,
+) -> Result<GroupProtocolProfile, String> {
+    let has_current = extensions.app_data_dictionary().is_some();
+    let has_legacy = extensions.unknown(MARMOT_GROUP_DATA_EXT_TYPE).is_some();
+    match (has_current, has_legacy) {
+        (true, true) => Err(
+            "rejecting hybrid MLS group carrying both 0x0006 AppDataDictionary and legacy 0xF2EE"
+                .to_string(),
+        ),
+        (true, false) => Ok(GroupProtocolProfile::Current),
+        (false, true) => Ok(GroupProtocolProfile::Legacy),
+        (false, false) => Err(
+            "MLS group has neither 0x0006 AppDataDictionary nor legacy 0xF2EE GroupData".to_string(),
+        ),
+    }
+}
+
+fn verify_leaf_account_identity_proof(
+    leaf: &LeafNode,
+    expected_profile: GroupProtocolProfile,
+) -> Result<(), String> {
     let identity_hex = extract_basic_credential_identity(leaf.credential())?;
     let pk = PublicKey::parse(&identity_hex)
         .map_err(|e| format!("invalid pubkey `{identity_hex}` in MLS leaf: {e}"))?;
@@ -2471,26 +2592,52 @@ fn verify_leaf_account_identity_proof(leaf: &LeafNode, require_proof: bool) -> R
         .extensions()
         .app_data_dictionary()
         .map(|ext| ext.dictionary());
-    match dict.and_then(|d| d.get(&COMP_ACCOUNT_IDENTITY_PROOF_V2)) {
-        Some(proof_bytes) => {
-            verify_account_identity_proof_v2(
-                proof_bytes,
-                &pk.to_bytes(),
-                leaf.signature_key().as_slice(),
-            )?;
-            Ok(())
-        }
-        None if require_proof => Err(format!(
-            "MLS leaf for `{identity_hex}` is missing mandatory 0x8009 account identity proof"
-        )),
-        None => Ok(()),
+    let v2_proof = dict.and_then(|d| d.get(&COMP_ACCOUNT_IDENTITY_PROOF_V2));
+    let legacy_proof = leaf
+        .extensions()
+        .unknown(LEGACY_ACCOUNT_IDENTITY_PROOF_EXT_TYPE);
+    if v2_proof.is_some() && legacy_proof.is_some() {
+        return Err(format!(
+            "MLS leaf for `{identity_hex}` mixes current 0x8009 and legacy 0xF2F1 identity proofs"
+        ));
+    }
+    match expected_profile {
+        GroupProtocolProfile::Current => match v2_proof {
+            Some(proof_bytes) => {
+                verify_account_identity_proof_v2(
+                    proof_bytes,
+                    &pk.to_bytes(),
+                    leaf.signature_key().as_slice(),
+                )?;
+                Ok(())
+            }
+            None => Err(format!(
+                "MLS leaf for `{identity_hex}` is missing mandatory 0x8009 account identity proof"
+            )),
+        },
+        GroupProtocolProfile::Legacy => match legacy_proof {
+            Some(ext) => {
+                verify_legacy_account_identity_proof_f2f1(
+                    &ext.0,
+                    &pk.to_bytes(),
+                    leaf.signature_key().as_slice(),
+                )?;
+                Ok(())
+            }
+            None => Err(format!(
+                "legacy 0xF2EE MLS leaf for `{identity_hex}` is missing mandatory 0xF2F1 account identity proof"
+            )),
+        },
     }
 }
 
-fn verify_all_ratchet_tree_leaves(group: &MlsGroup, require_proof: bool) -> Result<(), String> {
+fn verify_all_ratchet_tree_leaves(
+    group: &MlsGroup,
+    expected_profile: GroupProtocolProfile,
+) -> Result<(), String> {
     let tree = group.export_ratchet_tree();
     for leaf in tree.leaves() {
-        verify_leaf_account_identity_proof(leaf, require_proof)?;
+        verify_leaf_account_identity_proof(leaf, expected_profile)?;
     }
     Ok(())
 }
@@ -2507,19 +2654,30 @@ fn sender_pubkey_hex(group: &MlsGroup, sender: &Sender) -> Option<String> {
 fn validate_proposal_authorization(
     group: &MlsGroup,
     group_data: &MarmotGroupData,
-    require_proof: bool,
+    expected_profile: GroupProtocolProfile,
     proposal: &Proposal,
     proposal_sender: &Sender,
     committer_is_admin: Option<bool>,
 ) -> Result<(), String> {
-    let proposer_is_admin = sender_pubkey_hex(group, proposal_sender)
-        .is_some_and(|pk| is_admin_pubkey(group_data, &pk));
+    let proposer_pk = sender_pubkey_hex(group, proposal_sender);
+    let proposer_is_admin = proposer_pk
+        .as_deref()
+        .is_some_and(|pk| is_admin_pubkey(group_data, pk));
     let admin_authorized = proposer_is_admin && committer_is_admin.unwrap_or(true);
 
     match proposal {
         Proposal::SelfRemove => Ok(()),
         Proposal::Update(update) => {
-            verify_leaf_account_identity_proof(update.leaf_node(), require_proof)
+            let expected_sender = proposer_pk.ok_or_else(|| {
+                "MLS Update proposal sender has no valid BasicCredential".to_string()
+            })?;
+            let updated_pk = extract_basic_credential_identity(update.leaf_node().credential())?;
+            if !updated_pk.eq_ignore_ascii_case(&expected_sender) {
+                return Err(format!(
+                    "rejecting MLS Update proposal changing BasicCredential identity from `{expected_sender}` to `{updated_pk}`"
+                ));
+            }
+            verify_leaf_account_identity_proof(update.leaf_node(), expected_profile)
         }
         Proposal::Remove(remove) => {
             if matches!(proposal_sender, Sender::Member(idx) if *idx == remove.removed())
@@ -2534,7 +2692,7 @@ fn validate_proposal_authorization(
             if !admin_authorized {
                 return Err("rejecting non-admin MLS Add proposal".to_string());
             }
-            verify_leaf_account_identity_proof(add.key_package().leaf_node(), require_proof)
+            verify_leaf_account_identity_proof(add.key_package().leaf_node(), expected_profile)
         }
         Proposal::AppDataUpdate(_) => {
             if !admin_authorized {
@@ -2542,10 +2700,19 @@ fn validate_proposal_authorization(
             }
             Ok(())
         }
-        Proposal::GroupContextExtensions(_) => {
+        Proposal::GroupContextExtensions(gce) => {
             if !admin_authorized {
                 return Err(
                     "rejecting non-admin MLS GroupContextExtensions proposal".to_string(),
+                );
+            }
+            let next_profile = classify_group_profile(gce.extensions())?;
+            if expected_profile == GroupProtocolProfile::Current
+                && next_profile == GroupProtocolProfile::Legacy
+            {
+                return Err(
+                    "rejecting MLS GroupContextExtensions downgrade from 0x0006 to legacy 0xF2EE"
+                        .to_string(),
                 );
             }
             Ok(())
@@ -2567,14 +2734,26 @@ fn validate_staged_commit(
     sender_identity: &str,
     staged_commit: &StagedCommit,
 ) -> Result<MarmotGroupData, String> {
-    let require_proof = group.extensions().app_data_dictionary().is_some();
+    if current_group_data.lifecycle == GroupLifecycle::Disbanded {
+        return Err("rejecting MLS commit in permanently disbanded group".to_string());
+    }
+    let current_profile = classify_group_profile(group.extensions())?;
+    let next_profile = classify_group_profile(staged_commit.group_context().extensions())?;
+    if current_profile == GroupProtocolProfile::Current
+        && next_profile == GroupProtocolProfile::Legacy
+    {
+        return Err(
+            "rejecting MLS commit downgrading group profile from 0x0006 to legacy 0xF2EE"
+                .to_string(),
+        );
+    }
     let committer_is_admin = is_admin_pubkey(current_group_data, sender_identity);
 
     for qp in staged_commit.queued_proposals() {
         validate_proposal_authorization(
             group,
             current_group_data,
-            require_proof,
+            current_profile,
             qp.proposal(),
             qp.sender(),
             Some(committer_is_admin),
@@ -2582,7 +2761,13 @@ fn validate_staged_commit(
     }
 
     if let Some(update_leaf) = staged_commit.update_path_leaf_node() {
-        verify_leaf_account_identity_proof(update_leaf, require_proof)?;
+        let update_pk = extract_basic_credential_identity(update_leaf.credential())?;
+        if !update_pk.eq_ignore_ascii_case(sender_identity) {
+            return Err(format!(
+                "rejecting MLS commit update path changing BasicCredential identity from `{sender_identity}` to `{update_pk}`"
+            ));
+        }
+        verify_leaf_account_identity_proof(update_leaf, next_profile)?;
     }
 
     let updated_data = extract_group_data_from_extensions(staged_commit.group_context().extensions())?;
@@ -2602,57 +2787,60 @@ fn extract_group_data_from_group(group: &MlsGroup) -> Result<MarmotGroupData, St
 fn extract_group_data_from_extensions(
     extensions: &Extensions<GroupContext>,
 ) -> Result<MarmotGroupData, String> {
-    if let Some(app_dict_ext) = extensions.app_data_dictionary() {
-        let dict = app_dict_ext.dictionary();
-        let routing_bytes = dict
-            .get(&COMP_NOSTR_ROUTING)
-            .ok_or_else(|| "GroupContext AppDataDictionary missing 0x8004 routing".to_string())?;
-        let (nostr_group_id, relays) = decode_nostr_routing_v1(routing_bytes)?;
+    match classify_group_profile(extensions)? {
+        GroupProtocolProfile::Current => {
+            let app_dict_ext = extensions
+                .app_data_dictionary()
+                .expect("Current profile guarantees AppDataDictionary");
+            let dict = app_dict_ext.dictionary();
+            let routing_bytes = dict.get(&COMP_NOSTR_ROUTING).ok_or_else(|| {
+                "GroupContext AppDataDictionary missing 0x8004 routing".to_string()
+            })?;
+            let (nostr_group_id, relays) = decode_nostr_routing_v1(routing_bytes)?;
 
-        let (name, description) = match dict.get(&COMP_GROUP_PROFILE) {
-            Some(bytes) => decode_group_profile_v1(bytes)?,
-            None => (String::new(), String::new()),
-        };
+            let (name, description) = match dict.get(&COMP_GROUP_PROFILE) {
+                Some(bytes) => decode_group_profile_v1(bytes)?,
+                None => (String::new(), String::new()),
+            };
 
-        let admin_bytes = dict
-            .get(&COMP_GROUP_ADMIN_POLICY)
-            .ok_or_else(|| "GroupContext AppDataDictionary missing 0x8003 admin policy".to_string())?;
-        let admin_pubkeys = decode_admin_policy_v1(admin_bytes)?
-            .into_iter()
-            .map(hex::encode)
-            .collect();
+            let admin_bytes = dict.get(&COMP_GROUP_ADMIN_POLICY).ok_or_else(|| {
+                "GroupContext AppDataDictionary missing 0x8003 admin policy".to_string()
+            })?;
+            let admin_pubkeys = decode_admin_policy_v1(admin_bytes)?
+                .into_iter()
+                .map(hex::encode)
+                .collect();
 
-        let lifecycle = match dict.get(&COMP_GROUP_LIFECYCLE) {
-            Some(bytes) => decode_group_lifecycle_v1(bytes)?,
-            None => GroupLifecycle::Active,
-        };
+            let lifecycle = match dict.get(&COMP_GROUP_LIFECYCLE) {
+                Some(bytes) => decode_group_lifecycle_v1(bytes)?,
+                None => GroupLifecycle::Active,
+            };
 
-        let required_components = dict
-            .get(&COMP_APP_COMPONENTS)
-            .and_then(|b| decode_components_list(b).ok())
-            .unwrap_or_default();
-        let encrypted_media_v2 = required_components.contains(&COMP_ENCRYPTED_MEDIA_V2)
-            || dict.contains(&COMP_ENCRYPTED_MEDIA_V2);
+            let required_components = dict
+                .get(&COMP_APP_COMPONENTS)
+                .and_then(|b| decode_components_list(b).ok())
+                .unwrap_or_default();
+            let encrypted_media_v2 = required_components.contains(&COMP_ENCRYPTED_MEDIA_V2)
+                || dict.contains(&COMP_ENCRYPTED_MEDIA_V2);
 
-        return Ok(MarmotGroupData {
-            version: GROUP_DATA_VERSION,
-            nostr_group_id,
-            name,
-            description,
-            admin_pubkeys,
-            relays,
-            lifecycle,
-            encrypted_media_v2,
-        });
+            Ok(MarmotGroupData {
+                version: GROUP_DATA_VERSION,
+                nostr_group_id,
+                name,
+                description,
+                admin_pubkeys,
+                relays,
+                lifecycle,
+                encrypted_media_v2,
+            })
+        }
+        GroupProtocolProfile::Legacy => {
+            let ext = extensions
+                .unknown(MARMOT_GROUP_DATA_EXT_TYPE)
+                .expect("Legacy profile guarantees 0xF2EE extension");
+            MarmotGroupData::decode_tls(&ext.0)
+        }
     }
-
-    // Legacy read-only fallback for older 0xF2EE groups.
-    let ext = extensions
-        .unknown(MARMOT_GROUP_DATA_EXT_TYPE)
-        .ok_or_else(|| {
-            "MLS group has neither 0x0006 AppDataDictionary nor legacy 0xF2EE GroupData".to_string()
-        })?;
-    MarmotGroupData::decode_tls(&ext.0)
 }
 
 fn collect_group_members(group: &MlsGroup) -> Vec<String> {

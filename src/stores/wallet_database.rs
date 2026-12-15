@@ -94,16 +94,11 @@ const NATIVE_EXTRAS_SECONDARY_NS: &str = "wallet_extras";
 #[cfg(feature = "cashu_native")]
 const KEY_SYNC_STATE: &str = "sync_state";
 #[cfg(feature = "cashu_native")]
+const KEY_PENDING_EVENTS: &str = "pending_events";
+#[cfg(feature = "cashu_native")]
 const KEY_PENDING_MINT_SECRETS: &str = "pending_mint_secrets";
 #[cfg(feature = "cashu_native")]
 const KEY_IN_FLIGHT_MELT_REQUESTS: &str = "in_flight_melt_requests";
-
-#[cfg(feature = "cashu_native")]
-fn native_extras_unsupported(what: &str) -> cdk_database::Error {
-    cdk_database::Error::Database(Box::new(std::io::Error::other(format!(
-        "{what} lives in the wasm IndexedDB extras store; native wallets rebuild this state from NIP-60 events"
-    ))))
-}
 
 #[cfg(feature = "cashu_native")]
 async fn kv_load_json<T: serde::de::DeserializeOwned>(
@@ -145,6 +140,31 @@ async fn kv_save_json<T: serde::Serialize + ?Sized>(
 /// builds, stubs on `cashu_native` builds with the same semantics the old
 /// native `IndexedDbDatabase` stub had.
 impl SharedLocalstore {
+    #[allow(dead_code)]
+    pub async fn add_pending_event(
+        &self,
+        event: &crate::stores::cashu::types::PendingNostrEvent,
+    ) -> Result<(), cdk_database::Error> {
+        #[cfg(not(feature = "cashu_native"))]
+        {
+            crate::stores::indexeddb_database::IndexedDbDatabase::add_pending_event(
+                &self.concrete,
+                event,
+            )
+            .await
+        }
+        #[cfg(feature = "cashu_native")]
+        {
+            let mut events: Vec<crate::stores::cashu::types::PendingNostrEvent> =
+                kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
+                    .await?
+                    .unwrap_or_default();
+            events.retain(|e| e.id != event.id);
+            events.push(event.clone());
+            kv_save_json(&self.concrete, KEY_PENDING_EVENTS, &events).await
+        }
+    }
+
     pub async fn remove_pending_event(&self, event_id: &str) -> Result<(), cdk_database::Error> {
         #[cfg(not(feature = "cashu_native"))]
         {
@@ -156,8 +176,16 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            let _ = event_id;
-            Err(native_extras_unsupported("remove_pending_event"))
+            let mut events: Vec<crate::stores::cashu::types::PendingNostrEvent> =
+                kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
+                    .await?
+                    .unwrap_or_default();
+            let prev = events.len();
+            events.retain(|e| e.id != event_id);
+            if events.len() != prev {
+                kv_save_json(&self.concrete, KEY_PENDING_EVENTS, &events).await?;
+            }
+            Ok(())
         }
     }
 
@@ -173,7 +201,9 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            Err(native_extras_unsupported("get_all_pending_events"))
+            Ok(kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
+                .await?
+                .unwrap_or_default())
         }
     }
 

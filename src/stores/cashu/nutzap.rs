@@ -443,21 +443,9 @@ pub async fn send_nutzap(
         .as_ref()
         .ok_or("Nostr client not initialized - cannot send nutzap")?
         .clone();
-    let wallet = create_ephemeral_wallet(&mint_url, all_proofs.clone()).await?;
-    let fee = wallet
-        .get_proofs_fee(&all_proofs)
-        .await
-        .map_err(|e| format!("Failed to calculate fee: {}", e))?;
-    let fee_u64 = u64::from(fee.total);
-    let required_with_fee = amount
-        .checked_add(fee_u64)
-        .ok_or("Amount overflow when adding fee")?;
-    if total_available < required_with_fee {
-        return Err(format!(
-            "Insufficient funds: need {} + {} fee = {}, have {}",
-            amount, fee_u64, required_with_fee, total_available,
-        ));
-    }
+    let (selected_proofs, unselected_proofs, fee_u64) =
+        super::utils::select_cdk_proofs_with_fee(&mint_url, all_proofs, amount).await?;
+    let wallet = create_ephemeral_wallet(&mint_url, selected_proofs.clone()).await?;
     let pre_swap_secrets: std::collections::HashSet<String> = wallet
         .get_unspent_proofs()
         .await
@@ -469,7 +457,7 @@ pub async fn send_nutzap(
         .swap(
             Some(Amount::from(amount)),
             SplitTarget::default(),
-            all_proofs.clone(),
+            selected_proofs,
             Some(spending_conditions),
             true,
             false,
@@ -479,7 +467,7 @@ pub async fn send_nutzap(
         .ok_or("Swap returned no proofs")?;
     let send_secrets: std::collections::HashSet<String> =
         send_proofs.iter().map(|p| p.secret.to_string()).collect();
-    let keep_proofs: Vec<_> = wallet
+    let swap_change: Vec<_> = wallet
         .get_unspent_proofs()
         .await
         .map_err(|e| format!("Failed to get change proofs: {}", e))?
@@ -489,6 +477,8 @@ pub async fn send_nutzap(
             !pre_swap_secrets.contains(&secret) && !send_secrets.contains(&secret)
         })
         .collect();
+    let mut keep_proofs = unselected_proofs;
+    keep_proofs.extend(swap_change);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     let event_ids_to_delete = get_event_ids_for_mint(&mint_url, &compatible_mint.unit);
     update_local_state_after_nutzap_send(
@@ -673,7 +663,7 @@ fn is_transient_error(err: &str) -> bool {
 ///
 /// Subscribes to kind:9321 events tagged with our pubkey and accepted mints.
 pub async fn start_nutzap_subscription() -> Result<(), String> {
-    let _my_info = MY_NUTZAP_INFO
+    let my_info = MY_NUTZAP_INFO
         .read()
         .clone()
         .ok_or("Nutzap info not published - enable receiving first")?;
@@ -689,8 +679,12 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
         *active = true;
     }
     let filter = Filter::new().kind(Kind::from(9321)).pubkey(my_pubkey);
-    log::info!("Starting nutzap subscription with filter: {:?}", filter);
-    spawn(async move {
+    let declared_relays = my_info.relays.clone();
+    log::info!(
+        "Starting nutzap subscription (declared kind-10019 relays: {})",
+        declared_relays.len()
+    );
+    crate::platform::spawn::spawn_forever_catch_unwind("nutzap_subscription", async move {
         let _guard = SubscriptionGuard::new();
         let client = match nostr_client::get_client() {
             Some(c) => c,
@@ -698,6 +692,22 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
                 log::error!("Client not initialized for nutzap subscription");
                 return;
             }
+        };
+        let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+        for url_str in &declared_relays {
+            if let Ok(url) = nostr::types::url::RelayUrl::parse(url_str) {
+                let _ = client
+                    .add_relay(url.clone())
+                    .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+                    .await;
+                let _ = client.connect_relay(url.clone()).await;
+                targets.push((url, vec![filter.clone()]));
+            }
+        }
+        let sub_target = if targets.is_empty() {
+            SubTarget::Auto(filter)
+        } else {
+            SubTarget::Targeted(targets)
         };
         // The listener is registered before the REQ goes out, so no event
         // is dropped for want of a subscriber. Events are then processed one
@@ -707,14 +717,7 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
             log::error!("Nutzap subscription: notification dispatcher not available");
             return;
         };
-        if let Err(e) = subscribe_target_with_id(
-            &client,
-            SubTarget::Auto(filter),
-            None,
-            sub_id.clone(),
-        )
-        .await
-        {
+        if let Err(e) = subscribe_target_with_id(&client, sub_target, None, sub_id.clone()).await {
             log::error!("Failed to subscribe to nutzaps: {}", e);
             handle.unregister().await;
             return;
@@ -722,10 +725,13 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
         log::info!("Nutzap subscription started: {:?}", sub_id);
         while let Some(event) = events.recv().await {
             if event.kind == Kind::from(9321)
-                && let Err(e) = process_nutzap_event(&event).await {
-                    log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
-                }
+                && let Err(e) = process_nutzap_event(&event).await
+            {
+                log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
+            }
         }
+        handle.unregister().await;
+        let _ = client.unsubscribe(&sub_id).await;
     });
     Ok(())
 }
@@ -1274,7 +1280,7 @@ fn record_redeemed_nutzap_id(event_id: &str) {
 
 /// Fetch existing nutzaps from relays (for initial load)
 pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
-    let _my_info = match MY_NUTZAP_INFO.read().clone() {
+    let my_info = match MY_NUTZAP_INFO.read().clone() {
         Some(info) => info,
         None => return Ok(0),
     };
@@ -1282,19 +1288,31 @@ pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
     let already_redeemed = load_redeemed_nutzap_ids(&my_pubkey_str);
     let my_pubkey =
         PublicKey::parse(&my_pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let since = Timestamp::now() - Duration::from_secs(30 * 24 * 60 * 60);
     let filter = Filter::new()
         .kind(Kind::from(9321))
         .pubkey(my_pubkey)
         .since(since);
+    let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+    for url_str in &my_info.relays {
+        if let Ok(url) = nostr::types::url::RelayUrl::parse(url_str) {
+            let _ = client
+                .add_relay(url.clone())
+                .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+                .await;
+            let _ = client.connect_relay(url.clone()).await;
+            targets.push((url, vec![filter.clone()]));
+        }
+    }
+    let target = if targets.is_empty() {
+        crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        crate::stores::nostr_client::FetchTarget::Targeted(targets)
+    };
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
-        crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
+        target,
         crate::stores::nostr_client::FetchProfile::Std,
     )
     .await

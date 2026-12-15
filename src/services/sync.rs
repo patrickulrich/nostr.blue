@@ -235,6 +235,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     .kinds(vec![
                         Kind::TextNote,
                         Kind::Repost,
+                        Kind::GenericRepost,
                         Kind::Reaction,
                         Kind::Custom(20),
                         Kind::LongFormTextNote,
@@ -283,6 +284,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     .kinds(vec![
                         Kind::TextNote,
                         Kind::Repost,
+                        Kind::GenericRepost,
                         Kind::Reaction,
                         Kind::ZapReceipt,
                     ])
@@ -504,6 +506,7 @@ fn build_following_sync_filter(authors: Vec<PublicKey>) -> Filter {
         .kinds(vec![
             Kind::TextNote,
             Kind::Repost,
+            Kind::GenericRepost,
             Kind::Comment,
         ])
         .authors(authors)

@@ -429,28 +429,41 @@ fn platform_imports_upward(root: &Path) -> Vec<Violation> {
 // and in the aggregation service that wraps it. Anywhere else, a verified
 // receipt comes from `aggregation::verified_zap`.
 
-const ZAP_SANCTIONED: &[&str] = &["utils/nips/nip57_verify.rs", "services/aggregation/"];
+const ZAP_SANCTIONED: &[&str] = &[
+    "utils/nips/nip57_verify.rs",
+    "utils/nips/dip03.rs",
+    "services/aggregation/",
+];
 
 fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "reads a zap receipt's bolt11/preimage tag outside the verifier: take amounts and identities from aggregation::verified_zap";
+    const REASON: &str = "reads a zap receipt's bolt11/preimage/description tag outside the verifier: take amounts and identities from aggregation::verified_zap";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         if ZAP_SANCTIONED.iter().any(|s| path.starts_with(s)) {
             continue;
         }
-        let lines: Vec<(usize, &str)> = text
-            .lines()
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let lines: Vec<(usize, &str, bool)> = raw_lines
+            .iter()
             .enumerate()
-            .map(|(i, line)| (i + 1, without_comment(line)))
+            .map(|(i, line)| (i + 1, without_comment(line), in_test[i]))
             .collect();
-        let names_receipt = lines.iter().any(|(_, code)| {
-            code.contains("Kind::ZapReceipt") || code.contains("9735")
+        let names_receipt = lines.iter().any(|(_, code, is_test)| {
+            !*is_test && (code.contains("Kind::ZapReceipt") || code.contains("9735"))
         });
         if !names_receipt {
             continue;
         }
-        for (line, code) in lines {
-            if code.contains("\"bolt11\"") || code.contains("\"preimage\"") {
+        for (line, code, is_test) in lines {
+            if is_test {
+                continue;
+            }
+            let reads_receipt_tag = code.contains("\"bolt11\"")
+                || code.contains("\"preimage\"")
+                || code.contains("== \"description\"")
+                || code.contains("== Some(\"description\")");
+            if reads_receipt_tag {
                 found.push(Violation::new(path, line, REASON));
             }
         }

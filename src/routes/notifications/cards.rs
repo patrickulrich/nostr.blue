@@ -788,7 +788,13 @@ fn ZapNotification(
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
     let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
-    let verification = nip57_verify::verify_zap_receipt(&event, &ZapExpectation::default());
+    let my_pubkey = auth_store::get_pubkey()
+        .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok());
+    let expected = ZapExpectation {
+        target_pubkey: my_pubkey.as_ref(),
+        ..Default::default()
+    };
+    let verification = nip57_verify::verify_zap_receipt(&event, &expected);
     if let Err(ZapError::UnboundSigner) = &verification
         && let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
             lnurl::request_lnurl_pubkey_resolution(&recipient);

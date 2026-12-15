@@ -346,6 +346,12 @@ pub fn proof_data_to_cdk_proof(data: &ProofData) -> Result<cdk::nuts::Proof, Str
     } else {
         None
     };
+    let p2pk_e = match data.p2pk_e.as_deref() {
+        Some(hex_str) if !hex_str.is_empty() => {
+            Some(PublicKey::from_hex(hex_str).map_err(|e| format!("Invalid p2pk_e: {}", e))?)
+        }
+        _ => None,
+    };
     Ok(Proof {
         keyset_id,
         amount: cdk::Amount::from(data.amount),
@@ -353,7 +359,7 @@ pub fn proof_data_to_cdk_proof(data: &ProofData) -> Result<cdk::nuts::Proof, Str
         c,
         witness,
         dleq,
-        p2pk_e: None,
+        p2pk_e,
     })
 }
 /// Convert CDK Proof to ProofData
@@ -374,6 +380,7 @@ pub fn cdk_proof_to_proof_data(proof: &cdk::nuts::Proof) -> ProofData {
         c: proof.c.to_hex(),
         witness,
         dleq,
+        p2pk_e: proof.p2pk_e.map(|pk| pk.to_hex()),
         state: ProofState::Unspent,
         transaction_id: None,
         state_set_at: None,
@@ -423,11 +430,16 @@ pub fn select_proofs_for_amount(
         let base = (num_proofs as u64).saturating_mul(fee_ppk);
         base.saturating_add(999) / 1000
     };
+    let single_fee = estimate_fee(1);
+    let single_needed = if include_fee {
+        target_amount.saturating_add(single_fee)
+    } else {
+        target_amount
+    };
     for proof in &sorted_proofs {
-        if proof.amount == target_amount && selected.is_empty() {
+        if proof.amount == single_needed && selected.is_empty() {
             selected.push(proof.clone());
-            let fee = estimate_fee(1);
-            return Ok((selected, fee));
+            return Ok((selected, single_fee));
         }
     }
     for proof in &sorted_proofs {

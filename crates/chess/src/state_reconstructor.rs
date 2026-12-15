@@ -1,9 +1,9 @@
 use nostr::event::{Event, EventId};
-use nostr::key::{PublicKey};
+use nostr::key::PublicKey;
 use rschess::Color;
 
 use super::game_state::GameState;
-use super::jester::{JesterContent, JESTER_CONTENT_KIND_START, JESTER_CONTENT_KIND_MOVE};
+use super::jester::{JesterContent, JESTER_CONTENT_KIND_MOVE, JESTER_CONTENT_KIND_START};
 use super::types::ViewerRole;
 
 #[derive(Debug, Clone)]
@@ -23,28 +23,188 @@ pub struct ReconstructedGameState {
     pub is_game_over: bool,
 }
 
-pub fn find_best_move_event(events: &[Event]) -> Option<&Event> {
-    let mut best: Option<&Event> = None;
-    let mut best_len: usize = 0;
-    let mut best_created_at: u64 = u64::MAX;
+fn replay_san_history(history: &[String]) -> Option<GameState> {
+    let mut gs = GameState::new_game();
+    for san in history {
+        gs.make_move_san(san).ok()?;
+    }
+    Some(gs)
+}
 
-    for event in events {
-        let content = match JesterContent::parse(&event.content) {
-            Some(c) => c,
-            None => continue,
-        };
-        if content.kind != JESTER_CONTENT_KIND_MOVE {
-            continue;
+fn is_terminal_only_event(content: &JesterContent) -> bool {
+    matches!(
+        content.termination.as_deref(),
+        Some("resignation") | Some("draw_agreement")
+    )
+}
+
+fn resolve_players(
+    start_event: &Event,
+    start_content: &JesterContent,
+    events: &[Event],
+) -> (PublicKey, Option<PublicKey>, bool) {
+    let challenger_pubkey = start_event.pubkey;
+    let challenger_color = match start_content.player_color.as_deref() {
+        Some("black") => Color::Black,
+        _ => Color::White,
+    };
+
+    // If the start event explicitly named an opponent via `p` tag, bind the
+    // opponent strictly to that pubkey so no third party can hijack the seat.
+    let opponent_pubkey = if let Some(ptag_opp) = get_ptag_opponent(start_event) {
+        Some(ptag_opp)
+    } else {
+        // Open challenge: bind opponent to the earliest legal first-opponent
+        // turn move event signed by someone other than the challenger.
+        let expected_first_opp_ply = if challenger_color == Color::White { 2 } else { 1 };
+        let mut challenger_ply1: Option<Vec<String>> = None;
+        if expected_first_opp_ply == 2 {
+            // Find the challenger's legal opening move (ply 1) so the first
+            // Black response must extend it.
+            let mut ply1_candidates: Vec<(&Event, Vec<String>)> = events
+                .iter()
+                .filter(|e| e.pubkey == challenger_pubkey)
+                .filter_map(|e| {
+                    let c = JesterContent::parse(&e.content)?;
+                    if c.kind != JESTER_CONTENT_KIND_MOVE
+                        || is_terminal_only_event(&c)
+                        || c.history.len() != 1
+                    {
+                        return None;
+                    }
+                    replay_san_history(&c.history)?;
+                    Some((e, c.history))
+                })
+                .collect();
+            ply1_candidates.sort_by(|(a, _), (b, _)| {
+                a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+            });
+            challenger_ply1 = ply1_candidates.first().map(|(_, h)| h.clone());
         }
-        if content.history.len() > best_len
-            || (content.history.len() == best_len && event.created_at.as_secs() < best_created_at)
-        {
-            best_len = content.history.len();
-            best_created_at = event.created_at.as_secs();
-            best = Some(event);
+
+        let mut opp_candidates: Vec<&Event> = events
+            .iter()
+            .filter(|e| e.pubkey != challenger_pubkey)
+            .filter(|e| {
+                let Some(c) = JesterContent::parse(&e.content) else {
+                    return false;
+                };
+                if c.kind != JESTER_CONTENT_KIND_MOVE
+                    || is_terminal_only_event(&c)
+                    || c.history.len() != expected_first_opp_ply
+                {
+                    return false;
+                }
+                if let Some(ref p1) = challenger_ply1
+                    && c.history.first() != p1.first()
+                {
+                    return false;
+                }
+                replay_san_history(&c.history).is_some()
+            })
+            .collect();
+        opp_candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        opp_candidates.first().map(|e| e.pubkey)
+    };
+
+    if challenger_color == Color::White {
+        (challenger_pubkey, opponent_pubkey, true)
+    } else {
+        match opponent_pubkey {
+            Some(white) => (white, Some(challenger_pubkey), true),
+            None => (challenger_pubkey, Some(challenger_pubkey), false),
         }
     }
-    best
+}
+
+/// Walk the verified alternating-turn move chain starting from ply 1.
+///
+/// Every ply `n` MUST be signed by `white_pubkey` (odd `n`) or `black_pubkey`
+/// (even `n`), extend the verified `n - 1` prefix, and pass full SAN legality
+/// verification from the starting board (never trusting unverified FEN).
+fn walk_verified_chain<'a>(
+    events: &'a [Event],
+    white_pubkey: PublicKey,
+    black_pubkey: Option<PublicKey>,
+    white_seat_bound: bool,
+) -> (Vec<&'a Event>, GameState, Vec<String>) {
+    let mut parsed_moves: Vec<(&'a Event, JesterContent)> = events
+        .iter()
+        .filter_map(|e| {
+            let c = JesterContent::parse(&e.content)?;
+            if c.kind != JESTER_CONTENT_KIND_MOVE || is_terminal_only_event(&c) {
+                return None;
+            }
+            if c.history.is_empty() {
+                return None;
+            }
+            Some((e, c))
+        })
+        .collect();
+    parsed_moves.sort_by(|(a, _), (b, _)| {
+        a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut chain: Vec<&'a Event> = Vec::new();
+    let mut game_state = GameState::new_game();
+    let mut verified_history: Vec<String> = Vec::new();
+
+    loop {
+        let next_ply = verified_history.len() + 1;
+        let expected_signer = if next_ply % 2 == 1 {
+            if !white_seat_bound {
+                break;
+            }
+            white_pubkey
+        } else {
+            let Some(black) = black_pubkey else {
+                break;
+            };
+            black
+        };
+
+        let mut next_match: Option<(&'a Event, String)> = None;
+        for (ev, content) in &parsed_moves {
+            if ev.pubkey != expected_signer || content.history.len() != next_ply {
+                continue;
+            }
+            if content.history[..verified_history.len()] != verified_history[..] {
+                continue;
+            }
+            let next_san = &content.history[next_ply - 1];
+            let mut probe = game_state.clone();
+            if probe.make_move_san(next_san).is_ok() {
+                game_state = probe;
+                next_match = Some((*ev, next_san.clone()));
+                break;
+            }
+        }
+
+        match next_match {
+            Some((ev, san)) => {
+                chain.push(ev);
+                verified_history.push(san);
+                if game_state.is_game_over() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+
+    (chain, game_state, verified_history)
+}
+
+/// Find the latest verified move event belonging to the game's alternating-turn
+/// legal move chain. Ignores unverified third-party events, illegal SAN
+/// histories, and out-of-turn moves.
+pub fn find_best_move_event(events: &[Event]) -> Option<&Event> {
+    let start_event = find_start_event(events)?;
+    let start_content = JesterContent::parse(&start_event.content)?;
+    let (white_pubkey, black_pubkey, white_seat_bound) =
+        resolve_players(start_event, &start_content, events);
+    let (chain, _, _) = walk_verified_chain(events, white_pubkey, black_pubkey, white_seat_bound);
+    chain.last().copied()
 }
 
 pub fn find_start_event(events: &[Event]) -> Option<&Event> {
@@ -70,31 +230,13 @@ pub fn reconstruct(
     viewer_pubkey: &PublicKey,
 ) -> Result<ReconstructedGameState, String> {
     let start_event = find_start_event(events).ok_or("No start event found")?;
-    let best_move_event = find_best_move_event(events);
-
     let start_content =
         JesterContent::parse(&start_event.content).ok_or("Invalid start content")?;
 
-    let challenger_pubkey = start_event.pubkey;
-    let challenger_color = match start_content.player_color.as_deref() {
-        Some("black") => Color::Black,
-        _ => Color::White,
-    };
+    let (white_pubkey, black_pubkey, white_seat_bound) =
+        resolve_players(start_event, &start_content, events);
 
-    let opponent_from_move = best_move_event
-        .map(|e| e.pubkey)
-        .filter(|p| *p != challenger_pubkey);
-    let opponent_from_ptag = get_ptag_opponent(start_event);
-    let opponent_pubkey = opponent_from_move.or(opponent_from_ptag);
-
-    let (white_pubkey, black_pubkey) = if challenger_color == Color::White {
-        (challenger_pubkey, opponent_pubkey)
-    } else {
-        let white = opponent_pubkey.unwrap_or(challenger_pubkey);
-        (white, Some(challenger_pubkey))
-    };
-
-    let viewer_role = if viewer_pubkey == &white_pubkey {
+    let viewer_role = if white_seat_bound && viewer_pubkey == &white_pubkey {
         ViewerRole::WhitePlayer
     } else if black_pubkey.as_ref() == Some(viewer_pubkey) {
         ViewerRole::BlackPlayer
@@ -102,37 +244,72 @@ pub fn reconstruct(
         ViewerRole::Spectator
     };
 
-    let mut game_state = GameState::new_game();
-    let mut move_history: Vec<String> = vec![];
-    let mut result: Option<String> = None;
-    let mut termination: Option<String> = None;
+    let (chain, game_state, move_history) =
+        walk_verified_chain(events, white_pubkey, black_pubkey, white_seat_bound);
 
-    if let Some(move_ev) = best_move_event {
-        let content = JesterContent::parse(&move_ev.content).unwrap();
-        let mut desynced = false;
-        for san in &content.history {
-            if game_state.make_move_san(san).is_err() {
-                log::warn!("SAN replay desync at move '{}', attempting FEN recovery", san);
-                desynced = true;
-                break;
-            }
-            move_history.push(san.clone());
-        }
-        if desynced
-            && let Some(ref fen) = content.fen {
-                match GameState::from_fen(Some(fen)) {
-                    Ok(recovered) => {
-                        log::info!("Recovered from FEN: played {}/{} moves", move_history.len(), content.history.len());
-                        game_state = recovered;
-                        move_history = content.history.clone();
-                    }
-                    Err(e) => {
-                        log::warn!("FEN recovery failed ({}), partial state with {} moves", e, move_history.len());
-                    }
+    // Derive board game-over strictly from the verified board state — never
+    // trust unverified `content.result` or `content.fen` from remote events.
+    let (mut result, mut termination) = if game_state.is_checkmate() {
+        let res = if move_history.len() % 2 == 1 {
+            "1-0"
+        } else {
+            "0-1"
+        };
+        (Some(res.to_string()), Some("checkmate".to_string()))
+    } else if game_state.is_game_over() {
+        (Some("1/2-1/2".to_string()), Some("draw".to_string()))
+    } else {
+        (None, None)
+    };
+
+    // If the board is not naturally over, check for a verified resignation or
+    // mutual draw agreement signed by an authorized player.
+    if result.is_none() && white_seat_bound && let Some(black_pk) = black_pubkey {
+        let last_move_offered_draw_by = chain.last().and_then(|ev| {
+            let c = JesterContent::parse(&ev.content)?;
+            (c.draw_offered == Some(true)).then_some(ev.pubkey)
+        });
+
+        let mut terminal_events: Vec<(&Event, JesterContent)> = events
+            .iter()
+            .filter(|e| e.pubkey == white_pubkey || e.pubkey == black_pk)
+            .filter_map(|e| {
+                let c = JesterContent::parse(&e.content)?;
+                if c.kind == JESTER_CONTENT_KIND_MOVE && is_terminal_only_event(&c) {
+                    Some((e, c))
+                } else {
+                    None
                 }
+            })
+            .collect();
+        terminal_events.sort_by(|(a, _), (b, _)| {
+            a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+        });
+
+        for (ev, content) in terminal_events {
+            match (content.termination.as_deref(), content.result.as_deref()) {
+                // Only the losing player may sign their own resignation.
+                (Some("resignation"), Some("0-1")) if ev.pubkey == white_pubkey => {
+                    result = Some("0-1".to_string());
+                    termination = Some("resignation".to_string());
+                    break;
+                }
+                (Some("resignation"), Some("1-0")) if ev.pubkey == black_pk => {
+                    result = Some("1-0".to_string());
+                    termination = Some("resignation".to_string());
+                    break;
+                }
+                // Mutual draw requires an active draw offer from the opponent.
+                (Some("draw_agreement"), Some("1/2-1/2"))
+                    if last_move_offered_draw_by.is_some_and(|offerer| offerer != ev.pubkey) =>
+                {
+                    result = Some("1/2-1/2".to_string());
+                    termination = Some("draw_agreement".to_string());
+                    break;
+                }
+                _ => {}
             }
-        result = content.result;
-        termination = content.termination;
+        }
     }
 
     let is_game_over = game_state.is_game_over() || result.is_some();
@@ -149,6 +326,118 @@ pub fn reconstruct(
         termination,
         is_game_over,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+    use nostr::types::time::Timestamp;
+
+    fn sign_jester(keys: &Keys, content: &JesterContent, tags: Vec<Tag>, ts: u64) -> Event {
+        EventBuilder::new(Kind::Custom(30), content.to_json())
+            .tags(tags)
+            .custom_created_at(Timestamp::from(ts))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn third_party_cannot_hijack_bound_game_or_forge_fen_and_result() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+        let attacker = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            vec![Tag::public_key(black.public_key())],
+            100,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id)],
+            110,
+        );
+        let m2 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["e4".to_string()]),
+            vec![Tag::event(start.id)],
+            120,
+        );
+        // Attacker injects a longer fake history + forged checkmate FEN + forged win.
+        let mut fake = JesterContent::new_end(
+            "8/8/8/8/8/8/8/K6k w - - 0 1",
+            "Qh5#",
+            &["e4".into(), "e5".into(), "Bc4".into(), "Nc6".into()],
+            "0-1",
+            "checkmate",
+        );
+        fake.result = Some("0-1".to_string());
+        let hijack = sign_jester(&attacker, &fake, vec![Tag::event(start.id)], 130);
+
+        // White also attempts to forge Black's resignation ("1-0" signed by White).
+        let fake_resign = sign_jester(
+            &white,
+            &JesterContent::new_terminal("", &["e4".into(), "e5".into()], "1-0", "resignation"),
+            vec![Tag::event(start.id)],
+            140,
+        );
+
+        let events = vec![start.clone(), m1, m2.clone(), hijack, fake_resign];
+        let state = reconstruct(&events, &white.public_key()).unwrap();
+        assert_eq!(state.white_pubkey, white.public_key());
+        assert_eq!(state.black_pubkey, Some(black.public_key()));
+        assert_eq!(state.move_history, vec!["e4", "e5"]);
+        assert_eq!(state.result, None);
+        assert!(!state.is_game_over);
+        assert_eq!(find_best_move_event(&events).map(|e| e.id), Some(m2.id));
+    }
+
+    #[test]
+    fn losing_player_can_resign_and_only_valid_alternating_turns_advance() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            vec![Tag::public_key(black.public_key())],
+            100,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id)],
+            110,
+        );
+        // White illegally tries to play Black's ply 2 turn.
+        let illegal_double = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id)],
+            115,
+        );
+        // White validly resigns ("0-1" signed by White).
+        let valid_resign = sign_jester(
+            &white,
+            &JesterContent::new_terminal("", &["e4".into()], "0-1", "resignation"),
+            vec![Tag::event(start.id)],
+            120,
+        );
+
+        let state = reconstruct(
+            &[start, m1, illegal_double, valid_resign],
+            &white.public_key(),
+        )
+        .unwrap();
+        assert_eq!(state.move_history, vec!["e4"]);
+        assert_eq!(state.result.as_deref(), Some("0-1"));
+        assert_eq!(state.termination.as_deref(), Some("resignation"));
+        assert!(state.is_game_over);
+    }
 }
 
 

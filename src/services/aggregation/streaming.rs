@@ -433,50 +433,40 @@ async fn stream_interaction_counts_since_inner(
             if referenced_ids.is_empty() {
                 continue;
             }
-            // Zap receipts are remote input: only a receipt whose zap
-            // request references this note, whose invoice matches the
-            // request and which is signed by the recipient's LNURL
-            // provider is counted (see `utils::nips::nip57_verify`).
-            let verified_zap = if event.kind == Kind::ZapReceipt {
-                let target = referenced_ids
-                    .first()
-                    .and_then(|(id, _)| nostr::event::EventId::from_hex(id).ok());
-                super::counting::verified_zap(&event, target.as_ref())
-            } else {
-                None
-            };
-            if event.kind == Kind::ZapReceipt && verified_zap.is_none() {
-                continue;
-            }
-            let is_current_user = if event.kind == Kind::ZapReceipt {
-                verified_zap
-                    .as_ref()
-                    .and_then(|zap| zap.sender)
-                    .map(|sender| current_user_pk == Some(sender))
-                    .unwrap_or(false)
-            } else {
-                current_user_pk
-                    .map(|pk| event.pubkey == pk)
-                    .unwrap_or(false)
-            };
-            let zap_amount = if event.kind == Kind::ZapReceipt {
-                verified_zap.as_ref().map(|zap| zap.amount_sats())
-            } else {
-                None
-            };
             let content = if event.kind == Kind::Reaction {
                 Some(event.content.trim())
             } else {
                 None
             };
+            let base_is_current_user = current_user_pk
+                .map(|pk| event.pubkey == pk)
+                .unwrap_or(false);
             let repost_id = if matches!(event.kind, Kind::Repost | Kind::GenericRepost)
-                && is_current_user
+                && base_is_current_user
             {
                 Some(event.id.to_hex())
             } else {
                 None
             };
             for (referenced_id, is_quote) in referenced_ids {
+                // Zap receipts are remote input: verify per anchor so a receipt
+                // carrying extra unrelated `e` tags can never credit any note
+                // other than the one named in its signed kind-9734 request.
+                let (is_current_user, zap_amount) = if event.kind == Kind::ZapReceipt {
+                    if is_quote {
+                        continue;
+                    }
+                    let target = nostr::event::EventId::from_hex(&referenced_id).ok();
+                    let Some(zap) = super::counting::verified_zap(&event, target.as_ref()) else {
+                        continue;
+                    };
+                    let sender_is_me = zap
+                        .sender
+                        .is_some_and(|sender| current_user_pk == Some(sender));
+                    (sender_is_me, Some(zap.amount_sats()))
+                } else {
+                    (base_is_current_user, None)
+                };
                 let delta = counter_delta(event.kind, content, is_quote, zap_amount);
                 let updated_counts = if let Some(cached_updated) = increment_cached_counts(
                     &referenced_id,

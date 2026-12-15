@@ -169,8 +169,15 @@ pub fn discard_pending() {
 /// Encrypt, sign and hand one blob to the publish queue. Records the event
 /// id in the slot's `last_published` signal for phantom-decrypt prevention.
 pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let builder = blob.seal().await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before signing preference blob".to_string());
+    }
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing preference blob".to_string());
+    }
     *B::SLOT.last_published.write() = Some(event.id);
     crate::stores::publish_queue::enqueue(
         event,
@@ -228,7 +235,11 @@ pub async fn publish_now<B: PrefsBlob>(blob: B) -> Result<(), String> {
 /// Publish failures are logged, not propagated: a flush has no caller to
 /// report them to.
 pub async fn flush_slot<B: PrefsBlob>() {
+    let session_gen = crate::stores::auth_store::session_generation();
     while let Some((blob, _in_flight)) = take::<B>() {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            break;
+        }
         if let Err(e) = publish(&blob).await {
             log::warn!("flush ({}): publish failed: {e}", B::SLOT.name);
         }

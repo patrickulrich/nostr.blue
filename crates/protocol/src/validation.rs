@@ -218,15 +218,83 @@ pub fn is_loopback_host(url: &url::Url) -> bool {
     }
 }
 
+/// Validate a remote outbound HTTP(S) URL against SSRF and scheme downgrade:
+/// - Must parse cleanly as an absolute URL with no embedded userinfo.
+/// - Clearnet hosts MUST use `https://`.
+/// - `.onion` hosts may use `http://` ONLY when `allow_onion_http` is `true`
+///   (i.e. when a native Tor/SOCKS5 proxy is configured).
+/// - Host MUST satisfy [`is_public_host`].
+pub fn validate_public_outbound_url(raw: &str, allow_onion_http: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in URL are not allowed".to_string());
+    }
+    let is_onion = parsed
+        .host_str()
+        .is_some_and(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase().ends_with(".onion"));
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_onion_http && is_onion => {}
+        "http" if is_onion => {
+            return Err("HTTP .onion URLs require an active Tor/SOCKS5 proxy".to_string());
+        }
+        other => {
+            return Err(format!("Unsupported URL scheme '{other}': HTTPS is required"));
+        }
+    }
+    if !is_public_host(&parsed) {
+        return Err("Private or local addresses are not allowed".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Validate a bare public hostname (such as the domain part of a NIP-05
+/// identifier or Lightning Address) before interpolating it into an HTTPS URL.
+///
+/// Rejects path/query/userinfo/port injection characters, control/whitespace
+/// bytes, IP literals, single-label intranet hosts, and private/local names.
+pub fn validate_public_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("Invalid domain length".to_string());
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20
+            || matches!(
+                b,
+                b'/' | b'\\' | b'@' | b'?' | b'#' | b':' | b'[' | b']' | b'%' | b'<' | b'>'
+            )
+    }) {
+        return Err("Domain contains disallowed characters".to_string());
+    }
+    let probe = format!("https://{trimmed}/");
+    let parsed = url::Url::parse(&probe).map_err(|_| "Invalid domain name".to_string())?;
+    let host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.to_ascii_lowercase(),
+        _ => return Err("Domain must be a public hostname, not an IP literal".to_string()),
+    };
+    if !is_public_hostname(&host) {
+        return Err("Private or local domain is not allowed".to_string());
+    }
+    Ok(host)
+}
+
 /// The name rules of both former blocklists. Numeric-looking hosts reach
 /// [`is_public_ipv4`] instead: the URL parser has already turned every
 /// dotted, abbreviated or hexadecimal IPv4 form into an address.
 fn is_public_hostname(domain: &str) -> bool {
     let domain = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+    if domain.is_empty() || !domain.contains('.') {
+        return false;
+    }
     !(domain == "localhost"
         || domain == "0.0.0.0"
         || domain.ends_with(".localhost")
         || domain.ends_with(".local")
+        || domain.ends_with(".localdomain")
+        || domain.ends_with(".internal")
+        || domain.ends_with(".home.arpa")
+        || domain.ends_with(".lan")
         || domain.starts_with("127.")
         || domain.starts_with("10.")
         || domain.starts_with("192.168.")
@@ -544,5 +612,36 @@ mod tests {
             safe_external_href("  https://example.com  "),
             Some("https://example.com".to_string())
         );
+    }
+
+    #[test]
+    fn public_domain_and_outbound_url_block_ssrf_and_injection() {
+        assert_eq!(validate_public_domain("example.com"), Ok("example.com".to_string()));
+        assert_eq!(validate_public_domain("Example.COM."), Ok("example.com".to_string()));
+        for bad in [
+            "",
+            "localhost",
+            "metadata",
+            "127.0.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "foo.local",
+            "svc.internal",
+            "evil.com/path",
+            "evil.com:8080",
+            "user@evil.com",
+            "evil.com?x=1",
+            "evil.com#frag",
+        ] {
+            assert!(validate_public_domain(bad).is_err(), "{bad:?} must be rejected");
+        }
+
+        assert!(validate_public_outbound_url("https://example.com/.well-known/nostr.json", false).is_ok());
+        assert!(validate_public_outbound_url("http://example.com/cb", false).is_err());
+        assert!(validate_public_outbound_url("http://example.com/cb", true).is_err());
+        assert!(validate_public_outbound_url("https://user:pass@example.com/cb", false).is_err());
+        assert!(validate_public_outbound_url("https://169.254.169.254/latest", false).is_err());
+        assert!(validate_public_outbound_url("http://abcdef123456.onion/cb", false).is_err());
+        assert!(validate_public_outbound_url("http://abcdef123456.onion/cb", true).is_ok());
     }
 }

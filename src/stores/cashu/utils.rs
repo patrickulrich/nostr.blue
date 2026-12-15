@@ -42,6 +42,88 @@ pub struct ProofValidationResult {
     /// Total sats removed (spent proofs)
     pub spent_sats: u64,
 }
+/// Match every CDK proof with its own NUT-07 mint state by `Y` point —
+/// never by positional index — so an out-of-order or partial mint response
+/// can never assign one proof's `Spent` state to a different unspent proof.
+pub(crate) fn align_cdk_proof_states<'a>(
+    proofs: &'a [cdk::nuts::Proof],
+    response: &[cdk::nuts::ProofState],
+) -> Vec<(&'a cdk::nuts::Proof, Option<cdk::nuts::State>)> {
+    use std::collections::HashMap;
+    let by_y: HashMap<cdk::nuts::PublicKey, cdk::nuts::State> =
+        response.iter().map(|s| (s.y, s.state)).collect();
+    proofs
+        .iter()
+        .map(|proof| {
+            let state = match proof.y() {
+                Ok(y) => by_y.get(&y).copied(),
+                Err(e) => {
+                    let prefix: String = proof.secret.to_string().chars().take(8).collect();
+                    log::warn!("Could not derive y for proof {prefix}: {e}");
+                    None
+                }
+            };
+            (proof, state)
+        })
+        .collect()
+}
+
+/// Select the minimal subset of CDK proofs needed to cover `amount` plus the
+/// mint's exact input fee for the selected proofs.
+///
+/// Returns `(selected_proofs, unselected_proofs, fee_sats)`.
+pub(crate) async fn select_cdk_proofs_with_fee(
+    mint_url: &str,
+    all_proofs: Vec<cdk::nuts::Proof>,
+    amount: u64,
+) -> Result<(Vec<cdk::nuts::Proof>, Vec<cdk::nuts::Proof>, u64), String> {
+    let mut indexed: Vec<(usize, cdk::nuts::Proof)> = all_proofs.into_iter().enumerate().collect();
+    // Largest proofs first minimizes input count (and therefore input fee).
+    indexed.sort_by_key(|(_, p)| std::cmp::Reverse(u64::from(p.amount)));
+
+    let fee_wallet = super::internal::create_ephemeral_wallet(mint_url, vec![]).await?;
+    let mut selected: Vec<cdk::nuts::Proof> = Vec::new();
+    let mut selected_sum: u64 = 0;
+
+    for (pos, (_, proof)) in indexed.iter().enumerate() {
+        selected.push(proof.clone());
+        selected_sum = selected_sum
+            .checked_add(u64::from(proof.amount))
+            .ok_or("Balance overflow while selecting proofs")?;
+        if selected_sum >= amount {
+            let fee = fee_wallet
+                .get_proofs_fee(&selected)
+                .await
+                .map_err(|e| format!("Failed to calculate fee: {}", e))?;
+            let fee_u64 = u64::from(fee.total);
+            let required = amount
+                .checked_add(fee_u64)
+                .ok_or("Amount overflow when adding fee")?;
+            if selected_sum >= required {
+                let unselected: Vec<cdk::nuts::Proof> = indexed
+                    .into_iter()
+                    .skip(pos + 1)
+                    .map(|(_, p)| p)
+                    .collect();
+                return Ok((selected, unselected, fee_u64));
+            }
+        }
+    }
+
+    let fee = fee_wallet
+        .get_proofs_fee(&selected)
+        .await
+        .map_err(|e| format!("Failed to calculate fee: {}", e))?;
+    let fee_u64 = u64::from(fee.total);
+    let required = amount
+        .checked_add(fee_u64)
+        .ok_or("Amount overflow when adding fee")?;
+    Err(format!(
+        "Insufficient funds: need {} + {} fee = {}, have {}",
+        amount, fee_u64, required, selected_sum
+    ))
+}
+
 /// Validate proofs with mint using batch pagination
 ///
 /// Chunks proofs into batches of MAX_SYNC_INPUT_SIZE to avoid mint API limits
@@ -80,9 +162,9 @@ pub async fn validate_proofs_batched(
                 continue;
             }
         };
-        for (proof, state_info) in batch.iter().zip(states.iter()) {
-            match state_info.state {
-                State::Spent => {
+        for (proof, state_opt) in align_cdk_proof_states(batch, &states) {
+            match state_opt {
+                Some(State::Spent) => {
                     result.spent_count += 1;
                     result.spent_sats += u64::from(proof.amount);
                     let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
@@ -92,7 +174,7 @@ pub async fn validate_proofs_batched(
                         u64::from(proof.amount)
                     );
                 }
-                State::Pending => {
+                Some(State::Pending) => {
                     result.pending_count += 1;
                     valid_proofs.push(proof.clone());
                     let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
@@ -101,7 +183,7 @@ pub async fn validate_proofs_batched(
                         secret_prefix
                     );
                 }
-                State::Unspent => {
+                Some(State::Unspent) => {
                     valid_proofs.push(proof.clone());
                 }
                 _ => {

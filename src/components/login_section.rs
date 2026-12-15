@@ -1117,7 +1117,12 @@ pub fn AuthSignInCard(
                                                 qr_connect_uri.set(Some(uri));
                                                 qr_connect_waiting.set(true);
                                                 spawn(async move {
-                                                    match auth_store::complete_nostr_connect_pairing(nostr_connect).await {
+                                                    match auth_store::complete_nostr_connect_pairing_with_cancel(
+                                                        nostr_connect,
+                                                        move || qr_connect_guard.is_stale(stamp),
+                                                    )
+                                                    .await
+                                                    {
                                                         Ok(()) => {
                                                             if qr_connect_guard.is_stale(stamp) {
                                                                 return;

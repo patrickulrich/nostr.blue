@@ -53,6 +53,27 @@ pub(crate) fn attribute_referenced_events(
     event: &Event,
     requested_ids: &HashSet<String>,
 ) -> Vec<ReferencedEvent> {
+    // NIP-25: a reaction event MAY carry ancestor `e` tags from the note it
+    // reacts to, with the LAST `e` tag naming the reacted-to event. Taking the
+    // raw slice also supports 4-element `["e", <id>, <relay>, <pubkey>]` tags
+    // that `Nip10Tag` rejects.
+    if event.kind == Kind::Reaction {
+        let last_e = event.tags.iter().rev().find_map(|tag| {
+            let slice = tag.as_slice();
+            if slice.first().map(|s| s.as_str()) == Some("e") {
+                slice.get(1).and_then(|v| EventId::from_hex(v.as_str()).ok())
+            } else {
+                None
+            }
+        });
+        return match last_e {
+            Some(id) if requested_ids.is_empty() || requested_ids.contains(&id.to_hex()) => {
+                vec![ReferencedEvent { id, quote: false }]
+            }
+            _ => Vec::new(),
+        };
+    }
+
     let mut certain: Vec<EventId> = Vec::new();
     let mut uncertain: Vec<EventId> = Vec::new();
     let mut upper_e: Vec<EventId> = Vec::new();
@@ -160,11 +181,15 @@ pub(crate) fn attribute_referenced_events(
 /// Apply one interaction event's effect on a single attributed anchor's
 /// counts row. Shared by the batch backfill, the negentropy sync and the
 /// local-DB count paths so their semantics cannot drift.
+///
+/// Callers must pass events in descending `created_at` order (newest first) so
+/// `reactions_seen` keeps each author's latest NIP-25 reaction per anchor and
+/// deduplicates repeated likes or superseded `+`/`-` reactions.
 pub(super) fn apply_count_for_reference(
     event: &Event,
     is_quote: bool,
     counts: &mut InteractionCounts,
-    user_reactions_seen: &mut HashSet<String>,
+    reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     event_key: &str,
     current_user_pk: Option<nostr::key::PublicKey>,
 ) {
@@ -178,12 +203,14 @@ pub(super) fn apply_count_for_reference(
     match event.kind {
         kind if is_reply_kind(kind) => counts.replies += 1,
         Kind::Reaction => {
+            if !reactions_seen.insert((event_key.to_string(), event.pubkey)) {
+                return;
+            }
             let content = event.content.trim();
             if content != "-" {
                 counts.likes += 1;
             }
-            if is_current_user && !user_reactions_seen.contains(event_key) {
-                user_reactions_seen.insert(event_key.to_string());
+            if is_current_user {
                 if content == "-" {
                     counts.user_liked = Some(false);
                     counts.user_reaction = None;
@@ -219,20 +246,19 @@ pub(super) fn apply_count_for_reference(
             }
         }
         Kind::ZapReceipt => {
-            counts.zaps += 1;
-            // The receipt's zap request must reference the note being counted.
+            // The receipt's zap request must reference the note being counted
+            // and be verified before incrementing either count or sat total.
             let target = EventId::parse(event_key).ok();
             if let Some(zap) = verified_zap(event, target.as_ref()) {
+                counts.zaps += 1;
                 counts.zap_amount_sats += zap.amount_sats();
                 if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
                     counts.user_zapped = Some(true);
                 }
-            } else {
+            } else if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
                 // Still warm the recipient's provider key so the next
                 // evaluation can count this receipt.
-                if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
-                    lnurl::request_lnurl_pubkey_resolution(&recipient);
-                }
+                lnurl::request_lnurl_pubkey_resolution(&recipient);
             }
         }
         _ => {}

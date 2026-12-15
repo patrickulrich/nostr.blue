@@ -157,39 +157,84 @@ pub fn NipDetail(nip_id: String) -> Element {
         let event = custom_event.read();
         if let Some(e) = event.as_ref() {
             let event_id = e.id;
+            let coord = e.tags.identifier().map(|d| {
+                format!("{}:{}:{}", e.kind.as_u16(), e.pubkey.to_hex(), d)
+            });
             spawn(async move {
                 loading_comments.set(true);
-                let filter = Filter::new().kind(Kind::Comment).event(event_id).limit(500);
-                match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                    Ok(mut comment_events) => {
-                        comment_events.sort_by_key(|a| a.created_at);
-                        log::info!("Loaded {} comments for custom NIP", comment_events.len());
-                        comments.set(comment_events);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to fetch comments: {}", e);
+                let mut filters = vec![Filter::new().kind(Kind::Comment).event(event_id).limit(500)];
+                if let Some(coord_str) = coord {
+                    filters.push(
+                        Filter::new()
+                            .kind(Kind::Comment)
+                            .custom_tag(SingleLetterTag::UPPERCASE_A, coord_str.clone())
+                            .limit(500),
+                    );
+                    filters.push(
+                        Filter::new()
+                            .kind(Kind::Comment)
+                            .custom_tag(SingleLetterTag::LOWERCASE_A, coord_str)
+                            .limit(500),
+                    );
+                }
+                let mut merged: std::collections::HashMap<EventId, NostrEvent> =
+                    std::collections::HashMap::new();
+                for filter in filters {
+                    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+                        .await
+                    {
+                        Ok(batch) => {
+                            for ev in batch {
+                                merged.insert(ev.id, ev);
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Failed to fetch comments: {}", e);
+                        }
                     }
                 }
+                let mut comment_events: Vec<NostrEvent> = merged.into_values().collect();
+                comment_events.sort_by_key(|a| a.created_at);
+                log::info!("Loaded {} comments for custom NIP", comment_events.len());
+                comments.set(comment_events);
                 loading_comments.set(false);
             });
         }
     });
 
     {
-        let comment_filter = custom_event.read().as_ref().map(|event| {
+        let comment_filter_e = custom_event.read().as_ref().map(|event| {
             Filter::new()
                 .kind(Kind::Comment)
                 .event(event.id)
                 .since(Timestamp::now())
                 .limit(0)
         });
-        use_relay_subscription(comment_filter, move |event: &nostr::event::Event| {
+        let comment_filter_upper_a = custom_event.read().as_ref().and_then(|event| {
+            event.tags.identifier().map(|d| {
+                Filter::new()
+                    .kind(Kind::Comment)
+                    .custom_tag(
+                        SingleLetterTag::UPPERCASE_A,
+                        format!("{}:{}:{}", event.kind.as_u16(), event.pubkey.to_hex(), d),
+                    )
+                    .since(Timestamp::now())
+                    .limit(0)
+            })
+        });
+        use_relay_subscription(comment_filter_e, move |event: &nostr::event::Event| {
             let already_exists = comments.read().iter().any(|e| e.id == event.id);
             if !already_exists {
                 log::info!(
                     "New comment received via streaming: {}",
                     event.id.to_hex()
                 );
+                comments.write().push(event.clone());
+            }
+        });
+        use_relay_subscription(comment_filter_upper_a, move |event: &nostr::event::Event| {
+            let already_exists = comments.read().iter().any(|e| e.id == event.id);
+            if !already_exists {
                 comments.write().push(event.clone());
             }
         });
@@ -209,25 +254,31 @@ pub fn NipDetail(nip_id: String) -> Element {
                     .event(event_id)
                     .limit(1000);
                 match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                    Ok(reactions) => {
-                        let positive_count = reactions
-                            .iter()
-                            .filter(|r| {
-                                r.content == "+"
-                                    || r.content == "❤️"
-                                    || r.content == "👍"
-                                    || r.content.is_empty()
-                            })
-                            .count();
+                    Ok(mut reactions) => {
+                        // NIP-25: deduplicate per reactor pubkey (newest wins).
+                        reactions.sort_by(|a, b| {
+                            b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id))
+                        });
+                        let mut seen_authors = std::collections::HashSet::new();
+                        let mut positive_count = 0usize;
+                        let mut user_has_liked = false;
+                        for r in &reactions {
+                            if !seen_authors.insert(r.pubkey) {
+                                continue;
+                            }
+                            let c = r.content.trim();
+                            let is_positive = c == "+" || c == "❤️" || c == "👍" || c.is_empty();
+                            if is_positive {
+                                positive_count += 1;
+                            }
+                            if let Some(ref user_pk) = current_user_pubkey
+                                && r.pubkey.to_hex() == *user_pk
+                            {
+                                user_has_liked = is_positive;
+                            }
+                        }
                         like_count.set(positive_count);
-                        if let Some(user_pk) = current_user_pubkey {
-                            let user_has_liked = reactions.iter().any(|r| {
-                                r.pubkey.to_hex() == user_pk
-                                    && (r.content == "+"
-                                        || r.content == "❤️"
-                                        || r.content == "👍"
-                                        || r.content.is_empty())
-                            });
+                        if current_user_pubkey.is_some() {
                             is_liked.set(user_has_liked);
                         }
                     }
@@ -239,7 +290,7 @@ pub fn NipDetail(nip_id: String) -> Element {
         }
     });
     let handle_like = move |_| {
-        if !has_signer || *is_liking.read() {
+        if !has_signer || *is_liking.read() || *is_liked.read() {
             return;
         }
         let event = custom_event.read();

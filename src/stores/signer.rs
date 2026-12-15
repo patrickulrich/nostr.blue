@@ -146,9 +146,10 @@ pub async fn gift_wrap(
     )
     .map_err(|e| e.to_string())?;
     let mut wrap_tags = vec![nostr::event::Tag::public_key(receiver)];
-    // If the inner rumor carries a NIP-40 disappearing expiration tag, attach a
-    // coarse jittered (+48h) expiration tag to the outer gift wrap so NIP-40
-    // compliant relays also prune expired envelopes without leaking exact TTL.
+    // If the inner rumor carries a NIP-40 disappearing expiration tag, attach an
+    // independently jittered, coarsely bucketed expiration tag to each outer gift
+    // wrap so relays prune expired envelopes without leaking exact send times or
+    // linking recipient and self-copy envelopes.
     if let Some(rumor_exp) = rumor
         .tags
         .iter()
@@ -156,7 +157,16 @@ pub async fn gift_wrap(
         .and_then(|t| t.content())
         .and_then(|s| s.parse::<u64>().ok())
     {
-        let outer_exp = rumor_exp.saturating_add(48 * 60 * 60);
+        use rand::Rng;
+        const BUCKET_SECS: u64 = 6 * 60 * 60;
+        let jitter: u64 = rand::thread_rng().gen_range(0..=(48 * 60 * 60));
+        let raw_exp = rumor_exp
+            .saturating_add(48 * 60 * 60)
+            .saturating_add(jitter);
+        let outer_exp = raw_exp
+            .saturating_add(BUCKET_SECS - 1)
+            .saturating_div(BUCKET_SECS)
+            .saturating_mul(BUCKET_SECS);
         wrap_tags.push(nostr::event::Tag::expiration(nostr::types::Timestamp::from(
             outer_exp,
         )));

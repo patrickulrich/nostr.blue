@@ -11,6 +11,11 @@ pub struct HoldInvoicePanelProps {
     pub is_bond: bool,
     #[props(default = None)]
     pub bond_payout_deadline: Option<i64>,
+    /// Order satoshi amount (if known and not a bond invoice). Seller hold
+    /// invoices carry `order.amount + order.fee`; used to sanity-bound the
+    /// daemon's invoice before payment.
+    #[props(default = None)]
+    pub expected_order_sats: Option<u64>,
 }
 
 #[component]
@@ -69,16 +74,48 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         "Invoice may have expired. Contact the daemon admin if payment fails."
     };
 
-    // The invoice is the Mostro daemon's, so there is no user-approved amount
-    // to compare against — but a non-mainnet, expired or unparseable invoice
-    // must never be paid. Checked here (a pure parse, like the QR above) to
-    // drive the Pay button, and again in the click handler right before the
-    // payment, since the user may sit on this panel for minutes.
-    let invoice_problem = crate::utils::bolt11::validate_invoice(
-        &props.invoice,
-        crate::utils::bolt11::InvoiceExpectation::default(),
-    )
-    .err();
+    // Validate the daemon's invoice before presenting the Pay button (and
+    // re-validate at click time): mainnet, non-expired, non-zero amount, and
+    // for non-bond seller hold invoices bounded against `order.amount + fee`.
+    let daemon_fee_rate = crate::stores::mostro::MOSTRO_NODE_INFO
+        .read()
+        .as_ref()
+        .and_then(|info| info.fee);
+    let validate_hold = |inv: &str| -> Result<u64, String> {
+        let parsed = crate::utils::bolt11::validate_invoice(
+            inv,
+            crate::utils::bolt11::InvoiceExpectation::default(),
+        )?;
+        let amount_msats = parsed
+            .amount_milli_satoshis()
+            .filter(|&m| m > 0)
+            .ok_or_else(|| "Invoice has no non-zero satoshi amount".to_string())?;
+        let sats = amount_msats.div_ceil(1000);
+        if !props.is_bond
+            && let Some(order_sats) = props.expected_order_sats
+            && order_sats > 0
+        {
+            // Seller hold invoice equals `order.amount + order.fee`
+            // (mostro/src/util.rs:1811-1825). Allow the daemon's advertised
+            // fee rate plus a small rounding margin (or 10% when unknown).
+            let max_fee_rate = daemon_fee_rate
+                .filter(|r| r.is_finite() && *r >= 0.0 && *r <= 0.25)
+                .map(|r| r + 0.02)
+                .unwrap_or(0.10);
+            let max_expected = order_sats.saturating_add(
+                ((order_sats as f64) * max_fee_rate).ceil().max(10.0) as u64,
+            );
+            if sats < order_sats || sats > max_expected {
+                return Err(format!(
+                    "Invoice amount ({sats} sats) outside expected range ({order_sats}..={max_expected} sats)"
+                ));
+            }
+        }
+        Ok(sats)
+    };
+    let validated_sats = validate_hold(&props.invoice);
+    let invoice_sats = validated_sats.as_ref().ok().copied();
+    let invoice_problem = validated_sats.err();
 
     rsx! {
         div { class: "p-4 bg-card border border-border rounded-lg",
@@ -125,16 +162,55 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                     disabled: *nwc_paying.read() || invoice_problem.is_some(),
                                     onclick: move |_| {
                                         let inv = invoice_clone.clone();
+                                        let expected_order_sats = props.expected_order_sats;
+                                        let is_bond = props.is_bond;
+                                        let fee_rate = daemon_fee_rate;
                                         nwc_paying.set(true);
                                         nwc_error.set(None);
                                         spawn(async move {
-                                            if let Err(e) = crate::utils::bolt11::validate_invoice(
+                                            let parsed = match crate::utils::bolt11::validate_invoice(
                                                 &inv,
                                                 crate::utils::bolt11::InvoiceExpectation::default(),
                                             ) {
-                                                nwc_error.set(Some(format!("Refusing to pay: {}", e)));
+                                                Ok(p) => p,
+                                                Err(e) => {
+                                                    nwc_error.set(Some(format!("Refusing to pay: {}", e)));
+                                                    nwc_paying.set(false);
+                                                    return;
+                                                }
+                                            };
+                                            let Some(amount_msats) = parsed
+                                                .amount_milli_satoshis()
+                                                .filter(|&m| m > 0)
+                                            else {
+                                                nwc_error.set(Some(
+                                                    "Refusing to pay: invoice has no non-zero amount"
+                                                        .to_string(),
+                                                ));
                                                 nwc_paying.set(false);
                                                 return;
+                                            };
+                                            let sats = amount_msats.div_ceil(1000);
+                                            if !is_bond
+                                                && let Some(order_sats) = expected_order_sats
+                                                && order_sats > 0
+                                            {
+                                                let max_fee_rate = fee_rate
+                                                    .filter(|r| r.is_finite() && *r >= 0.0 && *r <= 0.25)
+                                                    .map(|r| r + 0.02)
+                                                    .unwrap_or(0.10);
+                                                let max_expected = order_sats.saturating_add(
+                                                    ((order_sats as f64) * max_fee_rate)
+                                                        .ceil()
+                                                        .max(10.0) as u64,
+                                                );
+                                                if sats < order_sats || sats > max_expected {
+                                                    nwc_error.set(Some(format!(
+                                                        "Refusing to pay: invoice amount ({sats} sats) outside expected range ({order_sats}..={max_expected} sats)"
+                                                    )));
+                                                    nwc_paying.set(false);
+                                                    return;
+                                                }
                                             }
                                             match crate::stores::nwc_store::pay_invoice(inv).await {
                                                 Ok(_resp) => {
@@ -153,7 +229,13 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                             nwc_paying.set(false);
                                         });
                                     },
-                                    if *nwc_paying.read() { "Paying..." } else { "Pay with Wallet" }
+                                    if *nwc_paying.read() {
+                                        "Paying..."
+                                    } else if let Some(sats) = invoice_sats {
+                                        "Pay {sats} sats with Wallet"
+                                    } else {
+                                        "Pay with Wallet"
+                                    }
                                 }
                             }
                         } else {

@@ -204,6 +204,9 @@ pub struct ProofData {
     pub witness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dleq: Option<DleqData>,
+    /// NUT-28 ephemeral pubkey (`p2pk_e`) for P2BK-blinded proofs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2pk_e: Option<String>,
     /// Proof state aligned with CDK's State enum
     #[serde(skip)]
     pub state: ProofState,
@@ -228,6 +231,8 @@ pub struct ExtendedCashuProof {
     pub witness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dleq: Option<DleqData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2pk_e: Option<String>,
 }
 impl From<ProofData> for ExtendedCashuProof {
     fn from(p: ProofData) -> Self {
@@ -238,6 +243,7 @@ impl From<ProofData> for ExtendedCashuProof {
             c: p.c,
             witness: p.witness,
             dleq: p.dleq,
+            p2pk_e: p.p2pk_e,
         }
     }
 }

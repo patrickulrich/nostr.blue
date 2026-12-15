@@ -164,7 +164,16 @@ pub async fn get_counts_with_count_fallback(
     let mut zap_receipts_materialized = false;
     let (reactions, reposts, replies, zaps) = join!(
         try_count_from_relays(event_id, Kind::Reaction, timeout),
-        try_count_from_relays(event_id, Kind::Repost, timeout),
+        async {
+            let (kind6, kind16) = join!(
+                try_count_from_relays(event_id, Kind::Repost, timeout),
+                try_count_from_relays(event_id, Kind::GenericRepost, timeout)
+            );
+            match (kind6, kind16) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => None,
+            }
+        },
         async {
             let (text_notes, comments) = join!(
                 try_count_from_relays(event_id, Kind::TextNote, timeout),

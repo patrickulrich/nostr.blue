@@ -1,10 +1,15 @@
-use crate::platform::http::http_client;
+use crate::platform::http::{
+    http_client, read_response_json_bounded, send_with_timeout, validate_outbound_url,
+};
 use crate::services::lnurl;
 use crate::stores::nwc_store;
 use crate::utils::audio::blip10::{build_blip10_json, build_custom_records, BoostMetadata};
+use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
 use crate::utils::podcast::{ValueBlock, ValueRecipient};
 use nwc::prelude::KeysendTLVRecord;
-use url::Url;
+
+/// Hard ceiling on LNURL-pay callback JSON responses (256 KiB).
+const MAX_V4V_CALLBACK_JSON_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipientSplit {
@@ -43,45 +48,143 @@ pub struct BoostContext {
     pub message: Option<String>,
 }
 
+fn distribute_proportional(
+    indices_and_splits: &[(usize, u32)],
+    budget_sats: u64,
+    total_sats: u64,
+    out_amounts: &mut [u64],
+    out_percentages: &mut [u32],
+) {
+    let total_split: u64 = indices_and_splits
+        .iter()
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
+        .unwrap_or(0);
+    if total_split == 0 || budget_sats == 0 {
+        return;
+    }
+    let mut remaining_sats = budget_sats;
+    let mut remaining_split = total_split;
+    let len = indices_and_splits.len();
+    for (pos, &(orig_idx, split_val)) in indices_and_splits.iter().enumerate() {
+        let amount = if pos == len - 1 {
+            remaining_sats
+        } else {
+            ((remaining_sats as f64) * (split_val as f64) / (remaining_split as f64))
+                .round()
+                .min(remaining_sats as f64) as u64
+        };
+        remaining_sats = remaining_sats.saturating_sub(amount);
+        remaining_split = remaining_split.saturating_sub(split_val as u64);
+        out_amounts[orig_idx] = amount;
+        out_percentages[orig_idx] = if total_sats > 0 {
+            ((amount as f64 / total_sats as f64) * 100.0).round() as u32
+        } else {
+            0
+        };
+    }
+}
+
+/// Calculate Podcasting 2.0 V4V splits.
+///
+/// Follows the Podcasting 2.0 `<podcast:value>` specification:
+/// - A single recipient always receives 100% of `total_sats`, even if its
+///   `split` is `0`.
+/// - When multiple recipients are present, `fee == Some(true)` recipients are
+///   deducted off the top as percentages of `total_sats` (capped at 100%,
+///   scaled proportionally if fee splits sum to ≥ 100% or if there are no
+///   non-fee recipients), and the remaining budget is split proportionally
+///   across non-fee recipients by their `split` shares.
 pub fn calculate_splits(value_block: &ValueBlock, total_sats: u64) -> Vec<RecipientSplit> {
     if value_block.recipients.is_empty() || total_sats == 0 {
         return Vec::new();
     }
-    let total_split: u64 = value_block
-        .recipients
+    if value_block.recipients.len() == 1 {
+        return vec![RecipientSplit {
+            recipient: value_block.recipients[0].clone(),
+            amount_sats: total_sats,
+            percentage: 100,
+        }];
+    }
+
+    let n = value_block.recipients.len();
+    let mut amounts = vec![0u64; n];
+    let mut percentages = vec![0u32; n];
+
+    let mut fee_entries: Vec<(usize, u32)> = Vec::new();
+    let mut normal_entries: Vec<(usize, u32)> = Vec::new();
+    for (idx, recipient) in value_block.recipients.iter().enumerate() {
+        if recipient.fee == Some(true) {
+            fee_entries.push((idx, recipient.split));
+        } else {
+            normal_entries.push((idx, recipient.split));
+        }
+    }
+
+    let fee_split_sum: u64 = fee_entries
         .iter()
-        .try_fold(0u64, |acc, r| acc.checked_add(r.split as u64))
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
+        .unwrap_or(u64::MAX);
+    let normal_split_sum: u64 = normal_entries
+        .iter()
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
         .unwrap_or(0);
-    if total_split == 0 {
+
+    if fee_split_sum == 0 && normal_split_sum == 0 {
         return Vec::new();
     }
-    let mut splits = Vec::with_capacity(value_block.recipients.len());
-    let mut remaining_sats = total_sats;
-    let mut remaining_split = total_split;
-    let recipients_len = value_block.recipients.len();
-    for (idx, recipient) in value_block.recipients.iter().enumerate() {
-        let amount = if idx == recipients_len - 1 {
-            remaining_sats
-        } else {
-            let rem_sats = remaining_sats as f64;
-            let rem_split = remaining_split as f64;
-            let recipient_split = recipient.split as f64;
-            (rem_sats * recipient_split / rem_split).round() as u64
-        };
-        remaining_sats = remaining_sats.saturating_sub(amount);
-        remaining_split = remaining_split.saturating_sub(recipient.split as u64);
-        let percentage = if total_split > 0 {
-            (recipient.split as f64 / total_split as f64 * 100.0).round() as u32
-        } else {
-            0
-        };
-        splits.push(RecipientSplit {
-            recipient: recipient.clone(),
-            amount_sats: amount,
-            percentage,
-        });
+
+    if normal_entries.is_empty() || normal_split_sum == 0 {
+        // Only fee recipients have non-zero shares: divide entire total among them.
+        distribute_proportional(
+            &fee_entries,
+            total_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
+    } else if fee_split_sum >= 100 {
+        // Fees consume 100% of the transaction: scale proportionally among fee recipients.
+        distribute_proportional(
+            &fee_entries,
+            total_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
+    } else {
+        // Deduct fee percentages off the top of `total_sats`, then split the
+        // remaining sats proportionally among non-fee recipients.
+        let mut remaining_sats = total_sats;
+        for &(orig_idx, split_val) in &fee_entries {
+            if split_val == 0 || remaining_sats == 0 {
+                continue;
+            }
+            let fee_amount = ((total_sats as f64) * (split_val as f64) / 100.0)
+                .round()
+                .min(remaining_sats as f64) as u64;
+            remaining_sats = remaining_sats.saturating_sub(fee_amount);
+            amounts[orig_idx] = fee_amount;
+            percentages[orig_idx] = split_val;
+        }
+        distribute_proportional(
+            &normal_entries,
+            remaining_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
     }
-    splits
+
+    value_block
+        .recipients
+        .iter()
+        .enumerate()
+        .map(|(idx, recipient)| RecipientSplit {
+            recipient: recipient.clone(),
+            amount_sats: amounts[idx],
+            percentage: percentages[idx],
+        })
+        .collect()
 }
 
 fn build_boost_metadata(
@@ -113,65 +216,58 @@ async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String
     let info = lnurl::get_lnurl_pay_info(Some(address), None)
         .await
         .map_err(|e| format!("LNURL resolution failed for {}: {:?}", address, e))?;
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or_else(|| format!("Amount {} sats overflows msats for {}", amount_sats, address))?;
     if amount_msats < info.min_sendable || amount_msats > info.max_sendable {
         return Err(format!(
             "Amount {} out of range for {} (min {} max {})",
             amount_sats, address, info.min_sendable / 1000, info.max_sendable / 1000
         ));
     }
-    let parsed_callback = Url::parse(&info.callback)
-        .map_err(|e| format!("Invalid callback URL for {}: {}", address, e))?;
-    // The callback comes from the podcast's LNURL metadata, i.e. remote
-    // input: never send the request to a loopback, private, CGNAT or
-    // link-local host (SSRF).
-    if !crate::utils::validation::is_public_host(&parsed_callback) {
-        return Err(format!(
-            "Unsafe LNURL callback for {}: private or local addresses are not allowed",
-            address
-        ));
-    }
-    let mut callback_url = parsed_callback;
+    // The callback comes from remote LNURL metadata: require HTTPS (or
+    // http://*.onion only when a native Tor/SOCKS5 proxy is configured),
+    // forbid embedded credentials, and reject private/local hosts (SSRF).
+    let mut callback_url = validate_outbound_url(&info.callback, true)
+        .map_err(|e| format!("Unsafe LNURL callback for {}: {}", address, e))?;
     callback_url
         .query_pairs_mut()
         .append_pair("amount", &amount_msats.to_string());
     let client = http_client()
         .map_err(|e| format!("HTTP client init failed for {}: {}", address, e))?;
-    let response = client
-        .get(callback_url.as_str())
-        .send()
-        .await
-        .map_err(|e| format!("Invoice request failed for {}: {}", address, e))?;
-    let raw_response = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response for {}: {}", address, e))?;
-    let invoice_response: serde_json::Value = serde_json::from_str(&raw_response)
-        .map_err(|e| format!("Failed to parse invoice response for {}: {}", address, e))?;
+    let response = send_with_timeout(
+        client.get(callback_url.as_str()),
+        &format!("fetch V4V invoice for {address}"),
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Invoice request returned HTTP {} for {}",
+            response.status(),
+            address
+        ));
+    }
+    let invoice_response: serde_json::Value =
+        read_response_json_bounded(response, MAX_V4V_CALLBACK_JSON_BYTES)
+            .await
+            .map_err(|e| format!("Invalid invoice response for {}: {}", address, e))?;
     if let Some(error) = invoice_response.get("status").and_then(|v| v.as_str())
-        && error.to_uppercase() == "ERROR" {
-            let reason = invoice_response
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown error");
-            return Err(format!("Invoice error for {}: {}", address, reason));
-        }
+        && error.to_uppercase() == "ERROR"
+    {
+        let reason = invoice_response
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error");
+        return Err(format!("Invoice error for {}: {}", address, reason));
+    }
     let pr = invoice_response
         .get("pr")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("No invoice in response for {}", address))?;
-    let expected_msats = amount_sats * 1000;
-    match crate::utils::bolt11::parse_bolt11_amount_msats(pr) {
-        Some(parsed) if parsed == expected_msats => Ok(pr.to_string()),
-        Some(parsed) => Err(format!(
-            "Bolt11 amount mismatch for {}: expected {} msats, got {} msats",
-            address, expected_msats, parsed
-        )),
-        None => Err(format!(
-            "Could not parse bolt11 amount for {}",
-            address
-        )),
-    }
+    let expectation = InvoiceExpectation::for_sats(amount_sats)?;
+    validate_invoice(pr, expectation)
+        .map_err(|e| format!("Invalid bolt11 invoice for {}: {}", address, e))?;
+    Ok(pr.to_string())
 }
 
 pub async fn pay_recipient_via_nwc(
@@ -273,5 +369,69 @@ pub async fn execute_v4v_boost(
         })
     } else {
         Ok(PaymentOutcome::FullSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipient(name: &str, split: u32, fee: Option<bool>) -> ValueRecipient {
+        ValueRecipient {
+            name: Some(name.to_string()),
+            recipient_type: "node".to_string(),
+            address: format!("02{name}"),
+            split,
+            custom_key: None,
+            custom_value: None,
+            fee,
+        }
+    }
+
+    #[test]
+    fn single_recipient_receives_100_percent_even_with_zero_split() {
+        let block = ValueBlock {
+            recipients: vec![recipient("Host", 0, None)],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 500);
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].amount_sats, 500);
+        assert_eq!(splits[0].percentage, 100);
+    }
+
+    #[test]
+    fn fee_recipients_are_deducted_off_the_top_before_normal_splits() {
+        let block = ValueBlock {
+            recipients: vec![
+                recipient("Host", 50, None),
+                recipient("Co-Host", 50, None),
+                recipient("AppFee", 1, Some(true)),
+            ],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 1_000);
+        assert_eq!(splits.len(), 3);
+        assert_eq!(splits[0].amount_sats, 495);
+        assert_eq!(splits[1].amount_sats, 495);
+        assert_eq!(splits[2].amount_sats, 10);
+        assert_eq!(splits[2].percentage, 1);
+        let sum: u64 = splits.iter().map(|s| s.amount_sats).sum();
+        assert_eq!(sum, 1_000);
+    }
+
+    #[test]
+    fn excessive_fee_splits_cap_at_total_sats() {
+        let block = ValueBlock {
+            recipients: vec![
+                recipient("Host", 100, None),
+                recipient("FeeA", 60, Some(true)),
+                recipient("FeeB", 60, Some(true)),
+            ],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 1_000);
+        assert_eq!(splits[0].amount_sats, 0);
+        assert_eq!(splits[1].amount_sats + splits[2].amount_sats, 1_000);
     }
 }

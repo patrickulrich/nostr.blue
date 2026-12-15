@@ -246,6 +246,7 @@ mod backend {
     const SERVICE_NAME: &str = "nostr.blue";
     const VAULT_ENTRY: &str = "vault-v1";
     const FALLBACK_FILE: &str = "vault.secure";
+    const KEYRING_MARKER_FILE: &str = "vault.keyring_active";
 
     static VAULT_CACHE: OnceLock<Mutex<Option<BTreeMap<String, String>>>> = OnceLock::new();
 
@@ -262,40 +263,57 @@ mod backend {
         crate::storage::data_dir().join(FALLBACK_FILE)
     }
 
-    fn load_vault_from_backend() -> Result<BTreeMap<String, String>, String> {
-        let mut keyring_error: Option<String> = None;
+    fn keyring_marker_path() -> std::path::PathBuf {
+        crate::storage::data_dir().join(KEYRING_MARKER_FILE)
+    }
+
+    /// Result of probing the underlying storage backends.
+    enum LoadedVault {
+        /// Confirmed vault contents (may be cached in `VAULT_CACHE`).
+        Confirmed(BTreeMap<String, String>),
+        /// Headless environment with no secret service (`NoStorageAccess`) and
+        /// no fallback file or prior keyring marker: empty for now, must NOT
+        /// be cached as a confirmed empty vault in case a keyring becomes
+        /// available later.
+        HeadlessUnseeded,
+    }
+
+    fn load_vault_from_backend() -> Result<LoadedVault, String> {
+        let mut keyring_error: Option<keyring::Error> = None;
         if let Ok(entry) = keyring_entry() {
             match entry.get_password() {
                 Ok(json) => {
-                    return serde_json::from_str::<BTreeMap<String, String>>(&json)
-                        .map_err(|e| format!("corrupt OS keyring vault JSON: {e}"));
+                    let map = serde_json::from_str::<BTreeMap<String, String>>(&json)
+                        .map_err(|e| format!("corrupt OS keyring vault JSON: {e}"))?;
+                    return Ok(LoadedVault::Confirmed(map));
                 }
                 Err(keyring::Error::NoEntry) => {
                     // Check if fallback file has entries from a prior headless run.
                 }
                 Err(e) => {
-                    log::debug!("OS keyring read unavailable ({e}); checking 0600 fallback file");
-                    keyring_error = Some(e.to_string());
+                    log::warn!("OS keyring read error ({e}); checking 0600 fallback file");
+                    keyring_error = Some(e);
                 }
             }
         }
         let path = fallback_path();
         match std::fs::read_to_string(&path) {
             Ok(json) => serde_json::from_str::<BTreeMap<String, String>>(&json)
+                .map(LoadedVault::Confirmed)
                 .map_err(|e| format!("corrupt fallback vault file: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // If the fallback file doesn't exist AND the OS keyring had a
-                // transient error (other than NoEntry), fail closed instead of
-                // returning an empty map so callers don't regenerate keys.
-                if let Some(kr_err) = keyring_error
-                    && cfg!(not(test)) {
-                        // Headless environments with no secret service at all
-                        // return NoStorageAccess / PlatformFailure and legitimately
-                        // use the 0600 fallback file on first write; only fail
-                        // closed if a prior vault marker or ambiguous error exists.
-                        log::debug!("Keyring unavailable ({kr_err}) and no fallback vault yet");
+                if let Some(kr_err) = keyring_error {
+                    let prior_keyring_vault = keyring_marker_path().exists();
+                    let is_headless_no_service =
+                        matches!(kr_err, keyring::Error::NoStorageAccess(_));
+                    if prior_keyring_vault || !is_headless_no_service {
+                        return Err(format!(
+                            "OS keyring unavailable ({kr_err}); refusing to treat vault as empty"
+                        ));
                     }
-                Ok(BTreeMap::new())
+                    return Ok(LoadedVault::HeadlessUnseeded);
+                }
+                Ok(LoadedVault::Confirmed(BTreeMap::new()))
             }
             Err(e) => Err(format!("failed to read fallback vault file: {e}")),
         }
@@ -315,6 +333,17 @@ mod backend {
                 entry.set_password(&json)
             };
             if res.is_ok() {
+                // Record that secrets live in the OS keyring so a future
+                // transient D-Bus/keyring failure always fails closed.
+                let marker = keyring_marker_path();
+                if map.is_empty() {
+                    let _ = std::fs::remove_file(&marker);
+                } else {
+                    if let Some(parent) = marker.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = crate::storage::write_private_file(&marker, b"1");
+                }
                 // Remove any fallback file once persisted in the OS keyring.
                 let _ = std::fs::remove_file(fallback_path());
                 return Ok(());
@@ -338,18 +367,33 @@ mod backend {
     }
 
     fn with_vault<R>(
+        mutate: bool,
         f: impl FnOnce(&mut BTreeMap<String, String>) -> Result<R, String>,
     ) -> Result<R, String> {
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(load_vault_from_backend()?);
+            match load_vault_from_backend()? {
+                LoadedVault::Confirmed(map) => {
+                    *guard = Some(map);
+                }
+                LoadedVault::HeadlessUnseeded => {
+                    if !mutate {
+                        let mut ephemeral = BTreeMap::new();
+                        return f(&mut ephemeral);
+                    }
+                    let mut map = BTreeMap::new();
+                    let res = f(&mut map)?;
+                    *guard = Some(map);
+                    return Ok(res);
+                }
+            }
         }
         let map = guard.as_mut().expect("vault initialized above");
         f(map)
     }
 
     pub fn lookup_secret(key: &str) -> super::SecretLookup {
-        match with_vault(|map| Ok(map.get(key).cloned())) {
+        match with_vault(false, |map| Ok(map.get(key).cloned())) {
             Ok(Some(v)) => super::SecretLookup::Found(v),
             Ok(None) => super::SecretLookup::NotFound,
             Err(e) => super::SecretLookup::Error(e),
@@ -357,7 +401,7 @@ mod backend {
     }
 
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
-        with_vault(|map| {
+        with_vault(true, |map| {
             // Persist BEFORE mutating in-memory VAULT_CACHE so failed disk/keyring
             // writes never leave RAM diverged from durable storage.
             let mut next = map.clone();
@@ -369,7 +413,7 @@ mod backend {
     }
 
     pub fn delete_secret(key: &str) -> Result<(), String> {
-        with_vault(|map| {
+        with_vault(true, |map| {
             if !map.contains_key(key) {
                 return Ok(());
             }

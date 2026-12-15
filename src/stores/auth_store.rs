@@ -727,6 +727,7 @@ async fn store_key_from_google_restore(
         .map_err(|e| format!("Encryption failed: {}", e))?;
 
     let pubkey_str = keys.public_key().to_string();
+    prepare_for_login_transition(&pubkey_str, true).await;
     crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
     // S8: the auto password is deliberately NOT persisted. Stored beside
     // its ncryptsec it decrypts the key without the user — the key is then
@@ -772,6 +773,11 @@ async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google
                 prev,
                 incoming_pubkey_hex
             );
+            let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
+            if let Err(e) = crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await
+            {
+                log::warn!("Failed to clear AI chat history during account switch: {}", e);
+            }
             supersede_session();
             crate::stores::notifications::stop_realtime_subscription().await;
             crate::stores::relay::stop_relay_list_subscription().await;
@@ -779,6 +785,19 @@ async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google
             crate::stores::user_prefs::sidecar::flush_all().await;
             crate::stores::user_prefs::save::discard_pending();
             let _ = nostr_client::set_read_only().await;
+            for storage_key in [
+                STORAGE_KEY_NSEC,
+                STORAGE_KEY_NCRYPTSEC,
+                STORAGE_KEY_NPUB,
+                STORAGE_KEY_METHOD,
+                STORAGE_KEY_BUNKER_URI,
+                STORAGE_KEY_APP_KEYS,
+                STORAGE_KEY_SIGNER_PACKAGE,
+                STORAGE_KEY_AUTO_PASSWORD,
+            ] {
+                let _ = crate::platform::storage::delete(storage_key);
+            }
+            let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
             set_bunker_reconnect_error(None);
             clear_nip46_auth_url();
             crate::stores::nwc_store::disconnect_nwc(false);
@@ -1676,13 +1695,25 @@ pub fn start_nostr_connect_qr_pairing(
 /// only the secret-stripped bunker URI and storing the fresh transport key in
 /// platform secure storage.
 pub async fn complete_nostr_connect_pairing(nostr_connect: NostrConnect) -> Result<(), String> {
+    complete_nostr_connect_pairing_with_cancel(nostr_connect, || false).await
+}
+
+/// Same as [`complete_nostr_connect_pairing`], but polls `is_cancelled` before
+/// mutating credentials or active auth state so a cancelled QR pairing never
+/// hijacks the session after the user closes the modal or logs in another way.
+pub async fn complete_nostr_connect_pairing_with_cancel(
+    nostr_connect: NostrConnect,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
     use nostr::key::AsyncGetPublicKey;
     let public_key = nostr_connect
         .get_public_key_async()
         .await
         .map_err(|e| format!("Failed to get public key from remote signer: {e}"))?;
+    if is_cancelled() {
+        return Err("NIP-46 pairing was cancelled".to_string());
+    }
     let pubkey_str = public_key.to_hex();
-    prepare_for_login_transition(&pubkey_str, false).await;
     // Always persist the secret-stripped bunker URI so one-time pairing
     // secrets are never written to disk or replayed on reconnect.
     let clean_bunker_uri = nostr_connect
@@ -1690,6 +1721,13 @@ pub async fn complete_nostr_connect_pairing(nostr_connect: NostrConnect) -> Resu
         .await
         .map(|u| u.to_string())
         .map_err(|e| format!("Failed to construct clean bunker URI: {e}"))?;
+    if is_cancelled() {
+        return Err("NIP-46 pairing was cancelled".to_string());
+    }
+    prepare_for_login_transition(&pubkey_str, false).await;
+    if is_cancelled() {
+        return Err("NIP-46 pairing was cancelled".to_string());
+    }
     crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &clean_bunker_uri)
         .map_err(|e| format!("Failed to store bunker URI: {e}"))?;
     let app_keys_bech32 = nostr_connect

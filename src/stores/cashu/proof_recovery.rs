@@ -327,10 +327,13 @@ async fn check_and_recover_proofs(
     let mut spent_secrets = Vec::new();
     let mut recovered_value = 0u64;
     let mut spent_value = 0u64;
-    for (proof, proof_state) in cdk_proofs.iter().zip(states.iter()) {
+    for (proof, state_opt) in super::utils::align_cdk_proof_states(&cdk_proofs, &states) {
+        let Some(proof_state) = state_opt else {
+            continue;
+        };
         let secret_str = proof.secret.to_string();
         let amount = u64::from(proof.amount);
-        match proof_state.state {
+        match proof_state {
             cdk::nuts::State::Unspent => {
                 recovered_secrets.push(secret_str);
                 recovered_value += amount;

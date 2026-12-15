@@ -105,6 +105,8 @@ pub async fn check_mint_quote_status(
 pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Result<u64, String> {
     use cdk::nuts::MintQuoteState;
     let mint_url = normalize_mint_url(&mint_url);
+    let _lock_guard = try_acquire_mint_lock(&mint_url)
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     log::info!("Minting tokens from quote: {}", quote_id);
     let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
     let quote_response = wallet

@@ -314,6 +314,12 @@ pub fn clear_relay_state() {
 /// IndexedDB delete is logged, not propagated — logout must not be
 /// blocked by it.
 pub async fn clear_local_credentials() {
+    #[cfg(feature = "native")]
+    {
+        if let Err(e) = crate::platform::secure_storage::delete_secret(STORAGE_KEY) {
+            log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
+        }
+    }
     if let Err(e) = storage::delete(STORAGE_KEY) {
         log::warn!("clear_local_credentials: failed to delete local cache: {e}");
     }
@@ -335,6 +341,7 @@ pub async fn sync_provider_state_from_relays() {
     if !crate::stores::auth_store::is_authenticated() {
         return;
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     // Guard against duplicate concurrent loads. Allow retry on Failed.
     {
         let state = AI_PROVIDER_STATE.read().clone();
@@ -375,6 +382,9 @@ pub async fn sync_provider_state_from_relays() {
         "ai_provider_store::sync_provider_state_from_relays",
     )
     .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let filter = Filter::new()
         .author(pubkey)
         .kind(Kind::from(APP_DATA_KIND))
@@ -389,6 +399,9 @@ pub async fn sync_provider_state_from_relays() {
     {
         Ok(Some(e)) => e,
         Ok(None) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             log::debug!("sync_provider_state: no encrypted event found on relays");
             // Distinguish "user relays not applied" (Failed → retry) from
             // "genuinely no credentials" (LoadedDefaults).
@@ -400,11 +413,17 @@ pub async fn sync_provider_state_from_relays() {
             return;
         }
         Err(e) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             log::warn!("sync_provider_state: fetch failed: {}", e);
             *AI_PROVIDER_STATE.write() = Nip78LoadState::Failed(e);
             return;
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     if event.content.is_empty() {
         *AI_PROVIDER_STATE.write() = Nip78LoadState::LoadedDefaults;
         return;
@@ -412,11 +431,17 @@ pub async fn sync_provider_state_from_relays() {
     let decrypted = match signer.nip44_decrypt(&event.pubkey, &event.content).await {
         Ok(d) => d,
         Err(e) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             log::warn!("sync_provider_state: decrypt failed: {}", e);
             *AI_PROVIDER_STATE.write() = Nip78LoadState::Failed(format!("Decrypt: {e}"));
             return;
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     match serde_json::from_str::<AiProviderState>(&decrypted) {
         Ok(relay_state) => {
             let migrated = migrate_legacy_state(relay_state);
@@ -469,8 +494,12 @@ pub(crate) fn apply_credentials(state: AiProviderState) {
 /// The cache is written before the blob is queued because the blob snapshots
 /// the credentials from that cache.
 pub fn schedule_provider_state_save(state: AiProviderState) {
+    let session_gen = crate::stores::auth_store::session_generation();
     spawn_forever(async move {
         let result = save_provider_state(&state).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         if let Err(e) = cache_provider_state(&state) {
             log::warn!("schedule_provider_state_save: failed to cache: {e}");
         }
@@ -520,12 +549,42 @@ mod web_db {
     }
 }
 
+/// Read the synchronously cached AI provider state from platform-appropriate
+/// storage (`secure_storage` on native, with one-time migration off plaintext
+/// `settings.json`; `platform::storage` on web).
+pub(crate) fn load_cached_provider_state() -> Option<AiProviderState> {
+    #[cfg(feature = "native")]
+    {
+        if let Some(json) = crate::platform::secure_storage::get_secret(STORAGE_KEY)
+            && let Ok(parsed) = serde_json::from_str::<AiProviderState>(&json)
+        {
+            return Some(migrate_legacy_state(parsed));
+        }
+        if let Ok(legacy) = storage::get::<AiProviderState>(STORAGE_KEY) {
+            let migrated = migrate_legacy_state(legacy);
+            if let Ok(json) = serde_json::to_string(&migrated)
+                && crate::platform::secure_storage::set_secret(STORAGE_KEY, &json).is_ok()
+            {
+                let _ = storage::delete(STORAGE_KEY);
+            }
+            return Some(migrated);
+        }
+        None
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        storage::get::<AiProviderState>(STORAGE_KEY)
+            .ok()
+            .map(migrate_legacy_state)
+    }
+}
+
 pub async fn load_provider_state() -> Result<AiProviderState, String> {
     let mut state = {
         #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
         {
-            if let Ok(cached_state) = storage::get(STORAGE_KEY) {
-                migrate_legacy_state(cached_state)
+            if let Some(cached_state) = load_cached_provider_state() {
+                cached_state
             } else {
                 web_db::load_state().await?
             }
@@ -533,7 +592,7 @@ pub async fn load_provider_state() -> Result<AiProviderState, String> {
 
         #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
         {
-            migrate_legacy_state(storage::get(STORAGE_KEY).unwrap_or_default())
+            load_cached_provider_state().unwrap_or_default()
         }
     };
 
@@ -558,13 +617,23 @@ pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> 
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
     {
-        let _ = state;
-        Ok(())
+        cache_provider_state(state)
     }
 }
 
 pub fn cache_provider_state(state: &AiProviderState) -> Result<(), String> {
-    storage::set(STORAGE_KEY, state)
+    #[cfg(feature = "native")]
+    {
+        let json = serde_json::to_string(state)
+            .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
+        crate::platform::secure_storage::set_secret(STORAGE_KEY, &json)?;
+        let _ = storage::delete(STORAGE_KEY);
+        Ok(())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        storage::set(STORAGE_KEY, state)
+    }
 }
 
 #[cfg(test)]

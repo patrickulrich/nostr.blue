@@ -5,7 +5,6 @@ use crate::utils::nips::nip57_verify::{VerifiedZap, ZapError};
 use ::url::Url;
 use chrono::{DateTime, Utc};
 use nostr_sdk::prelude::*;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -390,33 +389,18 @@ pub fn dedupe_goals(goals: &mut Vec<ZapGoal>) {
     goals.retain(|goal| seen.insert(goal.event_id.clone()));
 }
 
-fn parse_description_json(event: &Event) -> Option<Value> {
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first().map(|value| value.as_str()) == Some("description") {
-            serde_json::from_str::<Value>(slice.get(1)?.as_str()).ok()
-        } else {
-            None
-        }
-    })
-}
-
 fn msats_to_sats(amount_msats: u64) -> Option<u64> {
     (amount_msats > 0 && amount_msats.is_multiple_of(1000)).then_some(amount_msats / 1000)
 }
 
 fn extract_zap_comment(event: &Event) -> Option<String> {
-    parse_description_json(event)?
-        .get("content")
-        .and_then(|value| value.as_str())
-        .and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
+    let request = crate::utils::nips::nip57_verify::zap_request_from_receipt(event).ok()?;
+    let trimmed = request.content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Verify a zap receipt against the goal it claims to fund.

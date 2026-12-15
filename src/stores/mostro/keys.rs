@@ -145,6 +145,34 @@ impl MostroKeys {
     }
 }
 
+/// Process-wide lock serializing trade-index allocation and sync so concurrent
+/// order creations/takes can never derive the same trade index.
+static TRADE_INDEX_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn trade_index_lock() -> &'static std::sync::Mutex<()> {
+    TRADE_INDEX_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Atomically allocate the next protocol trade keypair and its assigned index
+/// (`None` in privacy mode), persisting the incremented counter and updating
+/// `MOSTRO_KEYS` under a single lock so concurrent callers never collide.
+pub fn allocate_next_protocol_trade_keys() -> Result<(Keys, Option<u32>), String> {
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut state = MOSTRO_KEYS.write();
+    let MostroKeyState::Ready(ref mut k) = *state else {
+        return Err("Mostro keys not initialized".to_string());
+    };
+    let assigned_index = if k.privacy_mode {
+        None
+    } else {
+        Some(k.trade_index)
+    };
+    let trade_keys = k.next_protocol_trade_keys()?;
+    Ok((trade_keys, assigned_index))
+}
+
 /// Global reactive state. Read with `MOSTRO_KEYS()`, write via `*MOSTRO_KEYS.write()`.
 pub static MOSTRO_KEYS: GlobalSignal<MostroKeyState> =
     Signal::global(|| MostroKeyState::NotInitialized);
@@ -226,16 +254,38 @@ fn generate() -> Result<MostroKeys, String> {
 }
 
 /// Derive the full key set from a mnemonic string, reading the persisted
-/// per-account trade index + privacy mode from storage (with legacy fallback).
+/// per-account trade index + privacy mode from storage.
 fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
     let idx_key = active_trade_index_key();
-    let trade_index: u32 = storage::get(&idx_key)
-        .or_else(|_| storage::get(KEY_TRADE_INDEX))
-        .unwrap_or(1u32);
+    let trade_index: u32 = match storage::get(&idx_key) {
+        Ok(idx) => idx,
+        Err(_) if idx_key == KEY_TRADE_INDEX => 1u32,
+        Err(_) => {
+            // One-time migration from pre-scoping key; delete the legacy key so
+            // subsequent accounts on this device never inherit another account's counter.
+            if let Ok(legacy) = storage::get::<u32>(KEY_TRADE_INDEX) {
+                let _ = storage::set(&idx_key, &legacy);
+                let _ = storage::delete(KEY_TRADE_INDEX);
+                legacy
+            } else {
+                1u32
+            }
+        }
+    };
     let priv_key = active_privacy_mode_key();
-    let privacy_mode: bool = storage::get(&priv_key)
-        .or_else(|_| storage::get(KEY_PRIVACY_MODE))
-        .unwrap_or(false);
+    let privacy_mode: bool = match storage::get(&priv_key) {
+        Ok(mode) => mode,
+        Err(_) if priv_key == KEY_PRIVACY_MODE => false,
+        Err(_) => {
+            if let Ok(legacy) = storage::get::<bool>(KEY_PRIVACY_MODE) {
+                let _ = storage::set(&priv_key, &legacy);
+                let _ = storage::delete(KEY_PRIVACY_MODE);
+                legacy
+            } else {
+                false
+            }
+        }
+    };
     *MOSTRO_PRIVACY_MODE.write() = privacy_mode;
 
     let identity_keys = nip06::derive_at(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
@@ -347,6 +397,27 @@ pub fn reset() {
     let _ = storage::delete(KEY_TRADE_INDEX);
     let _ = storage::delete(KEY_PRIVACY_MODE);
     clear_memory();
+}
+
+/// Whether the active account has its own dedicated Mostro mnemonic stored
+/// (checking ONLY the Mostro storage slot, WITHOUT falling back to the
+/// unified Funds Recovery Phrase).
+pub fn has_dedicated_mostro_mnemonic() -> bool {
+    let scoped = active_mnemonic_key();
+    if crate::platform::secure_storage::get_secret(&scoped)
+        .or_else(|| storage::get::<String>(&scoped).ok())
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        return true;
+    }
+    if scoped != KEY_MNEMONIC
+        && crate::platform::secure_storage::get_secret(KEY_MNEMONIC)
+            .or_else(|| storage::get::<String>(KEY_MNEMONIC).ok())
+            .is_some_and(|m| !m.trim().is_empty())
+    {
+        return true;
+    }
+    false
 }
 
 /// Read the persisted mnemonic for the active account from secure storage

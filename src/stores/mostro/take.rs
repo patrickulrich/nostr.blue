@@ -134,22 +134,8 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         None => node,
     };
 
-    // 2. Keys
-    keys::init();
-    let mut k = keys::try_get().ok_or_else(|| "Mostro keys not initialized".to_string())?;
-    let trade_keys = k
-        .next_protocol_trade_keys()
-        .map_err(|e| format!("failed to derive trade key: {e}"))?;
-    keys::write_back_trade_index(k.trade_index);
-    let trade_pubkey = trade_keys.public_key().to_hex();
-    let trade_index = if k.privacy_mode {
-        None
-    } else {
-        Some(k.trade_index.saturating_sub(1))
-    };
-
-    // 3. Resolve order_id: prefer the canonical UUID from `d` tag; fall back
-    // to the kind-38383 event id so we never lose the trade record.
+    // 2. Resolve order_id and enforce self-take guard BEFORE allocating a
+    // monotonic trade index so rejected takes never burn an index.
     let order_uuid = Uuid::parse_str(&req.order.order_id)
         .map_err(|e| format!("order id UUID parse failed (should be pre-validated): {e}"))?;
     let stable_id = if Uuid::parse_str(&req.order.order_id).is_ok() {
@@ -171,6 +157,13 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     {
         return Err("You can't take your own order.".to_string());
     }
+
+    // 3. Atomically allocate trade keys under the trade-index lock.
+    keys::init();
+    let k = keys::try_get().ok_or_else(|| "Mostro keys not initialized".to_string())?;
+    let (trade_keys, trade_index) = keys::allocate_next_protocol_trade_keys()
+        .map_err(|e| format!("failed to derive trade key: {e}"))?;
+    let trade_pubkey = trade_keys.public_key().to_hex();
 
     // 4. Build the wire message
     let kind_str = req.order.order_type.as_str();

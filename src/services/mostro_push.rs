@@ -24,19 +24,31 @@ use crate::stores::mostro::node_config;
 const PUSH_TOKEN_KEY: &str = "mostro_push_token";
 const PUSH_REGISTERED_TRADE_KEYS: &str = "mostro_push_registered_keys";
 
-/// Get the push server URL from the current daemon's info event.
+/// Get the validated push server URL from the current daemon's info event.
 /// Falls back to a default if the daemon doesn't advertise one.
+///
+/// Rejects non-HTTPS clearnet URLs, embedded credentials, and private/local
+/// addresses so a malicious kind-38385 daemon event cannot trigger SSRF.
 fn push_server_url() -> Option<String> {
-    // Check the parsed MostroNodeInfo first (live from kind 38385).
-    if let Some(info) = node_config::MOSTRO_NODE_INFO().as_ref()
-        && let Some(ref url) = info.push_server_url {
-            return Some(url.clone());
+    let raw = if let Some(info) = node_config::MOSTRO_NODE_INFO().as_ref()
+        && let Some(ref url) = info.push_server_url
+    {
+        url.clone()
+    } else {
+        // Default push server (if the daemon doesn't advertise one).
+        // This is best-effort; if the server doesn't exist, registration
+        // silently fails and the client falls back to Phase 9 local
+        // notifications.
+        "https://push.mostro.network".to_string()
+    };
+    let validated = match crate::platform::http::validate_outbound_url(&raw, true) {
+        Ok(u) => u,
+        Err(reason) => {
+            log::warn!("Rejected unsafe Mostro push server URL '{raw}': {reason}");
+            return None;
         }
-    // Default push server (if the daemon doesn't advertise one).
-    // This is best-effort; if the server doesn't exist, registration
-    // silently fails and the client falls back to Phase 9 local
-    // notifications.
-    Some("https://push.mostro.network".to_string())
+    };
+    Some(validated.as_str().trim_end_matches('/').to_string())
 }
 
 /// Phase 10.3: obtain a platform-specific push token.
@@ -98,13 +110,19 @@ async fn acquire_web_push_token() -> Option<String> {
 
 #[cfg(feature = "web")]
 async fn fetch_vapid_key(server_url: &str) -> Option<String> {
+    const MAX_VAPID_JSON_BYTES: usize = 64 * 1024;
     let client = crate::platform::http::http_client().ok()?;
     let url = format!("{server_url}/api/vapid");
-    let resp = client.get(&url).send().await.ok()?;
+    let resp = crate::platform::http::send_with_timeout(client.get(&url), "fetch VAPID key")
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value =
+        crate::platform::http::read_response_json_bounded(resp, MAX_VAPID_JSON_BYTES)
+            .await
+            .ok()?;
     body.get("vapid_public_key")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -208,7 +226,12 @@ pub async fn register_token(trade_pubkey_hex: &str, mostro_pubkey_hex: &str) {
         Ok(c) => c,
         Err(_) => return,
     };
-    match client.post(&url).json(&body).send().await {
+    match crate::platform::http::send_with_timeout(
+        client.post(&url).json(&body),
+        "register Mostro push token",
+    )
+    .await
+    {
         Ok(resp) => {
             if resp.status().is_success() {
                 log::debug!("Push token registered for {trade_pubkey_hex}");
@@ -246,7 +269,11 @@ pub async fn notify_peer(peer_pubkey_hex: &str) {
         Ok(c) => c,
         Err(_) => return,
     };
-    let _ = client.post(&url).json(&body).send().await;
+    let _ = crate::platform::http::send_with_timeout(
+        client.post(&url).json(&body),
+        "notify Mostro push peer",
+    )
+    .await;
 }
 
 /// Register push tokens for all active trades' pubkeys. Called once

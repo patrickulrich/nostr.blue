@@ -197,14 +197,45 @@ pub async fn send_tokens_p2pk(
         use_p2bk
     );
     let cdk_pubkey = nostr_pubkey_to_cdk_pubkey(&recipient_pubkey)?;
-    let conditions = lock_duration_days.and_then(|days| {
-        if days == 0 {
-            None
-        } else {
-            let locktime = now_secs() + (days * 86400);
-            Conditions::new(Some(locktime), None, None, None, None, None).ok()
+    let conditions = match lock_duration_days {
+        Some(days) if days > 0 => {
+            let lock_secs = days
+                .checked_mul(86_400)
+                .ok_or_else(|| "Lock duration overflow".to_string())?;
+            let locktime = now_secs()
+                .checked_add(lock_secs)
+                .ok_or_else(|| "Locktime timestamp overflow".to_string())?;
+            // Per NUT-11, locktime with `refund_keys: None` sets required_sigs = 0
+            // (anyone-can-spend after expiry). Always bind a sender refund pubkey
+            // (preferring the wallet's NIP-60 P2PK key so NIP-07/46/55 signers can
+            // always reclaim expired tokens).
+            let sender_refund_pubkey = WALLET_STATE
+                .peek()
+                .as_ref()
+                .and_then(|w| w.privkey.as_deref())
+                .and_then(|hex| cdk::nuts::SecretKey::from_hex(hex).ok())
+                .map(|sk| sk.public_key())
+                .or_else(|| {
+                    crate::stores::auth_store::get_pubkey()
+                        .and_then(|pk| nostr_pubkey_to_cdk_pubkey(&pk).ok())
+                })
+                .ok_or_else(|| {
+                    "Cannot create time-locked P2PK token without a sender refund key".to_string()
+                })?;
+            Some(
+                Conditions::new(
+                    Some(locktime),
+                    None,
+                    Some(vec![sender_refund_pubkey]),
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|e| format!("Invalid P2PK locktime conditions: {}", e))?,
+            )
         }
-    });
+        _ => None,
+    };
     let spending_conditions = SpendingConditions::new_p2pk(cdk_pubkey, conditions);
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
@@ -483,18 +514,20 @@ async fn execute_p2pk_send_via_swap(
     use cdk::nuts::{CurrencyUnit, Token};
     use cdk::Amount;
     let result = async {
-        let wallet = create_ephemeral_wallet(mint_url, all_proofs.clone()).await?;
-        let fee = wallet
-            .get_proofs_fee(&all_proofs)
-            .await
-            .map_err(|e| format!("Failed to calculate fee: {}", e))?;
-        let fee_u64 = u64::from(fee.total);
-        log::info!("P2PK send fee: {} sats", fee_u64);
+        let (selected_proofs, unselected_proofs, fee_u64) =
+            super::utils::select_cdk_proofs_with_fee(mint_url, all_proofs, amount).await?;
+        let wallet = create_ephemeral_wallet(mint_url, selected_proofs.clone()).await?;
+        log::info!(
+            "P2PK send fee: {} sats ({} of {} proofs selected)",
+            fee_u64,
+            selected_proofs.len(),
+            selected_proofs.len() + unselected_proofs.len()
+        );
         let send_proofs = wallet
             .swap(
                 Some(Amount::from(amount)),
                 SplitTarget::default(),
-                all_proofs.clone(),
+                selected_proofs.clone(),
                 Some(spending_conditions.clone()),
                 true,
                 use_p2bk,
@@ -502,7 +535,7 @@ async fn execute_p2pk_send_via_swap(
             .await
             .map_err(|e| format!("Swap failed: {}", e))?
             .ok_or("Swap returned no proofs")?;
-        let keep_proofs = wallet
+        let swap_change_proofs = wallet
             .get_unspent_proofs()
             .await
             .map_err(|e| format!("Failed to get change proofs: {}", e))?;
@@ -510,23 +543,25 @@ async fn execute_p2pk_send_via_swap(
             .parse()
             .map_err(|e| format!("Invalid mint URL: {}", e))?;
         let token = Token::new(mint_url_parsed, send_proofs, None, CurrencyUnit::Sat);
-        let initial_total: u64 = all_proofs
+        let initial_selected: u64 = selected_proofs
             .iter()
             .map(|p| u64::from(p.amount))
             .fold(0u64, |acc, amt| acc.saturating_add(amt));
-        let actual_change: u64 = keep_proofs
+        let actual_change: u64 = swap_change_proofs
             .iter()
             .map(|p| u64::from(p.amount))
             .fold(0u64, |acc, amt| acc.saturating_add(amt));
-        let expected_change = initial_total
+        let expected_change = initial_selected
             .saturating_sub(amount)
             .saturating_sub(fee_u64);
         if actual_change != expected_change {
             log::warn!(
-                "P2PK change amount mismatch: expected {} sats, got {} sats (initial: {}, sent: {}, fee: {})",
-                expected_change, actual_change, initial_total, amount, fee_u64
+                "P2PK change amount mismatch: expected {} sats, got {} sats (selected: {}, sent: {}, fee: {})",
+                expected_change, actual_change, initial_selected, amount, fee_u64
             );
         }
+        let mut keep_proofs = unselected_proofs;
+        keep_proofs.extend(swap_change_proofs);
         Ok::<(Token, Vec<cdk::nuts::Proof>), String>((token, keep_proofs))
     }
         .await;
@@ -543,23 +578,15 @@ async fn execute_p2pk_send_via_swap(
                     cleaned_amount
                 );
                 let fresh_proofs = get_proofs_for_mint(mint_url)?;
-                let fresh_total: u64 = fresh_proofs
-                    .iter()
-                    .map(|p| u64::from(p.amount))
-                    .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-                    .ok_or("Balance overflow")?;
-                if fresh_total < amount {
-                    return Err(format!(
-                        "Insufficient funds after cleanup. Available: {} sats, Required: {} sats",
-                        fresh_total, amount,
-                    ));
-                }
-                let wallet = create_ephemeral_wallet(mint_url, fresh_proofs.clone()).await?;
+                let (selected_fresh, unselected_fresh, _) =
+                    super::utils::select_cdk_proofs_with_fee(mint_url, fresh_proofs, amount)
+                        .await?;
+                let wallet = create_ephemeral_wallet(mint_url, selected_fresh.clone()).await?;
                 let send_proofs = wallet
                     .swap(
                         Some(Amount::from(amount)),
                         SplitTarget::default(),
-                        fresh_proofs.clone(),
+                        selected_fresh,
                         Some(spending_conditions),
                         true,
                         use_p2bk,
@@ -567,10 +594,12 @@ async fn execute_p2pk_send_via_swap(
                     .await
                     .map_err(|e| format!("Retry swap failed: {}", e))?
                     .ok_or("Retry swap returned no proofs")?;
-                let keep_proofs = wallet
+                let swap_change_proofs = wallet
                     .get_unspent_proofs()
                     .await
                     .map_err(|e| format!("Failed to get change proofs after retry: {}", e))?;
+                let mut keep_proofs = unselected_fresh;
+                keep_proofs.extend(swap_change_proofs);
                 let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
                     .parse()
                     .map_err(|e| format!("Invalid mint URL: {}", e))?;

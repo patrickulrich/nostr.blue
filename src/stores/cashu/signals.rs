@@ -320,24 +320,21 @@ pub async fn load_in_flight_melt_requests() {
         }
     }
 }
-/// Schedule persistence of pending secrets to IndexedDB.
+/// Schedule persistence of pending secrets to local wallet storage
+/// (IndexedDB on web, cdk-redb KV on native).
 ///
-/// NOTE: This only schedules persistence on WASM/IndexedDB targets.
-/// On non-WASM targets, this is a no-op (pending secrets are not persisted).
-///
-/// This ensures pending-at-mint state survives app restarts.
-/// Uses spawn to avoid blocking the caller.
+/// This ensures pending-at-mint state survives app restarts across platforms.
 pub fn schedule_persist_pending_secrets() {
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "web", feature = "cashu_native"))]
     {
-        use dioxus::prelude::spawn;
-        spawn(async move {
-            persist_pending_secrets_impl().await;
-        });
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "cashu_persist_pending_secrets",
+            persist_pending_secrets_impl(),
+        );
     }
-    #[cfg(not(feature = "web"))]
+    #[cfg(not(any(feature = "web", feature = "cashu_native")))]
     {
-        log::debug!("schedule_persist_pending_secrets: no-op on non-WASM target");
+        log::debug!("schedule_persist_pending_secrets: no-op without wallet localstore");
     }
 }
 /// Internal implementation for persisting pending secrets

@@ -965,13 +965,18 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
                 );
                 match wallet.check_proofs_spent(proof_batch.to_vec()).await {
                     Ok(states) => {
-                        let has_spent = states.iter().any(|s| s.state == cdk::nuts::State::Spent);
-                        for (proof, state) in proof_batch.iter().zip(states.iter()) {
-                            if state.state == cdk::nuts::State::Spent {
+                        let aligned = super::utils::align_cdk_proof_states(proof_batch, &states);
+                        let has_spent = aligned
+                            .iter()
+                            .any(|(_, s)| *s == Some(cdk::nuts::State::Spent));
+                        for (proof, state_opt) in aligned {
+                            if state_opt == Some(cdk::nuts::State::Spent) {
+                                let ks_prefix: String =
+                                    proof.keyset_id.to_string().chars().take(8).collect();
                                 log::info!(
                                     "Proof (amount={}, keyset={}) was spent by mint despite error",
                                     proof.amount,
-                                    &proof.keyset_id.to_string()[..8]
+                                    ks_prefix
                                 );
                             }
                         }
@@ -1447,6 +1452,7 @@ mod tests {
             c: "02".to_string(),
             witness: None,
             dleq: None,
+            p2pk_e: None,
             state: super::super::types::ProofState::Unspent,
             transaction_id: None,
             state_set_at: None,

@@ -112,7 +112,8 @@ pub fn PollCard(
         spawn(async move {
             loading_votes.set(true);
             let ends_at = poll.ends_at;
-            match fetch_poll_votes(poll_id, ends_at, vec![], false).await {
+            let relays = poll.relays.clone();
+            match fetch_poll_votes(poll_id, ends_at, relays, false).await {
                 Ok(vote_events) => {
                     votes.set(vote_events.clone());
                     if let Ok(user_pubkey) = nostr_client::get_cached_pubkey() {
@@ -145,6 +146,13 @@ pub fn PollCard(
             f
         });
         use_relay_subscription(vote_filter, move |event: &nostr::event::Event| {
+            // NIP-88: enforce `ends_at` client-side in case a relay forwards
+            // votes cast after the poll closed.
+            if let Some(ends_at) = poll_data.peek().as_ref().and_then(|p| p.ends_at)
+                && event.created_at > ends_at
+            {
+                return;
+            }
             let already_exists = votes.read().iter().any(|e| e.id == event.id);
             if !already_exists {
                 if let Ok(current_user_pk) = nostr_client::get_cached_pubkey()
@@ -762,7 +770,11 @@ async fn fetch_poll_votes(
         .await
         .map_err(|e| format!("Failed to fetch votes: {}", e))?
     };
-    Ok(deduplicate_votes(events.into_iter().collect()))
+    let valid_events: Vec<NostrEvent> = events
+        .into_iter()
+        .filter(|e| ends_at.is_none_or(|until| e.created_at <= until))
+        .collect();
+    Ok(deduplicate_votes(valid_events))
 }
 fn deduplicate_votes(events: Vec<NostrEvent>) -> Vec<NostrEvent> {
     let mut map: HashMap<String, NostrEvent> = HashMap::new();
@@ -789,6 +801,11 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
     }
     let is_single_choice = matches!(poll.r#type, PollType::SingleChoice);
     for vote_event in vote_events.iter() {
+        if let Some(ends_at) = poll.ends_at
+            && vote_event.created_at > ends_at
+        {
+            continue;
+        }
         let mut seen_in_event: HashSet<String> = HashSet::new();
         for tag in vote_event.tags.iter() {
             let Ok(Nip88Tag::PollResponse(option_id)) = Nip88Tag::try_from(tag) else {

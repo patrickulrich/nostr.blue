@@ -69,6 +69,23 @@ impl JesterContent {
         content
     }
 
+    /// Build a terminal (resignation or draw-agreement) event without
+    /// appending a duplicate move onto `history`.
+    pub fn new_terminal(fen: &str, history: &[String], result: &str, termination: &str) -> Self {
+        Self {
+            version: "0".to_string(),
+            kind: JESTER_CONTENT_KIND_MOVE,
+            fen: Some(fen.to_string()),
+            mv: None,
+            history: history.to_vec(),
+            nonce: None,
+            player_color: None,
+            result: Some(result.to_string()),
+            termination: Some(termination.to_string()),
+            draw_offered: None,
+        }
+    }
+
     pub fn parse(event_content: &str) -> Option<Self> {
         serde_json::from_str(event_content).ok()
     }
