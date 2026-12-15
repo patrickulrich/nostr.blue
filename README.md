@@ -14,24 +14,26 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ## ⚡ Nostr Features
 
-- **Real-time Social Feeds** - Smart relay routing using the outbox model (NIP-65) for reliable content discovery
-- **Encrypted Messaging** - Full DM support with NIP-17 (private), NIP-44 (versioned encryption), NIP-EE / Marmot (RFC 9420 MLS encrypted group chats), and NIP-04 (legacy)
-- **Lightning Zaps** - Send and receive Bitcoin micropayments (NIP-57) with NWC integration (NIP-47)
+- **Real-time Social Feeds** - Smart relay routing using the outbox model (NIP-65), per-key reactive entity caches, and interactive 3-tier NIP-42 relay authentication
+- **Web-of-Trust Search (Brainstorm)** - GrapeRank-ranked NIP-50 search (`wss://search.brainstorm.world`) and Brainstorm Open Ranking (ORE) API integration with personalized POV observer support, dialect-aware fallback to standard NIP-50 relays, and live profile typeahead
+- **Attestations & Trusted Lists** - Publish, update, revoke, and request verifiable Nostr Attestations (kinds `31871`, `31872`), manage Trusted Attestors & proficiencies with dual-read/dual-write Trusted Lists (`30392–30395` + legacy `31873`/`31874`/`11871`), lossless NIP-85 kind-`10040` service provider delegations, NIP-03 OpenTimestamps anchor indicators (`1040`), `/attestations` workspace, inline embed cards, and O(1) status pills
+- **Encrypted Messaging** - Full DM support with NIP-17 (private, including kind-15 encrypted media), NIP-44 (versioned encryption), NIP-EE / Marmot (RFC 9420 MLS encrypted group chats with persistent history, `encrypted-media-v2`, large-blob vault, and full admin UI), and NIP-04 (legacy)
+- **Lightning Zaps** - Send and receive Bitcoin micropayments (NIP-57) with zap splits and NWC integration (NIP-47)
 - **Payment Targets** - Alternative payment addresses on profiles (NIP-A3 `payto`: Bitcoin, Monero, Ethereum, Cash App, PayPal, …) with QR, copy, and wallet handoff
-- **AI Chat** - Provider-aware AI chat with authenticated and custom-provider flows
-- **Rich Media** - Polls (NIP-88), Livestreaming (NIP-53), Voice Messages (NIP-A0), Podcasts
+- **AI Chat & MCP Tools** - Provider-aware AI chat with a bounded multi-round tool loop (up to 5 rounds), zero-dependency Streamable HTTP MCP client, built-in Brainstorm WoT search/NIP-45 analytics/trust tools, Attestation inspection tools, and user-configured custom MCP servers
+- **Rich Media** - Polls (NIP-88 & zap polls), Livestreaming & MoQ Nests (NIP-53), Voice Messages (NIP-A0), Podcasts (NIP-F4 & RSS)
 - **Blossom Media Management** - Upload, delete, and mirror media across Blossom servers with the full BUD suite: dedupe/preflight uploads (BUD-01/02/06), server-side optimization (BUD-05), 402 payments via Lightning or Cashu (BUD-07), blob reports (BUD-09), and `blossom:` content-addressed URIs (BUD-10)
-- **Long-form Content** - Articles (NIP-23) with encrypted drafts (NIP-37), Photos (NIP-68), Videos (NIP-71)
+- **Long-form Content** - Articles (NIP-23) with encrypted drafts (NIP-37), Photos (NIP-68), Stories, Videos (NIP-71)
 - **Wiki & Publications** - NIP-54 wiki pages with wikilinks, NKBIP-01 curated publications with AsciiDoc
 - **Custom Emoji Packs** - Discover, install, manage, and search custom emoji packs and recents
 - **External Content** - NIP-73 support for books (ISBN), papers (DOI), Bitcoin transactions/addresses
-- **P2P Trading** - View NIP-69 peer-to-peer Bitcoin orders with depth charts and market data
-- **Marketplace** - NIP-99 classified listings with product browse, cart, and Cashu/Lightning checkout
+- **P2P Trading** - NIP-69 / Mostro (`mostro-core 0.17.5`) peer-to-peer Bitcoin orders with depth charts, trade monitoring, and market data
+- **Marketplace** - NIP-99 classified listings with product browse, Brainstorm Trusted Sellers filter/sort/discovery strip, attestation badges, cart, and Cashu/Lightning checkout
 - **Code Collaboration** - Git repositories (NIP-34), code snippets (NIP-C0), issues, and pull requests
-- **Social Organization** - Communities (NIP-72), Lists (NIP-51), Data Vending Machines (NIP-90)
-- **Secure Authentication** - Browser extension (NIP-07), remote signer (NIP-46), and Android signer (NIP-55) with Amber/nsecBunker
-- **Platform Integration** - Shared platform abstractions plus native Android signer, storage, clipboard, download, and media integration
-- **Cross-device Sync** - Settings synchronized across devices via Nostr (NIP-78)
+- **Social Organization** - Communities (NIP-72), Groups (NIP-29), Lists (NIP-51), Data Vending Machines (NIP-90), Proof of Work (NIP-13), Local 2-hop WoT & NIP-85 Trusted Assertions
+- **Secure Authentication & Privacy** - Unified `/welcome` onboarding with browser extension (NIP-07), remote signer QR pairing (NIP-46), Android signer (NIP-55), Google Sign-In passphrase-encrypted backup, multi-account switching, unified BIP-39 funds key, and native Tor / SOCKS5 proxy support
+- **Platform Integration** - Shared platform abstractions plus native Android signer, storage, clipboard, download, OS notifications, MPRIS, and media integration
+- **Cross-device Sync** - Settings and preferences synchronized across devices via unified encrypted Nostr blobs (NIP-78)
 
 ## 💰 Cashu Features
 
@@ -99,19 +101,24 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ## 📦 Architecture
 
-- `crates/` - Workspace library crates:
-  - `crates/protocol/` (`nostrblue-protocol`) - Pure Rust NIP/NKBIP codecs, parsing, validation, PoW policy, NIP-85, media stripping (zero Dioxus)
-  - `crates/marmot/` (`nostrblue-marmot`) - NIP-EE / Marmot RFC 9420 MLS group messaging engine and encrypted media
-  - `crates/chess/` (`nostrblue-chess`) - NIP-64 PGN chess logic
-  - `crates/mostro/` (`nostrblue-mostro`) - Mostro P2P exchange protocol types and codecs
-  - `crates/platform/` (`nostrblue-platform`) - Cross-platform abstraction layer (storage, secure storage, clipboard, downloads, timers, spawning, HTTP/SOCKS5 proxy, timestamps, IndexedDB, MPRIS, Android JNI bridge; re-exported as `crate::platform`)
-  - `crates/services-api/` (`nostrblue-services-api`) - Stateless external HTTP/API clients (weather, scripture, podcasts, Wavlake, mempool, geocoding, git import)
+- `crates/` - 10 workspace library crates (plus 10 optional vertical Cargo feature flags bundled under `full` for lean-core or targeted builds):
+  - `crates/protocol/` (`nostrblue-protocol`) - Pure Rust NIP/NKBIP codecs, Attestations & Trusted Lists (`31871–31874`, `11871`, `30392–30395`), NIP-13 PoW, NIP-85, `/nips` registry, parsing, validation, media stripping (zero Dioxus)
+  - `crates/marmot/` (`nostrblue-marmot`) - NIP-EE / Marmot RFC 9420 MLS group messaging engine, `encrypted-media-v2`, and encrypted large-blob vault
+  - `crates/chess/` (`nostrblue-chess`) - NIP-64 PGN chess logic (`chess` feature)
+  - `crates/mostro/` (`nostrblue-mostro`) - Mostro P2P exchange protocol types and codecs (`mostro-core 0.17.5`, `mostro` feature)
+  - `crates/platform/` (`nostrblue-platform`) - Cross-platform abstraction layer (storage, secure storage, clipboard, downloads, timers, spawning, HTTP/SOCKS5 proxy, timestamps, IndexedDB, OS notifications, MPRIS, Android JNI bridge; re-exported as `crate::platform`)
+  - `crates/services-api/` (`nostrblue-services-api`) - Stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP client, NIP-50 query parser & dialect formatter, scripture, podcasts, Wavlake, mempool, geocoding, git import)
+  - `crates/icons/` (`nostrblue-icons`) - Shared SVG icon component library
+  - `crates/ui/` (`nostrblue-ui`) - Shared overlay & UI primitives (`Modal`, `Sheet`, `ConfirmModal`, `ActionMenu`, `Popover`, `Toast`, `use_stale_guard`)
+  - `crates/nests-audio/` (`nostrblue-nests-audio`) - NIP-53 Nests MoQ live audio engine (WebTransport JS interop + desktop `moq-lite`/`cpal`/`opus` + Android foreground JNI, `nests` feature)
+  - `crates/weather/` (`nostrblue-weather`) - Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes, `weather` feature)
 - `android/` - Android shell, JNI bridge, resources, and mobile-specific integration
+- `e2e/` & `examples/e2e_relay.rs` - Playwright browser E2E test suite backed by an ephemeral local `MockRelay`
 - `scripts/` - Developer and release tooling, including Android packaging
-- `src/components/` - Reusable UI building blocks for feeds, chat, code, media, emoji, wallet, and commerce flows
-- `src/routes/` - Page-level route modules; larger product areas are grouped in submodules such as `code/`, `music/`, `wiki/`, `shop/`, and `settings/`
-- `src/stores/` - Global reactive state for auth, Nostr client access, wallet state, media, relays, social features, and UI settings
-- `src/services/` - External-service integrations and domain logic such as AI chat, payments, search, git hosting, and podcast APIs
+- `src/components/` - Reusable UI building blocks for feeds, attestations, chat, code, media, emoji, wallet, and commerce flows
+- `src/routes/` - 230+ page-level routes (`route_enum.rs`); larger product areas are grouped in submodules such as `code/`, `music/`, `wiki/`, `shop/`, `ai_chat/`, and `settings/`
+- `src/stores/` - Fine-grained global reactive state (`GlobalStore`, O(1) `GlobalEntityStore`) for auth, Nostr client access, NIP-42 AUTH coordinator, attestations, WoT, wallet state, media, relays, social features, and UI settings
+- `src/services/` - External-service integrations and domain logic such as AI chat & MCP tools, Brainstorm WoT search, payments, git hosting, and podcast APIs
 - `src/utils/` - Parsing, protocol helpers, formatting, validation, and shared utility code
 
 ## 🚦 Getting Started
@@ -254,7 +261,7 @@ dx serve --platform desktop --no-default-features --features desktop
 |-----|-------------|--------|
 | [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol | ✅ |
 | [NIP-02](https://github.com/nostr-protocol/nips/blob/master/02.md) | Follow List | ✅ |
-| [NIP-03](https://github.com/nostr-protocol/nips/blob/master/03.md) | OpenTimestamps Attestations | ❌ |
+| [NIP-03](https://github.com/nostr-protocol/nips/blob/master/03.md) | OpenTimestamps Attestations | ✅* |
 | [NIP-04](https://github.com/nostr-protocol/nips/blob/master/04.md) | Encrypted DM (legacy) | ✅ |
 | [NIP-05](https://github.com/nostr-protocol/nips/blob/master/05.md) | DNS Identifiers | ✅ |
 | [NIP-06](https://github.com/nostr-protocol/nips/blob/master/06.md) | Key derivation from mnemonic | ✅ |
@@ -344,6 +351,9 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-C7](https://github.com/nostr-protocol/nips/blob/master/C7.md) | Chats | ❌ |
 | [NIP-EE](https://github.com/nostr-protocol/nips/blob/master/EE.md) | E2EE MLS Protocol | ✅ |
 | [NIP-F4](https://github.com/nostr-protocol/nips/blob/master/F4.md) | Podcasts | ✅ |
+| [Attestations](https://nostrhub.io/naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h) | Attestations & Trusted Lists (`31871–31874`, `11871`, `30392–30395`) | ✅ |
+
+\* NIP-03 kind-`1040` OpenTimestamps anchors are detected and surfaced on Attestation detail views.
 
 ### Blossom
 
@@ -445,6 +455,7 @@ Run these checks before submitting PRs:
 dx check --platform web
 cargo check --target wasm32-unknown-unknown
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
+cargo check --no-default-features --features web
 cargo check --no-default-features --features desktop
 cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 cargo check --no-default-features --features mobile
@@ -452,6 +463,8 @@ cargo clippy --no-default-features --features mobile -- -D warnings
 cargo check --no-default-features --features playstore
 cargo clippy --no-default-features --features playstore -- -D warnings
 cargo test --workspace
+cargo test --no-default-features --features desktop
+cargo test --no-default-features --features web
 ```
 
 ### Pull Request Process
