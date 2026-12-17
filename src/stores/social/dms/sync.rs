@@ -170,32 +170,16 @@ pub async fn handle_live_dm_event(
         );
     }
 
-    let mut last_sync = *LAST_DM_SYNC.resolve().data().peek();
-    if let Some(cursor_secs) = crate::stores::subscription_coordinator::holder_since_for_client(
-        "dms:live",
-        &client,
-    )
-    .await
-    {
-        let cursor_ts = Timestamp::from(cursor_secs);
-        if cursor_ts > last_sync {
-            last_sync = cursor_ts;
-        }
-    }
-    let since = dm_fetch_since(last_sync);
-    if let Ok(events) = fetch_self_sent_dms(&client, our_pk, since).await {
-        for e in events {
-            if !auth_store::session_current(session_gen) {
-                return;
-            }
-            let _ = upsert_raw_event(e, &our_hex, &client).await;
-        }
-    }
     if !auth_store::session_current(session_gen) {
         return;
     }
 
-    *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
+    // Only advance `LAST_DM_SYNC` if an initial full history sync has already
+    // completed (`> 0`). Flipping `LAST_DM_SYNC` from 0 on a live event would
+    // make `has_synced()` true before `init_dms()` ever ran, truncating history.
+    if LAST_DM_SYNC.resolve().data().peek().as_secs() > 0 {
+        *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
+    }
 }
 
 /// Append a decrypted message to `DECRYPTED_BY_PARTNER[partner]`.
@@ -211,52 +195,79 @@ pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: Stri
     store.insert_entry(partner, list);
 }
 
-/// Pull self-sent DM events from the local database. The SDK's live
-/// `ClientNotification::Event` stream does NOT include events this
-/// client sent (`pool/mod.rs:40-58`), so we recover them by querying
-/// the local database. Two queries are required:
-///   - NIP-04 DMs we sent: filter by `author(our_pk)` and kind 4
-///   - NIP-17 gift wraps we sent: filter by `#p=our_pk` and kind 1059
-///     (the sender's own copy has a random ephemeral `pubkey` field,
-///     not ours — see `EventBuilder::gift_wrap_from_seal` in
-///     `nostr/src/event/builder.rs:1474-1507`)
-pub async fn fetch_self_sent_dms(
-    client: &nostr_sdk::client::Client,
-    our_pk: PublicKey,
-    since: Timestamp,
-) -> Result<Vec<Event>, String> {
-    let nip04 = Filter::new()
-        .author(our_pk)
-        .kind(Kind::EncryptedDirectMessage)
-        .since(since)
-        .limit(200);
-    let gw = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(our_pk)
-        .since(since)
-        .limit(200);
-    let (a, b) = tokio::join!(
-        client.database().query(nip04),
-        client.database().query(gw),
-    );
-    let mut events: Vec<Event> = Vec::new();
-    if let Ok(ev) = a {
-        events.extend(ev);
-    }
-    if let Ok(ev) = b {
-        events.extend(ev);
-    }
-    Ok(events)
+/// Serializes initial, manual, and backward-paginated DM syncs so boot
+/// watchers and `/dms` route mounts never race or overwrite each other.
+static INIT_DMS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Oldest kind-1059 gift-wrap `created_at` seen so far in this session,
+/// anchoring explicit on-demand backward pagination (`A6`).
+pub static DM_OLDEST_WRAP_TS: GlobalSignal<Option<u64>> = Signal::global(|| None);
+
+/// Whether older NIP-17 gift-wrap history may still exist on DM inbox relays.
+pub static DM_HAS_MORE_HISTORY: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Seen DM event IDs (NIP-17 kind-1059 wraps and NIP-04 kind-4 messages) for
+/// deduplicating backward pagination pages across NIP-59's 48-hour timestamp
+/// randomization window.
+static SEEN_DM_WRAP_IDS: std::sync::LazyLock<Mutex<std::collections::HashSet<EventId>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Oldest legacy NIP-04 kind-4 DM timestamp seen so far in this session,
+/// enabling `load_older_dms` to paginate legacy NIP-04 history alongside NIP-17.
+static OLDEST_NIP04_TS: std::sync::LazyLock<Mutex<Option<u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+pub(super) fn clear_seen_dm_wraps() {
+    SEEN_DM_WRAP_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-/// Initialize DMs by fetching conversations from relays
+
+const DM_OLDER_PAGE_LIMIT: usize = 200;
+
+/// Compute the fetch `since` cursor for DM sync.
+///
+/// Only consults the `"dms:live"` EOSE cursor when a full history sync has
+/// already completed (`last_sync > 0`); before the first sync completes,
+/// always returns `Timestamp::from(0)` so full history is fetched even if a
+/// live subscription EOSE'd first.
+pub(crate) fn compute_dm_sync_since(last_sync: Timestamp, live_cursor: Option<u64>) -> Timestamp {
+    if last_sync.as_secs() == 0 {
+        return Timestamp::from(0);
+    }
+    let mut effective = last_sync;
+    if let Some(cursor_secs) = live_cursor {
+        let cursor_ts = Timestamp::from(cursor_secs);
+        if cursor_ts > effective {
+            effective = cursor_ts;
+        }
+    }
+    dm_fetch_since(effective)
+}
+
+/// Single-flight boot/mount helper: ensures an initial full DM sync completes
+/// once per session without double-fetching when `watchers.rs` and `/dms`
+/// mount concurrently.
+pub async fn ensure_dms_synced() -> Result<(), String> {
+    let _guard = INIT_DMS_LOCK.lock().await;
+    if has_synced() {
+        return Ok(());
+    }
+    init_dms_inner().await
+}
+
+/// Initialize or manually refresh DMs by fetching conversations from relays.
 pub async fn init_dms() -> Result<(), String> {
+    let _guard = INIT_DMS_LOCK.lock().await;
+    init_dms_inner().await
+}
+
+async fn init_dms_inner() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Loading DMs for {}", pubkey_str);
     crate::stores::relay::wait_for_user_relays(
@@ -267,6 +278,9 @@ pub async fn init_dms() -> Result<(), String> {
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
+    // Resolve `NOSTR_CLIENT` AFTER `wait_for_user_relays` so login client
+    // rebuilds are already swapped in before querying DM relays.
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     if DM_LAST_READ.peek().is_empty() {
         load_read_state(&pubkey_str);
     }
@@ -283,24 +297,20 @@ pub async fn init_dms() -> Result<(), String> {
         dm_relays.len(),
         dm_relays
     );
-    // Resume from the last sync, widened by the NIP-59 randomization window:
-    // gift wraps and seals carry a `created_at` up to two days in the past,
-    // so a fetch since the exact last sync misses every wrap randomized
-    // before it. Incremental fetches MERGE into existing conversations so
-    // threads older than 48 hours are never dropped on refresh.
-    let mut last_sync = *LAST_DM_SYNC.resolve().data().peek();
-    if let Some(cursor_secs) = crate::stores::subscription_coordinator::holder_since_for_client(
-        "dms:live",
-        &client,
-    )
-    .await
-    {
-        let cursor_ts = Timestamp::from(cursor_secs);
-        if cursor_ts > last_sync {
-            last_sync = cursor_ts;
-        }
-    }
-    let since = dm_fetch_since(last_sync);
+    // Capture the sync start watermark BEFORE issuing relay fetches so messages
+    // arriving during slow NIP-59 unwrapping are never skipped by the next sync.
+    let sync_started_at = Timestamp::now();
+    let last_sync = *LAST_DM_SYNC.resolve().data().peek();
+    let dm_relay_set: std::collections::HashSet<nostr::types::url::RelayUrl> = dm_relays
+        .iter()
+        .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+        .collect();
+    let live_cursor = if last_sync.as_secs() > 0 {
+        crate::stores::subscription_coordinator::holder_since_for_relays("dms:live", &dm_relay_set)
+    } else {
+        None
+    };
+    let since = compute_dm_sync_since(last_sync, live_cursor);
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)
@@ -337,43 +347,257 @@ pub async fn init_dms() -> Result<(), String> {
         )
     );
     let mut all_messages = Vec::new();
+    let mut nip04_min_ts: Option<u64> = None;
     if let Ok(events) = received_nip04_result {
         log::info!("Fetched {} received NIP-04 DMs", events.len());
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in &events {
+                seen.insert(ev.id);
+                let ts = ev.created_at.as_secs();
+                nip04_min_ts = Some(nip04_min_ts.map_or(ts, |m| m.min(ts)));
+            }
+        }
         all_messages.extend(events);
     } else if let Err(e) = received_nip04_result {
         log::error!("Failed to fetch received NIP-04 DMs: {}", e);
     }
     if let Ok(events) = sent_nip04_result {
         log::info!("Fetched {} sent NIP-04 DMs", events.len());
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in &events {
+                seen.insert(ev.id);
+                let ts = ev.created_at.as_secs();
+                nip04_min_ts = Some(nip04_min_ts.map_or(ts, |m| m.min(ts)));
+            }
+        }
         all_messages.extend(events);
     } else if let Err(e) = sent_nip04_result {
         log::error!("Failed to fetch sent NIP-04 DMs: {}", e);
     }
-    if let Ok(events) = nip17_all_result {
-        log::info!(
-            "Fetched {} NIP-17 DMs (gift wraps - both received and sent)",
-            events.len()
-        );
-        all_messages.extend(events);
-    } else if let Err(e) = nip17_all_result {
-        log::error!("Failed to fetch NIP-17 DMs: {}", e);
+    if let Some(ts) = nip04_min_ts {
+        let mut oldest = OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner());
+        *oldest = Some(oldest.map_or(ts, |existing| existing.min(ts)));
     }
+    let nip17_ok = match nip17_all_result {
+        Ok(events) => {
+            log::info!(
+                "Fetched {} NIP-17 DMs (gift wraps - both received and sent)",
+                events.len()
+            );
+            let min_wrap_ts = events.iter().map(|e| e.created_at.as_secs()).min();
+            {
+                let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+                for ev in &events {
+                    seen.insert(ev.id);
+                }
+            }
+            if let Some(ts) = min_wrap_ts {
+                let merged_oldest = DM_OLDEST_WRAP_TS
+                    .peek()
+                    .map_or(ts, |existing| existing.min(ts));
+                *DM_OLDEST_WRAP_TS.write() = Some(merged_oldest);
+            }
+            if last_sync.as_secs() == 0 {
+                *DM_HAS_MORE_HISTORY.write() = !events.is_empty() || nip04_min_ts.is_some();
+            }
+            all_messages.extend(events);
+            true
+        }
+        Err(e) => {
+            log::error!("Failed to fetch NIP-17 DMs: {}", e);
+            false
+        }
+    };
     log::info!("Loaded {} total DM events", all_messages.len());
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
+    let _added = ingest_dm_events_batch(all_messages, &our_hex, session_gen).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
+    // Only advance `LAST_DM_SYNC` when the NIP-17 inbox fetch actually
+    // succeeded — advancing on a failed fetch would permanently skip history
+    // behind `dm_fetch_since(sync_started_at)` on subsequent syncs.
+    if nip17_ok {
+        *LAST_DM_SYNC.resolve().data().write() = sync_started_at;
+    } else if last_sync.as_secs() == 0 {
+        return Err("Failed to fetch NIP-17 DM inbox relays".to_string());
+    }
+    Ok(())
+}
+
+/// Explicitly fetch an older page of NIP-17 kind-1059 gift wraps (and legacy
+/// NIP-04 kind-4 messages when present) using `.until(...)` (user-initiated on
+/// demand so remote signers are never flooded during cold boot). Deduplicates
+/// across NIP-59's 48-hour randomized timestamp window by `EventId`, returning
+/// the number of newly discovered messages added to conversations.
+pub async fn load_older_dms() -> Result<usize, String> {
+    let _guard = INIT_DMS_LOCK.lock().await;
+    let session_gen = auth_store::session_generation();
+    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
+    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let our_hex = pubkey.to_hex();
+
+    let oldest_wrap_ts = (*DM_OLDEST_WRAP_TS.peek()).filter(|&ts| ts > 0);
+    let oldest_nip04_ts = (*OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()))
+        .filter(|&ts| ts > 0);
+    if oldest_wrap_ts.is_none() && oldest_nip04_ts.is_none() {
+        *DM_HAS_MORE_HISTORY.write() = false;
+        return Ok(0);
+    }
+
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(0);
+    }
+    if dm_relays.is_empty() {
+        return Err("No DM relays could be connected".to_string());
+    }
+
+    let mut unseen_events: Vec<Event> = Vec::new();
+    let mut more_nip17 = false;
+    let mut more_nip04 = false;
+
+    if let Some(oldest_ts) = oldest_wrap_ts {
+        let filter = Filter::new()
+            .kind(Kind::GiftWrap)
+            .pubkey(pubkey)
+            .until(Timestamp::from(oldest_ts))
+            .limit(DM_OLDER_PAGE_LIMIT);
+
+        let events = relay::connection::fetch_events_from_relays(
+            &client,
+            filter,
+            dm_relays.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| format!("Failed to fetch older DMs: {e}"))?;
+
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
+
+        let raw_count = events.len();
+        let mut page_min_ts: Option<u64> = None;
+        let mut new_nip17 = 0usize;
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in events {
+                let ts = ev.created_at.as_secs();
+                page_min_ts = Some(page_min_ts.map_or(ts, |m| m.min(ts)));
+                if seen.insert(ev.id) {
+                    new_nip17 += 1;
+                    unseen_events.push(ev);
+                }
+            }
+        }
+        if new_nip17 > 0 || raw_count >= DM_OLDER_PAGE_LIMIT {
+            let next_oldest = match page_min_ts {
+                Some(ts) if ts < oldest_ts => ts,
+                _ => oldest_ts.saturating_sub(1),
+            };
+            *DM_OLDEST_WRAP_TS.write() = Some(next_oldest);
+            more_nip17 = next_oldest > 0;
+        } else {
+            *DM_OLDEST_WRAP_TS.write() = Some(0);
+        }
+    }
+
+    if let Some(nip04_ts) = oldest_nip04_ts {
+        let recv_filter = Filter::new()
+            .kind(Kind::EncryptedDirectMessage)
+            .pubkey(pubkey)
+            .until(Timestamp::from(nip04_ts))
+            .limit(100);
+        let sent_filter = Filter::new()
+            .kind(Kind::EncryptedDirectMessage)
+            .author(pubkey)
+            .until(Timestamp::from(nip04_ts))
+            .limit(100);
+        let (recv_res, sent_res) = tokio::join!(
+            relay::connection::fetch_events_from_relays(
+                &client,
+                recv_filter,
+                dm_relays.clone(),
+                Duration::from_secs(10),
+            ),
+            relay::connection::fetch_events_from_relays(
+                &client,
+                sent_filter,
+                dm_relays,
+                Duration::from_secs(10),
+            )
+        );
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
+        let mut nip04_events = Vec::new();
+        if let Ok(evs) = recv_res {
+            nip04_events.extend(evs);
+        }
+        if let Ok(evs) = sent_res {
+            nip04_events.extend(evs);
+        }
+        let mut page_min_ts: Option<u64> = None;
+        let mut new_nip04 = 0usize;
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in nip04_events {
+                let ts = ev.created_at.as_secs();
+                page_min_ts = Some(page_min_ts.map_or(ts, |m| m.min(ts)));
+                if seen.insert(ev.id) {
+                    new_nip04 += 1;
+                    unseen_events.push(ev);
+                }
+            }
+        }
+        let mut guard = OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner());
+        if new_nip04 > 0 {
+            let next_oldest = match page_min_ts {
+                Some(ts) if ts < nip04_ts => ts,
+                _ => nip04_ts.saturating_sub(1),
+            };
+            *guard = Some(next_oldest);
+            more_nip04 = next_oldest > 0;
+        } else {
+            *guard = Some(0);
+        }
+    }
+
+    *DM_HAS_MORE_HISTORY.write() = more_nip17 || more_nip04;
+
+    if unseen_events.is_empty() {
+        return Ok(0);
+    }
+
+    let added = ingest_dm_events_batch(unseen_events, &our_hex, session_gen).await;
+    Ok(added)
+}
+
+async fn ingest_dm_events_batch(
+    all_messages: Vec<Event>,
+    our_hex: &str,
+    session_gen: u64,
+) -> usize {
     let gift_signer = crate::stores::signer::get_signer().map(|s| s.as_nostr_signer());
-    // Seed from existing conversations so incremental refreshes never wipe
-    // older threads.
-    let mut conversations: HashMap<String, Conversation> =
-        CONVERSATIONS.resolve().data().peek().clone();
-    let mut seen_msg_ids: HashMap<String, std::collections::HashSet<EventId>> = conversations
-        .iter()
-        .map(|(k, c)| (k.clone(), c.messages.iter().map(|m| m.id()).collect()))
-        .collect();
+
+    // Unwrap into local batch vectors instead of cloning `CONVERSATIONS`
+    // beforehand, then merge into the LIVE `CONVERSATIONS` map under a single
+    // synchronous write guard so concurrent optimistic sends and live DMs
+    // arriving during async unwrapping are never overwritten.
+    let mut batch_messages: Vec<(String, Vec<String>, Option<String>, ConversationMessage)> =
+        Vec::new();
+    let mut batch_reactions: Vec<(String, Vec<String>, EventId, PublicKey, String, u64)> =
+        Vec::new();
+
     for msg in all_messages {
         if !auth_store::session_current(session_gen) {
-            return Ok(());
+            return 0;
         }
         if msg.kind == Kind::GiftWrap {
             let Some(ref signer) = gift_signer else {
@@ -383,7 +607,7 @@ pub async fn init_dms() -> Result<(), String> {
             match unwrap_gift_wrap_cached(&**signer, &msg).await {
                 Ok(unwrapped) => {
                     if !auth_store::session_current(session_gen) {
-                        return Ok(());
+                        return 0;
                     }
                     if unwrapped.rumor.kind.as_u16()
                         == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR
@@ -395,7 +619,7 @@ pub async fn init_dms() -> Result<(), String> {
                         continue;
                     }
                     let Some((convo_key, participants, subject)) =
-                        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, &our_hex)
+                        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_hex)
                     else {
                         log::warn!(
                             "Skipping NIP-17 gift wrap {}: current user is not a rumor participant",
@@ -418,27 +642,14 @@ pub async fn init_dms() -> Result<(), String> {
                             } else {
                                 unwrapped.rumor.content.trim().to_string()
                             };
-                            let react_ts = unwrapped.rumor.created_at.as_secs();
-                            let convo = conversations.entry(convo_key.clone()).or_insert_with(|| {
-                                Conversation::new_for_key(convo_key.clone(), participants, subject)
-                            });
-                            let ts_key = (target_id, unwrapped.sender);
-                            if convo
-                                .reaction_timestamps
-                                .get(&ts_key)
-                                .is_some_and(|&prev| react_ts < prev)
-                            {
-                                continue;
-                            }
-                            convo.reaction_timestamps.insert(ts_key, react_ts);
-                            let list = convo.reactions.entry(target_id).or_default();
-                            if let Some(existing) =
-                                list.iter_mut().find(|(pk, _)| *pk == unwrapped.sender)
-                            {
-                                existing.1 = emoji;
-                            } else {
-                                list.push((unwrapped.sender, emoji));
-                            }
+                            batch_reactions.push((
+                                convo_key,
+                                participants,
+                                target_id,
+                                unwrapped.sender,
+                                emoji,
+                                unwrapped.rumor.created_at.as_secs(),
+                            ));
                         }
                         continue;
                     }
@@ -454,27 +665,12 @@ pub async fn init_dms() -> Result<(), String> {
                         continue;
                     }
 
-                    let msg_ts = unwrapped.rumor.created_at.as_secs();
                     let conversation_msg = ConversationMessage::Nip17 {
                         gift_wrap: msg,
                         rumor: unwrapped.rumor,
                         sender: unwrapped.sender,
                     };
-                    if !seen_msg_ids
-                        .entry(convo_key.clone())
-                        .or_default()
-                        .insert(conversation_msg.id())
-                    {
-                        continue;
-                    }
-                    let convo = conversations.entry(convo_key.clone()).or_insert_with(|| {
-                        Conversation::new_for_key(convo_key.clone(), participants, subject.clone())
-                    });
-                    if subject.is_some() && msg_ts >= convo.subject_updated_at {
-                        convo.subject = subject;
-                        convo.subject_updated_at = msg_ts;
-                    }
-                    convo.messages.push(conversation_msg);
+                    batch_messages.push((convo_key, participants, subject, conversation_msg));
                 }
                 Err(e) => {
                     log::error!("Failed to unwrap gift wrap: {}", e);
@@ -489,7 +685,7 @@ pub async fn init_dms() -> Result<(), String> {
             let ConversationMessage::Nip04 { event: msg } = candidate else {
                 unreachable!();
             };
-            let raw_other = if msg.pubkey.to_hex().eq_ignore_ascii_case(&our_hex) {
+            let raw_other = if msg.pubkey.to_hex().eq_ignore_ascii_case(our_hex) {
                 msg.tags
                     .iter()
                     .find(|tag| tag.kind() == "p")
@@ -506,46 +702,76 @@ pub async fn init_dms() -> Result<(), String> {
                 .map(|p| p.to_hex())
                 .unwrap_or(raw_other);
             let conversation_msg = ConversationMessage::Nip04 { event: msg };
-            if !seen_msg_ids
-                .entry(other_pubkey.clone())
-                .or_default()
-                .insert(conversation_msg.id())
-            {
-                continue;
-            }
-            conversations
-                .entry(other_pubkey.clone())
-                .or_insert_with(|| {
-                    Conversation::new_for_key(
-                        other_pubkey.clone(),
-                        vec![other_pubkey.clone()],
-                        None,
-                    )
-                })
-                .messages
-                .push(conversation_msg);
+            batch_messages.push((
+                other_pubkey.clone(),
+                vec![other_pubkey],
+                None,
+                conversation_msg,
+            ));
         }
     }
     if !auth_store::session_current(session_gen) {
-        return Ok(());
+        return 0;
     }
     let last_read_map = DM_LAST_READ.peek().clone();
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
-    for conversation in conversations.values_mut() {
-        conversation.messages.retain(|m| !m.is_expired());
-        conversation.messages.sort_by_key(|a| a.created_at());
-        if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
-            conversation.unread_count = 0;
-        } else {
-            let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
-            conversation.unread_count =
-                compute_unread_for_messages(&conversation.messages, &our_hex, last_read);
+    let mut newly_added = 0usize;
+    let total_conversations = {
+        let mut conversations = CONVERSATIONS.resolve().data();
+        let mut store = conversations.write();
+        for (convo_key, participants, target_id, sender, emoji, react_ts) in batch_reactions {
+            let convo = store.entry(convo_key.clone()).or_insert_with(|| {
+                Conversation::new_for_key(convo_key, participants, None)
+            });
+            let ts_key = (target_id, sender);
+            if convo
+                .reaction_timestamps
+                .get(&ts_key)
+                .is_some_and(|&prev| react_ts < prev)
+            {
+                continue;
+            }
+            convo.reaction_timestamps.insert(ts_key, react_ts);
+            let list = convo.reactions.entry(target_id).or_default();
+            if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
+                existing.1 = emoji;
+            } else {
+                list.push((sender, emoji));
+            }
         }
-    }
-    log::info!("Organized into {} conversations", conversations.len());
-    *CONVERSATIONS.resolve().data().write() = conversations;
-    *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
-    Ok(())
+        for (convo_key, participants, subject, msg) in batch_messages {
+            let msg_ts = msg.created_at().as_secs();
+            let convo = store.entry(convo_key.clone()).or_insert_with(|| {
+                Conversation::new_for_key(convo_key, participants, subject.clone())
+            });
+            if subject.is_some() && msg_ts >= convo.subject_updated_at {
+                convo.subject = subject;
+                convo.subject_updated_at = msg_ts;
+            }
+            if !convo.messages.iter().any(|existing| existing.id() == msg.id()) {
+                convo.messages.push(msg);
+                newly_added += 1;
+            }
+        }
+        for conversation in store.values_mut() {
+            conversation.messages.retain(|m| !m.is_expired());
+            conversation.messages.sort_by_key(|a| a.created_at());
+            if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
+                conversation.unread_count = 0;
+            } else {
+                let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
+                conversation.unread_count =
+                    compute_unread_for_messages(&conversation.messages, our_hex, last_read);
+            }
+        }
+        store.len()
+    };
+    log::info!(
+        "Organized into {} conversations ({} new message(s))",
+        total_conversations,
+        newly_added
+    );
+    newly_added
 }
 
 

@@ -1,14 +1,15 @@
-use crate::components::deflock::map_container::DeflockMapContainer;
-use crate::stores::nostr_client;
+use crate::{
+    routes::{MapQuery, Route},
+    stores::map_store::MapLayer,
+};
 use dioxus::prelude::*;
-
 #[component]
 pub fn DeflockHome() -> Element {
-    rsx! {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
-            crate::components::FullScreenLoading {}
-        } else {
-            DeflockMapContainer {}
-        }
-    }
+    let nav = navigator();
+    use_effect(move || {
+        nav.replace(Route::Maps {
+            query: MapQuery::layers(vec![MapLayer::Deflock]),
+        });
+    });
+    rsx! {}
 }

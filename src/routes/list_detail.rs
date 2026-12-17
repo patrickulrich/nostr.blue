@@ -410,7 +410,8 @@ fn EventCard(event: Event) -> Element {
     let author = event.pubkey.to_hex();
     let author_name = get_member_display_name(&author);
     let content_preview = if event.content.len() > 200 {
-        format!("{}...", &event.content[..200])
+        let end = event.content.floor_char_boundary(200);
+        format!("{}...", &event.content[..end])
     } else {
         event.content.clone()
     };

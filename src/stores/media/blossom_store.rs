@@ -1,9 +1,9 @@
 use crate::platform::http::http_client;
+use crate::stores::media::blossom_payment;
 use crate::stores::{auth_store, nostr_client};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use image::ImageFormat;
 use nostr_blossom::prelude::*;
 use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, PublicKey, Tag, Timestamp, Url};
 use nostr::event::FinalizeEventAsync;
@@ -303,6 +303,8 @@ pub struct UploadedMediaMeta {
     pub dim: Option<(u32, u32)>,
     /// BlurHash placeholder computed locally from the uploaded image.
     pub blurhash: Option<String>,
+    /// Compact base64 ThumbHash placeholder computed locally from the uploaded image.
+    pub thumbhash: Option<String>,
     /// SHA-256 of the original pre-transform file (`ox` tag per NIP-94/96).
     pub original_sha256: Option<String>,
     /// Server-provided BUD-08 `nip94` descriptor fields, if any.
@@ -321,6 +323,7 @@ impl From<UploadedMediaMeta> for crate::stores::media::imeta::ImetaAttachment {
             size: Some(meta.size),
             dim: meta.dim,
             blurhash: meta.blurhash,
+            thumbhash: meta.thumbhash,
             alt: None,
             nip94: meta
                 .nip94
@@ -345,29 +348,31 @@ fn sniff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// Compute a compact 4×3 BlurHash from a decodable image by downsampling to ≤32×32.
-fn compute_blurhash(data: &[u8]) -> Option<String> {
-    let img = image::load_from_memory(data).ok()?;
-    let thumb = img.thumbnail(32, 32).to_rgba8();
-    let (w, h) = thumb.dimensions();
-    nostrblue_protocol::media_placeholder::encode_blurhash(thumb.as_raw(), w, h, 4, 3)
+/// Compute `(dim, blurhash, thumbhash)` from a single already-decoded image
+/// (`A8`). ThumbHash runs on a ≤64×64 thumbnail and BlurHash downsamples that
+/// thumbnail to ≤32×32 so full-resolution pixels are never decoded twice.
+fn compute_placeholders_from_image(
+    img: &image::DynamicImage,
+) -> ((u32, u32), Option<String>, Option<String>) {
+    let dim = (img.width(), img.height());
+    let thumb64_dyn = img.thumbnail(64, 64);
+    let thumb64 = thumb64_dyn.to_rgba8();
+    let (w64, h64) = thumb64.dimensions();
+    let thumbhash = nostrblue_protocol::media_placeholder::encode_thumbhash_base64(
+        w64 as usize,
+        h64 as usize,
+        thumb64.as_raw(),
+    );
+    let thumb32 = thumb64_dyn.thumbnail(32, 32).to_rgba8();
+    let (w32, h32) = thumb32.dimensions();
+    let blurhash =
+        nostrblue_protocol::media_placeholder::encode_blurhash(thumb32.as_raw(), w32, h32, 4, 3);
+    (dim, blurhash, thumbhash)
 }
 
-/// Compute a base64 ThumbHash from a decodable image by downsampling to ≤64×64.
-fn compute_thumbhash(data: &[u8]) -> Option<String> {
-    let img = image::load_from_memory(data).ok()?;
-    let thumb = img.thumbnail(64, 64).to_rgba8();
-    let (w, h) = thumb.dimensions();
-    nostrblue_protocol::media_placeholder::encode_thumbhash_base64(
-        w as usize,
-        h as usize,
-        thumb.as_raw(),
-    )
-}
-
-/// Extract `(dim, blurhash, thumbhash)` metadata from plaintext bytes before
-/// client-side encryption. Returns `(None, None, None)` for non-images or
-/// undecodable formats.
+/// Extract `(dim, blurhash, thumbhash)` metadata from plaintext bytes in a
+/// single decode pass before client-side encryption or file upload. Returns
+/// `(None, None, None)` for non-images or undecodable formats.
 pub fn extract_image_placeholder_meta(
     data: &[u8],
     mime_type: &str,
@@ -375,22 +380,23 @@ pub fn extract_image_placeholder_meta(
     if !mime_type.to_ascii_lowercase().starts_with("image/") {
         return (None, None, None);
     }
+    if let Ok(img) = image::load_from_memory(data) {
+        let ((w, h), blurhash, thumbhash) = compute_placeholders_from_image(&img);
+        return (Some(format!("{w}x{h}")), blurhash, thumbhash);
+    }
     let dim = sniff_dimensions(data).map(|(w, h)| format!("{w}x{h}"));
-    let blurhash = compute_blurhash(data);
-    let thumbhash = compute_thumbhash(data);
-    (dim, blurhash, thumbhash)
+    (dim, None, None)
 }
 
-/// Check if a JPEG/PNG has a non-identity EXIF orientation tag so lossless
-/// stripping won't rotate a portrait photo sideways.
-fn has_non_identity_orientation(data: &[u8]) -> bool {
+/// Read EXIF orientation metadata from JPEG/PNG headers without decoding pixels.
+fn read_exif_orientation(data: &[u8]) -> image::metadata::Orientation {
     use image::ImageDecoder;
     image::ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_decoder().ok())
         .and_then(|mut dec| dec.orientation().ok())
-        .is_some_and(|o| o != image::metadata::Orientation::NoTransforms)
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
 /// Canonical file extension for the MIME types nostr.blue uploads, used when
@@ -488,19 +494,26 @@ pub async fn upload_image_with_meta(
     let prepared = prepare_image_for_upload(data, content_type.clone(), quality).await?;
     let PreparedImageUpload {
         final_data,
+        content_type: final_content_type,
         original_sha256,
         dim,
         blurhash,
+        thumbhash,
     } = prepared;
-    log::info!("Final image size: {} bytes", final_data.len());
+    log::info!(
+        "Final image size: {} bytes ({})",
+        final_data.len(),
+        final_content_type
+    );
     set_progress_if_gen_matches(generation, Some(50.0));
     let mut result = upload_blob_with_auth(
         final_data,
-        content_type,
+        final_content_type,
         "Upload image via nostr.blue".to_string(),
         50.0,
         server_url,
         generation,
+        true,
     )
     .await;
     if let Ok(meta) = result.as_mut() {
@@ -512,17 +525,24 @@ pub async fn upload_image_with_meta(
             meta.dim = dim;
         }
         meta.blurhash = blurhash;
+        meta.thumbhash = thumbhash;
         meta.original_sha256 = original_sha256;
         progress_guard.disarm();
     }
     result
 }
 
+/// Maximum long-edge dimension when `quality < 100` (`quality == 100` keeps full
+/// original resolution).
+const MAX_COMPRESSED_EDGE_PX: u32 = 2_048;
+
 struct PreparedImageUpload {
     final_data: Vec<u8>,
+    content_type: String,
     original_sha256: Option<String>,
     dim: Option<(u32, u32)>,
     blurhash: Option<String>,
+    thumbhash: Option<String>,
 }
 
 fn prepare_image_for_upload_sync(
@@ -531,34 +551,102 @@ fn prepare_image_for_upload_sync(
     quality: u8,
 ) -> Result<PreparedImageUpload, String> {
     let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
-    // Only compress formats we can actually decode/re-encode (png/jpeg).
-    // Even at quality == 100, always scrub EXIF/XMP/IPTC/COM metadata — and if
-    // the image has a non-identity EXIF orientation, bake the rotation into
-    // pixels before stripping EXIF so portrait mobile photos stay upright.
-    let final_data = if is_image_compressible(&content_type)
-        && (quality < 100 || has_non_identity_orientation(&data))
-    {
-        let effective_quality = if quality >= 100 { 95 } else { quality };
-        log::info!(
-            "Orienting & encoding image at {}% quality (stripping EXIF)",
-            effective_quality
-        );
-        compress_image_sync(&data, &content_type, effective_quality)?
-    } else {
+    if is_image_compressible(&content_type) {
+        let orientation = read_exif_orientation(&data);
+        let needs_reencode =
+            quality < 100 || orientation != image::metadata::Orientation::NoTransforms;
+        if needs_reencode {
+            let effective_quality = if quality >= 100 { 95 } else { quality };
+            log::info!(
+                "Single-decode orient & encode image at {}% quality (stripping EXIF)",
+                effective_quality
+            );
+            let mut img = image::load_from_memory(&data)
+                .map_err(|e| format!("Failed to load image: {}", e))?;
+            if orientation != image::metadata::Orientation::NoTransforms {
+                img.apply_orientation(orientation);
+            }
+            if quality < 100
+                && (img.width() > MAX_COMPRESSED_EDGE_PX || img.height() > MAX_COMPRESSED_EDGE_PX)
+            {
+                img = img.resize(
+                    MAX_COMPRESSED_EDGE_PX,
+                    MAX_COMPRESSED_EDGE_PX,
+                    image::imageops::FilterType::Triangle,
+                );
+            }
+            let (dim, blurhash, thumbhash) = compute_placeholders_from_image(&img);
+            let is_png = content_type.to_ascii_lowercase().contains("png");
+            let keep_png = is_png && (img.color().has_alpha() || quality >= 100);
+            let mut encoded = Vec::new();
+            let mut cursor = Cursor::new(&mut encoded);
+            let final_content_type = if keep_png {
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut cursor,
+                    image::codecs::png::CompressionType::Best,
+                    image::codecs::png::FilterType::Adaptive,
+                );
+                img.write_with_encoder(encoder)
+                    .map_err(|e| format!("PNG encoding failed: {}", e))?;
+                "image/png".to_string()
+            } else {
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut cursor,
+                    effective_quality,
+                );
+                img.to_rgb8()
+                    .write_with_encoder(encoder)
+                    .map_err(|e| format!("JPEG encoding failed: {}", e))?;
+                "image/jpeg".to_string()
+            };
+            return Ok(PreparedImageUpload {
+                final_data: encoded,
+                content_type: final_content_type,
+                original_sha256,
+                dim: Some(dim),
+                blurhash,
+                thumbhash,
+            });
+        }
+        // Quality == 100 with identity EXIF: strip metadata losslessly and
+        // decode ONCE for dim + blurhash + thumbhash.
         log::info!(
             "Losslessly stripping metadata for {} at quality {}",
             content_type,
             quality
         );
-        nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type)
-    };
+        let final_data = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
+        let (dim, blurhash, thumbhash) = match image::load_from_memory(&final_data) {
+            Ok(img) => {
+                let (d, bh, th) = compute_placeholders_from_image(&img);
+                (Some(d), bh, th)
+            }
+            Err(_) => (sniff_dimensions(&final_data), None, None),
+        };
+        return Ok(PreparedImageUpload {
+            final_data,
+            content_type,
+            original_sha256,
+            dim,
+            blurhash,
+            thumbhash,
+        });
+    }
+
+    log::info!(
+        "Losslessly stripping metadata for {} at quality {}",
+        content_type,
+        quality
+    );
+    let final_data = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
     let dim = sniff_dimensions(&final_data);
-    let blurhash = compute_blurhash(&final_data);
     Ok(PreparedImageUpload {
         final_data,
+        content_type,
         original_sha256,
         dim,
-        blurhash,
+        blurhash: None,
+        thumbhash: None,
     })
 }
 
@@ -581,47 +669,70 @@ async fn prepare_image_for_upload(
     }
 }
 
-/// Orient (EXIF) and compress an image to the specified quality level,
-/// automatically stripping all EXIF/GPS/XMP metadata on re-encode.
-fn compress_image_sync(
-    data: &[u8],
-    content_type: &str,
-    quality: u8,
-) -> Result<Vec<u8>, String> {
-    use image::ImageDecoder;
-    let orientation = image::ImageReader::new(Cursor::new(data))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_decoder().ok())
-        .and_then(|mut dec| dec.orientation().ok())
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img =
-        image::load_from_memory(data).map_err(|e| format!("Failed to load image: {}", e))?;
-    if orientation != image::metadata::Orientation::NoTransforms {
-        img.apply_orientation(orientation);
+/// Errors that indicate an explicit user/signer abort where falling back to
+/// secondary Blossom servers would violate user intent.
+fn is_user_or_auth_abort(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("upload cancelled")
+        || lower.contains("user rejected")
+        || lower.contains("user denied")
+        || lower.contains("signer rejected")
+}
+
+/// Best-effort BUD-04 background auto-mirroring to up to 2 backup servers from
+/// the user's BUD-03 server list (`BLOSSOM_SERVERS`). Only runs for local
+/// signers so remote NIP-07/NIP-46/NIP-55 users never receive extra signing
+/// prompts after an upload completes.
+fn spawn_auto_mirror_to_backups(
+    sha256: String,
+    source_url: String,
+    backup_servers: Vec<String>,
+) {
+    if backup_servers.is_empty()
+        || !crate::stores::settings_store::SETTINGS.peek().blossom_auto_mirror
+        || !crate::stores::signer::is_active_signer_local()
+    {
+        return;
     }
-    let format = if content_type.to_ascii_lowercase().contains("png") {
-        ImageFormat::Png
-    } else {
-        ImageFormat::Jpeg
-    };
-    let mut compressed_data = Vec::new();
-    let mut cursor = Cursor::new(&mut compressed_data);
-    match format {
-        ImageFormat::Jpeg => {
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
-            img.write_with_encoder(encoder)
-                .map_err(|e| format!("JPEG encoding failed: {}", e))?;
+    let session_gen = auth_store::session_generation();
+    crate::platform::spawn::spawn_forever_catch_unwind("blossom_auto_mirror", async move {
+        for backup in backup_servers.into_iter().take(2) {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            let Ok(validated) = crate::utils::validation::validate_blossom_server_url(&backup)
+            else {
+                continue;
+            };
+            let trimmed = validated.trim_end_matches('/');
+            let auth_header = match get_auth_header(
+                "upload",
+                Some(&sha256),
+                "Mirror file via nostr.blue",
+                Some(trimmed),
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    log::debug!("Auto-mirror auth skipped for {trimmed}: {e}");
+                    continue;
+                }
+            };
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            let mirror_url = format!("{trimmed}/mirror");
+            match mirror_to_server(&mirror_url, &source_url, &auth_header, &sha256).await {
+                Ok(mirrored_url) => {
+                    log::info!("Auto-mirrored {} to {}", sha256, mirrored_url);
+                }
+                Err(e) => {
+                    log::debug!("Auto-mirror to {} failed (best-effort): {}", trimmed, e);
+                }
+            }
         }
-        ImageFormat::Png => {
-            img.write_to(&mut cursor, format)
-                .map_err(|e| format!("PNG encoding failed: {}", e))?;
-        }
-        _ => {
-            return Err("Unsupported image format".to_string());
-        }
-    }
-    Ok(compressed_data)
+    });
 }
 /// Internal helper to upload a blob with authentication.
 ///
@@ -646,27 +757,91 @@ async fn upload_blob_with_auth(
     start_progress: f32,
     server_url: Option<String>,
     generation: u32,
+    allow_auto_mirror: bool,
 ) -> Result<UploadedMediaMeta, String> {
     let mut progress_guard = UploadProgressGuard::new(generation);
     let signer =
         nostr_client::get_signer().ok_or("Not authenticated. Please sign in to upload.")?;
     set_progress_if_gen_matches(generation, Some(start_progress));
-    let server_url = server_url.unwrap_or_else(get_primary_server);
-    let server_url = crate::utils::validation::validate_blossom_server_url(&server_url)
-        .map_err(|e| format!("Unsafe Blossom server URL: {}", e))?;
-    let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {}", e))?;
-    log::info!("Uploading {} bytes to {} (BUD pipeline)", data.len(), server_url);
-    set_progress_if_gen_matches(generation, Some(start_progress + 25.0));
+    let explicit_server = server_url.is_some();
+    let candidate_servers: Vec<String> = match server_url {
+        Some(explicit) => vec![explicit],
+        None => {
+            let mut list = vec![get_primary_server()];
+            for s in get_servers() {
+                if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
+                    list.push(s);
+                }
+            }
+            list
+        }
+    };
+    let shared_data: bytes::Bytes = data.into();
     let adapter = BlossomSignerAdapter(signer.as_nostr_signer());
     let auth_options = BlossomAuthorizationOptions {
         content: Some(auth_content),
         expiration: None,
         ..Default::default()
     };
-    let (descriptor, path) =
-        upload_pipeline(&adapter, data, Some(content_type), auth_options, &url)
-            .await
-            .map_err(|e| format!("Upload failed: {e}"))?;
+
+    let mut last_err = "No valid Blossom server configured".to_string();
+    let mut succeeded: Option<(nostr_blossom::bud02::BlobDescriptor, UploadPath)> = None;
+    for (idx, candidate) in candidate_servers.iter().enumerate() {
+        let validated = match crate::utils::validation::validate_blossom_server_url(candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("Unsafe Blossom server URL: {}", e);
+                if explicit_server {
+                    return Err(last_err);
+                }
+                continue;
+            }
+        };
+        let url = match Url::parse(&validated) {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = format!("Invalid server URL: {}", e);
+                if explicit_server {
+                    return Err(last_err);
+                }
+                continue;
+            }
+        };
+        log::info!(
+            "Uploading {} bytes to {} (BUD pipeline, server {}/{})",
+            shared_data.len(),
+            validated,
+            idx + 1,
+            candidate_servers.len()
+        );
+        set_progress_if_gen_matches(generation, Some(start_progress + 25.0));
+        match upload_pipeline(
+            &adapter,
+            shared_data.clone(),
+            Some(content_type.clone()),
+            auth_options.clone(),
+            &url,
+        )
+        .await
+        {
+            Ok(res) => {
+                succeeded = Some(res);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("Upload failed: {e}");
+                if explicit_server || is_user_or_auth_abort(&e) {
+                    return Err(last_err);
+                }
+                log::warn!(
+                    "Blossom upload to {} failed ({}); trying next configured server",
+                    validated,
+                    e
+                );
+            }
+        }
+    }
+    let (descriptor, path) = succeeded.ok_or(last_err)?;
     set_progress_if_gen_matches(generation, Some(100.0));
     log::info!("Upload successful: {} (path: {path:?})", descriptor.url);
     progress_guard.disarm();
@@ -675,6 +850,20 @@ async fn upload_blob_with_auth(
         // Only clear if generation hasn't changed (no new upload started)
         clear_progress_if_gen_matches(generation);
     });
+
+    if allow_auto_mirror && !explicit_server && candidate_servers.len() > 1 {
+        let primary_origin = get_url_origin(descriptor.url.as_str());
+        let backups: Vec<String> = get_servers()
+            .into_iter()
+            .filter(|s| get_url_origin(s) != primary_origin)
+            .collect();
+        spawn_auto_mirror_to_backups(
+            descriptor.sha256.to_string(),
+            descriptor.url.to_string(),
+            backups,
+        );
+    }
+
     Ok(UploadedMediaMeta {
         url: descriptor.url.to_string(),
         sha256: descriptor.sha256.to_string(),
@@ -682,6 +871,7 @@ async fn upload_blob_with_auth(
         mime_type: descriptor.mime_type,
         dim: None,
         blurhash: None,
+        thumbhash: None,
         original_sha256: None,
         nip94: descriptor
             .nip94
@@ -809,7 +999,7 @@ async fn payment_flow(
 /// transform (Media).
 async fn upload_pipeline<T>(
     signer: &T,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     content_type: Option<String>,
     auth_options: BlossomAuthorizationOptions,
     server: &Url,
@@ -819,10 +1009,6 @@ where
 {
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(server.clone(), http);
-    // Single owned buffer for the whole pipeline (see the ownership note
-    // above): the Vec hands its allocation to Bytes, clones below are
-    // refcount bumps.
-    let data: bytes::Bytes = data.into();
     let sha256 = bitcoin_hashes_1::sha256::Hash::hash(&data);
     let size = data.len() as u64;
     let ct = content_type.clone();
@@ -941,14 +1127,33 @@ where
         )
         .await
     {
-        Ok(BlossomPreflight::PaymentRequired(requests)) => match payment_flow(server, &sha256, requests).await? {
-            Some(proof) => upload_proof = Some(proof),
-            None => return upload_cancelled(),
+        Ok(BlossomPreflight::PaymentRequired(requests)) => match payment_flow(server, &sha256, requests).await {
+            Ok(Some(proof)) => {
+                if let Some(prev_media) = media_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
+                }
+                upload_proof = Some(proof);
+            }
+            Ok(None) => {
+                if let Some(prev_media) = media_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
+                }
+                return upload_cancelled();
+            }
+            Err(e) => {
+                if let Some(prev_media) = media_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
+                }
+                return Err(e);
+            }
         },
         Ok(_) => {}
         Err(e) => {
             let message = e.to_string();
             if is_definitive_rejection(&message) {
+                if let Some(prev_media) = media_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
+                }
                 return Err(message);
             }
             log::debug!("upload preflight inconclusive, uploading anyway: {message}");
@@ -983,9 +1188,12 @@ where
             Ok((descriptor, UploadPath::Upload))
         }
         Ok(nostr_blossom::client::BlossomUploadOutcome::PaymentRequired(requests)) => {
+            if let Some(prev) = upload_proof.as_ref() {
+                blossom_payment::reclaim_unspent_cashu_proof(prev).await;
+            }
             log::info!("PUT /upload returned inline 402 challenge; prompting for payment");
             match payment_flow(server, &sha256, requests).await? {
-                Some(proof) => client
+                Some(proof) => match client
                     .upload_blob_with_payment(
                         data,
                         content_type,
@@ -994,15 +1202,26 @@ where
                         Some(&proof),
                     )
                     .await
-                    .map(|descriptor| (descriptor, UploadPath::Upload))
-                    .map_err(|e| e.to_string()),
+                {
+                    Ok(descriptor) => Ok((descriptor, UploadPath::Upload)),
+                    Err(e) => {
+                        blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                        Err(e.to_string())
+                    }
+                },
                 None => upload_cancelled(),
             }
         }
         Err(e) => {
             let message = e.to_string();
             if !message.contains(" 402 ") {
+                if let Some(prev) = upload_proof.as_ref() {
+                    blossom_payment::reclaim_unspent_cashu_proof(prev).await;
+                }
                 return Err(message);
+            }
+            if let Some(prev) = upload_proof.as_ref() {
+                blossom_payment::reclaim_unspent_cashu_proof(prev).await;
             }
             log::info!("upload returned 402 without inline headers; falling back to preflight");
             if let Ok(BlossomPreflight::PaymentRequired(requests)) = client
@@ -1017,7 +1236,7 @@ where
             {
                 match payment_flow(server, &sha256, requests).await? {
                     Some(proof) => {
-                        return client
+                        return match client
                             .upload_blob_with_payment(
                                 data, // last use — move the shared handle
                                 content_type,
@@ -1026,8 +1245,13 @@ where
                                 Some(&proof),
                             )
                             .await
-                            .map(|descriptor| (descriptor, UploadPath::Upload))
-                            .map_err(|e| e.to_string());
+                        {
+                            Ok(descriptor) => Ok((descriptor, UploadPath::Upload)),
+                            Err(e) => {
+                                blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                                Err(e.to_string())
+                            }
+                        };
                     }
                     None => return upload_cancelled(),
                 }
@@ -1072,6 +1296,7 @@ pub async fn upload_audio(
         25.0,
         server_url,
         generation,
+        true,
     )
     .await;
     if result.is_ok() {
@@ -1120,11 +1345,16 @@ pub async fn upload_file_with_meta(
     set_progress_if_gen_matches(generation, Some(0.0));
     let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
     let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
-    let dim = sniff_dimensions(&cleaned);
-    let blurhash = if content_type.starts_with("image/") {
-        compute_blurhash(&cleaned)
+    let (dim, blurhash, thumbhash) = if content_type.to_ascii_lowercase().starts_with("image/") {
+        match image::load_from_memory(&cleaned) {
+            Ok(img) => {
+                let (d, bh, th) = compute_placeholders_from_image(&img);
+                (Some(d), bh, th)
+            }
+            Err(_) => (sniff_dimensions(&cleaned), None, None),
+        }
     } else {
-        None
+        (sniff_dimensions(&cleaned), None, None)
     };
     let mut result = upload_blob_with_auth(
         cleaned,
@@ -1133,6 +1363,7 @@ pub async fn upload_file_with_meta(
         25.0,
         server_url,
         generation,
+        true,
     )
     .await;
     if let Ok(meta) = result.as_mut() {
@@ -1142,6 +1373,7 @@ pub async fn upload_file_with_meta(
             meta.dim = dim;
         }
         meta.blurhash = blurhash;
+        meta.thumbhash = thumbhash;
         meta.original_sha256 = original_sha256;
         progress_guard.disarm();
     }
@@ -1167,6 +1399,7 @@ pub async fn upload_encrypted_blob(
         25.0,
         server_url,
         generation,
+        false,
     )
     .await?;
     progress_guard.disarm();
@@ -1433,6 +1666,19 @@ pub async fn publish_user_servers() -> Result<String, String> {
     ).await;
     Ok(event_id)
 }
+/// Extract the BUD-11 bare lowercase server domain (`["server", "<domain>"]`)
+/// from a Blossom server URL or bare hostname.
+fn bud11_server_domain(server: &str) -> Option<String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed)
+        .or_else(|_| url::Url::parse(&format!("https://{trimmed}")))
+        .ok()?;
+    parsed.host_str().map(|h| h.to_ascii_lowercase())
+}
+
 /// Create a signed authorization header for Blossom API calls (kind 24242)
 ///
 /// # Arguments
@@ -1453,11 +1699,11 @@ pub async fn get_auth_header(
         Tag::custom("t", vec![action.to_string()]),
         Tag::expiration(Timestamp::now() + Duration::from_secs(600)),
     ];
-    // BUD-11: scope the token to the one server it is meant for, so a
-    // token minted for a delete or mirror on one server is rejected by
-    // every other. Servers that do not check the tag ignore it.
-    if let Some(server) = server {
-        tags.push(Tag::custom("server", vec![server.trim_end_matches('/').to_string()]));
+    // BUD-11: scope the token to the one server domain it is meant for
+    // (`["server", "<lowercase-host>"]`), so a token minted for one server is
+    // rejected by every other.
+    if let Some(domain) = server.and_then(bud11_server_domain) {
+        tags.push(Tag::custom("server", vec![domain]));
     }
     if let Some(hash) = sha256 {
         for h in hash.split(',') {
@@ -2047,5 +2293,22 @@ mod tests {
             dim_from_nip94(&[vec!["dim".to_string(), "12x".to_string()]]),
             None
         );
+    }
+
+    #[test]
+    fn bud11_server_domain_extracts_bare_lowercase_host() {
+        assert_eq!(
+            bud11_server_domain("https://Blossom.Example.COM/").as_deref(),
+            Some("blossom.example.com")
+        );
+        assert_eq!(
+            bud11_server_domain("https://cdn.example.com:8443/upload").as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(
+            bud11_server_domain("MEDIA.EXAMPLE.NET").as_deref(),
+            Some("media.example.net")
+        );
+        assert_eq!(bud11_server_domain("   "), None);
     }
 }

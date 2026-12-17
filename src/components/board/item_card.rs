@@ -75,6 +75,11 @@ pub fn PinCard(
     #[props(default)]
     on_pin_to_board: Option<EventHandler<PinToBoardRequest>>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(pin.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let content_type = metadata
         .as_ref()
         .and_then(|m| m.content_type.clone())
@@ -399,6 +404,11 @@ pub fn PinCardMosaic(
     #[props(default)]
     on_pin_to_board: Option<EventHandler<PinToBoardRequest>>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(pin.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let content_type = metadata
         .as_ref()
         .and_then(|m| m.content_type.clone())

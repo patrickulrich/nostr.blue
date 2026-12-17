@@ -55,12 +55,14 @@ use crate::stores::{nostr_client, relay};
 /// The localStorage keys of the legacy NIP-78 stores. They are global (not
 /// per-account), so the next login must not read the previous user's values
 /// from them before its own have loaded.
-const LEGACY_NIP78_CACHE_KEYS: [&str; 5] = [
+const LEGACY_NIP78_CACHE_KEYS: [&str; 7] = [
     "nostr_blue_settings",
     "nostr_blue_sidebar_prefs",
     "nostr_blue_reaction_prefs",
     "nostr_blue_p2p_settings",
     "nostr_blue_blossom_servers",
+    "nostr_blue_watched_repos",
+    "nostr_blue_forked_repos",
 ];
 
 /// Reset every account-scoped in-memory signal and static to its logged-out
@@ -100,6 +102,26 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
     }
 }
 
+/// Reset every account-scoped in-memory signal and secret cache WITHOUT
+/// deleting persisted storage/IndexedDB credentials (used when locking the
+/// passphrase-protected Web vault mid-session so the session can be restored
+/// seamlessly upon re-unlock).
+pub fn reset_in_memory_account_state() {
+    reset_account_signals();
+    *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
+    use crate::stores::settings_store::AppSettingsStoreExt;
+    use dioxus::signals::WritableExt;
+    crate::stores::settings_store::SETTINGS
+        .resolve()
+        .proxy_url()
+        .set(crate::stores::settings_store::load_device_proxy_url());
+    #[cfg(feature = "mostro")]
+    {
+        mostro::keys::clear_memory();
+        *mostro::admin_keys::ADMIN_KEYS.write() = None;
+    }
+}
+
 /// The resets that must await: the AI-provider credentials clear (the web
 /// IndexedDB delete is async) and the search-relay cache, a tokio lock.
 /// Logout calls it after `signer::clear_signer`.
@@ -128,9 +150,13 @@ fn reset_account_signals() {
     relay::nip11_info::clear_nip77_cache();
     crate::stores::eose_tracker::EoseTracker::clear_all_scopes();
     crate::stores::subscription_coordinator::clear_coordinator_state();
+    crate::stores::sub_assembler::clear_assembler_state();
     crate::hooks::use_global_interaction::clear_global_interactions();
+    crate::services::aggregation::clear_interaction_counts_cache();
     crate::stores::event_cache::clear_event_cache();
+    crate::stores::social::content_policy::clear_session_spam_window();
     crate::services::admission_policy::clear_dynamic_auth_relays();
+    crate::services::admission_policy::clear_relay_purposes();
     relay::auth_coordinator::reset_for_logout();
     crate::stores::social::wot_store::clear_wot_state();
     crate::stores::social::attestation_store::clear_attestation_state();
@@ -152,8 +178,9 @@ fn reset_account_signals() {
     // Relay coverage map (pubkey → relays) and the account's relay lists.
     relay::coverage::clear_coverage();
     reset_relay_list_signals();
-    // Blossom: the kind-10063 server list, media listing, and BUD-07 payment prompts/proofs.
+    // Blossom: the kind-10063 server list, media listing, URI resolution caches, and BUD-07 payment prompts/proofs.
     crate::stores::blossom_store::clear_in_memory_state();
+    crate::stores::media::blossom_uri::clear_caches();
     crate::stores::media::blossom_payment::reset();
     crate::utils::nips::dip03::clear_private_zap_cache();
     // Cashu wallet: the repository, derived seed, NIP-44 decrypt cache and
@@ -254,6 +281,7 @@ fn reset_per_account_content() {
 /// (a nest viewer that outlives the logout must not keep running its room
 /// tasks under the signed-out state; its own unmount reset is idempotent).
 fn reset_caches() {
+    crate::stores::map_store::clear();
     #[cfg(feature = "marketplace")]
     {
         crate::stores::shop_store::clear_caches();
@@ -276,6 +304,7 @@ fn reset_caches() {
     {
         crate::stores::bible_store::clear_store();
         crate::stores::quran_store::clear_store();
+        crate::stores::faith_store::clear_store();
     }
     #[cfg(feature = "nests")]
     crate::stores::nest_room_store::reset();
@@ -386,6 +415,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bible_store.rs", "DOWNLOAD_IN_PROGRESS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "GROUPED_TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LAST_POSITION", "stores/bible_store.rs"),
+    ("stores/bible_store.rs", "RECENT_POSITIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LATEST_REQUESTED_CHAPTER", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LATEST_REQUESTED_HIGHLIGHT_URL", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LATEST_REQUESTED_TRANSLATION", "stores/bible_store.rs"),
@@ -395,6 +425,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bible_store.rs", "LOADING_TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "USER_HIGHLIGHTS", "stores/bible_store.rs"),
+    ("stores/faith_store.rs", "PRIVATE_HIGHLIGHTS", "stores/faith_store.rs"),
+    ("stores/faith_store.rs", "PRIVATE_HIGHLIGHTS_LOADED", "stores/faith_store.rs"),
+    ("stores/faith_store.rs", "PRIVATE_HIGHLIGHTS_SYNCING", "stores/faith_store.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_EVENTS", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_SET", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARK_SYNC_STATUS", "stores/bookmarks.rs"),
@@ -453,8 +486,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/directory_store.rs", "CURRENT_PATH", "stores/directory_store.rs"),
     ("stores/directory_store.rs", "DIRECTORY_STORE_INITIALIZED", "stores/directory_store.rs"),
     ("stores/edit_cache.rs", "EDIT_REGISTRY", "stores/edit_cache.rs"),
-    ("stores/event_cache.rs", "ADDRESSABLES", "stores/event_cache.rs"),
+    ("stores/event_cache.rs", "DELETED_EVENTS", "stores/event_cache.rs"),
     ("stores/event_cache.rs", "NOTES", "stores/event_cache.rs"),
+    ("stores/event_cache.rs", "VANISHED_AUTHORS", "stores/event_cache.rs"),
     ("stores/feed_cache.rs", "OPTIMISTIC_FEED_INSERTS", "stores/feed_cache.rs"),
     ("stores/media/blossom_payment.rs", "ANSWERED_PROMPTS", "stores/media/blossom_payment.rs"),
     ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT", "stores/media/blossom_payment.rs"),
@@ -467,6 +501,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/mostro/admin_keys.rs", "ADMIN_KEYS", "stores/mostro/admin_keys.rs"),
     ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER", "stores/mostro/creation_ledger.rs"),
     ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER_VERSION", "stores/mostro/creation_ledger.rs"),
+    ("stores/mostro/deeplink.rs", "PENDING_DAEMON_SWITCH_PROMPT", "stores/mostro/deeplink.rs"),
     ("stores/mostro/dispute_store.rs", "DISPUTES", "stores/mostro/dispute_store.rs"),
     ("stores/mostro/keys.rs", "MOSTRO_KEYS", "stores/mostro/keys.rs"),
     ("stores/mostro/keys.rs", "MOSTRO_PRIVACY_MODE", "stores/mostro/keys.rs"),
@@ -498,6 +533,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/quran_store.rs", "DOWNLOAD_IN_PROGRESS", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "GROUPED_EDITIONS", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LAST_POSITION", "stores/quran_store.rs"),
+    ("stores/quran_store.rs", "RECENT_POSITIONS", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LATEST_REQUESTED_HIGHLIGHT_SURAH", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LATEST_REQUESTED_SURAH", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LOADING_EDITIONS", "stores/quran_store.rs"),
@@ -507,6 +543,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/quran_store.rs", "SURAH_LIST", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "TRANSLATION_EDITIONS", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "USER_HIGHLIGHTS", "stores/quran_store.rs"),
+    ("stores/relay/coverage.rs", "FOLLOW_OUTBOX_PLAN", "stores/relay/coverage.rs"),
     ("stores/relay/coverage.rs", "RELAY_COVERAGE", "stores/relay/coverage.rs"),
     ("stores/onboarding.rs", "APP_TERMS_ACCEPTED", "stores/onboarding.rs"),
     ("stores/onboarding.rs", "CONVERSION_STAGE", "stores/onboarding.rs"),
@@ -544,6 +581,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/dms/mod.rs", "CONVERSATIONS", "stores/social/dms/groups.rs"),
     ("stores/social/dms/mod.rs", "DECRYPTED_BY_PARTNER", "stores/social/dms/groups.rs"),
     ("stores/social/dms/mod.rs", "LAST_DM_SYNC", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/sync.rs", "DM_HAS_MORE_HISTORY", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/sync.rs", "DM_OLDEST_WRAP_TS", "stores/social/dms/groups.rs"),
     ("stores/social/group_store/mod.rs", "GROUP_INITIALIZED", "stores/social/group_store/mod.rs"),
     ("stores/social/group_store/mod.rs", "GROUP_PINNED_CACHE", "stores/social/group_store/mod.rs"),
     ("stores/social/group_store/mod.rs", "MUTED_GROUPS", "stores/social/group_store/mod.rs"),
@@ -613,6 +652,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
 const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("components/media/lightbox.rs", "VIEWPORT_KNOWN"),
     ("components/media/lightbox.rs", "VIEWPORT_SIZE"),
+    ("components/web_vault_modal.rs", "WEB_VAULT_LOCKED"),
+    ("components/web_vault_modal.rs", "WEB_VAULT_PASSPHRASE_ENABLED"),
     ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("hooks/use_viewport_engagement.rs", "ENGAGED_IDS"),
     ("services/nip05.rs", "NIP05_CACHE"),
@@ -626,6 +667,9 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/audio/music_player.rs", "MUSIC_PLAYER"),
     ("stores/audio/voice_messages_store.rs", "VOICE_PLAYBACK"),
     ("stores/bible_store.rs", "FAVORITE_TRANSLATIONS"),
+    ("stores/faith_store.rs", "AVAILABLE_COMMENTARIES"),
+    ("stores/faith_store.rs", "VOTD_CATEGORIES"),
+    ("stores/faith_store.rs", "VOTD_DATASET"),
     ("stores/calendar_store/mod.rs", "LOADING_EVENTS"),
     ("stores/cashu/cache.rs", "MINT_CACHE"),
     ("stores/cashu/cache.rs", "RESPONSE_CACHE"),
@@ -680,19 +724,11 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/nostr_client/signals.rs", "CLIENT_INITIALIZED"),
     ("stores/nostr_client/signals.rs", "CONTACTS_VERSION"),
     ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_VERSION"),
-    ("stores/places_store.rs", "BTCMAP_LOADING"),
     ("stores/places_store.rs", "BTCMAP_PLACES"),
-    ("stores/places_store.rs", "DIRECTIONS"),
     ("stores/places_store.rs", "FETCHED_GEOHASHES"),
-    ("stores/places_store.rs", "LAST_BTCMAP_FETCH"),
-    ("stores/places_store.rs", "LOC_LOADING"),
-    ("stores/places_store.rs", "MAP_MODE"),
-    ("stores/places_store.rs", "PENDING_PLACE_COORDS"),
     ("stores/places_store.rs", "PLACES"),
-    ("stores/places_store.rs", "SHOW_BTCMAP"),
     ("stores/places_store.rs", "USER_LOCATION"),
     ("stores/places_store.rs", "VIEWPORT"),
-    ("stores/places_store.rs", "VIEWPORT_ZOOM"),
     ("stores/profiles.rs", "PROFILE_CACHE_VERSION"),
     ("stores/profiles.rs", "PROFILE_FETCH_ERRORED"),
     ("stores/profiles.rs", "PROFILE_QUEUE_VERSION"),
@@ -1281,6 +1317,11 @@ mod tests {
             seed_wave10_user_caches,
             wave10_user_caches_cleared,
         ),
+        (
+            "wave4 caches: DELETED_EVENTS, VANISHED_AUTHORS, FOLLOW_OUTBOX_PLAN, DM_OLDEST_WRAP_TS, DM_HAS_MORE_HISTORY, SESSION_SPAM_WINDOW, RELAY_PURPOSES",
+            seed_wave4_caches,
+            wave4_caches_cleared,
+        ),
     ];
 
     #[cfg(feature = "cashu")]
@@ -1334,6 +1375,15 @@ mod tests {
             nostr::prelude::SubscriptionId::generate(),
             Keys::generate().public_key(),
         ));
+        mostro::deeplink::set_pending_daemon_switch_prompt(
+            mostro::deeplink::PendingDaemonSwitchPrompt {
+                order_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                naddr: "naddr1seed".to_string(),
+                current_pubkey: None,
+                target_pubkey: "seed".to_string(),
+                target_relays: vec!["wss://relay.example.com".to_string()],
+            },
+        );
         mostro::creation_ledger::append(mostro::creation_ledger::CreationLedgerEntry {
             order_id: "11111111-1111-1111-1111-111111111111".to_string(),
             role: mostro::trade_store::TradeRole::Maker,
@@ -1350,6 +1400,7 @@ mod tests {
         *mostro::TRADE_UNREAD.peek() == 0
             && mostro::MOSTRO_BACKGROUND_TOASTS.peek().is_empty()
             && mostro::PENDING_CREATE_SUB.peek().is_none()
+            && mostro::deeplink::PENDING_DAEMON_SWITCH_PROMPT.peek().is_none()
             && mostro::creation_ledger::CREATION_LEDGER.peek().is_empty()
     }
 
@@ -1613,6 +1664,9 @@ mod tests {
                     secret_key: wait_keys.secret_key().clone(),
                     relays: vec!["wss://relay.example".to_string()],
                     pubkey: wait_keys.public_key(),
+                    expected_amount: Some(100),
+                    accepted_mints: vec!["https://mint.example".to_string()],
+                    unit: cdk::nuts::CurrencyUnit::Sat,
                 },
             );
     }
@@ -1866,6 +1920,7 @@ mod tests {
         #[cfg(feature = "scripture")]
         {
             *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
+            *crate::stores::faith_store::PRIVATE_HIGHLIGHTS_LOADED.write() = true;
         }
     }
     fn content_caches_cleared() -> bool {
@@ -1874,7 +1929,8 @@ mod tests {
         #[cfg(not(feature = "code_hosting"))]
         let code_ok = true;
         #[cfg(feature = "scripture")]
-        let quran_ok = !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek();
+        let quran_ok = !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek()
+            && !*crate::stores::faith_store::PRIVATE_HIGHLIGHTS_LOADED.peek();
         #[cfg(not(feature = "scripture"))]
         let quran_ok = true;
         code_ok
@@ -1977,6 +2033,12 @@ mod tests {
                     subject: None,
                     expiration_secs: None,
                     rumor: None,
+                    expected_recipient_wraps: 1,
+                    expected_wrap_ids: std::collections::HashSet::new(),
+                    expected_self_wrap_id: None,
+                    recipient_wrap_outcomes: std::collections::HashMap::new(),
+                    self_wrap_succeeded: None,
+                    accepted_relays: Vec::new(),
                 },
             );
         #[cfg(feature = "mostro")]
@@ -1991,6 +2053,17 @@ mod tests {
         }
         *crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.write() = true;
         *crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.write() = true;
+        crate::services::aggregation::get_counts_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "aa".repeat(32),
+                crate::services::aggregation::InteractionCounts {
+                    likes: 1,
+                    user_liked: Some(true),
+                    ..Default::default()
+                },
+            );
     }
 
     fn wave10_user_caches_cleared() -> bool {
@@ -2039,6 +2112,69 @@ mod tests {
             && bible_ok
             && !*crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.peek()
             && !*crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.peek()
+            && crate::services::aggregation::get_counts_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache
+                .is_empty()
+    }
+
+    fn seed_wave4_caches() {
+        use crate::stores::entity_store::EntityStoreExt;
+        use nostr::event::FinalizeEvent;
+        let keys = nostr::key::Keys::generate();
+        let eid = EventId::from_slice(&[0x55; 32]).unwrap();
+        let pk = keys.public_key();
+        crate::stores::event_cache::DELETED_EVENTS
+            .resolve()
+            .insert_entry(eid, std::collections::HashSet::from([pk]));
+        crate::stores::event_cache::VANISHED_AUTHORS
+            .resolve()
+            .insert_entry(pk, 1_700_000_000);
+        *crate::stores::relay::coverage::FOLLOW_OUTBOX_PLAN.write() =
+            crate::stores::relay::coverage::FollowOutboxPlan {
+                relay_authors: vec![(
+                    nostr::types::url::RelayUrl::parse("wss://seed.example").unwrap(),
+                    vec![pk],
+                )],
+                uncovered_authors: vec![pk],
+                version: 1,
+            };
+        *crate::stores::dms::DM_OLDEST_WRAP_TS.write() = Some(1_700_000_000);
+        *crate::stores::dms::DM_HAS_MORE_HISTORY.write() = true;
+        let note = nostr::event::EventBuilder::new(nostr::event::Kind::TextNote, "spam seed")
+            .finalize(&keys)
+            .unwrap();
+        crate::stores::social::content_policy::seed_session_spam_window_for_test(&note);
+        crate::services::admission_policy::record_relay_purpose(
+            "wss://seed-purpose.example",
+            crate::services::admission_policy::AuthRelayPurpose::Outbox,
+        );
+    }
+
+    fn wave4_caches_cleared() -> bool {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::event_cache::DELETED_EVENTS
+            .resolve()
+            .snapshot_entries()
+            .is_empty()
+            && crate::stores::event_cache::VANISHED_AUTHORS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && crate::stores::relay::coverage::FOLLOW_OUTBOX_PLAN
+                .peek()
+                .relay_authors
+                .is_empty()
+            && crate::stores::relay::coverage::FOLLOW_OUTBOX_PLAN
+                .peek()
+                .uncovered_authors
+                .is_empty()
+            && crate::stores::dms::DM_OLDEST_WRAP_TS.peek().is_none()
+            && !*crate::stores::dms::DM_HAS_MORE_HISTORY.peek()
+            && crate::stores::social::content_policy::session_spam_window_is_empty_for_test()
+            && crate::services::admission_policy::relay_purpose("wss://seed-purpose.example")
+                == crate::services::admission_policy::AuthRelayPurpose::Unknown
     }
 
     fn seed_password_prompt() {
@@ -2066,9 +2202,15 @@ mod tests {
 
     #[test]
     fn registry_resets_every_listed_signal() {
-        // `clear_edit_cache` empties the process-wide edit cache, which the
-        // `edit_cache` tests read: serialize with them.
+        // `clear_edit_cache` and `clear_profiles` empty process-wide caches
+        // that other unit tests read/write: serialize with them.
         let _edits = EDIT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _profiles = crate::stores::profiles::PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sub_assembler = crate::stores::sub_assembler::SUB_ASSEMBLER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // GlobalSignal and `Store` access need a Dioxus runtime and a current

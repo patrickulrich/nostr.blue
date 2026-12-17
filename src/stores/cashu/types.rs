@@ -626,6 +626,12 @@ pub struct NostrPaymentWaitInfo {
     pub relays: Vec<String>,
     /// Public key to receive on
     pub pubkey: nostr::key::PublicKey,
+    /// Expected minimum amount in sats (if specified in the payment request)
+    pub expected_amount: Option<u64>,
+    /// Normalized mint URLs accepted for this payment request
+    pub accepted_mints: Vec<String>,
+    /// Expected currency unit (currently Sat)
+    pub unit: cdk::nuts::CurrencyUnit,
 }
 /// Payment request progress
 #[derive(Clone, Debug, PartialEq)]

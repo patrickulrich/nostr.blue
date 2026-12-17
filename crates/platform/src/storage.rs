@@ -69,6 +69,47 @@ pub fn set_string(key: &str, value: &str) -> Result<(), String> {
     set(key, value)
 }
 
+/// List all keys currently stored in browser `localStorage` (used solely for
+/// one-time migration of legacy plaintext secrets into the encrypted WebCrypto
+/// IndexedDB vault).
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this module is the storage layer every other module goes through"
+)]
+pub(crate) fn list_local_storage_keys() -> Vec<String> {
+    let Some(window) = web_sys::window() else {
+        return Vec::new();
+    };
+    let Ok(Some(ls)) = window.local_storage() else {
+        return Vec::new();
+    };
+    let Ok(len) = ls.length() else {
+        return Vec::new();
+    };
+    let mut keys = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        if let Ok(Some(k)) = ls.key(idx) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Read a raw unparsed string from browser `localStorage` without JSON decoding
+/// (used during legacy secret migration when older builds wrote either raw or
+/// JSON-encoded strings).
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this module is the storage layer every other module goes through"
+)]
+pub(crate) fn get_raw_local_storage_item(key: &str) -> Option<String> {
+    let window = web_sys::window()?;
+    let ls = window.local_storage().ok()??;
+    ls.get_item(key).ok().flatten()
+}
+
 // --- Native file-based storage backend ---
 
 /// Get the platform-appropriate data directory.

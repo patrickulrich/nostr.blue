@@ -323,3 +323,30 @@
 .citation-loading {
   @apply opacity-60 animate-pulse;
 }
+
+/* MapLibre loads unlayered position: relative after Tailwind. Preserve the
+   inset layout of MapCanvas so its absolutely positioned children have height. */
+.maplibregl-map.absolute {
+  position: absolute;
+}
+
+/* Heading is applied on the inner icon so Leaflet can translate the marker. */
+.nb-camera {
+  width: 16px;
+  height: 16px;
+  background: #dc2626;
+  border: 2px solid white;
+  border-radius: 50%;
+}
+.nb-near .nb-camera::before {
+  content: "";
+  position: absolute;
+  bottom: 50%;
+  left: 50%;
+  width: 92px;
+  height: 46px;
+  transform: translateX(-50%);
+  background: rgba(220, 38, 38, 0.42);
+  clip-path: polygon(50% 100%, 25% 13%, 38% 3%, 50% 0, 62% 3%, 75% 13%);
+  pointer-events: none;
+}

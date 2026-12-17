@@ -178,13 +178,25 @@ pub fn spawn_loader() {
     });
 }
 
+/// Maximum allowed file size for manual native media downloads (1 GiB).
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum allowed file size for automatic background podcast downloads (512 MiB).
+const MAX_AUTO_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Enqueue a track for download. Returns `false` when it cannot be enqueued
-/// (live stream, empty URL, already known).
+/// (live stream, empty URL, unsafe/private SSRF URL, or already known).
 pub fn enqueue(track: &MusicTrack, auto: bool) -> bool {
     if track.is_live_stream || track.media_url.is_empty() {
         return false;
     }
-    if !track.media_url.starts_with("http") {
+    if let Err(reason) =
+        crate::platform::http::validate_media_download_url(&track.media_url, true)
+    {
+        log::warn!(
+            "Refusing to enqueue download for unsafe URL ({}): {}",
+            track.id,
+            reason
+        );
         return false;
     }
     {
@@ -556,6 +568,35 @@ async fn run_download(id: &str) {
     };
     start_offset = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
 
+    // Re-validate the target URL right before fetching so persisted queue
+    // entries from earlier versions cannot bypass SSRF / credential checks.
+    if let Err(reason) = crate::platform::http::validate_media_download_url(&item.remote_url, true)
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        finish_with_error(id, format!("Blocked unsafe download URL: {reason}"));
+        cleanup_cancel(id);
+        return;
+    }
+    let max_bytes = if item.auto {
+        MAX_AUTO_DOWNLOAD_BYTES
+    } else {
+        MAX_DOWNLOAD_BYTES
+    };
+    if start_offset > max_bytes {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        finish_with_error(
+            id,
+            format!(
+                "Download exceeds maximum allowed size ({} MiB)",
+                max_bytes / (1024 * 1024)
+            ),
+        );
+        cleanup_cancel(id);
+        return;
+    }
+
     // Request phase: honor a resume `Range` when a partial exists, with
     // explicit 416 handling (retry once from byte 0 without the header) and
     // range-ignoring 2xx handling (truncate, then stream the full body).
@@ -616,13 +657,39 @@ async fn run_download(id: &str) {
             }
         }
     };
-    let total_from_server: Option<u64> = response
+    let content_length_total: Option<Result<u64, ()>> = response
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .map(|len| len + if partial { start_offset } else { 0 })
-        .or(item.bytes_total);
+        .map(|len| {
+            let offset = if partial { start_offset } else { 0 };
+            len.checked_add(offset).ok_or(())
+        });
+    let total_from_server: Option<u64> = match content_length_total {
+        Some(Err(())) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            finish_with_error(id, "Invalid Content-Length (size overflow)".to_string());
+            cleanup_cancel(id);
+            return;
+        }
+        Some(Ok(total)) if total > max_bytes => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            finish_with_error(
+                id,
+                format!(
+                    "Download exceeds maximum allowed size ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                ),
+            );
+            cleanup_cancel(id);
+            return;
+        }
+        Some(Ok(total)) => Some(total),
+        None => item.bytes_total,
+    };
 
     update_item(id, |stored| {
         stored.bytes_downloaded = start_offset;
@@ -635,6 +702,7 @@ async fn run_download(id: &str) {
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
     let mut io_error: Option<String> = None;
+    let mut size_exceeded = false;
     let mut cancelled: Option<u8> = None;
     while let Some(chunk) = stream.next().await {
         let cancel = flag.load(Ordering::SeqCst);
@@ -649,11 +717,22 @@ async fn run_download(id: &str) {
                 break;
             }
         };
+        let next_downloaded = match downloaded.checked_add(chunk.len() as u64) {
+            Some(n) if n <= max_bytes => n,
+            _ => {
+                size_exceeded = true;
+                io_error = Some(format!(
+                    "Download exceeded maximum allowed size ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                ));
+                break;
+            }
+        };
         if let Err(e) = file.write_all(&chunk).await {
             io_error = Some(format!("Disk write error: {e}"));
             break;
         }
-        downloaded += chunk.len() as u64;
+        downloaded = next_downloaded;
         let now = now_ms();
         if now.saturating_sub(last_store_ms) >= STORE_UPDATE_MS {
             last_store_ms = now;
@@ -668,6 +747,9 @@ async fn run_download(id: &str) {
         }
     }
     drop(file);
+    if size_exceeded {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
 
     if let Some(mode) = cancelled {
         match mode {

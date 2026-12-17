@@ -176,7 +176,8 @@ pub async fn detect_conflicts(repo: &Repository, diff: &str, base_ref: &str) -> 
                     details: format!(
                         "Expected context line not found: \"{}\"",
                         if first_expected.len() > 60 {
-                            format!("{}...", &first_expected[..60])
+                            let end = first_expected.floor_char_boundary(60);
+                            format!("{}...", &first_expected[..end])
                         } else {
                             first_expected.to_string()
                         }

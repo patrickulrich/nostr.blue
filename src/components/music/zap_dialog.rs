@@ -657,7 +657,7 @@ async fn generate_nostr_zap_invoice(
     );
     let recipient_pubkey =
         PublicKey::parse(artist_pubkey).map_err(|e| format!("Invalid artist pubkey: {}", e))?;
-    let relays: Vec<RelayUrl> = configured_write_relay_urls();
+    let mut relays: Vec<RelayUrl> = configured_write_relay_urls();
     let message = if comment.is_empty() {
         None
     } else {
@@ -670,6 +670,19 @@ async fn generate_nostr_zap_invoice(
         ),
         None => None,
     };
+    // For kind-31237 radio stations, include the dedicated radio relay in the
+    // NIP-57 zap request `relays` tag so LNURL providers also publish the
+    // kind-9735 zap receipt there (unless blocked or E2E override is active).
+    if event_coordinate
+        .as_ref()
+        .is_some_and(|c| c.kind.as_u16() == crate::utils::radio::KIND_RADIO_STATION)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+        && !crate::stores::relay::is_relay_blocked(crate::stores::relay::specialty_urls::RADIO)
+        && let Ok(radio_relay) = RelayUrl::parse(crate::stores::relay::specialty_urls::RADIO)
+        && !relays.contains(&radio_relay)
+    {
+        relays.push(radio_relay);
+    }
     let _client =
         nostr_client::get_client().ok_or_else(|| "Nostr client not available".to_string())?;
     let zap_request = match visibility {
@@ -683,11 +696,9 @@ async fn generate_nostr_zap_invoice(
                 event_coordinate,
                 &[],
             );
-            crate::stores::publish_queue::signing::sign_event_builder(
-                crate::utils::nips::nip89::tag_event_builder(builder),
-            )
-            .await
-            .map_err(|e| format!("Failed to sign zap request: {}", e))?
+            crate::stores::publish_queue::signing::sign_event_builder(builder)
+                .await
+                .map_err(|e| format!("Failed to sign zap request: {}", e))?
         }
         ZapVisibility::Anonymous => dip03::build_anonymous_zap_request(
             recipient_pubkey,

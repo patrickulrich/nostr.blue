@@ -387,15 +387,36 @@ where
             break;
         }
 
-        log::info!(
-            "Immediate streaming from {} connected relays",
-            connected_urls.len()
-        );
+        let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+        if let Some(ref authors) = filter_authors
+            && !authors.is_empty()
+        {
+            let author_vec: Vec<nostr::key::PublicKey> = authors.iter().copied().collect();
+            let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                &client,
+                &author_vec,
+                false,
+            )
+            .await;
+            if !plan.relay_authors.is_empty() {
+                for (relay_url, assigned_authors) in plan.relay_authors {
+                    let mut per_relay = filter.clone();
+                    per_relay.authors = Some(assigned_authors.into_iter().collect());
+                    targets.push((relay_url, vec![per_relay]));
+                }
+            }
+        }
+        if targets.is_empty() {
+            targets = connected_urls
+                .into_iter()
+                .map(|u| (u, vec![filter.clone()]))
+                .collect();
+        }
 
-        let targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = connected_urls
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
+        log::info!(
+            "Immediate streaming from {} targeted relays",
+            targets.len()
+        );
 
         match client.stream_events(targets).timeout(timeout).await {
             Ok(s) => {

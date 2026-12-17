@@ -390,21 +390,30 @@ pub async fn fetch_recipe_engagement(a_tag: &str) -> StdResult<RecipeEngagement,
         })
         .unwrap_or(0);
     let comments = comments_result.map(|events| events.len()).unwrap_or(0);
-    // Resolve the recipients' LNURL provider keys first, so the receipts can
-    // be verified in this pass (see `aggregation::verified_zap`).
-    if let Ok(events) = &zaps_result {
-        let receipts: Vec<_> = events.to_vec();
-        crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
+    // Resolve allowed recipients (`{ recipe_author } ∪ zap splits`) and prime
+    // ONLY those provider keys before verifying receipts.
+    let client_opt = crate::stores::nostr_client::get_client();
+    let allowed = crate::services::aggregation::resolve_coordinate_zap_recipients(
+        client_opt.as_ref(),
+        a_tag,
+    )
+    .await;
+    if zaps_result.is_ok() {
+        crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed).await;
     }
-    // A receipt is remote input: only a verified one counts, and only for
-    // the recipe its zap request names. (This total used to be assembled
-    // from the receipts' own tags and then discarded — it was always 0.)
+    // A receipt is remote input: only a verified one bound to BOTH `a_tag`
+    // and its legitimate recipe recipients counts.
     let zaps_total_msats = zaps_result
         .map(|events| {
             events
                 .iter()
-                .filter_map(crate::services::aggregation::verified_zap_for_coordinate)
-                .filter(|(_, coordinate)| coordinate == a_tag)
+                .filter_map(|ev| {
+                    crate::services::aggregation::verified_zap_for_coordinate_recipients(
+                        ev,
+                        Some(a_tag),
+                        Some(&allowed),
+                    )
+                })
                 .map(|(zap, _)| zap.amount_msats)
                 .sum::<u64>()
         })

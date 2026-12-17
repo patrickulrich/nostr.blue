@@ -8,8 +8,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use nostr::event::{Event, EventBuilder, Kind, Tag, UnsignedEvent};
 use nostr::types::Timestamp;
-use openmls::group::{MlsGroupJoinConfig, StagedWelcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY};
-use openmls::key_packages::KeyPackage;
+use openmls::group::{MlsGroup, MlsGroupJoinConfig, StagedWelcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY};
+use openmls::key_packages::{KeyPackage, Lifetime};
 use openmls::prelude::{
     MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProtocolVersion, SenderRatchetConfiguration,
 };
@@ -19,6 +19,10 @@ use tls_codec::{Deserialize as TlsDeserializeTrait, Serialize as TlsSerializeTra
 impl MarmotEngine {
     /// Create a fresh current-profile MLS `KeyPackage` and return the unsigned
     /// Nostr **kind `30443`** `EventBuilder` plus its `KeyPackageRef` hex (`i` tag).
+    ///
+    /// Keeps `.mark_as_last_resort()` with an explicit 30-day `Lifetime` per
+    /// MIP-00 so concurrent invites against an addressable per-device slot do
+    /// not fail with `NoMatchingKeyPackage` before rotation propagates.
     pub fn create_key_package_event(
         &self,
         slot_id: &str,
@@ -28,6 +32,7 @@ impl MarmotEngine {
         let kp_bundle = KeyPackage::builder()
             .leaf_node_capabilities(Self::marmot_capabilities())
             .leaf_node_extensions(leaf_exts)
+            .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
             .mark_as_last_resort()
             .build(
                 DEFAULT_CIPHERSUITE,
@@ -54,7 +59,8 @@ impl MarmotEngine {
             .map(|id| format!("0x{id:04x}"))
             .collect();
 
-        // Current-profile kind-30443 tags (no `encoding` or `relays` tags).
+        // Current-profile kind-30443 tags (no `encoding` or `relays` tags;
+        // optional NIP-89 `client` tag is applied by the signing pipeline).
         let tags = vec![
             Tag::custom("d", [slot_id.to_string()]),
             Tag::custom("mls_protocol_version", ["1.0".to_string()]),
@@ -63,13 +69,25 @@ impl MarmotEngine {
             Tag::custom("mls_extensions", ["0x0006".to_string()]),
             Tag::custom("mls_proposals", ["0x0008".to_string(), "0x000a".to_string()]),
             Tag::custom("app_components", app_component_tags),
-            Tag::custom("client", ["nostr.blue".to_string()]),
         ];
 
         let builder = EventBuilder::new(Kind::Custom(KIND_KEY_PACKAGE), content)
             .tags(tags)
             .custom_created_at(Timestamp::from(now_secs));
 
+        Ok((builder, kp_ref_hex))
+    }
+
+    /// Create a fresh kind-`30443` KeyPackage using this device's stable random
+    /// `kp_slot_id`, schedule the previous active KeyPackage for 24-hour GC,
+    /// and immediately prune any retired KeyPackages past their grace window.
+    pub fn create_and_rotate_key_package_event(
+        &mut self,
+        now_secs: u64,
+    ) -> Result<(EventBuilder, String), String> {
+        let slot = self.kp_slot_id.clone();
+        let (builder, kp_ref_hex) = self.create_key_package_event(&slot, now_secs)?;
+        self.retire_active_key_package(kp_ref_hex.clone(), now_secs);
         Ok((builder, kp_ref_hex))
     }
 
@@ -164,6 +182,21 @@ impl MarmotEngine {
             .build();
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config, welcome, None)
             .map_err(|e| format!("stage MLS Welcome: {e:?}"))?;
+        // Reject replayed Welcomes for an already-joined group BEFORE calling
+        // `staged.into_group(&self.provider)` so a replayed Welcome can never
+        // overwrite an active group's epoch or ratchet tree.
+        let welcome_gid = staged.group_context().group_id();
+        let welcome_gid_hex = hex::encode(welcome_gid.as_slice());
+        if self.group_index.contains_key(&welcome_gid_hex)
+            || MlsGroup::load(self.provider.storage(), welcome_gid)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return Err(format!(
+                "MLS group {welcome_gid_hex} is already joined; ignoring replayed Welcome"
+            ));
+        }
         let group_profile = classify_group_profile(staged.group_context().extensions())?;
         let welcome_group_data =
             extract_group_data_from_extensions(staged.group_context().extensions())?;

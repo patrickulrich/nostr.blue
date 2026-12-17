@@ -41,6 +41,7 @@ fn profile_address(pubkey: &str) -> String {
 }
 
 redirect! {
+    fn MapAlias(query: super::MapQuery) -> Route { Route::Maps { query } }
     // Articles and long-form notes.
     fn ArticleDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     fn PublicationDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
@@ -136,5 +137,31 @@ redirect! {
     // viewer reads that context itself.
     fn Note(note_id: String, from_voice: Option<String>) -> Route {
         Route::AddressViewer { address: note_id }
+    }
+
+    // Legacy `/bible/*` and `/quran/*` paths — now unified under `/faith`.
+    #[cfg(feature = "scripture")]
+    fn BibleHome() -> Route {
+        Route::FaithHome { tab: Some("bible".to_string()) }
+    }
+    #[cfg(feature = "scripture")]
+    fn BibleChapter(translation: String, book: String, chapter: u32) -> Route {
+        Route::FaithBibleChapter { translation, book, chapter, verse: None }
+    }
+    #[cfg(feature = "scripture")]
+    fn BibleSearch() -> Route {
+        Route::FaithBibleSearch {}
+    }
+    #[cfg(feature = "scripture")]
+    fn QuranHome() -> Route {
+        Route::FaithHome { tab: Some("quran".to_string()) }
+    }
+    #[cfg(feature = "scripture")]
+    fn QuranSearch() -> Route {
+        Route::FaithQuranSearch {}
+    }
+    #[cfg(feature = "scripture")]
+    fn QuranSurah(surah: u32) -> Route {
+        Route::FaithQuranSurah { surah, ayah: None }
     }
 }

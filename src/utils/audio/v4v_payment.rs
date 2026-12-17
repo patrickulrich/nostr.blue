@@ -281,7 +281,18 @@ pub async fn pay_recipient_via_nwc(
         "lnaddress" => {
             let invoice =
                 resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await?;
-            nwc_store::pay_invoice(invoice).await?;
+            match nwc_store::pay_invoice_verified(invoice).await {
+                nwc_store::NwcPayOutcome::Paid { .. } => {}
+                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                    return Err(format!(
+                        "V4V payment to {} status unconfirmed: {}",
+                        split.recipient.address, msg
+                    ));
+                }
+                nwc_store::NwcPayOutcome::Failed(e) => {
+                    return Err(e);
+                }
+            }
             log::info!(
                 "V4V payment sent: {} sats to {} (lnaddress)",
                 split.amount_sats,
@@ -290,22 +301,38 @@ pub async fn pay_recipient_via_nwc(
             Ok(())
         }
         "node" => {
+            let node_pubkey = split.recipient.address.trim();
+            if node_pubkey.len() != 66
+                || (!node_pubkey.starts_with("02") && !node_pubkey.starts_with("03"))
+                || !node_pubkey.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(format!(
+                    "Invalid Lightning node public key for keysend: expected 66-char compressed hex pubkey, got '{}'",
+                    node_pubkey
+                ));
+            }
             let blip_json = build_blip10_json(&meta);
             let custom_records = build_custom_records(
                 &blip_json,
                 split.recipient.custom_key.as_deref(),
                 split.recipient.custom_value.as_deref(),
             );
+            // NIP-47 `pay_keysend` requires hex-encoded TLV record values.
             let tlv_records: Vec<KeysendTLVRecord> = custom_records
                 .into_iter()
                 .map(|r| KeysendTLVRecord {
                     tlv_type: r.tlv_type,
-                    value: r.value,
+                    value: hex::encode(r.value.as_bytes()),
                 })
                 .collect();
-            let amount_msats = split.amount_sats * 1000;
+            let amount_msats = split.amount_sats.checked_mul(1000).ok_or_else(|| {
+                format!(
+                    "V4V keysend amount {} sats overflows msats for {}",
+                    split.amount_sats, node_pubkey
+                )
+            })?;
             nwc_store::pay_keysend(
-                split.recipient.address.clone(),
+                node_pubkey.to_string(),
                 amount_msats,
                 tlv_records,
             )
@@ -313,7 +340,7 @@ pub async fn pay_recipient_via_nwc(
             log::info!(
                 "V4V keysend sent: {} sats to {} (node)",
                 split.amount_sats,
-                split.recipient.address
+                node_pubkey
             );
             Ok(())
         }

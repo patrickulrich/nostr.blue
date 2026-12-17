@@ -61,6 +61,10 @@ pub struct Group {
     pub is_closed: bool,
     pub created_at: u64,
     pub event: Option<NostrEvent>,
+    /// True when the relay's NIP-11 signing key (`self` or `pubkey`) was fetched
+    /// and matched the kind-39000 event's author; false when NIP-11 could not be
+    /// fetched (e.g. missing CORS headers on Web).
+    pub relay_verified: bool,
 }
 
 
@@ -452,6 +456,7 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
         is_closed,
         created_at: event.created_at.as_secs(),
         event: Some(event.clone()),
+        relay_verified: false,
     })
 }
 
@@ -727,21 +732,29 @@ fn has_tag(tags: &Tags, tag_name: &str) -> bool {
     })
 }
 
-pub fn all_groups_filter() -> Filter {
-    Filter::new()
+pub fn all_groups_filter(relay_pk: Option<PublicKey>) -> Filter {
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_METADATA))
-        .limit(100)
+        .limit(100);
+    if let Some(pk) = relay_pk {
+        filter = filter.author(pk);
+    }
+    filter
 }
 
-pub fn group_metadata_filter(group_id: &str) -> Filter {
-    Filter::new()
+pub fn group_metadata_filter(group_id: &str, relay_pk: Option<PublicKey>) -> Filter {
+    let mut filter = Filter::new()
         .kinds(vec![
             Kind::Custom(KIND_GROUP_METADATA),
             Kind::Custom(KIND_GROUP_ADMINS),
             Kind::Custom(KIND_GROUP_MEMBERS),
             Kind::Custom(KIND_GROUP_ROLES),
         ])
-        .identifier(group_id)
+        .identifier(group_id);
+    if let Some(pk) = relay_pk {
+        filter = filter.author(pk);
+    }
+    filter
 }
 
 pub fn group_messages_filter(group_id: &str, limit: usize, until: Option<u64>) -> Filter {
@@ -783,8 +796,11 @@ pub fn group_subscription_filter(group_id: &str) -> Filter {
 
 /// Subscription filter for `#d`-tagged NIP-29 relay-authored group state events
 /// (`39000` metadata, `39001` admins, `39002` members, `39003` roles).
-pub fn group_metadata_subscription_filter(group_id: &str) -> Filter {
-    Filter::new()
+pub fn group_metadata_subscription_filter(
+    group_id: &str,
+    relay_pk: Option<PublicKey>,
+) -> Filter {
+    let mut filter = Filter::new()
         .kinds(vec![
             Kind::Custom(KIND_GROUP_METADATA),
             Kind::Custom(KIND_GROUP_ADMINS),
@@ -792,7 +808,11 @@ pub fn group_metadata_subscription_filter(group_id: &str) -> Filter {
             Kind::Custom(KIND_GROUP_ROLES),
         ])
         .identifier(group_id)
-        .limit(0)
+        .limit(0);
+    if let Some(pk) = relay_pk {
+        filter = filter.author(pk);
+    }
+    filter
 }
 
 

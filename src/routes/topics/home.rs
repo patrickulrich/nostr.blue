@@ -205,14 +205,10 @@ pub fn TopicsHome() -> Element {
                     std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
                         stale_check.is_stale(stale_token)
                     })));
-                let close_opts = nostr_sdk::relay::SubscribeAutoCloseOptions::default()
-                    .exit_policy(nostr_sdk::relay::ReqExitPolicy::WaitDurationAfterEOSE(
-                        std::time::Duration::from_secs(300),
-                    ));
                 match subscription_manager::spawn_subscription(
                     client,
                     subscription_manager::SubTarget::Auto(sub_filter),
-                    Some(close_opts),
+                    None,
                     cb_is_stale,
                     on_event,
                 )

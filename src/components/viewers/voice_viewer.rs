@@ -93,11 +93,13 @@ pub fn VoiceViewer(voice_id: String) -> Element {
     });
 
     {
-        let reply_filter = voice_event.read().as_ref().map(|event| {
+        let voice_id = voice_event.read().as_ref().map(|e| e.id);
+        let reply_since = crate::hooks::use_pinned_since(voice_id);
+        let reply_filter = voice_id.map(|id| {
             Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::VoiceMessageReply])
-                .event(event.id)
-                .since(Timestamp::now())
+                .event(id)
+                .since(reply_since)
                 .limit(0)
         });
         use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {

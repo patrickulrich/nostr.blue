@@ -203,10 +203,11 @@ impl WotIndex {
         if allowed_providers.is_empty() {
             return;
         }
-        // Track newest rank per `(target_pubkey, provider_pubkey)` and average
-        // across all trusted providers rather than letting one provider's
-        // timestamp overwrite every other provider.
-        let mut newest_per_provider: HashMap<(String, String), (u64, u8)> = HashMap::new();
+        // Track newest rank per `(target_pubkey, provider_pubkey)` using NIP-01
+        // `(created_at, Reverse(event_id))` tiebreak and average across all
+        // trusted providers rather than letting one provider overwrite others.
+        let mut newest_per_provider: HashMap<(String, String), (u64, nostr::event::EventId, u8)> =
+            HashMap::new();
         for ev in assertions {
             let Some(parsed) = nip85::parse_user_assertion(ev) else {
                 continue;
@@ -218,13 +219,22 @@ impl WotIndex {
                 continue;
             };
             let key = (parsed.target_pubkey, parsed.provider_pubkey);
-            let entry = newest_per_provider.entry(key).or_insert((0, rank));
-            if parsed.created_at >= entry.0 {
-                *entry = (parsed.created_at, rank);
+            match newest_per_provider.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((parsed.created_at, ev.id, rank));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let (cur_ts, cur_id, _) = *o.get();
+                    if parsed.created_at > cur_ts
+                        || (parsed.created_at == cur_ts && ev.id < cur_id)
+                    {
+                        o.insert((parsed.created_at, ev.id, rank));
+                    }
+                }
             }
         }
         let mut sums: HashMap<String, (u32, u32)> = HashMap::new();
-        for ((target, _provider), (_ts, rank)) in newest_per_provider {
+        for ((target, _provider), (_ts, _id, rank)) in newest_per_provider {
             let acc = sums.entry(target).or_insert((0, 0));
             acc.0 += u32::from(rank);
             acc.1 += 1;
@@ -379,6 +389,7 @@ pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
 /// Rebuild the local 2-hop WoT graph, NIP-85 assertions, and follow-authored
 /// NIP-56 reports strictly from the local SDK database (zero relay spam).
 pub async fn refresh_local_wot_from_db() {
+    let session_gen = auth_store::session_generation();
     let Some(my_hex) = auth_store::get_pubkey() else {
         clear_wot_state();
         return;
@@ -448,17 +459,43 @@ pub async fn refresh_local_wot_from_db() {
     let f_providers = Filter::new()
         .author(my_pk)
         .kind(Kind::Custom(KIND_TRUSTED_PROVIDERS))
-        .limit(1);
-    if let Ok(events) = db.query(f_providers.clone()).await
-        && let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
-            providers = nip85::parse_trusted_providers(latest.tags.as_slice());
-        }
-    if providers.is_empty()
+        .limit(5);
+    let mut latest_10040: Option<Event> = db
+        .query(f_providers.clone())
+        .await
+        .ok()
+        .and_then(|events| {
+            events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+        });
+    if latest_10040.is_none()
         && let Ok(events) = nostr_client::fetch(f_providers, nostr_client::FetchProfile::Fast).await
-            && let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
-                providers = nip85::parse_trusted_providers(latest.tags.as_slice());
+    {
+        latest_10040 = events
+            .into_iter()
+            .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)));
+    }
+    if let Some(latest) = latest_10040 {
+        providers = nip85::parse_trusted_providers(latest.tags.as_slice());
+        // Decrypt NIP-44 private kind-10040 provider delegations when present.
+        if !latest.content.trim().is_empty()
+            && let Some(signer) = crate::stores::signer::CURRENT_SIGNER.peek().clone()
+            && let Ok(plaintext) = signer
+                .as_nostr_signer()
+                .nip44_decrypt(&my_pk, &latest.content)
+                .await
+        {
+            let private_tags = nip85::parse_private_kind_10040_tags(&plaintext);
+            for p in nip85::parse_trusted_providers(&private_tags) {
+                if !providers.contains(&p) {
+                    providers.push(p);
+                }
             }
+        }
+    }
     let mut user_assertions = Vec::new();
+    let mut seen_assertion_ids: HashSet<nostr::event::EventId> = HashSet::new();
     let provider_pks: Vec<PublicKey> = providers
         .iter()
         .filter(|p| p.assertion_kind == KIND_USER_ASSERTION)
@@ -470,14 +507,74 @@ pub async fn refresh_local_wot_from_db() {
             .kind(Kind::Custom(KIND_USER_ASSERTION))
             .limit(1000);
         if let Ok(events) = db.query(f_assertions.clone()).await {
-            user_assertions.extend(events);
+            for ev in events {
+                if seen_assertion_ids.insert(ev.id) {
+                    user_assertions.push(ev);
+                }
+            }
         }
-        if user_assertions.is_empty()
-            && let Ok(events) =
+        if user_assertions.is_empty() {
+            // Query provider `relay_hint`s (via guarded GOSSIP ephemeral relays)
+            // alongside `FetchTarget::Auto`.
+            let mut hint_urls: Vec<String> = Vec::new();
+            for p in providers
+                .iter()
+                .filter(|p| p.assertion_kind == KIND_USER_ASSERTION)
+            {
+                if let Some(ref hint) = p.relay_hint {
+                    let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(hint);
+                    if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                        && !hint_urls.contains(&upgraded)
+                    {
+                        hint_urls.push(upgraded);
+                        if hint_urls.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !hint_urls.is_empty() {
+                let ephemeral =
+                    crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                        &client, &hint_urls,
+                    )
+                    .await;
+                let targets: Vec<_> = ephemeral
+                    .connected
+                    .iter()
+                    .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                    .map(|u| (u, vec![f_assertions.clone()]))
+                    .collect();
+                if !targets.is_empty()
+                    && let Ok(events) = nostr_client::fetch_with_client(
+                        &client,
+                        nostr_client::FetchTarget::Targeted(targets),
+                        nostr_client::FetchProfile::Ui,
+                    )
+                    .await
+                {
+                    for ev in events {
+                        if seen_assertion_ids.insert(ev.id) {
+                            user_assertions.push(ev);
+                        }
+                    }
+                }
+                drop(ephemeral);
+            }
+            if let Ok(events) =
                 nostr_client::fetch(f_assertions, nostr_client::FetchProfile::Ui).await
             {
-                user_assertions.extend(events);
+                for ev in events {
+                    if seen_assertion_ids.insert(ev.id) {
+                        user_assertions.push(ev);
+                    }
+                }
             }
+        }
+    }
+
+    if !auth_store::session_current(session_gen) {
+        return;
     }
 
     let mut next = WotIndex {
@@ -550,5 +647,50 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].reporter_pubkey, alice.public_key().to_hex());
         assert_eq!(reports[0].report_type, "spam");
+    }
+
+    #[test]
+    fn ingest_user_assertions_tiebreaks_same_timestamp_by_lowest_event_id() {
+        let provider = Keys::generate();
+        let target = Keys::generate();
+        let ts = nostr::types::Timestamp::from(1_700_000_000);
+
+        let a1 = EventBuilder::new(Kind::Custom(KIND_USER_ASSERTION), "")
+            .custom_created_at(ts)
+            .tags(vec![
+                Tag::identifier(target.public_key().to_hex()),
+                Tag::custom("rank", ["20"]),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        let a2 = EventBuilder::new(Kind::Custom(KIND_USER_ASSERTION), "")
+            .custom_created_at(ts)
+            .tags(vec![
+                Tag::identifier(target.public_key().to_hex()),
+                Tag::custom("rank", ["90"]),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        let expected_rank = if a1.id < a2.id { 20u8 } else { 90u8 };
+
+        let make_idx = || WotIndex {
+            trusted_providers: vec![TrustedProvider {
+                assertion_kind: KIND_USER_ASSERTION,
+                metric_tag: "rank".to_string(),
+                provider_pubkey: provider.public_key().to_hex(),
+                relay_hint: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut idx1 = make_idx();
+        idx1.ingest_user_assertions(&[a1.clone(), a2.clone()]);
+        let mut idx2 = make_idx();
+        idx2.ingest_user_assertions(&[a2, a1]);
+        assert_eq!(
+            idx1.nip85_user_ranks.get(&target.public_key().to_hex()),
+            Some(&expected_rank)
+        );
+        assert_eq!(idx1.nip85_user_ranks, idx2.nip85_user_ranks);
     }
 }

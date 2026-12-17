@@ -268,9 +268,15 @@ pub async fn release_bounty(
     )
     .map_err(|e| format!("Refusing to pay: {}", e))?;
 
-    nwc_store::pay_invoice(invoice)
-        .await
-        .map_err(|e| format!("Payment failed: {}", e))?;
+    match nwc_store::pay_invoice_verified(invoice).await {
+        nwc_store::NwcPayOutcome::Paid { .. } => {}
+        nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+            return Err(format!("Payment status unconfirmed: {}", msg));
+        }
+        nwc_store::NwcPayOutcome::Failed(e) => {
+            return Err(format!("Payment failed: {}", e));
+        }
+    }
 
     // Step 3: Payment succeeded — mark as paid
     let new_event_id = update_bounty_status(

@@ -180,12 +180,14 @@ pub static COMMUNITIES_CACHE: LazyLock<Mutex<LruCache<String, Community>>> =
 pub static POSTS_CACHE: LazyLock<Mutex<LruCache<String, CommunityPost>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(POST_CACHE_SIZE).unwrap())));
 
-/// Approvals cache (keyed by post event_id -> Vec<Approval>)
-pub static APPROVALS_CACHE: LazyLock<Mutex<HashMap<String, Vec<Approval>>>> =
+type CommunityPostKey = (String, String);
+
+/// Approvals cache (keyed by `(community_a_tag, post_event_id)` -> deduplicated `Vec<Approval>`)
+pub static APPROVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Vec<Approval>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Removals cache (keyed by post event_id -> Removal)
-pub static REMOVALS_CACHE: LazyLock<Mutex<HashMap<String, Removal>>> =
+/// Removals cache (keyed by `(community_a_tag, post_event_id)` -> newest valid `Removal`)
+pub static REMOVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Removal>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Approved members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
@@ -372,12 +374,16 @@ pub fn parse_community_post(event: &NostrEvent, community_a_tag: &str) -> Option
     }
     let is_top_level =
         big_a_tag == small_a_tag || event.tags.iter().all(|t| t.kind() != "e");
-    let parent_id = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "e")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string());
+    let parent_id = if is_top_level {
+        None
+    } else {
+        event
+            .tags
+            .iter()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content())
+            .map(|s| s.to_string())
+    };
     let parent_pubkey = if !is_top_level {
         event
             .tags
@@ -478,22 +484,31 @@ pub fn is_community_moderator(moderator_pubkey: &str, community: &Community) -> 
             .any(|m| m.eq_ignore_ascii_case(moderator_pubkey))
 }
 
+/// Parse deduplicated valid pubkeys of the community owner and all moderators.
+pub fn community_moderator_pubkeys(community: &Community) -> Vec<PublicKey> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in std::iter::once(community.pubkey.as_str())
+        .chain(community.moderators.iter().map(String::as_str))
+    {
+        if let Ok(pk) = PublicKey::parse(raw)
+            && seen.insert(pk)
+        {
+            out.push(pk);
+        }
+    }
+    out
+}
+
 /// Whether a moderation event (kind 4550/4551) is bound to `community`.
 ///
-/// The event's `a` tag names the community it was issued in. The moderation
-/// caches are keyed by post id and a post can live in several communities,
-/// so a decision taken in one community must not leak into another: when the
-/// event names a community, it must equal the one being viewed. The
-/// comparison is exact (the `d` part of a coordinate is case-sensitive). An
-/// event without an `a` tag is tolerated and judged by its sender alone.
+/// Per NIP-72, moderation events MUST carry an `a` tag naming the community
+/// coordinate; events omitting `a` or naming a different community are rejected.
 pub fn moderation_event_targets_community(
     issued_in: Option<&str>,
     community: &Community,
 ) -> bool {
-    match issued_in {
-        Some(a_tag) => a_tag == community.a_tag,
-        None => true,
-    }
+    matches!(issued_in, Some(a_tag) if a_tag == community.a_tag)
 }
 
 /// Whether a cached removal may hide a post in `community`. It must come
@@ -595,6 +610,49 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
     UserRole::Visitor
 }
 
+/// Cache a validated NIP-72 removal for `(community.a_tag, post_id)`.
+///
+/// Untrusted or cross-community removals are dropped immediately, and among
+/// valid removals the newest `(removed_at, Reverse(event_id))` wins so an older
+/// or forged removal can never overwrite a moderator's active removal.
+pub(super) fn cache_validated_removal(
+    removals_cache: &mut HashMap<(String, String), Removal>,
+    community: &Community,
+    post_id: String,
+    removal: Removal,
+) {
+    if !removal_applies_to_community(&removal, community) {
+        return;
+    }
+    let key = (community.a_tag.clone(), post_id);
+    let replace = removals_cache.get(&key).is_none_or(|cur| {
+        removal.removed_at > cur.removed_at
+            || (removal.removed_at == cur.removed_at && removal.event_id < cur.event_id)
+    });
+    if replace {
+        removals_cache.insert(key, removal);
+    }
+}
+
+/// Cache a validated NIP-72 approval for `(community.a_tag, post_id)`,
+/// deduplicating by `approval.event_id`.
+pub(super) fn cache_validated_approval(
+    approvals_cache: &mut HashMap<(String, String), Vec<Approval>>,
+    community: &Community,
+    post_id: String,
+    approval: Approval,
+) {
+    if !approval_applies_to_community(&approval, community) {
+        return;
+    }
+    let entry = approvals_cache
+        .entry((community.a_tag.clone(), post_id))
+        .or_default();
+    if !entry.iter().any(|existing| existing.event_id == approval.event_id) {
+        entry.push(approval);
+    }
+}
+
 /// Check if a post should be auto-approved based on author's role
 ///
 /// Cached approvals (kind 4550) and removals (kind 4551) are relay data and
@@ -603,23 +661,44 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
 /// [`removal_applies_to_community`] / [`approval_applies_to_community`]).
 pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> ApprovalStatus {
     let role = get_user_role(&post.pubkey, community);
+    let cache_key = (community.a_tag.clone(), post.id.clone());
     match role {
         UserRole::Owner => ApprovalStatus::AutoApproved(AutoApprovalReason::Owner),
-        UserRole::Moderator => ApprovalStatus::AutoApproved(AutoApprovalReason::Moderator),
+        UserRole::Moderator => {
+            // Allow the community owner to explicitly remove even a moderator's post.
+            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(removal) = removals.get(&cache_key).filter(|removal| {
+                removal_applies_to_community(removal, community)
+                    && community
+                        .pubkey
+                        .eq_ignore_ascii_case(&removal.moderator_pubkey)
+            }) {
+                return ApprovalStatus::Removed(removal.clone());
+            }
+            ApprovalStatus::AutoApproved(AutoApprovalReason::Moderator)
+        }
         UserRole::ApprovedMember => {
+            // Explicit moderator removal always overrides ApprovedMember auto-approval.
+            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(removal) = removals
+                .get(&cache_key)
+                .filter(|removal| removal_applies_to_community(removal, community))
+            {
+                return ApprovalStatus::Removed(removal.clone());
+            }
             ApprovalStatus::AutoApproved(AutoApprovalReason::ApprovedMember)
         }
         UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals
-                .get(&post.id)
+                .get(&cache_key)
                 .filter(|removal| removal_applies_to_community(removal, community))
             {
                 return ApprovalStatus::Removed(removal.clone());
             }
             drop(removals);
             let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(post_approvals) = approvals.get(&post.id) {
+            if let Some(post_approvals) = approvals.get(&cache_key) {
                 let valid_approvals: Vec<_> = post_approvals
                     .iter()
                     .filter(|a| approval_applies_to_community(a, community))
@@ -787,6 +866,23 @@ pub fn posts_filter_by_community(
     filter
 }
 
+/// Build filter for legacy community posts that only carry lowercase `a` tags
+/// (NIP-72 kind-1 posts and older kind-1111 posts published without uppercase `A`).
+pub fn legacy_posts_filter_by_community(
+    community_a_tag: &str,
+    limit: usize,
+    until: Option<u64>,
+) -> Filter {
+    let mut filter = Filter::new()
+        .kinds(vec![Kind::Comment, Kind::TextNote])
+        .custom_tag(SingleLetterTag::from_char('a').unwrap(), community_a_tag)
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    filter
+}
+
 /// Build filter for top-level posts only (where k tag is "34550")
 pub fn top_level_posts_filter(community_a_tag: &str, limit: usize) -> Filter {
     Filter::new()
@@ -805,19 +901,32 @@ pub fn replies_filter(parent_event_id: &str, community_a_tag: &str, limit: usize
         .limit(limit)
 }
 
-/// Build filter for approval events (kind 4550)
-pub fn approvals_filter_by_community(community_a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
+/// Build filter for approval events (kind 4550), scoped strictly to community
+/// owner + moderator pubkeys so untrusted spammers cannot crowd out real
+/// moderation decisions under relay limits.
+pub fn approvals_filter_by_community(community: &Community, limit: usize) -> Filter {
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_APPROVAL))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), community_a_tag)
-        .limit(limit)
+        .custom_tag(SingleLetterTag::from_char('a').unwrap(), &community.a_tag)
+        .limit(limit);
+    let mods = community_moderator_pubkeys(community);
+    if !mods.is_empty() {
+        filter = filter.authors(mods);
+    }
+    filter
 }
 
-/// Build filter for removal events (kind 4551)
-pub fn removals_filter_by_community(community_a_tag: &str) -> Filter {
-    Filter::new()
+/// Build filter for removal events (kind 4551), scoped strictly to community
+/// owner + moderator pubkeys.
+pub fn removals_filter_by_community(community: &Community) -> Filter {
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_REMOVAL))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), community_a_tag)
+        .custom_tag(SingleLetterTag::from_char('a').unwrap(), &community.a_tag);
+    let mods = community_moderator_pubkeys(community);
+    if !mods.is_empty() {
+        filter = filter.authors(mods);
+    }
+    filter
 }
 
 /// Build filter for approved members list (kind 34551)
@@ -1013,21 +1122,47 @@ mod tests {
     }
 
     #[test]
-    fn unbound_moderation_events_are_judged_by_sender() {
+    fn unbound_moderation_events_are_rejected() {
         let owner = nostr::key::Keys::generate();
         let viewed = make_community(&owner, &[]);
         let stranger = nostr::key::Keys::generate();
-        // No `a` tag from the owner: tolerated.
+        // Per NIP-72, moderation events without an `a` tag binding them to this
+        // community must be rejected even if authored by the owner.
         let event = moderation_event(KIND_REMOVAL, &owner, None);
         let (_, unbound) = parse_removal_event(&event).unwrap();
-        assert!(removal_applies_to_community(&unbound, &viewed));
-        // No `a` tag from a stranger: still ignored.
+        assert!(!removal_applies_to_community(&unbound, &viewed));
+        let event = moderation_event(KIND_APPROVAL, &owner, None);
+        let (_, unbound_app) = parse_approval_event(&event).unwrap();
+        assert!(!approval_applies_to_community(&unbound_app, &viewed));
+        // Stranger without `a` tag is also rejected.
         let event = moderation_event(KIND_REMOVAL, &stranger, None);
         let (_, forged) = parse_removal_event(&event).unwrap();
         assert!(!removal_applies_to_community(&forged, &viewed));
-        let event = moderation_event(KIND_APPROVAL, &stranger, None);
-        let (_, forged) = parse_approval_event(&event).unwrap();
-        assert!(!approval_applies_to_community(&forged, &viewed));
+    }
+
+    #[test]
+    fn forged_removal_cannot_overwrite_moderator_removal_and_cache_is_community_scoped() {
+        let owner = nostr::key::Keys::generate();
+        let attacker = nostr::key::Keys::generate();
+        let comm_a = make_community(&owner, &[]);
+        let mut comm_b = make_community(&owner, &[]);
+        comm_b.d_tag = "other".to_string();
+        comm_b.a_tag = format!("34550:{}:other", owner.public_key().to_hex());
+
+        let mut cache = HashMap::new();
+        let legit_ev = moderation_event(KIND_REMOVAL, &owner, Some(&comm_a.a_tag));
+        let (post_id, legit) = parse_removal_event(&legit_ev).unwrap();
+        cache_validated_removal(&mut cache, &comm_a, post_id.clone(), legit.clone());
+
+        // Forged removal from attacker must not overwrite the legitimate entry.
+        let forged_ev = moderation_event(KIND_REMOVAL, &attacker, Some(&comm_a.a_tag));
+        let (_, forged) = parse_removal_event(&forged_ev).unwrap();
+        cache_validated_removal(&mut cache, &comm_a, post_id.clone(), forged);
+
+        let stored = cache.get(&(comm_a.a_tag.clone(), post_id.clone())).unwrap();
+        assert_eq!(stored.event_id, legit.event_id);
+        // Cross-community isolation: comm_b has no removal for the same post_id.
+        assert!(!cache.contains_key(&(comm_b.a_tag.clone(), post_id)));
     }
 
     #[test]

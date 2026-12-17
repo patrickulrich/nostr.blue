@@ -156,11 +156,38 @@ pub(crate) fn build_reply_event_builder(
         }
 
         let parent_target = apply_hint(CommentTarget::from(target_event), relay_url.as_ref());
+        // For depth-2+ replies on addressable events where `root` was not passed explicitly,
+        // `nostr::nips::nip22::extract_root` checks `E` before `A` and drops `A`.
+        // Extract uppercase `A` (Coordinate) first AND carry forward any uppercase `E` tag so
+        // both `A` and `E` survive depth 2+.
+        let mut inherited_upper_e: Option<Tag> = None;
         let root_target: CommentTarget<'_> = if let Some(root_ev) = root {
             apply_hint(CommentTarget::from(root_ev), relay_url.as_ref())
         } else if target_event.kind == Kind::Comment {
-            nostr::nips::nip22::extract_root(target_event)
-                .unwrap_or_else(|| apply_hint(CommentTarget::from(target_event), relay_url.as_ref()))
+            let upper_coord = target_event.tags.iter().find_map(|t| {
+                match Nip22Tag::try_from(t) {
+                    Ok(Nip22Tag::Coordinate {
+                        coordinate,
+                        relay_hint,
+                        uppercase: true,
+                    }) => Some((coordinate, relay_hint)),
+                    _ => None,
+                }
+            });
+            inherited_upper_e = target_event.tags.iter().find_map(|t| {
+                match Nip22Tag::try_from(t) {
+                    Ok(Nip22Tag::Event {
+                        uppercase: true, ..
+                    }) => Some(t.clone()),
+                    _ => None,
+                }
+            });
+            if let Some((coord, hint)) = upper_coord {
+                CommentTarget::coordinate(Cow::Owned(coord), hint.map(Cow::Owned))
+            } else {
+                nostr::nips::nip22::extract_root(target_event)
+                    .unwrap_or_else(|| apply_hint(CommentTarget::from(target_event), relay_url.as_ref()))
+            }
         } else {
             apply_hint(CommentTarget::from(target_event), relay_url.as_ref())
         };
@@ -182,6 +209,10 @@ pub(crate) fn build_reply_event_builder(
                 public_key: Some(effective_root.pubkey),
                 uppercase: true,
             }));
+        } else if let Some(upper_e_tag) = inherited_upper_e
+            && !tags.iter().any(|t| t.kind() == "E")
+        {
+            tags.push(upper_e_tag);
         }
         if target_event.coordinate().is_some()
             && !tags.iter().any(|t| t.kind() == "e")
@@ -559,6 +590,57 @@ mod tests {
             .iter()
             .find(|t| t.kind() == "e")
             .and_then(|t| t.content());
+        assert_eq!(upper_e, Some(article.id.to_hex().as_str()));
+        assert_eq!(lower_e, Some(parent_comment.id.to_hex().as_str()));
+    }
+
+    #[test]
+    fn nip22_depth2_comment_without_explicit_root_preserves_both_a_and_e() {
+        let article_author = Keys::generate();
+        let comment_author = Keys::generate();
+        let reply_author = Keys::generate();
+
+        let article = EventBuilder::new(Kind::LongFormTextNote, "article body")
+            .tag(Tag::identifier("depth2-slug"))
+            .finalize(&article_author)
+            .unwrap();
+        let parent_comment = build_reply_event_builder(
+            "top-level comment".to_string(),
+            &article,
+            None,
+            None,
+        )
+        .finalize(&comment_author)
+        .unwrap();
+
+        // Depth-2 reply when caller passes `root = None` (e.g. replying from notification or feed).
+        let depth2 = build_reply_event_builder(
+            "depth-2 reply".to_string(),
+            &parent_comment,
+            None,
+            None,
+        )
+        .finalize(&reply_author)
+        .unwrap();
+
+        assert_eq!(depth2.kind, Kind::Comment);
+        let expected_coord = format!("30023:{}:depth2-slug", article_author.public_key().to_hex());
+        let upper_a = depth2
+            .tags
+            .iter()
+            .find(|t| t.kind() == "A")
+            .and_then(|t| t.content());
+        let upper_e = depth2
+            .tags
+            .iter()
+            .find(|t| t.kind() == "E")
+            .and_then(|t| t.content());
+        let lower_e = depth2
+            .tags
+            .iter()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content());
+        assert_eq!(upper_a, Some(expected_coord.as_str()));
         assert_eq!(upper_e, Some(article.id.to_hex().as_str()));
         assert_eq!(lower_e, Some(parent_comment.id.to_hex().as_str()));
     }

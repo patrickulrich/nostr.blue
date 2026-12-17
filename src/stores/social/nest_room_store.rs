@@ -147,12 +147,22 @@ static LEVEL_POLL_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global
 /// Replace the whole state with defaults and cancel all background tasks.
 /// Called when the viewer unmounts (`use_drop`) or when switching rooms.
 pub fn reset() {
+    let active_pid = NEST_ROOM.peek().publisher_id.clone();
+    let was_joined = NEST_ROOM.peek().is_joined;
     for task_sig in [&HEARTBEAT_TASK, &CLIFF_TASK, &JWT_REFRESH_TASK, &LEVEL_POLL_TASK] {
         if let Some(t) = task_sig.write().take() {
             t.cancel();
         }
     }
     *NEST_ROOM.write() = NestRoomState::default();
+    if was_joined
+        && !active_pid.is_empty()
+        && dioxus_core::Runtime::try_current().is_some()
+    {
+        crate::platform::spawn::spawn_forever_catch_unwind("nest_reset_leave", async move {
+            let _ = crate::services::nests_audio::room::leave_room(&active_pid).await;
+        });
+    }
 }
 
 /// Initialize state for a new room. Wipes whatever was there before.
@@ -197,7 +207,17 @@ pub fn ensure_initialized_for(naddr: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 pub fn set_space(s: Option<MeetingSpace>) {
-    *NEST_ROOM.resolve().space().write() = s;
+    let mut slot = NEST_ROOM.resolve().space();
+    let mut guard = slot.write();
+    if let (Some(existing), Some(incoming)) = (guard.as_ref(), s.as_ref())
+        && existing.coordinate == incoming.coordinate
+        && (incoming.created_at < existing.created_at
+            || (incoming.created_at == existing.created_at
+                && incoming.event_id >= existing.event_id))
+    {
+        return;
+    }
+    *guard = s;
 }
 
 /// Replace the effective relay set for the active room. Computed by
@@ -278,18 +298,24 @@ pub fn upsert_participant(p: RoomPresence) {
     // the participant list.
     let pubkey = p.pubkey.clone();
     let hand_raised = p.hand_raised;
-    {
+    let updated = {
         let mut binding = NEST_ROOM.resolve().participants();
         let mut list = binding.write();
         if let Some(idx) = list.iter().position(|x| x.pubkey == pubkey) {
-            list[idx] = p;
+            if p.created_at < list[idx].created_at {
+                false
+            } else {
+                list[idx] = p;
+                true
+            }
         } else {
             list.push(p);
+            true
         }
-    }
+    };
     // A denied user who lowers their hand (or leaves) clears the local
     // denial so a future re-raise surfaces in the SpeakerQueue again.
-    if !hand_raised {
+    if updated && !hand_raised {
         NEST_ROOM.resolve().denied_hands().write().remove(&pubkey);
     }
 }

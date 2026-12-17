@@ -21,7 +21,6 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use mostro_core::order::{Kind as MostroKind, SmallOrder, Status as MostroStatus};
 use nostr::prelude::*;
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -355,9 +354,6 @@ pub fn MostroCreateOrder() -> Element {
                 .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
                 .collect();
             let sub_filter = mostro::active_trade_filter(&[trade_keys.public_key()]);
-            let auto_close = SubscribeAutoCloseOptions::default()
-                .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(1))
-                .timeout(Some(Duration::from_secs(20)));
             let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
                 .iter()
                 .map(|url| (url.clone(), vec![sub_filter.clone()]))
@@ -365,7 +361,7 @@ pub fn MostroCreateOrder() -> Element {
             let mut reply_watch = match ReqWatcher::open(
                 client.clone(),
                 SubTarget::Targeted(sub_targets),
-                Some(auto_close),
+                None,
                 "mostro create_order",
             )
             .await

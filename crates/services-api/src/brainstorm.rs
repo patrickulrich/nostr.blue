@@ -1088,7 +1088,7 @@ mod tests {
 
     #[test]
     fn cmp_rank_desc_handles_nan_and_sorts_descending() {
-        let mut items = vec![
+        let mut items = [
             RankedPubkey {
                 pubkey: "b".repeat(64),
                 rank: f64::NAN,

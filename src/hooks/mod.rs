@@ -1,7 +1,7 @@
 pub mod use_comment_thread;
 pub use use_comment_thread::{use_comment_thread, CommentThread};
 pub mod use_content_filter;
-pub use use_content_filter::{use_content_filter, HiddenReason};
+pub use use_content_filter::{use_content_filter, use_content_filter_with_reposter, HiddenReason};
 #[cfg(feature = "cashu")]
 pub mod use_selected_mint;
 #[cfg(feature = "cashu")]
@@ -65,8 +65,8 @@ pub use use_mute_block_cache::use_mute_block_cache;
 pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState, UseReaction};
 #[allow(unused_imports)]
 pub use use_relay_subscription::{
-    use_relay_subscription, use_relay_subscription_opts, use_relay_subscription_to,
-    use_relay_subscription_to_holder,
+    use_pinned_since, use_relay_subscription, use_relay_subscription_opts,
+    use_relay_subscription_to, use_relay_subscription_to_holder,
 };
 #[allow(unused_imports)]
 pub use use_unsaved_changes::{

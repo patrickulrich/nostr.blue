@@ -79,11 +79,12 @@ pub fn parse_dm_relay_list(event: &nostr::event::Event) -> Vec<String> {
     }
     dm_relays
 }
-/// Fetch relay list (kind 10002) and DM relay list (kind 10050) for a user
+/// Fetch relay list (kind 10002) and DM relay list (kind 10050) for a user.
 ///
-/// # Arguments
-/// * `pubkey` - The public key of the user to fetch relay lists for
-/// * `client` - The Nostr client instance
+/// Queries connected READ relays AND DISCOVERY-only indexer relays in parallel
+/// (merging the union per kind by `(created_at, Reverse(id))`), because newly
+/// logged-in users whose NIP-65/10050 events are not on bootstrap defaults
+/// still publish them to indexers (`purplepag.es`, `indexer.coracle.social`, …).
 pub async fn fetch_relay_list(
     pubkey: PublicKey,
     client: Arc<Client>,
@@ -97,71 +98,107 @@ pub async fn fetch_relay_list(
         .author(pubkey)
         .kind(Kind::from(10050))
         .limit(1);
+    let indexer_filter = Filter::new()
+        .author(pubkey)
+        .kinds([Kind::RelayList, Kind::from(10050)])
+        .limit(10);
     let client_10002 = client.clone();
     let client_10050 = client.clone();
-    let (result_10002, result_10050) = tokio::join!(
+    let client_indexers = client.clone();
+    let (result_10002, result_10050, result_indexers) = tokio::join!(
         client_10002
             .fetch_events(filter_10002)
             .timeout(Duration::from_secs(5)),
         client_10050
             .fetch_events(filter_10050)
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5)),
+        super::indexers::fetch_events_from_indexers(
+            &client_indexers,
+            indexer_filter,
+            Duration::from_secs(5),
+        )
     );
-    let mut relays = Vec::new();
-    let mut dm_relays = Vec::new();
-    let mut updated_at = 0u64;
-    let mut dm_relays_updated_at = 0u64;
+
+    let mut events_10002: Vec<nostr::event::Event> = Vec::new();
+    let mut events_10050: Vec<nostr::event::Event> = Vec::new();
+
     match result_10002 {
         Ok(events) => {
-            let event_count = events.len();
-            log::info!("Received {} kind 10002 events", event_count);
-            if let Some(event) = events
-                .into_iter()
-                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
-            {
-                log::info!("Parsing kind 10002 event with {} tags", event.tags.len());
-                relays = parse_relay_list_event(&event);
-                updated_at = event.created_at.as_secs();
-                log::info!("Parsed {} general relays from kind 10002", relays.len());
-                for relay in &relays {
-                    log::debug!(
-                        "  - {} (read: {}, write: {})",
-                        relay.url,
-                        relay.read,
-                        relay.write
-                    );
-                }
-            } else {
-                log::warn!("No kind 10002 events found for user");
-            }
+            log::info!("Received {} kind 10002 events from READ relays", events.len());
+            events_10002.extend(events);
         }
         Err(e) => {
-            log::error!("Failed to fetch kind 10002: {}", e);
+            log::warn!("Failed to fetch kind 10002 from READ relays: {}", e);
         }
     }
     match result_10050 {
         Ok(events) => {
-            let event_count = events.len();
-            log::info!("Received {} kind 10050 events", event_count);
-            if let Some(event) = events
-                .into_iter()
-                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
-            {
-                log::info!("Parsing kind 10050 event with {} tags", event.tags.len());
-                dm_relays = parse_dm_relay_list(&event);
-                dm_relays_updated_at = event.created_at.as_secs();
-                log::info!("Parsed {} DM relays from kind 10050", dm_relays.len());
-                for relay in &dm_relays {
-                    log::debug!("  - {}", relay);
+            log::info!("Received {} kind 10050 events from READ relays", events.len());
+            events_10050.extend(events);
+        }
+        Err(e) => {
+            log::warn!("Failed to fetch kind 10050 from READ relays: {}", e);
+        }
+    }
+    match result_indexers {
+        Ok(events) => {
+            log::info!(
+                "Received {} relay-list events from indexers",
+                events.len()
+            );
+            for ev in events {
+                if ev.kind == Kind::RelayList {
+                    events_10002.push(ev);
+                } else if ev.kind == Kind::from(10050) {
+                    events_10050.push(ev);
                 }
-            } else {
-                log::warn!("No kind 10050 events found for user");
             }
         }
         Err(e) => {
-            log::error!("Failed to fetch kind 10050: {}", e);
+            log::debug!("Indexer fetch for kind 10002/10050 unavailable: {}", e);
         }
     }
+
+    let mut relays = Vec::new();
+    let mut dm_relays = Vec::new();
+    let mut updated_at = 0u64;
+    let mut dm_relays_updated_at = 0u64;
+
+    if let Some(event) = events_10002
+        .into_iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
+        log::info!("Parsing kind 10002 event with {} tags", event.tags.len());
+        relays = parse_relay_list_event(&event);
+        updated_at = event.created_at.as_secs();
+        log::info!("Parsed {} general relays from kind 10002", relays.len());
+        for relay in &relays {
+            log::debug!(
+                "  - {} (read: {}, write: {})",
+                relay.url,
+                relay.read,
+                relay.write
+            );
+        }
+    } else {
+        log::warn!("No kind 10002 events found for user");
+    }
+
+    if let Some(event) = events_10050
+        .into_iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
+        log::info!("Parsing kind 10050 event with {} tags", event.tags.len());
+        dm_relays = parse_dm_relay_list(&event);
+        dm_relays_updated_at = event.created_at.as_secs();
+        log::info!("Parsed {} DM relays from kind 10050", dm_relays.len());
+        for relay in &dm_relays {
+            log::debug!("  - {}", relay);
+        }
+    } else {
+        log::warn!("No kind 10050 events found for user");
+    }
+
     if relays.is_empty() && dm_relays.is_empty() {
         return Err("No relay lists found".to_string());
     }

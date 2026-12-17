@@ -25,6 +25,22 @@ pub fn target_matches(event: &web_sys::Event, selector: &str) -> bool {
         .is_some()
 }
 
+/// A `document::eval` script that smoothly centers the element with `element_id`
+/// in the viewport (no-op if the element is not mounted).
+pub fn scroll_into_view_script(element_id: &str) -> String {
+    let element_id = crate::editor_dom::js_string_literal(element_id);
+    format!(
+        r#"
+        (function() {{
+            var el = document.getElementById({element_id});
+            if (el && el.scrollIntoView) {{
+                el.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+            }}
+        }})();
+        "#
+    )
+}
+
 /// A `document::eval` script that draws the current frame of the video
 /// element `element_id` to a canvas and returns it as a JPEG data URL —
 /// `null` when there is no such element or it has no frame yet.

@@ -295,20 +295,29 @@ impl RelayCursors {
             .and_then(|m| m.get(relay_url).copied())
     }
 
-    /// Return the minimum EOSE timestamp across `connected_read_relays` for
-    /// `holder_id` (useful for a shared `since` filter). Ignores disconnected
-    /// relays so an offline relay never pulls `since` backward.
+    /// Return the minimum EOSE timestamp across `target_relays` for `holder_id`
+    /// (useful for a shared `since` filter). Returns `None` if `target_relays`
+    /// is empty OR if ANY target relay does not yet have a recorded EOSE cursor
+    /// for `holder_id` — preventing a newly added/reconnected relay from being
+    /// starved of backlog by other relays' newer cursors.
     pub fn min_since_for_connected(
         &self,
         holder_id: &str,
-        connected_read_relays: &HashSet<RelayUrl>,
+        target_relays: &HashSet<RelayUrl>,
     ) -> Option<u64> {
+        if target_relays.is_empty() {
+            return None;
+        }
         let relays = self.holders.get(holder_id)?;
-        relays
-            .iter()
-            .filter(|(url, _)| connected_read_relays.contains(*url))
-            .map(|(_, &ts)| ts)
-            .min()
+        let mut min_ts: Option<u64> = None;
+        for url in target_relays {
+            let ts = *relays.get(url)?;
+            min_ts = Some(match min_ts {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        }
+        min_ts
     }
 
     /// Remove cursors for any relay not present in `connected`.
@@ -384,9 +393,11 @@ pub fn record_subscription_eose(
     }
 }
 
-/// Record a monotonic EOSE timestamp for `(holder_id, relay_url)`.
+/// Record a monotonic EOSE timestamp for `(holder_id, relay_url)` and confirm
+/// any pending un-cursored backfill keys for that `(holder_id, relay_url)`.
 #[allow(dead_code)]
 pub fn record_holder_eose(holder_id: &str, relay_url: RelayUrl, ts_secs: u64) {
+    crate::stores::sub_assembler::confirm_eose_backfill(holder_id, &relay_url);
     RELAY_CURSORS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -414,23 +425,32 @@ pub fn holder_min_since(
         .min_since_for_connected(holder_id, connected_read_relays)
 }
 
+/// Query the minimum EOSE cursor for `holder_id` across an explicit set of
+/// `target_relays`. Returns `None` when `target_relays` is empty or any target
+/// relay lacks a recorded EOSE cursor for `holder_id`.
+pub fn holder_since_for_relays(
+    holder_id: &str,
+    target_relays: &HashSet<RelayUrl>,
+) -> Option<u64> {
+    holder_min_since(holder_id, target_relays)
+}
+
 /// Query the minimum EOSE cursor for `holder_id` across all currently connected
-/// pool members of `client` (`.all()` so GOSSIP / DM / specialty relays count).
-pub async fn holder_since_for_client(
+/// `READ`-capable pool relays of `client`. Uses `with_capabilities(READ)` so
+/// unrelated `GOSSIP` / `DISCOVERY` / DM relays never poison `home` or
+/// `notifications` cursors.
+pub async fn holder_since_for_read_relays(
     holder_id: &str,
     client: &nostr_sdk::client::Client,
 ) -> Option<u64> {
     let connected: HashSet<RelayUrl> = client
         .relays()
-        .all()
+        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
         .await
         .into_iter()
         .filter(|(_, r)| r.status().is_connected())
         .map(|(url, _)| url)
         .collect();
-    if connected.is_empty() {
-        return None;
-    }
     holder_min_since(holder_id, &connected)
 }
 
@@ -512,6 +532,14 @@ mod tests {
         assert_eq!(
             cursors.min_since_for_connected("home:following", &both),
             Some(1_000)
+        );
+        // Any newly connected target relay without a cursor forces `None` so
+        // it is never starved of backlog by other relays' newer cursors.
+        let r3 = RelayUrl::parse("wss://relay3.example").unwrap();
+        let with_new: HashSet<RelayUrl> = HashSet::from([r1.clone(), r2.clone(), r3]);
+        assert_eq!(
+            cursors.min_since_for_connected("home:following", &with_new),
+            None
         );
 
         // Disconnecting r1 prunes it from every holder (and drops empty holder "dm:alice").

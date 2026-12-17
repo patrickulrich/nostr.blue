@@ -126,6 +126,7 @@ fn extract_playable_streaming_url(event: &NostrEvent) -> Option<String> {
 }
 #[component]
 pub fn LiveStreamCard(event: NostrEvent) -> Element {
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let stream_meta = match parse_live_stream_event(&event) {
         Some(meta) => meta,
         None => {
@@ -170,6 +171,9 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
     let author_picture = author_metadata
         .as_ref()
         .and_then(|m| m.picture.as_ref().map(|u| u.to_string()));
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "border-b border-border hover:bg-accent/5 transition",
             div { class: "p-4 flex items-center gap-3",

@@ -227,12 +227,22 @@ pub async fn fetch_personal_calendar_events() -> StdResult<Vec<UnifiedEvent>, St
     }
     if let Ok(rsvp_events) = rsvps_result {
         log::info!("[calendar_store] Found {} RSVPs", rsvp_events.len());
-        let rsvp_coords: Vec<String> = rsvp_events
-            .iter()
-            .filter_map(|e| parse_calendar_rsvp(e).ok())
+        // Resolve the latest RSVP per event coordinate BEFORE checking Accepted so
+        // declining an event overrides an older Accepted RSVP from another relay/d-tag.
+        let latest_rsvps = super::dedupe_rsvps_by_coordinate(
+            rsvp_events
+                .iter()
+                .filter_map(|e| parse_calendar_rsvp(e).ok())
+                .collect(),
+        );
+        for rsvp in &latest_rsvps {
+            cache_my_rsvp(rsvp.clone());
+        }
+        let rsvp_coords: Vec<String> = latest_rsvps
+            .into_iter()
             .filter(|rsvp| matches!(rsvp.status, RsvpStatus::Accepted))
             .filter_map(|rsvp| {
-                let coord = rsvp.event_coordinate.clone();
+                let coord = rsvp.event_coordinate;
                 if !coord.is_empty() && seen_coords.insert(coord.clone()) {
                     Some(coord)
                 } else {
@@ -287,10 +297,12 @@ pub async fn fetch_event_rsvps(event_coordinate: &str) -> StdResult<Vec<Calendar
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    let rsvps: Vec<CalendarRsvp> = events
-        .iter()
-        .filter_map(|e| parse_calendar_rsvp(e).ok())
-        .collect();
+    let rsvps = super::dedupe_rsvps_by_pubkey(
+        events
+            .iter()
+            .filter_map(|e| parse_calendar_rsvp(e).ok())
+            .collect(),
+    );
     cache_rsvps(event_coordinate, rsvps.clone());
     Ok(rsvps)
 }
@@ -489,10 +501,12 @@ pub async fn fetch_my_rsvps(pubkey: &str) -> StdResult<Vec<CalendarRsvp>, String
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
-    let rsvps: Vec<CalendarRsvp> = events
-        .iter()
-        .filter_map(|e| parse_calendar_rsvp(e).ok())
-        .collect();
+    let rsvps = super::dedupe_rsvps_by_coordinate(
+        events
+            .iter()
+            .filter_map(|e| parse_calendar_rsvp(e).ok())
+            .collect(),
+    );
     for rsvp in &rsvps {
         cache_my_rsvp(rsvp.clone());
     }

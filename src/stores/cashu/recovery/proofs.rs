@@ -606,10 +606,10 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
         let tokens = data.read();
         tokens
             .iter()
-            // Only proofs backed by a real NIP-60 event_id count as synced;
-            // proofs hydrated from CDK localstore with an empty event_id must
-            // still be published to NIP-60.
-            .filter(|t| !t.event_id.is_empty())
+            // Only proofs backed by a real 64-hex NIP-60 event_id count as synced;
+            // proofs hydrated from CDK localstore (`""`) or unpublished local
+            // placeholders (`pending_*` / `local-*`) must still be published.
+            .filter(|t| super::super::events::is_published_nip60_event_id(&t.event_id))
             .flat_map(|t| {
                 t.proofs.iter().filter_map(|p| {
                     hash_to_curve(p.secret.as_bytes())

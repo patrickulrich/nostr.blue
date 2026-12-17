@@ -7,7 +7,7 @@
 //! from JNI threads.
 
 use jni::objects::JString;
-use jni::sys::{jboolean, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use std::sync::LazyLock;
 use tokio::sync::watch;
 
@@ -151,4 +151,27 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNotificationRoute
             let _ = NOTIFICATION_ROUTE_WATCH.0.send(Some(clean));
         }
     }
+}
+
+/// Called from `MainActivity.onTrimMemory(level)` on the Android UI thread.
+/// Maps Android's `ComponentCallbacks2::TRIM_MEMORY_*` constants onto
+/// runtime-free [`crate::memory_pressure`] levels so the Dioxus runtime task
+/// can trim caches safely on the UI runtime thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyTrimMemory(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    android_level: jint,
+) {
+    // ComponentCallbacks2 constants:
+    // TRIM_MEMORY_RUNNING_MODERATE = 5, RUNNING_LOW = 10, RUNNING_CRITICAL = 15,
+    // TRIM_MEMORY_UI_HIDDEN = 20, BACKGROUND = 40, MODERATE = 60, COMPLETE = 80.
+    let level = if android_level == 15 || android_level >= 60 {
+        crate::memory_pressure::TRIM_CRITICAL
+    } else if android_level >= 10 {
+        crate::memory_pressure::TRIM_MODERATE
+    } else {
+        crate::memory_pressure::TRIM_NONE
+    };
+    crate::memory_pressure::notify_memory_pressure(level);
 }

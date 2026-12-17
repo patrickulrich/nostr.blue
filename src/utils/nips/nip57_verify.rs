@@ -39,9 +39,28 @@ pub struct ZapExpectation<'a> {
     pub target_event: Option<&'a EventId>,
     /// The profile the zap request must reference with its `p` tag.
     pub target_pubkey: Option<&'a PublicKey>,
+    /// The set of allowed recipient pubkeys (event author plus any NIP-57
+    /// `zap` split recipients). When `Some`, fails closed if empty or if the
+    /// zap request's `p` tag is not in the slice.
+    pub allowed_recipients: Option<&'a [PublicKey]>,
     /// The addressable coordinate (`kind:pubkey:d`) the zap request must
     /// reference with an `a` tag.
     pub target_coordinate: Option<&'a str>,
+}
+
+/// Compute the deduplicated set of allowed NIP-57 zap recipients for `event`:
+/// always includes `event.pubkey` plus any valid pubkeys declared in NIP-57
+/// `["zap", pubkey, relay, weight]` split tags.
+pub fn allowed_zap_recipients(event: &Event) -> Vec<PublicKey> {
+    let mut recipients = vec![event.pubkey];
+    for split in nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()) {
+        if let Ok(pk) = PublicKey::parse(&split.pubkey_hex)
+            && !recipients.contains(&pk)
+        {
+            recipients.push(pk);
+        }
+    }
+    recipients
 }
 
 /// A receipt that passed every check.
@@ -188,6 +207,11 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
         && recipient != *target {
             return Err(ZapError::TargetMismatch);
         }
+    if let Some(allowed) = expected.allowed_recipients
+        && (allowed.is_empty() || !allowed.contains(&recipient))
+    {
+        return Err(ZapError::TargetMismatch);
+    }
 
     match cached_lnurl_pubkey(&recipient) {
         LnurlPubkeyLookup::Known(Some(provider)) => {
@@ -367,6 +391,7 @@ mod tests {
         ZapExpectation {
             target_event: Some(&fx.note),
             target_pubkey: Some(&fx.recipient),
+            allowed_recipients: None,
             target_coordinate: None,
         }
     }
@@ -568,7 +593,7 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&other_note),
                     target_pubkey: Some(&fx.recipient),
-                    target_coordinate: None,
+                    ..Default::default()
                 }
             )
             .unwrap_err(),
@@ -581,7 +606,42 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&fx.note),
                     target_pubkey: Some(&other_profile),
-                    target_coordinate: None,
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            ZapError::TargetMismatch
+        );
+        // `allowed_recipients` accepts author/split recipients and fails closed on empty/unrelated.
+        let split_peer = Keys::generate().public_key();
+        assert!(verify_zap_receipt(
+            &fx.receipt,
+            &ZapExpectation {
+                target_event: Some(&fx.note),
+                allowed_recipients: Some(&[split_peer, fx.recipient]),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            verify_zap_receipt(
+                &fx.receipt,
+                &ZapExpectation {
+                    target_event: Some(&fx.note),
+                    allowed_recipients: Some(&[other_profile]),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            ZapError::TargetMismatch
+        );
+        assert_eq!(
+            verify_zap_receipt(
+                &fx.receipt,
+                &ZapExpectation {
+                    target_event: Some(&fx.note),
+                    allowed_recipients: Some(&[]),
+                    ..Default::default()
                 }
             )
             .unwrap_err(),
@@ -683,9 +743,9 @@ mod tests {
         let ok = verify_zap_receipt(
             &rec,
             &ZapExpectation {
-                target_event: None,
                 target_pubkey: Some(&recipient.public_key()),
                 target_coordinate: Some(&coord_str),
+                ..Default::default()
             },
         );
         assert!(ok.is_ok());
@@ -693,9 +753,9 @@ mod tests {
         let mismatch = verify_zap_receipt(
             &rec,
             &ZapExpectation {
-                target_event: None,
                 target_pubkey: Some(&recipient.public_key()),
                 target_coordinate: Some("30023:0000:other"),
+                ..Default::default()
             },
         );
         assert_eq!(mismatch.unwrap_err(), ZapError::TargetMismatch);

@@ -140,13 +140,16 @@ pub fn use_mostro_chat_channel(
                 append(messages, &history, mine);
                 match mostro::encode_chat_event(&identity, &shared, &content).await {
                     Ok(event) => {
-                        publish_queue::enqueue(
+                        if let Err(e) = publish_queue::enqueue_targeted(
                             event,
                             QueueEventType::DirectMessage,
-                            Some(relays),
+                            relays,
                             HashMap::new(),
                         )
-                        .await;
+                        .await
+                        {
+                            log::warn!("chat targeted enqueue failed: {e}");
+                        }
                         // The peer's device may be asleep: the push server
                         // wakes it.
                         if wake_peer

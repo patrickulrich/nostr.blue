@@ -49,6 +49,17 @@ window.nestAudioManager = window.nestAudioManager || {
     connections: new Map(),
     _moqModule: null,
     _moqLoading: null,
+    _sharedAudioContext: null,
+
+    _getAudioContext() {
+        if (!this._sharedAudioContext || this._sharedAudioContext.state === 'closed') {
+            this._sharedAudioContext = new AudioContext({ sampleRate: 48000 });
+        }
+        if (this._sharedAudioContext.state === 'suspended') {
+            this._sharedAudioContext.resume().catch(() => {});
+        }
+        return this._sharedAudioContext;
+    },
 
     async _loadMoq() {
         if (this._moqModule) return this._moqModule;
@@ -143,6 +154,21 @@ window.nestAudioManager = window.nestAudioManager || {
 
             return { type: 'success' };
         } catch (e) {
+            // Release any partially acquired mic stream, encoder, or broadcast on error.
+            if (conn.audioEncoder) {
+                try { conn.audioEncoder.close(); } catch (_) {}
+                conn.audioEncoder = null;
+            }
+            if (conn.mediaStream) {
+                conn.mediaStream.getTracks().forEach(t => t.stop());
+                conn.mediaStream = null;
+            }
+            if (conn.publisherBroadcast) {
+                try { conn.publisherBroadcast.close(); } catch (_) {}
+                conn.publisherBroadcast = null;
+            }
+            closeOpenGroups(conn);
+            conn.publisherTracks.clear();
             conn.state = 'error';
             conn.error = e.message || String(e);
             return { type: 'error', error: conn.error };
@@ -293,6 +319,21 @@ window.nestAudioManager = window.nestAudioManager || {
             })();
             return { type: 'success' };
         } catch (e) {
+            // Release any partially acquired mic stream, encoder, or broadcast on error.
+            if (conn.audioEncoder) {
+                try { conn.audioEncoder.close(); } catch (_) {}
+                conn.audioEncoder = null;
+            }
+            if (conn.mediaStream) {
+                conn.mediaStream.getTracks().forEach(t => t.stop());
+                conn.mediaStream = null;
+            }
+            if (conn.publisherBroadcast) {
+                try { conn.publisherBroadcast.close(); } catch (_) {}
+                conn.publisherBroadcast = null;
+            }
+            closeOpenGroups(conn);
+            conn.publisherTracks.clear();
             conn.state = 'error';
             conn.error = e.message || String(e);
             return { type: 'error', error: conn.error };
@@ -331,7 +372,7 @@ window.nestAudioManager = window.nestAudioManager || {
             const broadcast = conn.connection.consume(Moq.Path.from(participantPubkey));
             const track = broadcast.subscribe('audio/data', 128);
 
-            const audioContext = new AudioContext({ sampleRate: 48000 });
+            const audioContext = this._getAudioContext();
             // Phase 3.2: Per-speaker GainNode for individual volume control.
             // Inserted between each decoded source and the destination.
             const gainNode = audioContext.createGain();
@@ -345,6 +386,8 @@ window.nestAudioManager = window.nestAudioManager || {
                 gainNode,
                 audioDecoder: null,
                 active: true,
+                // Monotonic WebAudio playout clock for seamless 20ms frame scheduling.
+                nextPlayTime: 0,
                 // Phase 2.2: last frame timestamp (Unix ms) for cliff detection.
                 lastFrameMs: 0,
                 // Phase 3.7: peak audio level (0.0–1.0) for remote speaking
@@ -390,7 +433,12 @@ window.nestAudioManager = window.nestAudioManager || {
                         source.onended = () => {
                             if (bufferPool.length < POOL_SIZE) bufferPool.push(audioBuffer);
                         };
-                        source.start();
+                        const now = subState.audioContext.currentTime;
+                        if (subState.nextPlayTime < now + 0.005 || subState.nextPlayTime > now + 0.35) {
+                            subState.nextPlayTime = now + 0.03;
+                        }
+                        source.start(subState.nextPlayTime);
+                        subState.nextPlayTime += audioBuffer.duration;
                     } catch (e) { console.warn('[MoQ Nest] Audio playback error:', e); }
                     audioData.close();
                 },
@@ -465,8 +513,9 @@ window.nestAudioManager = window.nestAudioManager || {
         if (subState) {
             subState.active = false;
             try { if (subState.track) subState.track.close(); } catch (_) {}
+            try { if (subState.broadcast) subState.broadcast.close(); } catch (_) {}
             try { if (subState.audioDecoder) subState.audioDecoder.close(); } catch (_) {}
-            try { if (subState.audioContext) subState.audioContext.close(); } catch (_) {}
+            try { if (subState.gainNode) subState.gainNode.disconnect(); } catch (_) {}
             conn.subscribers.delete(participantPubkey);
             conn.participantTracks = conn.participantTracks.filter(t => t !== participantPubkey);
         }
@@ -508,8 +557,9 @@ window.nestAudioManager = window.nestAudioManager || {
             for (const [_pubkey, sub] of conn.subscribers.entries()) {
                 sub.active = false;
                 try { if (sub.track) sub.track.close(); } catch (_) {}
+                try { if (sub.broadcast) sub.broadcast.close(); } catch (_) {}
                 try { if (sub.audioDecoder) sub.audioDecoder.close(); } catch (_) {}
-                try { if (sub.audioContext) sub.audioContext.close(); } catch (_) {}
+                try { if (sub.gainNode) sub.gainNode.disconnect(); } catch (_) {}
             }
             conn.subscribers.clear();
             if (conn.audioEncoder) {

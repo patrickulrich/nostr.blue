@@ -11,7 +11,7 @@ use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 type StdResult<T, E> = std::result::Result<T, E>;
@@ -28,6 +28,8 @@ use crate::utils::nkbip06::{
 /// Cache sizes
 const WIKI_CACHE_SIZE: usize = 200;
 const BACKLINKS_CACHE_SIZE: usize = 100;
+const REDIRECTS_CACHE_SIZE: usize = 500;
+const MAX_REDIRECT_HOPS: usize = 5;
 /// Cached wiki page with metadata
 #[derive(Clone, Debug)]
 pub struct CachedWikiPage {
@@ -67,11 +69,15 @@ pub static WIKI_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Cac
     std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap())));
 /// Backlinks cache (keyed by identifier -> list of linking identifiers)
 pub static BACKLINKS_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, Vec<String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-/// Redirects cache (source -> target identifier)
-pub static REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::Mutex<LruCache<String, Vec<String>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(BACKLINKS_CACHE_SIZE).unwrap()))
+});
+/// Redirects cache (source -> target identifier, bounded LRU)
+pub static REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, String>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(REDIRECTS_CACHE_SIZE).unwrap()))
+    });
 /// Recent wiki pages for browse view
 pub static RECENT_WIKI_PAGES: GlobalSignal<Vec<WikiMetadata>> = GlobalSignal::new(Vec::new);
 /// Loading states
@@ -132,7 +138,7 @@ pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
     BACKLINKS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&normalized)
+        .peek(&normalized)
         .cloned()
         .unwrap_or_default()
 }
@@ -142,7 +148,7 @@ pub fn cache_backlinks(identifier: &str, backlinks: Vec<String>) {
     BACKLINKS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(normalized, backlinks);
+        .put(normalized, backlinks);
 }
 /// Get redirect target for an identifier
 pub fn get_redirect_target(identifier: &str) -> Option<String> {
@@ -150,17 +156,43 @@ pub fn get_redirect_target(identifier: &str) -> Option<String> {
     REDIRECTS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&normalized)
+        .peek(&normalized)
         .cloned()
 }
-/// Cache a redirect
+/// Cache a redirect (ignoring self-redirects)
 pub fn cache_redirect(source: &str, target: &str) {
     let source_normalized = normalize_wiki_dtag(source);
     let target_normalized = normalize_wiki_dtag(target);
+    if source_normalized == target_normalized {
+        return;
+    }
     REDIRECTS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(source_normalized, target_normalized);
+        .put(source_normalized, target_normalized);
+}
+
+/// Follow cached redirects iteratively with cycle detection and a [`MAX_REDIRECT_HOPS`] cap.
+fn resolve_redirect_chain(identifier: &str) -> String {
+    let mut current = identifier.to_string();
+    let mut visited = HashSet::new();
+    visited.insert(normalize_wiki_dtag(&current));
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some(target) = get_redirect_target(&current) else {
+            break;
+        };
+        let normalized_target = normalize_wiki_dtag(&target);
+        if !visited.insert(normalized_target) {
+            log::warn!(
+                "Wiki redirect cycle detected starting from '{}' (revisited '{}')",
+                identifier,
+                target
+            );
+            break;
+        }
+        current = target;
+    }
+    current
 }
 /// Get all cached wiki pages
 pub fn get_all_cached_wiki_pages() -> Vec<CachedWikiPage> {
@@ -341,14 +373,33 @@ pub fn fetch_wiki_page_by_identifier(
     Box<dyn std::future::Future<Output = StdResult<Option<CachedWikiPage>, String>> + '_>,
 > {
     Box::pin(async move {
-        let cached = get_cached_wiki_pages_by_identifier(identifier);
+        let mut current = identifier.to_string();
+        let mut visited = HashSet::new();
+        visited.insert(normalize_wiki_dtag(&current));
+        for _ in 0..MAX_REDIRECT_HOPS {
+            let cached = get_cached_wiki_pages_by_identifier(&current);
+            if let Some(page) = cached.iter().max_by_key(|p| p.event.created_at) {
+                return Ok(Some(page.clone()));
+            }
+            if let Some(target) = get_redirect_target(&current) {
+                let normalized_target = normalize_wiki_dtag(&target);
+                if visited.insert(normalized_target) {
+                    current = target;
+                    continue;
+                }
+                log::warn!(
+                    "Wiki redirect cycle detected while resolving '{}' (revisited '{}')",
+                    identifier,
+                    target
+                );
+            }
+            break;
+        }
+        let cached = get_cached_wiki_pages_by_identifier(&current);
         if let Some(page) = cached.iter().max_by_key(|p| p.event.created_at) {
             return Ok(Some(page.clone()));
         }
-        if let Some(target) = get_redirect_target(identifier) {
-            return fetch_wiki_page_by_identifier(&target).await;
-        }
-        let filter = wiki_page_by_identifier_filter(identifier);
+        let filter = wiki_page_by_identifier_filter(&current);
         let result =
             crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
                 .await;
@@ -370,15 +421,34 @@ pub fn fetch_wiki_page_by_identifier(
 }
 /// Fetch a wiki page by npub and identifier
 pub async fn fetch_wiki_page(npub: &str, identifier: &str) -> StdResult<Option<CachedWikiPage>, String> {
-    if let Some(page) = get_cached_wiki_page_by_npub(npub, identifier) {
-        return Ok(Some(page));
-    }
     let pubkey = PublicKey::from_bech32(npub)
         .map_err(|e| format!("Invalid npub: {}", e))?;
-    if let Some(target) = get_redirect_target(identifier) {
-        return Box::pin(fetch_wiki_page(npub, &target)).await;
+    let mut current = identifier.to_string();
+    let mut visited = HashSet::new();
+    visited.insert(normalize_wiki_dtag(&current));
+    for _ in 0..MAX_REDIRECT_HOPS {
+        if let Some(page) = get_cached_wiki_page_by_npub(npub, &current) {
+            return Ok(Some(page));
+        }
+        if let Some(target) = get_redirect_target(&current) {
+            let normalized_target = normalize_wiki_dtag(&target);
+            if visited.insert(normalized_target) {
+                current = target;
+                continue;
+            }
+            log::warn!(
+                "Wiki redirect cycle detected while resolving '{}' for {} (revisited '{}')",
+                identifier,
+                npub,
+                target
+            );
+        }
+        break;
     }
-    let filter = wiki_page_by_coord_filter(pubkey, identifier);
+    if let Some(page) = get_cached_wiki_page_by_npub(npub, &current) {
+        return Ok(Some(page));
+    }
+    let filter = wiki_page_by_coord_filter(pubkey, &current);
     let result =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
     match result {
@@ -664,5 +734,28 @@ mod tests {
         let input = "Hello World!";
         let normalized = normalize_wiki_dtag(input);
         assert_eq!(normalized, "hello-world");
+    }
+
+    #[test]
+    fn test_redirect_chain_breaks_cycles_and_bounds_hops() {
+        // Self-redirect is ignored on insertion.
+        cache_redirect("self-loop-test", "self-loop-test");
+        assert_eq!(get_redirect_target("self-loop-test"), None);
+
+        // Two-node cycle terminates instead of recursing forever.
+        cache_redirect("cycle-a-test", "cycle-b-test");
+        cache_redirect("cycle-b-test", "cycle-a-test");
+        let resolved_cycle = resolve_redirect_chain("cycle-a-test");
+        assert_eq!(resolved_cycle, "cycle-b-test");
+
+        // Long chain stops after MAX_REDIRECT_HOPS (5).
+        // Use alphabetic identifiers because NIP-54 `normalize_wiki_dtag` strips digits.
+        cache_redirect("hop-a-test", "hop-b-test");
+        cache_redirect("hop-b-test", "hop-c-test");
+        cache_redirect("hop-c-test", "hop-d-test");
+        cache_redirect("hop-d-test", "hop-e-test");
+        cache_redirect("hop-e-test", "hop-f-test");
+        cache_redirect("hop-f-test", "hop-g-test");
+        assert_eq!(resolve_redirect_chain("hop-a-test"), "hop-f-test");
     }
 }

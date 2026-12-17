@@ -19,6 +19,8 @@ pub enum PersistedChatRole {
 pub struct PersistedToolCall {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub arguments: String,
     pub result: String,
 }
 

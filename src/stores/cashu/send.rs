@@ -498,6 +498,36 @@ async fn execute_send_with_retry(
         }
     }
 }
+/// Compute `(swap_change_only, keep_proofs)` after a P2PK `wallet.swap(...)`
+/// against the shared CDK localstore without duplicating `unselected_proofs`.
+fn merge_p2pk_keep_proofs(
+    unselected_proofs: Vec<cdk::nuts::Proof>,
+    post_unspent_proofs: Vec<cdk::nuts::Proof>,
+    pre_swap_secrets: &std::collections::HashSet<String>,
+    send_secrets: &std::collections::HashSet<String>,
+) -> (Vec<cdk::nuts::Proof>, Vec<cdk::nuts::Proof>) {
+    let swap_change: Vec<cdk::nuts::Proof> = post_unspent_proofs
+        .into_iter()
+        .filter(|p| {
+            let s = p.secret.to_string();
+            !pre_swap_secrets.contains(&s) && !send_secrets.contains(&s)
+        })
+        .collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut keep_proofs = Vec::with_capacity(unselected_proofs.len() + swap_change.len());
+    for proof in unselected_proofs {
+        if seen.insert(proof.secret.to_string()) {
+            keep_proofs.push(proof);
+        }
+    }
+    for proof in &swap_change {
+        if seen.insert(proof.secret.to_string()) {
+            keep_proofs.push(proof.clone());
+        }
+    }
+    (swap_change, keep_proofs)
+}
+
 /// Execute P2PK send using wallet.swap() directly
 ///
 /// This bypasses CDK's prepare_send() which has a bug in proof selection for P2PK.
@@ -517,6 +547,11 @@ async fn execute_p2pk_send_via_swap(
         let (selected_proofs, unselected_proofs, fee_u64) =
             super::utils::select_cdk_proofs_with_fee(mint_url, all_proofs, amount).await?;
         let wallet = create_ephemeral_wallet(mint_url, selected_proofs.clone()).await?;
+        let pre_swap_secrets: std::collections::HashSet<String> = wallet
+            .get_unspent_proofs()
+            .await
+            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+            .unwrap_or_default();
         log::info!(
             "P2PK send fee: {} sats ({} of {} proofs selected)",
             fee_u64,
@@ -535,10 +570,18 @@ async fn execute_p2pk_send_via_swap(
             .await
             .map_err(|e| format!("Swap failed: {}", e))?
             .ok_or("Swap returned no proofs")?;
-        let swap_change_proofs = wallet
+        let send_secrets: std::collections::HashSet<String> =
+            send_proofs.iter().map(|p| p.secret.to_string()).collect();
+        let post_unspent_proofs = wallet
             .get_unspent_proofs()
             .await
             .map_err(|e| format!("Failed to get change proofs: {}", e))?;
+        let (swap_change_proofs, keep_proofs) = merge_p2pk_keep_proofs(
+            unselected_proofs,
+            post_unspent_proofs,
+            &pre_swap_secrets,
+            &send_secrets,
+        );
         let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
             .parse()
             .map_err(|e| format!("Invalid mint URL: {}", e))?;
@@ -560,8 +603,6 @@ async fn execute_p2pk_send_via_swap(
                 expected_change, actual_change, initial_selected, amount, fee_u64
             );
         }
-        let mut keep_proofs = unselected_proofs;
-        keep_proofs.extend(swap_change_proofs);
         Ok::<(Token, Vec<cdk::nuts::Proof>), String>((token, keep_proofs))
     }
         .await;
@@ -582,6 +623,11 @@ async fn execute_p2pk_send_via_swap(
                     super::utils::select_cdk_proofs_with_fee(mint_url, fresh_proofs, amount)
                         .await?;
                 let wallet = create_ephemeral_wallet(mint_url, selected_fresh.clone()).await?;
+                let pre_swap_secrets: std::collections::HashSet<String> = wallet
+                    .get_unspent_proofs()
+                    .await
+                    .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+                    .unwrap_or_default();
                 let send_proofs = wallet
                     .swap(
                         Some(Amount::from(amount)),
@@ -594,12 +640,18 @@ async fn execute_p2pk_send_via_swap(
                     .await
                     .map_err(|e| format!("Retry swap failed: {}", e))?
                     .ok_or("Retry swap returned no proofs")?;
-                let swap_change_proofs = wallet
+                let send_secrets: std::collections::HashSet<String> =
+                    send_proofs.iter().map(|p| p.secret.to_string()).collect();
+                let post_unspent_proofs = wallet
                     .get_unspent_proofs()
                     .await
                     .map_err(|e| format!("Failed to get change proofs after retry: {}", e))?;
-                let mut keep_proofs = unselected_fresh;
-                keep_proofs.extend(swap_change_proofs);
+                let (_swap_change, keep_proofs) = merge_p2pk_keep_proofs(
+                    unselected_fresh,
+                    post_unspent_proofs,
+                    &pre_swap_secrets,
+                    &send_secrets,
+                );
                 let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
                     .parse()
                     .map_err(|e| format!("Invalid mint URL: {}", e))?;
@@ -813,4 +865,46 @@ pub fn extract_y_values_from_token(token_str: &str) -> Result<Vec<String>, Strin
         })
         .collect();
     y_values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdk::nuts::{Id, Proof, PublicKey as CdkPublicKey};
+    use cdk::secret::Secret;
+    use cdk::Amount;
+
+    fn test_proof(secret: &str, amount: u64) -> Proof {
+        let pk_bytes = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        Proof::new(
+            Amount::from(amount),
+            Id::from_bytes(&[0u8; 8]).unwrap(),
+            Secret::new(secret),
+            CdkPublicKey::from_slice(&pk_bytes).unwrap(),
+        )
+    }
+
+    #[test]
+    fn merge_p2pk_keep_proofs_does_not_duplicate_unselected_proofs() {
+        let unselected = vec![test_proof("unselected-1", 50)];
+        let pre_swap_secrets: std::collections::HashSet<String> = ["unselected-1", "selected-1"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let send_secrets: std::collections::HashSet<String> =
+            ["sent-1"].into_iter().map(str::to_string).collect();
+        // Shared CDK localstore returns BOTH pre-existing unselected-1 AND brand-new change-1.
+        let post_unspent = vec![test_proof("unselected-1", 50), test_proof("change-1", 10)];
+        let (swap_change, keep) =
+            merge_p2pk_keep_proofs(unselected, post_unspent, &pre_swap_secrets, &send_secrets);
+        assert_eq!(swap_change.len(), 1);
+        assert_eq!(swap_change[0].secret.to_string(), "change-1");
+        assert_eq!(keep.len(), 2);
+        let total: u64 = keep.iter().map(|p| u64::from(p.amount)).sum();
+        assert_eq!(total, 60, "unselected proof must not be double-counted");
+    }
 }

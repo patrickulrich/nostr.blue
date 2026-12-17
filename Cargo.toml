@@ -55,7 +55,7 @@ scripture = []
 ai_chat = []
 chess = ["dep:rschess", "dep:nostrblue-chess", "nostrblue-protocol/chess"]
 weather = ["dep:nostrblue-weather"]
-places = []
+places = ["nostrblue-services-api/places"]
 podcasts = []
 nests = ["dep:nostrblue-nests-audio"]
 # Opt-in E2E test harness override: allows pointing the web client at a local

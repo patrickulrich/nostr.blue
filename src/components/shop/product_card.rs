@@ -16,6 +16,19 @@ pub struct ProductCardProps {
 #[component]
 pub fn ProductCard(props: ProductCardProps) -> Element {
     let product = &props.product;
+    let visibility = crate::stores::social::content_policy::use_metadata_visibility(
+        product.event_id.clone(),
+        product.pubkey.clone(),
+        product.created_at,
+        format!(
+            "{} {}",
+            product.title,
+            product.description.as_deref().unwrap_or("")
+        ),
+    );
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let image_url = product.images.first().map(|img| img.url.clone());
     let price_sats = if product.price.is_sats() {
         let amount = product.price.amount;

@@ -29,6 +29,8 @@ pub fn PinBoardCard(
     #[props(default)]
     pin_count: Option<usize>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(board.event.clone());
     let title = board.title.clone();
     let description = board.description.clone();
     let cover_image = board.image.clone();
@@ -61,6 +63,9 @@ pub fn PinBoardCard(
     let is_owner = auth_store::get_pubkey()
         .map(|pk| pk == author_pubkey)
         .unwrap_or(false);
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "group bg-card rounded-xl border border-border overflow-hidden hover:border-primary/50 transition-all duration-200 hover:shadow-lg flex flex-col",
             Link {
@@ -148,6 +153,8 @@ pub fn PinBoardCardMosaic(
     #[props(default)]
     size_variant: Option<String>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(board.event.clone());
     let title = board.title.clone();
     let cover_image = board.image.clone();
     let naddr = board.naddr.clone();
@@ -232,6 +239,9 @@ pub fn PinBoardCardMosaic(
         Some("large") => "h-64",
         _ => "h-48",
     };
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         Link {
             to: Route::PinBoardDetail {
@@ -528,6 +538,11 @@ pub fn PinBoardMosaicGrid(
 /// Compact pinboard card for smaller displays or sidebars
 #[component]
 pub fn PinBoardCardCompact(board: Pinboard, #[props(default)] pin_count: Option<usize>) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(board.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let title = board.title.clone();
     let cover_image = board.image.clone();
     let naddr = board.naddr.clone();

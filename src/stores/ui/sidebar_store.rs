@@ -86,15 +86,16 @@ pub enum SidebarItem {
     Publications,
     Shop,
     Blossom,
-    Bible,
-    Quran,
+    #[serde(alias = "bible", alias = "quran")]
+    Faith,
     Highlights,
     AIChat,
     Nests,
     Weather,
     Games,
     Places,
-    Deflock,
+    #[serde(alias = "deflock")]
+    Maps,
 }
 impl SidebarItem {
     /// Returns true if this item requires authentication
@@ -131,11 +132,11 @@ impl SidebarItem {
             SidebarItem::Mostro => cfg!(feature = "mostro"),
             SidebarItem::Code => cfg!(feature = "code_hosting"),
             SidebarItem::Shop => cfg!(feature = "marketplace"),
-            SidebarItem::Bible | SidebarItem::Quran => cfg!(feature = "scripture"),
+            SidebarItem::Faith => cfg!(feature = "scripture"),
             SidebarItem::AIChat => cfg!(feature = "ai_chat"),
             SidebarItem::Games => cfg!(feature = "chess"),
             SidebarItem::Weather => cfg!(feature = "weather"),
-            SidebarItem::Places | SidebarItem::Deflock => cfg!(feature = "places"),
+            SidebarItem::Places => cfg!(feature = "places"),
             SidebarItem::Podcasts => cfg!(feature = "podcasts"),
             SidebarItem::Nests => cfg!(feature = "nests"),
             _ => true,
@@ -203,15 +204,28 @@ impl SidebarItem {
             SidebarItem::Publications => tr("nav.publications"),
             SidebarItem::Shop => tr("nav.shop"),
             SidebarItem::Blossom => tr("nav.blossom"),
-            SidebarItem::Bible => tr("nav.bible"),
-            SidebarItem::Quran => tr("nav.quran"),
+            SidebarItem::Faith => {
+                if dioxus_core::Runtime::try_current().is_some() {
+                    use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+                    let faith = SETTINGS.resolve().faith().cloned();
+                    if faith.is_bible_only() {
+                        tr("nav.bible")
+                    } else if faith.is_quran_only() {
+                        tr("nav.quran")
+                    } else {
+                        tr("nav.faith")
+                    }
+                } else {
+                    tr("nav.faith")
+                }
+            }
             SidebarItem::Highlights => tr("nav.highlights"),
             SidebarItem::AIChat => tr("nav.ai_chat"),
             SidebarItem::Nests => tr("nav.nests"),
             SidebarItem::Weather => tr("nav.weather"),
             SidebarItem::Games => tr("nav.games"),
             SidebarItem::Places => tr("nav.places"),
-            SidebarItem::Deflock => tr("nav.deflock"),
+            SidebarItem::Maps => tr("nav.maps"),
         }
     }
     /// Returns the Route for this sidebar item
@@ -280,13 +294,9 @@ impl SidebarItem {
             SidebarItem::Shop => None,
             SidebarItem::Blossom => Some(Route::BlossomPage {}),
             #[cfg(feature = "scripture")]
-            SidebarItem::Bible => Some(Route::BibleHome {}),
+            SidebarItem::Faith => Some(Route::FaithHome { tab: None }),
             #[cfg(not(feature = "scripture"))]
-            SidebarItem::Bible => None,
-            #[cfg(feature = "scripture")]
-            SidebarItem::Quran => Some(Route::QuranHome {}),
-            #[cfg(not(feature = "scripture"))]
-            SidebarItem::Quran => None,
+            SidebarItem::Faith => None,
             SidebarItem::Highlights => Some(Route::Highlights {}),
             #[cfg(feature = "ai_chat")]
             SidebarItem::AIChat => Some(Route::AIChat {}),
@@ -308,10 +318,7 @@ impl SidebarItem {
             SidebarItem::Places => Some(Route::PlacesHome {}),
             #[cfg(not(feature = "places"))]
             SidebarItem::Places => None,
-            #[cfg(feature = "places")]
-            SidebarItem::Deflock => Some(Route::DeflockHome {}),
-            #[cfg(not(feature = "places"))]
-            SidebarItem::Deflock => None,
+            SidebarItem::Maps => Some(Route::Maps { query: Default::default() }),
         }
     }
 }
@@ -341,11 +348,21 @@ impl Default for SidebarPreferencesData {
     }
 }
 impl SidebarPreferencesData {
-    /// Migrate v1 format to v2 by appending any missing variants
+    /// Migrate v1 format to v2 by deduplicating legacy aliases and appending
+    /// any missing variants.
     pub fn migrate_to_v2(mut self) -> Self {
         if self.version < 2 {
             self.version = 2;
         }
+        // Deduplicate preserving first occurrence (e.g. legacy lists carrying
+        // both `"bible"` and `"quran"` collapse cleanly into a single `Faith`).
+        let mut deduped = Vec::with_capacity(self.items_order.len());
+        for item in self.items_order {
+            if !deduped.contains(&item) {
+                deduped.push(item);
+            }
+        }
+        self.items_order = deduped;
         // Always ensure all non-hidden variants present (handles new variants added post-v2)
         for variant in SidebarItem::iter() {
             if variant.is_hidden() {
@@ -401,7 +418,7 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Live,
         SidebarItem::Nests,
         SidebarItem::Games,
-        SidebarItem::Bible,
+        SidebarItem::Faith,
         SidebarItem::Mostro,
         SidebarItem::VoiceMessages,
         SidebarItem::Polls,
@@ -421,7 +438,7 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Blossom,
         SidebarItem::Highlights,
         SidebarItem::Places,
-        SidebarItem::Deflock,
+        SidebarItem::Maps,
     ]
 }
 /// Global state for sidebar items
@@ -433,9 +450,19 @@ pub fn compute_visible_items(
     items: &[SidebarItem],
     is_authenticated: bool,
 ) -> Vec<SidebarItem> {
+    let faith_active = if dioxus_core::Runtime::try_current().is_some() {
+        use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+        SETTINGS.resolve().faith().read().is_active()
+    } else {
+        false
+    };
     items
         .iter()
-        .filter(|item| !item.is_hidden() && (!item.requires_auth() || is_authenticated))
+        .filter(|item| {
+            !item.is_hidden()
+                && (!item.requires_auth() || is_authenticated)
+                && (**item != SidebarItem::Faith || faith_active)
+        })
         .cloned()
         .collect()
 }
@@ -694,4 +721,36 @@ pub async fn save_sidebar_preferences(
     // (no plaintext kind-30078 dual-publish).
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_bible_and_quran_sidebar_items_migrate_and_deduplicate_into_faith() {
+        let legacy_json = r#"{
+            "items_order": ["home", "bible", "explore", "quran", "settings"],
+            "items_per_page": 12,
+            "version": 2
+        }"#;
+        let parsed: SidebarPreferencesData =
+            serde_json::from_str(legacy_json).expect("legacy sidebar JSON deserializes");
+        let migrated = parsed.migrate_to_v2();
+        let faith_count = migrated
+            .items_order
+            .iter()
+            .filter(|i| **i == SidebarItem::Faith)
+            .count();
+        #[cfg(feature = "scripture")]
+        {
+            assert_eq!(faith_count, 1);
+            // Preserves the first position (where "bible" appeared: index 1).
+            assert_eq!(migrated.items_order[1], SidebarItem::Faith);
+        }
+        #[cfg(not(feature = "scripture"))]
+        {
+            assert_eq!(faith_count, 0);
+        }
+    }
 }

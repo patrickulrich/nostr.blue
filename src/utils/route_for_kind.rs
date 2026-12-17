@@ -72,6 +72,7 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         1222 | 1244 => "Voice Message",
         1068 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => "Poll",
         1301 => "Workout",
+        9802 => "Highlight",
         10133 => "Payment Targets",
         33401 => "Exercise Template",
         1621 => "Issue",

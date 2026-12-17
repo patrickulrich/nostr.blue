@@ -231,20 +231,13 @@ pub(super) fn run_post_login_init() {
         // `wait_for_user_relays` and decides which sources to read: the
         // unified blobs first, then only the legacy d-tags a blob did not
         // supply.
+        // Radio favorites are loaded lazily on /radio and RadioViewer once
+        // `HAS_SIGNER` is ready (keeps the GOSSIP-only radio relay idle for
+        // non-radio sessions).
         futures::join!(
             async {
                 if let Err(e) = crate::stores::blossom_store::fetch_user_servers().await {
                     log::warn!("Failed to fetch Blossom servers: {}", e);
-                }
-            },
-            // Radio favorites (kind 30078 WaveFunc list): load detached from
-            // component scopes here (root-scoped task — component spawns are
-            // cancelled on unmount and used to strand the favorites loading
-            // latch). UI call sites (favorites tab, hearts, viewer) coalesce
-            // onto this attempt or retry after a failure.
-            async {
-                if let Err(e) = crate::stores::audio::radio_favorites::load().await {
-                    log::warn!("Failed to load radio favorites: {}", e);
                 }
             },
             // The Cashu auto-load follows the preferences: it reads
@@ -303,6 +296,15 @@ pub(super) fn run_post_login_init() {
 
         crate::stores::notifications::start_realtime_subscription().await;
         superseded!();
+        // Restore NWC wallet connection after password unlock / Google restore /
+        // account switch if not already connected during boot.
+        if !crate::stores::nwc_store::is_connected() {
+            crate::platform::spawn::spawn_forever_catch_unwind("nwc_post_login_restore", async move {
+                if session_current(generation) {
+                    crate::stores::nwc_store::restore_connection().await;
+                }
+            });
+        }
         crate::stores::relay::start_relay_list_subscription().await;
         superseded!();
         crate::stores::emoji_store::init_emoji_fetch();

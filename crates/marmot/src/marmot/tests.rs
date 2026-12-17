@@ -509,3 +509,152 @@ fn incoming_welcome_rejects_missing_or_forged_0x8009_proof() {
     );
     assert!(bob.list_groups().is_empty());
 }
+
+#[test]
+fn self_remove_commits_cleanly_and_unblocks_messaging_while_admin_self_remove_rejected() {
+    let now = 1_770_002_000u64;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+
+    let group = alice
+        .create_group(
+            "SelfRemove Group".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+
+    // Admin cannot SelfRemove without demoting first.
+    let admin_err = alice
+        .create_self_remove(&group.mls_group_id_hex, now + 1)
+        .unwrap_err();
+    assert!(
+        admin_err.contains("admin") || admin_err.contains("Admin"),
+        "expected admin SelfRemove rejection, got: {admin_err}"
+    );
+
+    // Add Bob, then Bob leaves via SelfRemove.
+    let (bob_kp_b, _) = bob.create_and_rotate_key_package_event(now + 2).unwrap();
+    let bob_kp_ev = sign_builder(bob_kp_b, &bob_keys);
+    let bundle = alice
+        .add_member(&group.mls_group_id_hex, &bob_kp_ev, now + 3)
+        .unwrap();
+    bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+
+    let bob_sr = bob
+        .create_self_remove(&group.mls_group_id_hex, now + 4)
+        .unwrap();
+    match alice.process_group_event(&bob_sr).unwrap() {
+        MarmotProcessedEvent::ProposalQueued { .. } => {}
+        other => panic!("expected ProposalQueued, got {other:?}"),
+    }
+    assert!(alice.has_committable_pending_proposals(&group.mls_group_id_hex));
+
+    // Pure self_update must NOT sweep queued proposals!
+    let (_su_ev, _) = alice
+        .stage_self_update(&group.mls_group_id_hex, now + 5)
+        .unwrap();
+    alice.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+    assert!(
+        alice.has_committable_pending_proposals(&group.mls_group_id_hex),
+        "stage_self_update must leave queued proposals untouched"
+    );
+
+    // Flushing committable pending proposals removes Bob and unblocks create_message.
+    let (_commit_ev, new_epoch) = alice
+        .stage_commit_pending_proposals(&group.mls_group_id_hex, now + 6)
+        .unwrap()
+        .expect("should produce a commit for Bob's SelfRemove");
+    let summary = alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert_eq!(summary.epoch, new_epoch);
+    assert!(!summary.members.contains(&bob_keys.public_key().to_hex()));
+    assert!(!alice.has_committable_pending_proposals(&group.mls_group_id_hex));
+    // Sending an application message succeeds immediately after flush.
+    assert!(alice
+        .encrypt_group_message(&group.mls_group_id_hex, "After departure", now + 7)
+        .is_ok());
+}
+
+#[test]
+fn last_resort_concurrent_welcomes_work_replay_rejected_and_retired_kp_pruned() {
+    let now = 1_770_003_000u64;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let charlie_keys = Keys::generate();
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+    let mut charlie = init_signed_engine(&charlie_keys, now);
+
+    // Per-device random kp_slot_id differs across devices.
+    assert_ne!(alice.kp_slot_id(), bob.kp_slot_id());
+
+    // Bob publishes one last_resort KeyPackage; both Alice and Charlie invite him concurrently.
+    let (bob_kp_b1, kp_ref_1) = bob.create_and_rotate_key_package_event(now + 1).unwrap();
+    let bob_kp_ev1 = sign_builder(bob_kp_b1, &bob_keys);
+
+    let g1 = alice
+        .create_group(
+            "Group 1".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let g2 = charlie
+        .create_group(
+            "Group 2".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+
+    let b1 = alice.add_member(&g1.mls_group_id_hex, &bob_kp_ev1, now + 2).unwrap();
+    let b2 = charlie.add_member(&g2.mls_group_id_hex, &bob_kp_ev1, now + 3).unwrap();
+
+    // Both concurrent Welcomes succeed because KP stays `last_resort`.
+    bob.join_from_welcome(&b1.welcome_rumor_444).unwrap();
+    bob.join_from_welcome(&b2.welcome_rumor_444).unwrap();
+    assert_eq!(bob.list_groups().len(), 2);
+
+    // Replaying Welcome #1 for an already-joined group MUST fail without mutating state.
+    let replay_err = bob.join_from_welcome(&b1.welcome_rumor_444).unwrap_err();
+    assert!(
+        replay_err.contains("already joined") || replay_err.contains("GroupAlreadyExists"),
+        "expected already-joined replay error, got: {replay_err}"
+    );
+
+    // Rotate KP: kp_ref_1 stays decryptable during the 24h grace window, then gets pruned.
+    let (_bob_kp_b2, kp_ref_2) = bob.create_and_rotate_key_package_event(now + 10).unwrap();
+    assert_ne!(kp_ref_1, kp_ref_2);
+    assert_eq!(bob.prune_retired_key_packages(now + 100), 0);
+    assert_eq!(
+        bob.prune_retired_key_packages(now + 10 + RETIRED_KP_GRACE_SECS + 1),
+        1
+    );
+
+    // After pruning kp_ref_1, a new Welcome using kp_ref_1 must fail to decrypt.
+    let g3 = alice
+        .create_group(
+            "Group 3".to_string(),
+            String::new(),
+            vec!["wss://relay.damus.io".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let b3 = alice.add_member(&g3.mls_group_id_hex, &bob_kp_ev1, now + 20).unwrap();
+    assert!(
+        bob.join_from_welcome(&b3.welcome_rumor_444).is_err(),
+        "retired & pruned KeyPackage must no longer decrypt Welcomes"
+    );
+
+    // Handled Welcome IDs persist across snapshot round-trip.
+    bob.mark_welcome_handled("wrap_abc".to_string());
+    let snap = bob.export_snapshot().unwrap();
+    let restored = MarmotEngine::import_snapshot(&snap).unwrap();
+    assert!(restored.is_welcome_handled("wrap_abc"));
+    assert_eq!(restored.kp_slot_id(), bob.kp_slot_id());
+}

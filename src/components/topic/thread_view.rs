@@ -138,6 +138,49 @@ fn ThreadNode(
 
     let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
         && !*show_hidden_anyway.read();
+    let mut show_zap_modal = use_signal(|| false);
+
+    // Live O(1) NIP-09 deletion and NIP-62 global vanish enforcement.
+    let is_deleted = crate::stores::event_cache::is_event_deleted_tracked(
+        &thread.post.event.id,
+        &thread.post.event.pubkey,
+    );
+    let is_vanished = crate::stores::event_cache::is_author_vanished_tracked(
+        &thread.post.event.pubkey,
+        thread.post.event.created_at.as_secs(),
+    );
+    if is_deleted || is_vanished {
+        if thread.replies.is_empty() {
+            return rsx! {};
+        }
+        let indent_class = match depth.min(MAX_VISUAL_DEPTH) {
+            0 => "",
+            1 => "ml-4 border-l-2 border-border/80 pl-3",
+            2 => "ml-4 border-l-2 border-border/60 pl-3",
+            3 => "ml-4 border-l-2 border-accent pl-3",
+            4 => "ml-4 border-l-2 border-accent/80 pl-3",
+            5 => "ml-4 border-l-2 border-accent/60 pl-3",
+            _ => "ml-4 border-l-2 border-border/40 pl-3",
+        };
+        return rsx! {
+            div { class: "{indent_class}",
+                div { class: "py-2 px-3 text-xs text-muted-foreground italic",
+                    if is_vanished { "Reply removed (author vanished)" } else { "This reply was deleted" }
+                }
+                for reply in &thread.replies {
+                    ThreadNode {
+                        key: "{reply.post.id}",
+                        thread: reply.clone(),
+                        vote_counts: vote_counts.clone(),
+                        depth: depth + 1,
+                        cached_muted_posts: cached_muted_posts.clone(),
+                        cached_blocked_users: cached_blocked_users.clone(),
+                        cached_muted_words: cached_muted_words.clone(),
+                    }
+                }
+            }
+        };
+    }
 
     // Prevent stack overflow on deeply nested threads
     if depth >= MAX_RECURSION_DEPTH {
@@ -174,7 +217,6 @@ fn ThreadNode(
         .cloned()
         .unwrap_or_default();
     let post_for_vote = thread.post.clone();
-    let mut show_zap_modal = use_signal(|| false);
     let author_name_for_zap = author_name.clone();
     let pubkey_for_zap = thread.post.pubkey.clone();
     let post_id_for_zap = thread.post.id.clone();

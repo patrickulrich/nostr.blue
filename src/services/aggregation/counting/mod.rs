@@ -29,9 +29,13 @@ pub use zap_polls::{
     fetch_zap_poll_votes, fetch_zap_poll_votes_batch, invalidate_zap_poll_cache,
     PendingZapPollReceipts, ZapPollVoteReport,
 };
+#[cfg(test)]
+pub use zap_verify::verified_zap_for_coordinate;
 pub use zap_verify::{
-    extract_zap_amount, prime_zap_recipient_keys, prime_zap_recipient_pubkeys, verified_zap,
-    verified_zap_for_coordinate, verified_zap_to,
+    allowed_zap_recipients, extract_zap_amount_for_recipient, prime_zap_recipient_keys_filtered,
+    prime_zap_recipient_pubkeys, resolve_coordinate_zap_recipients,
+    verified_zap_for_coordinate_map, verified_zap_for_coordinate_recipients,
+    verified_zap_for_profile, verified_zap_for_recipients, verified_zap_sent_by, verified_zap_to,
 };
 
 pub(super) const MAX_RELAY_LIMIT: usize = 5_000;

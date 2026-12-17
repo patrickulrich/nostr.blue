@@ -8,6 +8,7 @@ description = "Stateless external API clients, weather, scripture, RSS, cloud ba
 license = "MIT"
 
 [features]
+places = ["dep:chrono"]
 default = ["web"]
 mobile_platform = ["nostrblue-platform/mobile_platform"]
 web = [
@@ -38,6 +39,7 @@ native = [
 code_hosting = ["dep:git2"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"], optional = true }
 nostrblue-protocol = { path = "../protocol" }
 nostrblue-platform = { path = "../platform", default-features = false }
 base64 = "0.22"

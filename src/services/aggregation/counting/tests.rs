@@ -409,6 +409,7 @@ fn fold_dedups_dual_tag_event_across_filter_legs() {
         &attribution::requested(&[anchor]),
         &mut result,
         None,
+        &HashMap::new(),
     );
     let counts = &result[&anchor.to_hex()];
     assert_eq!(counts.reposts, 1, "dual-tag event counts once as a reshare");
@@ -676,6 +677,7 @@ fn fold_dedups_reactions_per_author_newest_wins() {
         &attribution::requested(&[anchor]),
         &mut result,
         Some(reactor1.public_key()),
+        &HashMap::new(),
     );
     let counts = &result[&anchor.to_hex()];
     assert_eq!(counts.likes, 1, "reactor1 counts once and reactor2 unliked");
@@ -700,9 +702,114 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
         &mut reactions_seen,
         &anchor.to_hex(),
         None,
+        &[],
     );
     assert_eq!(counts.zaps, 0);
     assert_eq!(counts.zap_amount_sats, 0);
+}
+
+/// C5 regression: a self-signed receipt paying an attacker's own LNURL while
+/// tagging a victim's note `e` tag MUST be rejected; a legitimate zap split
+/// recipient on the note MUST be accepted.
+#[test]
+fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accepted() {
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use lightning_invoice::Currency;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    clear_seeded();
+    let victim = Keys::generate();
+    let split_peer = Keys::generate();
+    let attacker = Keys::generate();
+    let attacker_provider = Keys::generate();
+    let split_provider = Keys::generate();
+    let zapper = Keys::generate();
+    seed_provider_key(&attacker.public_key(), Some(attacker_provider.public_key()));
+    seed_provider_key(&split_peer.public_key(), Some(split_provider.public_key()));
+
+    let note = EventBuilder::new(Kind::TextNote, "victim note")
+        .tag(Tag::parse(["zap", &split_peer.public_key().to_hex(), "wss://r.example", "50"]).unwrap())
+        .finalize(&victim)
+        .unwrap();
+    let allowed = allowed_zap_recipients(&note);
+    assert!(allowed.contains(&victim.public_key()));
+    assert!(allowed.contains(&split_peer.public_key()));
+
+    // Attacker pays their OWN LNURL provider while tagging victim's note id.
+    let attacker_req = EventBuilder::new(Kind::ZapRequest, "")
+        .tags(vec![
+            Tag::parse(["p", &attacker.public_key().to_hex()]).unwrap(),
+            Tag::parse(["e", &note.id.to_hex()]).unwrap(),
+            Tag::parse(["amount", "100000"]).unwrap(),
+            Tag::parse(["relays", "wss://r.example"]).unwrap(),
+        ])
+        .finalize(&attacker)
+        .unwrap();
+    let attacker_req_json = attacker_req.as_json();
+    let attacker_receipt = receipt(
+        &attacker_provider,
+        &attacker_req,
+        Some(invoice(100_000, &attacker_req_json, Currency::Bitcoin)),
+        Some(attacker_req_json),
+    );
+
+    let mut counts = InteractionCounts::default();
+    let mut reactions_seen = HashSet::new();
+    apply_count_for_reference(
+        &attacker_receipt,
+        false,
+        &mut counts,
+        &mut reactions_seen,
+        &note.id.to_hex(),
+        None,
+        &allowed,
+    );
+    assert_eq!(counts.zaps, 0, "attacker recipient must not inflate victim note");
+    assert_eq!(counts.zap_amount_sats, 0);
+
+    // Legitimate zap to split_peer on victim's note MUST be counted.
+    let split_req = EventBuilder::new(Kind::ZapRequest, "")
+        .tags(vec![
+            Tag::parse(["p", &split_peer.public_key().to_hex()]).unwrap(),
+            Tag::parse(["e", &note.id.to_hex()]).unwrap(),
+            Tag::parse(["amount", "21000"]).unwrap(),
+            Tag::parse(["relays", "wss://r.example"]).unwrap(),
+        ])
+        .finalize(&zapper)
+        .unwrap();
+    let split_req_json = split_req.as_json();
+    let split_receipt = receipt(
+        &split_provider,
+        &split_req,
+        Some(invoice(21_000, &split_req_json, Currency::Bitcoin)),
+        Some(split_req_json),
+    );
+    apply_count_for_reference(
+        &split_receipt,
+        false,
+        &mut counts,
+        &mut reactions_seen,
+        &note.id.to_hex(),
+        None,
+        &allowed,
+    );
+    assert_eq!(counts.zaps, 1);
+    assert_eq!(counts.zap_amount_sats, 21);
+
+    // Uncached anchor (empty allowed slice) fails closed.
+    let mut uncached_counts = InteractionCounts::default();
+    apply_count_for_reference(
+        &split_receipt,
+        false,
+        &mut uncached_counts,
+        &mut reactions_seen,
+        &note.id.to_hex(),
+        None,
+        &[],
+    );
+    assert_eq!(uncached_counts.zaps, 0);
+    clear_seeded();
 }
 
 #[test]

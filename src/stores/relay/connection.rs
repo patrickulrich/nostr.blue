@@ -179,6 +179,106 @@ pub async fn wait_for_any_relay_connected(client: &Client, timeout: Duration) ->
 /// `Connected` is treated as a zombie socket (see [`revive_stale_pool`]).
 pub const ZOMBIE_RELAY_SILENCE_SECS: u64 = 600;
 
+/// Determine whether `url` matches a configured NIP-50 search relay (which
+/// uses `verify_subscriptions(false)` so WoT context-expanded hits are not
+/// rejected by SDK `received_events > limit` checks).
+fn is_configured_search_relay(url: &RelayUrl) -> bool {
+    let target = crate::utils::relay::normalize_known_relay_url(url.as_str());
+    if dioxus::core::Runtime::try_current().is_some() {
+        let configured = super::nip65::SEARCH_RELAYS.peek();
+        if !configured.is_empty() {
+            return configured
+                .iter()
+                .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target);
+        }
+    }
+    super::nip65::DEFAULT_SEARCH_RELAYS
+        .iter()
+        .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target)
+}
+
+/// Determine whether `url` matches a configured P2P/Mostro daemon relay (which
+/// disables `sleep_when_idle` so persistent GiftWrap subscriptions remain live).
+fn is_configured_p2p_relay(url: &RelayUrl) -> bool {
+    #[cfg(feature = "mostro")]
+    {
+        let target = crate::utils::relay::normalize_known_relay_url(url.as_str());
+        super::specialty::resolve_p2p_relay_urls()
+            .iter()
+            .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target)
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+/// Tear down and rebuild a relay's pool entry while preserving its exact
+/// capabilities and active long-lived subscriptions.
+///
+/// In `nostr-sdk 0.45`, `disconnect_relay` / `relay.disconnect()` marks the
+/// relay `Terminated`, after which `connect_relay` / `relay.connect()` is a
+/// permanent no-op. Removing with `.force()`, re-adding via granular `AddRelay`
+/// builders (preserving client-level proxy/limits/idle config without calling
+/// `.opts(...)`), and replaying every saved long-lived subscription is the only
+/// way to recover zombie sockets or trigger a fresh NIP-42 `AUTH` challenge.
+pub async fn force_reconnect_relay(client: &Client, url: &RelayUrl) -> Result<(), String> {
+    let Some(old_relay) = client
+        .relay(url.clone())
+        .await
+        .map_err(|e| format!("lookup relay {url}: {e}"))?
+    else {
+        return Err(format!("relay {url} is not in pool"));
+    };
+
+    let caps = old_relay.capabilities().load();
+    let saved_subs: Vec<(nostr::message::SubscriptionId, Vec<Filter>)> = old_relay
+        .subscriptions()
+        .await
+        .into_iter()
+        .filter(|(_, filters)| !filters.is_empty())
+        .collect();
+
+    client
+        .remove_relay(url.clone())
+        .force()
+        .await
+        .map_err(|e| format!("force-remove relay {url}: {e}"))?;
+
+    let mut add = client
+        .add_relay(url.clone())
+        .capabilities(caps)
+        .and_connect();
+    if is_configured_search_relay(url)
+        || crate::services::admission_policy::relay_key(url.as_str())
+            == crate::services::admission_policy::relay_key(super::specialty::urls::RADIO)
+    {
+        add = add.verify_subscriptions(false);
+    }
+    if is_configured_p2p_relay(url) {
+        add = add.sleep_when_idle(nostr_sdk::relay::SleepWhenIdle::Disabled);
+    }
+    add.await.map_err(|e| format!("re-add relay {url}: {e}"))?;
+
+    if caps.can_read()
+        && !saved_subs.is_empty()
+        && let Ok(Some(new_relay)) = client.relay(url.clone()).await
+    {
+        for (sub_id, filters) in saved_subs {
+            if let Err(e) = new_relay.subscribe(filters).with_id(sub_id.clone()).await {
+                log::debug!(
+                    "force_reconnect_relay: failed to replay sub {:?} on {}: {}",
+                    sub_id,
+                    url,
+                    e
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Revive the relay pool after a long-idle page wakes up.
 ///
 /// Two failure classes starve an idle page, and neither self-heals:
@@ -187,35 +287,35 @@ pub const ZOMBIE_RELAY_SILENCE_SECS: u64 = 600;
 ///   WASM (`PingTracker` is a stub on wasm32), so a socket dropped without
 ///   a close frame — OS sleep, NAT timeout, relay-side idle cull — looks
 ///   `Connected` forever. `client.connect()` deliberately no-ops for relays
-///   it believes are connected, so these need an explicit
-///   `disconnect_relay` + `connect_relay` cycle. Zombies are detected via
-///   the EOSE tracker: `Connected` but no EOSE/event heard for
-///   [`ZOMBIE_RELAY_SILENCE_SECS`].
+///   it believes are connected, and `disconnect_relay` permanently terminates
+///   the relay so `connect_relay` no-ops afterward; instead each zombie is
+///   rebuilt via [`force_reconnect_relay`], which preserves capabilities and
+///   replays active long-lived REQs.
 /// - **Inactive members** (`Idle`/`Sleeping`/`Disconnected`): the SDK's
 ///   auto-retry may be deep in its backoff (capped at 60s) or — for `Idle`
 ///   — not scheduled at all. One `client.connect()` wakes every inactive
 ///   member.
-///
-/// On reconnect the SDK replays the relay's saved REQs
-/// (`relay::inner::post_connection → resubscribe`), so both the feed's
-/// realtime subscriptions and anything opened later recover their backlog
-/// automatically.
 pub async fn revive_stale_pool(client: &Client) {
     let now_secs = Timestamp::now().as_secs();
-    let mut zombie_urls: Vec<String> = Vec::new();
+    let mut zombie_urls: Vec<RelayUrl> = Vec::new();
     {
-        // Owned snapshot (HashMap<RelayUrl, Relay>): default `relays()` is
-        // READ|WRITE members only — the right scope, since DISCOVERY-only
-        // indexers never serve feed REQs.
-        let relays = client.relays().await;
+        // Inspect READ|WRITE members plus any GOSSIP member (DM inbox, Mostro,
+        // NIP-29 group) holding live subscriptions; quiet DISCOVERY indexers
+        // with no open subs are left untouched.
+        let relays = client.relays().all().await;
         for (url, relay) in relays.iter() {
             if relay.status() != PoolRelayStatus::Connected {
+                continue;
+            }
+            let caps = relay.capabilities().load();
+            let is_primary = caps.has_any(RelayCapabilities::READ | RelayCapabilities::WRITE);
+            if !is_primary && relay.subscriptions().await.is_empty() {
                 continue;
             }
             match crate::stores::eose_tracker::EoseTracker::get_last_activity(url.as_str()) {
                 Some(last_heard) => {
                     if now_secs.saturating_sub(last_heard) >= ZOMBIE_RELAY_SILENCE_SECS {
-                        zombie_urls.push(url.as_str().to_string());
+                        zombie_urls.push(url.clone());
                     }
                 }
                 None => {
@@ -226,13 +326,13 @@ pub async fn revive_stale_pool(client: &Client) {
             }
         }
     }
+    let mut reconnected = 0usize;
     for url in &zombie_urls {
-        if let Err(e) = client.disconnect_relay(url.as_str()).await {
-            log::warn!("Wake revival: failed to disconnect zombie relay {url}: {e}");
-            continue;
-        }
-        if let Err(e) = client.connect_relay(url.as_str()).await {
-            log::warn!("Wake revival: failed to reconnect relay {url}: {e}");
+        match force_reconnect_relay(client, url).await {
+            Ok(()) => reconnected += 1,
+            Err(e) => {
+                log::warn!("Wake revival: failed to force-reconnect zombie relay {url}: {e}");
+            }
         }
     }
     // Wake Idle/Sleeping/Disconnected members (no-op for connected ones).
@@ -241,7 +341,8 @@ pub async fn revive_stale_pool(client: &Client) {
         log::debug!("Wake revival: pool looked healthy (no zombie sockets)");
     } else {
         log::info!(
-            "Wake revival: forced reconnect of {} zombie relay(s), woke inactive members",
+            "Wake revival: force-reconnected {}/{} zombie relay(s), woke inactive members",
+            reconnected,
             zombie_urls.len()
         );
     }
@@ -611,9 +712,6 @@ pub async fn fetch_events_from_relays(
 pub async fn ensure_video_relay_connected(client: &Client) {
     super::specialty::ensure_video_relay(client).await;
 }
-pub async fn ensure_radio_relay_connected(client: &Client) -> bool {
-    super::specialty::ensure_radio_relay(client).await
-}
 /// Ensure chess relays are in the pool and connecting.
 ///
 /// Non-blocking: adds relays to pool (idempotent) and initiates connections.
@@ -631,7 +729,11 @@ pub async fn ensure_chess_relays_connected(client: &Client) {
             log::warn!("Invalid chess relay URL: {}", url);
             continue;
         };
-        match client.add_relay(relay_url).await {
+        match client
+            .add_relay(relay_url)
+            .capabilities(RelayCapabilities::GOSSIP)
+            .await
+        {
             Ok(_) => log::info!("Added chess relay to pool: {}", url),
             Err(e) if !e.to_string().contains("already") => {
                 log::warn!("Failed to add chess relay {}: {}", url, e);
@@ -682,6 +784,23 @@ pub async fn fetch_event_by_coordinate_with_relays(
         kind, pubkey, identifier
     );
 
+    // Phase 1.5: Dedicated specialty relay for kind-31237 radio stations
+    // (GOSSIP-only, so Phase 2 broadcast over READ relays does not query it).
+    if kind == 31237
+        && let Some(radio_url) = super::specialty::ensure_radio_relay_connected(client).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![radio_url],
+            Duration::from_secs(5),
+        )
+        .await
+        && let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind 31237 on radio specialty relay");
+        return Ok(Some(event));
+    }
+
     // Phase 2: Broadcast to connected relays (fast, 3s)
     match crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_with_client(
         client,
@@ -697,10 +816,10 @@ pub async fn fetch_event_by_coordinate_with_relays(
         _ => {}
     }
 
-    // Phase 3: Relay hints from naddr (ephemeral)
+    // Phase 3: Relay hints from naddr (ephemeral, RAII-guarded)
     if !relay_hints.is_empty() {
         let ephemeral =
-            super::coverage::connect_ephemeral_relays(client, &relay_hints).await;
+            super::coverage::connect_ephemeral_relays_guarded(client, &relay_hints).await;
         if !ephemeral.connected.is_empty() {
             let result = fetch_events_from_relays(
                 client,
@@ -709,23 +828,26 @@ pub async fn fetch_event_by_coordinate_with_relays(
                 Duration::from_secs(10),
             )
             .await;
-            super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
             if let Ok(events) = result
-                && let Some(event) = events.into_iter().next() {
-                    log::debug!("fetch_event_by_coordinate: found via relay hints");
-                    return Ok(Some(event));
-                }
+                && let Some(event) = events.into_iter().next()
+            {
+                log::debug!("fetch_event_by_coordinate: found via relay hints");
+                return Ok(Some(event));
+            }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 
-    // Phase 4: Author relays via NIP-65 (ephemeral)
+    // Phase 4: Author relays via NIP-65 (ephemeral, RAII-guarded)
     let author_relay_urls = super::coverage::resolve_user_relays(
         pubkey,
         super::coverage::RelayPurpose::Write,
     )
     .await;
     let ephemeral =
-        super::coverage::connect_ephemeral_relays(client, &author_relay_urls).await;
+        super::coverage::connect_ephemeral_relays_guarded(client, &author_relay_urls).await;
     if !ephemeral.connected.is_empty() {
         let result = fetch_events_from_relays(
             client,
@@ -734,12 +856,15 @@ pub async fn fetch_event_by_coordinate_with_relays(
             Duration::from_secs(10),
         )
         .await;
-        super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
+        ephemeral.cleanup().await;
         if let Ok(events) = result
-            && let Some(event) = events.into_iter().next() {
-                log::debug!("fetch_event_by_coordinate: found via author relays");
-                return Ok(Some(event));
-            }
+            && let Some(event) = events.into_iter().next()
+        {
+            log::debug!("fetch_event_by_coordinate: found via author relays");
+            return Ok(Some(event));
+        }
+    } else {
+        ephemeral.cleanup().await;
     }
 
     // Phase 5: Gossip/outbox fallback

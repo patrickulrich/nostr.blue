@@ -517,10 +517,8 @@ fn truncate_event_content(event: &Event) -> String {
         .join(" ");
     if clean.is_empty() {
         "(media)".to_string()
-    } else if clean.len() > 100 {
-        format!("{}...", &clean[..100])
     } else {
-        clean
+        truncate_content_str(&clean, 100)
     }
 }
 

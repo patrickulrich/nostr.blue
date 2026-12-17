@@ -97,14 +97,6 @@ pub(super) fn buffer_new_item(
     );
 }
 
-/// Session-wide duplicate-spam window for untrusted broadcast live arrivals
-/// (Global / Relay short-note feeds).
-static LIVE_BROADCAST_SPAM_WINDOW: std::sync::LazyLock<
-    std::sync::Mutex<nostrblue_protocol::anti_spam::DuplicateSpamWindow>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(nostrblue_protocol::anti_spam::DuplicateSpamWindow::default())
-});
-
 /// What a live event means for the feed on screen, under the feed's rules:
 /// a feed item goes to the banner ([`buffer_new_item`]); a NIP-18 repost
 /// that names only its original is hydrated to get there
@@ -121,13 +113,7 @@ pub(super) fn buffer_live_event(
         let pk = event.pubkey.to_hex();
         let trusted = nostr_client::is_following_cached(&pk)
             || crate::stores::social::wot_store::is_known_or_trusted(&pk);
-        let is_spam = {
-            let mut window = LIVE_BROADCAST_SPAM_WINDOW
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            nostrblue_protocol::anti_spam::classify_spam(event, trusted, &mut window).is_spam()
-        };
-        if is_spam {
+        if crate::stores::social::content_policy::check_broadcast_spam(event, trusted).is_spam() {
             return;
         }
     }

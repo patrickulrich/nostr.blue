@@ -11,11 +11,12 @@ use std::time::Duration;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fetch an issue by its event ID (note1 or nevent1)
 pub async fn fetch_issue(event_ref: &str) -> Result<Issue, String> {
-    if let Some(issue) = get_cached_issue(event_ref) {
-        return Ok(issue);
-    }
     let event_id =
         decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+    let event_hex = event_id.to_hex();
+    if let Some(issue) = get_cached_issue(&event_hex) {
+        return Ok(issue);
+    }
     let filter = Filter::new().id(event_id).kind(Kind::GitIssue);
     let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
         .await
@@ -70,7 +71,10 @@ pub async fn fetch_repository_issues(
             update_issue_statuses(&status_events);
         }
     }
-    Ok(events.iter().filter_map(Issue::from_event).collect())
+    Ok(events
+        .iter()
+        .filter_map(|e| get_cached_issue(&e.id.to_hex()).or_else(|| Issue::from_event(e)))
+        .collect())
 }
 /// Fetch issues by author
 pub async fn fetch_user_issues(pubkey: &PublicKey, limit: usize) -> Result<Vec<Issue>, String> {
@@ -212,8 +216,11 @@ pub async fn publish_issue_comment(
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
+    let root_target = CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author), None);
     let comment_to = CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to).into_event_builder();
+    let mut builder = CommentBuilder::new(content, comment_to)
+        .root(root_target)
+        .into_event_builder();
     if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));
     }
@@ -228,10 +235,26 @@ pub async fn publish_issue_comment(
 }
 /// Fetch comments for an issue (by EventId)
 pub async fn fetch_issue_comments(issue_id: EventId) -> Result<Vec<GitComment>, String> {
-    let filter = Filter::new().kind(Kind::Comment).event(issue_id);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
-        .await
-        .map_err(|e| format!("Failed to fetch comments: {}", e))?;
+    let filter_upper = Filter::new()
+        .kind(Kind::Comment)
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), issue_id.to_hex());
+    let filter_lower = Filter::new().kind(Kind::Comment).event(issue_id);
+    let (res_upper, res_lower) = futures::join!(
+        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
+        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
+    );
+    let events = match (res_upper, res_lower) {
+        (Ok(u), Ok(l)) => {
+            let mut seen = std::collections::HashSet::new();
+            u.into_iter()
+                .chain(l)
+                .filter(|ev| seen.insert(ev.id))
+                .collect::<Vec<_>>()
+        }
+        (Ok(u), Err(_)) => u,
+        (Err(_), Ok(l)) => l,
+        (Err(e), Err(_)) => return Err(format!("Failed to fetch comments: {}", e)),
+    };
     Ok(events.iter().filter_map(GitComment::from_event).collect())
 }
 /// Publish issue by naddr string

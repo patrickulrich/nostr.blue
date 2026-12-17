@@ -352,12 +352,22 @@ impl ProductPrice {
         self.frequency.is_some()
     }
     /// Get price in satoshis
-    /// Returns the amount directly if currency is sats/sat
-    /// Converts from fiat using exchange rate if available
-    /// Returns None if conversion is not possible (no exchange rate)
+    /// Returns the amount directly if currency is sats/sat or converts BTC directly.
+    /// Converts from fiat using exchange rate if available.
+    /// Returns None if conversion is not possible (no exchange rate) or amount is invalid.
     pub fn to_sats(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() {
+            return None;
+        }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            return Some(self.amount as u64);
+            return Some(self.amount.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("btc") {
+            let sats = (self.amount * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+                return None;
+            }
+            return Some(sats as u64);
         }
         crate::services::btc_price::fiat_to_sats(self.amount, &self.currency)
     }
@@ -563,9 +573,18 @@ impl ShippingOption {
     /// Convert shipping price to satoshis
     /// Returns None if currency is not supported or conversion fails
     pub fn to_sats(&self) -> Option<u64> {
-        let currency_upper = self.currency.to_uppercase();
-        if currency_upper == "SATS" || currency_upper == "SAT" {
-            return Some(self.base_price as u64);
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("btc") {
+            let sats = (self.base_price * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+                return None;
+            }
+            return Some(sats as u64);
         }
         crate::services::btc_price::fiat_to_sats(self.base_price, &self.currency)
     }
@@ -1054,12 +1073,7 @@ fn parse_price_unit_tag(event: &Event, tag_name: &str) -> Option<(f64, String)> 
 }
 /// Parse rating tag with specific category: ["rating", score, category]
 fn parse_rating_tag(event: &Event, category: &str) -> Option<f64> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("rating"))
-        .find(|t| t.as_slice().get(2).map(|s| s.as_str()) == Some(category))
-        .and_then(|t| t.as_slice().get(1)?.parse::<f64>().ok())
+    nostrblue_protocol::places::normalized_rating(event, category)
 }
 /// Parse custom rating tags (not thumb, value, quality, delivery, communication)
 fn parse_custom_ratings(event: &Event) -> Vec<(String, f64)> {

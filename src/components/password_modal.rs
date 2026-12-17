@@ -4,20 +4,34 @@
 //! to set a password for migrating unencrypted keys.
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::auth_store::{cancel_password_prompt, restore_with_password, PASSWORD_PROMPT};
+use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
-/// Password entry modal for NIP-49 encrypted key decryption
+
+/// Password entry modal for NIP-49 encrypted key decryption.
+///
+/// Split into an outer conditional gate and an inner stateful dialog so hooks
+/// are never called conditionally and all `ZeroizeString` signals are dropped
+/// and zeroized as soon as the modal closes.
 #[component]
 pub fn PasswordModal() -> Element {
-    let prompt_state = PASSWORD_PROMPT.read();
-    if !prompt_state.required {
+    let required = PASSWORD_PROMPT.read().required;
+    if !required {
         return rsx! {};
     }
-    let mut password = use_signal(String::new);
+    rsx! {
+        PasswordModalInner {}
+    }
+}
+
+#[component]
+fn PasswordModalInner() -> Element {
+    let prompt_state = PASSWORD_PROMPT.read();
+    let mut password = use_signal(ZeroizeString::default);
     let open = use_signal(|| true);
-    let mut confirm_password = use_signal(String::new);
+    let mut confirm_password = use_signal(ZeroizeString::default);
     let mut show_password = use_signal(|| false);
     let is_migration = prompt_state.ncryptsec.is_none();
-    let passwords_match = password.read().as_str() == confirm_password.read().as_str();
+    let passwords_match = password.read().as_ref() == confirm_password.read().as_ref();
     let password_valid = !password.read().is_empty() && password.read().len() >= 8;
     let can_submit = if is_migration {
         password_valid && passwords_match && !prompt_state.loading
@@ -25,9 +39,9 @@ pub fn PasswordModal() -> Element {
         !password.read().is_empty() && !prompt_state.loading
     };
     let do_submit = move || {
-        let pwd = password.read().clone();
+        let pwd: ZeroizeString = password.read().clone();
         if is_migration {
-            let confirm = confirm_password.read().clone();
+            let confirm: ZeroizeString = confirm_password.read().clone();
             if pwd != confirm {
                 PASSWORD_PROMPT.write().error = Some("Passwords do not match".to_string());
                 return;
@@ -38,13 +52,17 @@ pub fn PasswordModal() -> Element {
             }
         }
         spawn(async move {
+            let pwd = pwd;
             let _ = restore_with_password(&pwd).await;
+            drop(pwd);
         });
     };
     let handle_submit = move |_| {
         do_submit();
     };
     let handle_cancel = move |_| {
+        password.set(ZeroizeString::default());
+        confirm_password.set(ZeroizeString::default());
         cancel_password_prompt();
     };
     let handle_key_press = move |evt: KeyboardEvent| {
@@ -55,7 +73,11 @@ pub fn PasswordModal() -> Element {
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| cancel_password_prompt())),
+            on_close: Some(EventHandler::new(move |_| {
+                password.set(ZeroizeString::default());
+                confirm_password.set(ZeroizeString::default());
+                cancel_password_prompt();
+            })),
             class: "relative w-full max-w-md p-6".to_string(),
             button {
                 class: "absolute top-4 right-4 text-muted-foreground hover:text-foreground transition-colors",
@@ -99,7 +121,7 @@ pub fn PasswordModal() -> Element {
                             r#type: if *show_password.read() { "text" } else { "password" },
                             placeholder: "Enter password",
                             value: "{password}",
-                            oninput: move |evt| password.set(evt.value()),
+                            oninput: move |evt| password.set(ZeroizeString(evt.value())),
                             onkeypress: handle_key_press,
                             disabled: prompt_state.loading,
                             autofocus: true,
@@ -127,7 +149,7 @@ pub fn PasswordModal() -> Element {
                             r#type: if *show_password.read() { "text" } else { "password" },
                             placeholder: "Confirm password",
                             value: "{confirm_password}",
-                            oninput: move |evt| confirm_password.set(evt.value()),
+                            oninput: move |evt| confirm_password.set(ZeroizeString(evt.value())),
                             onkeypress: handle_key_press,
                             disabled: prompt_state.loading,
                         }

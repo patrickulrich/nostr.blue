@@ -85,7 +85,7 @@ pub async fn publish_vanish_request_scoped(
 
     // Record locally first so native PolicyNdbDatabase / web SQLite suppresses
     // the vanished author's cached events immediately, and propagate through
-    // event_cache so in-memory caches (`NOTES`, `ADDRESSABLES`, `profiles`,
+    // event_cache so in-memory caches (`NOTES`, `VANISHED_AUTHORS`, `profiles`,
     // `feed_cache`) purge matching entries without waiting for a reload.
     let _ = client.database().save_event(&event).await;
     crate::stores::event_cache::enqueue_ingested_event(event.clone());
@@ -222,11 +222,18 @@ pub async fn send_presigned_event_confirmed(
         let ev_clone = event.clone();
         futs.push(async move {
             let url_str = url.to_string();
-            let _ = client_clone.add_relay(url.clone()).await;
-            let _ = client_clone.connect_relay(url.clone()).await;
+            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                &client_clone,
+                std::slice::from_ref(&url_str),
+            )
+            .await;
+            if eph.connected.is_empty() {
+                eph.cleanup().await;
+                return (url_str, Err("Could not connect to target relay".to_string()));
+            }
             #[allow(clippy::disallowed_methods)]
             // Publish-before-apply MLS commits require real per-relay OK confirmation before merging epoch state.
-            match client_clone
+            let res = match client_clone
                 .send_event(&ev_clone)
                 .to([url.clone()])
                 .await
@@ -241,7 +248,9 @@ pub async fn send_presigned_event_confirmed(
                     }
                 }
                 Err(e) => (url_str, Err(e.to_string())),
-            }
+            };
+            eph.cleanup().await;
+            res
         });
     }
     for (url_str, res) in join_all(futs).await {

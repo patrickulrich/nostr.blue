@@ -10,11 +10,19 @@
 //! - podcast:funding
 //!
 //! Reference: https://github.com/Podcastindex-org/podcast-namespace
-use nostrblue_platform::http::http_client;
+use nostrblue_platform::http::{
+    read_response_json_bounded, read_response_text_bounded, redirect_following_http_client,
+    send_with_timeout, validate_media_download_url,
+};
 use nostrblue_protocol::podcast::{
     ChaptersFile, FundingLink, Person, Soundbite, TranscriptRef, ValueBlock, ValueRecipient,
 };
 use serde::{Deserialize, Serialize};
+
+/// Maximum podcast RSS XML body size (10 MiB).
+const MAX_RSS_FEED_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum podcast JSON chapters or transcript body size (2 MiB).
+const MAX_CHAPTERS_OR_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Full Podcasting 2.0 podcast representation
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,26 +149,19 @@ pub struct PodrollItem {
 /// Fetch and parse a podcast RSS feed
 pub async fn fetch_podcast_feed(url: &str) -> Result<RssPodcast, String> {
     log::info!("Fetching RSS feed from: {}", url);
-    if url.is_empty() {
+    if url.trim().is_empty() {
         return Err("RSS feed URL is empty".to_string());
     }
-    let fetch_url = if url.starts_with("http://") {
-        log::warn!("Converting HTTP to HTTPS for RSS feed: {}", url);
-        url.replacen("http://", "https://", 1)
-    } else {
-        url.to_string()
-    };
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&fetch_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch RSS feed from {}: {}", fetch_url, e))?;
+    let validated = validate_media_download_url(url, true)
+        .map_err(|e| format!("Blocked unsafe RSS feed URL: {e}"))?;
+    let fetch_url = validated.as_str().to_string();
+    let client = redirect_following_http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = send_with_timeout(client.get(&fetch_url), "fetch RSS feed").await?;
     if !response.status().is_success() {
-        return Err(format!("HTTP {} from {}", response.status(), fetch_url,));
+        return Err(format!("HTTP {} from {}", response.status(), fetch_url));
     }
-    let xml = response
-        .text()
+    let xml = read_response_text_bounded(response, MAX_RSS_FEED_BYTES)
         .await
         .map_err(|e| format!("Failed to read response from {}: {}", fetch_url, e))?;
     log::info!("Successfully fetched RSS feed ({} bytes)", xml.len());
@@ -199,6 +200,8 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
     let mut in_item = false;
     let mut in_image = false;
     let mut in_value = false;
+    let mut in_alt_enclosure = false;
+    let mut in_podroll = false;
     let mut current_channel_value: Option<ValueBlock> = None;
     let mut current_episode_value: Option<ValueBlock> = None;
     let mut current_episode: Option<RssEpisode> = None;
@@ -306,12 +309,63 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         podcast.trailer = Some(parse_trailer_element(e));
                     }
                     "podcast:alternateEnclosure" => {
+                        in_alt_enclosure = true;
                         if let Some(ref mut ep) = current_episode {
                             ep.alternate_enclosures
                                 .push(parse_alternate_enclosure_element(e));
                         }
                     }
-                    "itunes:image" | "podcast:image" => {
+                    "podcast:source" if in_alt_enclosure => {
+                        if let Some(ref mut ep) = current_episode
+                            && let Some(alt) = ep.alternate_enclosures.last_mut()
+                            && alt.url.is_empty()
+                        {
+                            for attr in e.attributes().flatten() {
+                                let key = String::from_utf8_lossy(attr.key.as_ref());
+                                if key == "uri" {
+                                    let uri = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                    if !uri.is_empty() {
+                                        alt.url = uri;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "podcast:podroll" => {
+                        in_podroll = true;
+                    }
+                    "podcast:remoteItem" if in_podroll => {
+                        let mut guid = String::new();
+                        let mut remote_feed_url: Option<String> = None;
+                        for attr in e.attributes().flatten() {
+                            let key = String::from_utf8_lossy(attr.key.as_ref());
+                            let value = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            match key.as_ref() {
+                                "feedGuid" => guid = value,
+                                "feedUrl" if !value.is_empty() => remote_feed_url = Some(value),
+                                _ => {}
+                            }
+                        }
+                        if !guid.is_empty() {
+                            podcast.podroll.push(PodrollItem {
+                                guid,
+                                feed_url: remote_feed_url,
+                            });
+                        }
+                    }
+                    "itunes:category" if in_channel && !in_item => {
+                        for attr in e.attributes().flatten() {
+                            let key = String::from_utf8_lossy(attr.key.as_ref());
+                            if key == "text" {
+                                let cat = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                if !cat.is_empty() && !podcast.categories.contains(&cat) {
+                                    podcast.categories.push(cat);
+                                }
+                            }
+                        }
+                    }
+                    "itunes:image" => {
                         for attr in e.attributes().flatten() {
                             let key = String::from_utf8_lossy(attr.key.as_ref());
                             if key == "href" || key == "url" {
@@ -327,6 +381,19 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                             }
                         }
                     }
+                    "podcast:image" => {
+                        if let Some((url, is_primary_artwork)) = parse_podcast_image_element(e) {
+                            if in_item {
+                                if let Some(ref mut ep) = current_episode
+                                    && (is_primary_artwork || ep.image.is_none())
+                                {
+                                    ep.image = Some(url);
+                                }
+                            } else if in_channel && (is_primary_artwork || podcast.image.is_none()) {
+                                podcast.image = Some(url);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -335,14 +402,20 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                 match name.as_str() {
                     "channel" => in_channel = false,
                     "image" => in_image = false,
+                    "podcast:alternateEnclosure" => in_alt_enclosure = false,
+                    "podcast:podroll" => in_podroll = false,
                     "podcast:value" => {
                         in_value = false;
                         if in_item {
                             if let Some(vb) = current_episode_value.take()
-                                && let Some(ref mut ep) = current_episode {
-                                    ep.value = Some(vb);
-                                }
-                        } else if let Some(vb) = current_channel_value.take() {
+                                && let Some(ref mut ep) = current_episode
+                                && should_replace_value_block(ep.value.as_ref(), &vb)
+                            {
+                                ep.value = Some(vb);
+                            }
+                        } else if let Some(vb) = current_channel_value.take()
+                            && should_replace_value_block(podcast.value.as_ref(), &vb)
+                        {
                             podcast.value = Some(vb);
                         }
                     }
@@ -384,6 +457,16 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                             "itunes:episode" => ep.episode_number = text.parse().ok(),
                             "itunes:episodeType" => ep.episode_type = Some(text),
                             "podcast:location" => ep.location = Some(text),
+                            "podcast:person" => {
+                                if let Some(person) = ep.persons.last_mut() {
+                                    person.name = text;
+                                }
+                            }
+                            "podcast:soundbite" => {
+                                if let Some(sb) = ep.soundbites.last_mut() {
+                                    sb.title = Some(text);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -398,7 +481,21 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         "itunes:author" | "author" => podcast.author = Some(text),
                         "link" => podcast.link = Some(text),
                         "language" => podcast.language = Some(text),
-                        "itunes:category" => podcast.categories.push(text),
+                        "itunes:category" => {
+                            if !podcast.categories.contains(&text) {
+                                podcast.categories.push(text);
+                            }
+                        }
+                        "podcast:person" => {
+                            if let Some(person) = podcast.persons.last_mut() {
+                                person.name = text;
+                            }
+                        }
+                        "podcast:funding" => {
+                            if let Some(funding) = podcast.funding.last_mut() {
+                                funding.name = Some(text);
+                            }
+                        }
                         "podcast:guid" => podcast.guid = text,
                         "podcast:medium" => podcast.medium = Some(text),
                         "podcast:license" => podcast.license = Some(text),
@@ -445,34 +542,30 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
 /// Fetch and parse JSON chapters file (direct request, may have CORS issues)
 /// Note: For browser use, prefer podcast_index::fetch_chapters_proxied
 pub async fn fetch_chapters(url: &str) -> Result<ChaptersFile, String> {
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch chapters: {}", e))?;
+    let validated = validate_media_download_url(url, true)
+        .map_err(|e| format!("Blocked unsafe chapters URL: {e}"))?;
+    let client = redirect_following_http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = send_with_timeout(client.get(validated.as_str()), "fetch chapters").await?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .json::<ChaptersFile>()
+    read_response_json_bounded::<ChaptersFile>(response, MAX_CHAPTERS_OR_TRANSCRIPT_BYTES)
         .await
         .map_err(|e| format!("Failed to parse chapters: {}", e))
 }
 /// Fetch transcript content (direct request, may have CORS issues)
 /// Note: For browser use, prefer podcast_index::fetch_transcript_proxied
 pub async fn fetch_transcript(transcript: &TranscriptRef) -> Result<String, String> {
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&transcript.url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch transcript: {}", e))?;
+    let validated = validate_media_download_url(&transcript.url, true)
+        .map_err(|e| format!("Blocked unsafe transcript URL: {e}"))?;
+    let client = redirect_following_http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = send_with_timeout(client.get(validated.as_str()), "fetch transcript").await?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .text()
+    read_response_text_bounded(response, MAX_CHAPTERS_OR_TRANSCRIPT_BYTES)
         .await
         .map_err(|e| format!("Failed to read transcript: {}", e))
 }
@@ -673,6 +766,63 @@ fn parse_alternate_enclosure_element(e: &quick_xml::events::BytesStart<'_>) -> A
     }
     enclosure
 }
+
+/// When a feed declares multiple `<podcast:value>` blocks (e.g. `lightning`
+/// alongside `hive` or `webmonetization`), prefer the `lightning` block so
+/// V4V Lightning payments are never clobbered by a trailing non-Lightning block.
+fn should_replace_value_block(existing: Option<&ValueBlock>, candidate: &ValueBlock) -> bool {
+    match existing {
+        None => true,
+        Some(cur) => {
+            let cur_is_ln = cur.value_type.eq_ignore_ascii_case("lightning");
+            let cand_is_ln = candidate.value_type.eq_ignore_ascii_case("lightning");
+            !cur_is_ln || cand_is_ln
+        }
+    }
+}
+
+/// Parse `<podcast:image>` supporting `href`, `url`, and `srcset` while
+/// skipping non-image MIME types (e.g. `video/mp4`) and marking non-artwork
+/// `purpose` values (`social`, `banner`, etc.) as lower priority than cover art.
+fn parse_podcast_image_element(e: &quick_xml::events::BytesStart<'_>) -> Option<(String, bool)> {
+    let mut href: Option<String> = None;
+    let mut srcset: Option<String> = None;
+    let mut media_type: Option<String> = None;
+    let mut purpose: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.as_ref());
+        let value = String::from_utf8_lossy(&attr.value).trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_ref() {
+            "href" | "url" => href = Some(value),
+            "srcset" => srcset = Some(value),
+            "type" => media_type = Some(value.to_ascii_lowercase()),
+            "purpose" => purpose = Some(value.to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+    if let Some(ref mt) = media_type
+        && !mt.starts_with("image/")
+    {
+        return None;
+    }
+    let raw_url = href.or_else(|| {
+        srcset.and_then(|s| {
+            s.split(',')
+                .next()
+                .and_then(|entry| entry.split_whitespace().next())
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+        })
+    })?;
+    let is_primary_artwork = match purpose.as_deref() {
+        None => true,
+        Some(p) => p.split_whitespace().any(|tok| tok == "artwork"),
+    };
+    Some((upgrade_to_https(raw_url), is_primary_artwork))
+}
 pub use nostrblue_protocol::duration::format_duration_timecode as format_duration;
 #[cfg(test)]
 mod tests {
@@ -784,6 +934,77 @@ mod tests {
         assert_eq!(
             upgrade_to_https("//example.com/img.jpg".to_string()),
             "//example.com/img.jpg"
+        );
+    }
+
+    #[test]
+    fn test_parse_podcast_20_namespace_conformance() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>Podcasting 2.0 Show</title>
+    <itunes:category text="Technology">
+        <itunes:category text="Software How-To"/>
+    </itunes:category>
+    <podcast:person role="host" group="cast">Alice Host</podcast:person>
+    <podcast:funding url="https://example.com/support">Support the show</podcast:funding>
+    <podcast:image href="https://example.com/cover.jpg" type="image/jpeg" purpose="artwork"/>
+    <podcast:image href="https://example.com/promo.mp4" type="video/mp4"/>
+    <podcast:image href="https://example.com/social-banner.jpg" purpose="social"/>
+    <podcast:value type="lightning" method="keysend">
+        <podcast:valueRecipient name="Host" type="node" address="03abc" split="100"/>
+    </podcast:value>
+    <podcast:value type="hive" method="transfer">
+        <podcast:valueRecipient name="HiveAcct" type="account" address="alice" split="100"/>
+    </podcast:value>
+    <podcast:podroll>
+        <podcast:remoteItem feedGuid="917393e3-1b1e-5cef-ace4-edaa54e1f810" feedUrl="https://rec.example.com/feed.xml"/>
+    </podcast:podroll>
+    <item>
+        <title>Ep 1</title>
+        <guid>ep-1</guid>
+        <enclosure url="https://example.com/ep1.mp3" type="audio/mpeg"/>
+        <podcast:image srcset="http://example.com/ep1-sm.jpg 300w, http://example.com/ep1-lg.jpg 1200w"/>
+        <podcast:person role="guest">Bob Guest</podcast:person>
+        <podcast:soundbite startTime="12.5" duration="30.0">Best quote ever</podcast:soundbite>
+        <podcast:alternateEnclosure type="audio/opus" length="54321" bitrate="64" default="true" title="Opus">
+            <podcast:source uri="https://cdn.example.com/ep1.opus"/>
+        </podcast:alternateEnclosure>
+    </item>
+</channel>
+</rss>"#;
+
+        let feed = parse_podcast_feed(xml, "https://example.com/feed.xml").unwrap();
+        assert_eq!(feed.categories, vec!["Technology", "Software How-To"]);
+        assert_eq!(feed.persons.len(), 1);
+        assert_eq!(feed.persons[0].name, "Alice Host");
+        assert_eq!(feed.funding.len(), 1);
+        assert_eq!(feed.funding[0].url, "https://example.com/support");
+        assert_eq!(feed.funding[0].name.as_deref(), Some("Support the show"));
+        // Cover art preserved over video and social banner images.
+        assert_eq!(feed.image.as_deref(), Some("https://example.com/cover.jpg"));
+        // Lightning value block preferred over trailing hive block.
+        assert_eq!(feed.value.as_ref().unwrap().value_type, "lightning");
+        // Podroll remoteItem parsed.
+        assert_eq!(feed.podroll.len(), 1);
+        assert_eq!(feed.podroll[0].guid, "917393e3-1b1e-5cef-ace4-edaa54e1f810");
+        assert_eq!(
+            feed.podroll[0].feed_url.as_deref(),
+            Some("https://rec.example.com/feed.xml")
+        );
+
+        let ep = &feed.episodes[0];
+        assert_eq!(ep.image.as_deref(), Some("https://example.com/ep1-sm.jpg"));
+        assert_eq!(ep.persons.len(), 1);
+        assert_eq!(ep.persons[0].name, "Bob Guest");
+        assert_eq!(ep.soundbites.len(), 1);
+        assert_eq!(ep.soundbites[0].title.as_deref(), Some("Best quote ever"));
+        assert_eq!(ep.alternate_enclosures.len(), 1);
+        assert_eq!(
+            ep.alternate_enclosures[0].url,
+            "https://cdn.example.com/ep1.opus"
         );
     }
 }

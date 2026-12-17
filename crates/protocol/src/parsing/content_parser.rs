@@ -358,10 +358,13 @@ pub fn parse_content(content: &str, _tags: &[Tag]) -> Vec<ContentToken> {
     }
     tokens
 }
-/// Check if a URL points to an image
-fn is_image_url(url: &str) -> bool {
+/// Check if a URL points to an image by explicit file extension (ignoring
+/// query/fragment). Never matches arbitrary substrings like `"image"` or
+/// `"/image/"` that false-positive on repo/article/video URLs.
+pub fn is_image_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     let path = lower.split('?').next().unwrap_or(&lower);
+    let path = path.split('#').next().unwrap_or(path);
     path.ends_with(".jpg")
         || path.ends_with(".jpeg")
         || path.ends_with(".png")
@@ -369,8 +372,8 @@ fn is_image_url(url: &str) -> bool {
         || path.ends_with(".webp")
         || path.ends_with(".svg")
         || path.ends_with(".bmp")
-        || lower.contains("/image/")
-        || lower.contains("image")
+        || path.ends_with(".avif")
+        || path.ends_with(".ico")
 }
 /// Extract track ID from Wavlake URLs
 /// Supports: https://wavlake.com/track/{id}
@@ -1381,5 +1384,18 @@ mod tests {
             extract_youtube_id("https://İ.youtube.com/shorts/dQw4w9WgXcQ").as_deref(),
             Some("dQw4w9WgXcQ")
         );
+    }
+
+    #[test]
+    fn test_is_image_url_avoids_substring_false_positives() {
+        assert!(!is_image_url("https://github.com/image-rs/image"));
+        assert!(!is_image_url("https://example.com/docker-images.mp4"));
+        assert!(!is_image_url("https://example.com/image/gallery"));
+        assert!(is_image_url("https://cdn.example.com/pic.webp?w=800#top"));
+        assert!(is_image_url("https://cdn.example.com/PHOTO.AVIF"));
+
+        let tokens = parse_content("Check https://github.com/image-rs/image and https://example.com/docker-images.mp4", &[]);
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Link(u) if u == "https://github.com/image-rs/image")));
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Video(u) if u == "https://example.com/docker-images.mp4")));
     }
 }

@@ -230,6 +230,7 @@ pub fn Home(list: String) -> Element {
     let mut wake_listeners: Signal<Option<(EventListener, EventListener, EventListener)>> =
         use_signal(|| None);
     let mut realtime_started = use_signal(|| false);
+    let mut realtime_epoch = use_signal(|| 0u64);
     let mut realtime_contacts_version = use_signal(|| None::<u64>);
     let subscription_ids = use_signal(Vec::<nostr::message::SubscriptionId>::new);
     let realtime_guards = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
@@ -413,9 +414,7 @@ pub fn Home(list: String) -> Element {
             return;
         }
         let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if has_signer && !user_relays_applied {
-            return;
-        }
+        let waiting_for_relays = has_signer && !user_relays_applied;
         let requires_signer = login_method
             .as_ref()
             .is_some_and(auth_store::LoginMethod::requires_signer);
@@ -486,16 +485,14 @@ pub fn Home(list: String) -> Element {
         has_more.set(true);
         pagination_loading.set(false);
 
-        let had_realtime = live.is_live();
+        let _ = realtime_stale.bump();
         crate::platform::spawn::spawn_forever_catch_unwind(
             "home_live_close",
             live.take(Keep::EPOCH).close(reload_reason),
         );
         pending_posts.set(Vec::new());
         crate::hooks::use_viewport_engagement::clear_engaged();
-        if had_realtime || wake_changed {
-            realtime_started.set(false);
-        }
+        realtime_started.set(false);
         let is_first_load = !*interactions_loaded.peek() || feed_type_changed;
         interactions_loaded.set(false);
         let is_wake_epoch = wake_changed;
@@ -540,17 +537,27 @@ pub fn Home(list: String) -> Element {
                 buffer_new_items,
             };
             let cache_top = paint_cached_feed(&current_feed_type, &base_ctx, &epoch, &cached);
-            if cache_only && waits_for_signer(&current_feed_type) {
+            if (cache_only && waits_for_signer(&current_feed_type)) || waiting_for_relays {
                 if cached.items.is_empty() {
                     log::info!(
-                        "Phase 1 cache-only: no cached items for {}, waiting for signer restore",
-                        current_feed_type.label()
+                        "Phase 1 cache-only: no cached items for {}, waiting for {}",
+                        current_feed_type.label(),
+                        if waiting_for_relays {
+                            "user relays"
+                        } else {
+                            "signer restore"
+                        }
                     );
                 } else {
                     log::info!(
-                        "Phase 1 cache-only: showing {} cached items for {} while signer restores",
+                        "Phase 1 cache-only: showing {} cached items for {} while {} finishes",
                         cached.items.len(),
-                        current_feed_type.label()
+                        current_feed_type.label(),
+                        if waiting_for_relays {
+                            "relay setup"
+                        } else {
+                            "signer restore"
+                        }
                     );
                 }
                 has_more.set(false);
@@ -563,12 +570,16 @@ pub fn Home(list: String) -> Element {
                 ..base_ctx
             };
             phase_with_settle(&current_feed_type, &phase_ctx).await;
+            if !stale.is_stale(token) {
+                realtime_epoch.with_mut(|e| *e = e.wrapping_add(1));
+            }
         });
     });
 
     // Cleanup subscriptions on feed type change
     use_effect(move || {
         let _ = feed_type.read();
+        let _ = realtime_stale.bump();
         crate::platform::spawn::spawn_forever_catch_unwind(
             "home_live_close",
             live.take(Keep::NOTHING).close("feed type change"),
@@ -578,6 +589,7 @@ pub fn Home(list: String) -> Element {
 
     // Real-time subscriptions
     use_effect(move || {
+        let _ = *realtime_epoch.read();
         let current_feed_type = feed_type.read().clone();
         let auth_state = auth_store::AUTH_STATE.read();
         let is_authenticated = auth_state.is_authenticated;

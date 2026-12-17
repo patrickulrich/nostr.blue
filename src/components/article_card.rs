@@ -33,6 +33,13 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
     let content_warning = nip36::get_content_warning(&event.tags);
     let author_pubkey = event.pubkey.to_string();
     let author_metadata = use_author_metadata(author_pubkey.clone());
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
+    if matches!(
+        *visibility.read(),
+        crate::stores::social::content_policy::VisibilityDecision::Hidden(_)
+    ) {
+        return rsx! {};
+    }
     let timestamp = format_relative_time_or(published_at, "Unknown date");
     let display_name = author_metadata
         .read()

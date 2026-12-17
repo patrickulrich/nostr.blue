@@ -14,9 +14,8 @@ use openmls::group::{
 };
 use openmls::messages::proposals::AppDataUpdateProposal;
 use openmls::prelude::{
-    BasicCredential, Credential, CredentialType, GroupId, LeafNode, LeafNodeIndex,
-    LeafNodeParameters, Proposal, ProposalOrRefType, ProposalType, QueuedProposal, Sender,
-    SenderRatchetConfiguration,
+    BasicCredential, Credential, CredentialType, GroupId, LeafNode, LeafNodeIndex, Proposal,
+    ProposalOrRefType, ProposalType, QueuedProposal, Sender, SenderRatchetConfiguration,
 };
 use openmls_traits::random::OpenMlsRand;
 use openmls_traits::OpenMlsProvider;
@@ -158,9 +157,28 @@ impl MarmotEngine {
         let pre_commit_key = self.export_group_event_key(&group)?;
         let target_epoch = group.epoch().as_u64() + 1;
 
-        let (commit_out, welcome_out, _group_info) = group
-            .add_members(&self.provider, &self.signer, &[peer_kp])
-            .map_err(|e| format!("MLS add_members failed: {e:?}"))?;
+        let commit_bundle = group
+            .commit_builder()
+            .propose_adds([peer_kp])
+            .force_self_update(true)
+            .load_psks(self.provider.storage())
+            .map_err(|e| format!("load PSKs for add_member commit: {e:?}"))?
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &self.signer,
+                // Commit ONLY our newly proposed Add(s); never blindly sweep
+                // queued proposals from the proposal store.
+                |qp| qp.proposal_or_ref_type() == ProposalOrRefType::Proposal,
+            )
+            .map_err(|e| format!("MLS add_members build failed: {e:?}"))?
+            .stage_commit(&self.provider)
+            .map_err(|e| format!("MLS add_members stage failed: {e:?}"))?;
+
+        let welcome_out = commit_bundle
+            .to_welcome_msg()
+            .ok_or_else(|| "MLS add_member commit did not produce a Welcome message".to_string())?;
+        let (commit_out, _welcome, _group_info) = commit_bundle.into_contents();
 
         let commit_bytes = commit_out
             .tls_serialize_detached()
@@ -256,13 +274,23 @@ impl MarmotEngine {
         let pre_commit_key = self.export_group_event_key(&group)?;
         let target_epoch = group.epoch().as_u64() + 1;
 
+        // Pure leaf rotation: do NOT consume the proposal store so queued
+        // proposals are never silently swept into a PCS key rotation.
         let commit_bundle = group
-            .self_update(
-                &self.provider,
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(true)
+            .load_psks(self.provider.storage())
+            .map_err(|e| format!("load PSKs for self_update commit: {e:?}"))?
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
                 &self.signer,
-                LeafNodeParameters::default(),
+                |_| true,
             )
-            .map_err(|e| format!("MLS self_update failed: {e:?}"))?;
+            .map_err(|e| format!("MLS self_update build failed: {e:?}"))?
+            .stage_commit(&self.provider)
+            .map_err(|e| format!("MLS self_update stage failed: {e:?}"))?;
 
         let commit_bytes = commit_bundle
             .into_commit()
@@ -334,6 +362,8 @@ impl MarmotEngine {
 
         let pre_commit_key = self.export_group_event_key(&group)?;
         let target_epoch = group.epoch().as_u64() + 1;
+        let own_leaf = group.own_leaf_index();
+        let member_pks = snapshot_member_pubkeys(&group);
 
         let mut proposals: Vec<Proposal> = Vec::new();
         let mut app_updates: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -364,12 +394,15 @@ impl MarmotEngine {
             let changes = updater.changes();
             builder.with_app_data_dictionary_updates(changes);
         }
+        let committable_filter = |qp: &QueuedProposal| {
+            allow_safe_proposal_for_commit(&member_pks, &group_data, own_leaf, qp)
+        };
         let commit_bundle = builder
             .build(
                 self.provider.rand(),
                 self.provider.crypto(),
                 &self.signer,
-                allow_safe_pending_proposal,
+                committable_filter,
             )
             .map_err(|e| format!("build remove commit: {e:?}"))?
             .stage_commit(&self.provider)
@@ -460,6 +493,8 @@ impl MarmotEngine {
 
         let pre_commit_key = self.export_group_event_key(&group)?;
         let target_epoch = group.epoch().as_u64() + 1;
+        let own_leaf = group.own_leaf_index();
+        let member_pks = snapshot_member_pubkeys(&group);
         let mut builder = group
             .commit_builder()
             .add_proposals(proposals)
@@ -471,12 +506,15 @@ impl MarmotEngine {
         }
         let changes = updater.changes();
         builder.with_app_data_dictionary_updates(changes);
+        let committable_filter = |qp: &QueuedProposal| {
+            allow_safe_proposal_for_commit(&member_pks, &group_data, own_leaf, qp)
+        };
         let commit_bundle = builder
             .build(
                 self.provider.rand(),
                 self.provider.crypto(),
                 &self.signer,
-                allow_safe_pending_proposal,
+                committable_filter,
             )
             .map_err(|e| format!("build metadata commit: {e:?}"))?
             .stage_commit(&self.provider)
@@ -495,8 +533,10 @@ impl MarmotEngine {
         Ok((event, target_epoch))
     }
 
-    /// Create a `SelfRemove` proposal (`kind 445`) so the local device leaves
-    /// the MLS group cleanly. Call [`Self::forget_local_group`] after relay publish.
+    /// Create a `SelfRemove` proposal (`kind 445`) so a non-admin local device
+    /// leaves the MLS group cleanly. Active admins must demote themselves first
+    /// so `admin_pubkeys` never retains a departed member or becomes adminless.
+    /// Call [`Self::forget_local_group`] after relay publish.
     pub fn create_self_remove(
         &mut self,
         mls_group_id_hex: &str,
@@ -507,6 +547,12 @@ impl MarmotEngine {
             .get(mls_group_id_hex)
             .cloned()
             .ok_or_else(|| format!("unknown MLS group {mls_group_id_hex}"))?;
+        if is_admin_pubkey(&group_data, &self.identity_pubkey_hex) {
+            return Err(
+                "Active group admins must transfer or demote their admin role before leaving via SelfRemove"
+                    .to_string(),
+            );
+        }
         let mut group = self.load_group(mls_group_id_hex)?;
         let exporter_key = self.export_group_event_key(&group)?;
         let msg_out = group
@@ -516,6 +562,75 @@ impl MarmotEngine {
             .tls_serialize_detached()
             .map_err(|e| format!("serialize SelfRemove proposal: {e}"))?;
         self.seal_kind_445(&group_data.nostr_group_id_hex(), &exporter_key, &bytes, now_secs)
+    }
+
+    /// Return `true` if `mls_group_id_hex` has any queued pending proposals
+    /// that this device is authorized to auto-commit (non-self, non-admin
+    /// `SelfRemove` per RFC 9420 §12.2 & Marmot departure rules, or peer `Update`).
+    pub fn has_committable_pending_proposals(&self, mls_group_id_hex: &str) -> bool {
+        let Some(group_data) = self.group_index.get(mls_group_id_hex) else {
+            return false;
+        };
+        if group_data.lifecycle == GroupLifecycle::Disbanded {
+            return false;
+        }
+        let Ok(group) = self.load_group(mls_group_id_hex) else {
+            return false;
+        };
+        let own_leaf = group.own_leaf_index();
+        let member_pks = snapshot_member_pubkeys(&group);
+        group
+            .pending_proposals()
+            .any(|qp| is_committable_queued_proposal(&member_pks, group_data, own_leaf, qp))
+    }
+
+    /// Stage a Commit flushing all authorized queued pending proposals
+    /// (non-self non-admin `SelfRemove`s and peer `Update`s) so `create_message`
+    /// is never wedged by `MlsGroupStateError::PendingProposal`.
+    /// Returns `Ok(None)` when no committable proposals are pending.
+    pub fn stage_commit_pending_proposals(
+        &mut self,
+        mls_group_id_hex: &str,
+        now_secs: u64,
+    ) -> Result<Option<(Event, u64)>, String> {
+        if !self.has_committable_pending_proposals(mls_group_id_hex) {
+            return Ok(None);
+        }
+        let group_data = self
+            .group_index
+            .get(mls_group_id_hex)
+            .cloned()
+            .ok_or_else(|| format!("unknown MLS group {mls_group_id_hex}"))?;
+        let mut group = self.load_group(mls_group_id_hex)?;
+        let pre_commit_key = self.export_group_event_key(&group)?;
+        let target_epoch = group.epoch().as_u64() + 1;
+        let own_leaf = group.own_leaf_index();
+        let member_pks = snapshot_member_pubkeys(&group);
+        let commit_bundle = group
+            .commit_builder()
+            .load_psks(self.provider.storage())
+            .map_err(|e| format!("load PSKs for pending-proposal commit: {e:?}"))?
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &self.signer,
+                |qp| is_committable_queued_proposal(&member_pks, &group_data, own_leaf, qp),
+            )
+            .map_err(|e| format!("build pending-proposal commit: {e:?}"))?
+            .stage_commit(&self.provider)
+            .map_err(|e| format!("stage pending-proposal commit: {e:?}"))?;
+
+        let commit_bytes = commit_bundle
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(|e| format!("serialize pending-proposal commit: {e}"))?;
+        let event = self.seal_kind_445(
+            &group_data.nostr_group_id_hex(),
+            &pre_commit_key,
+            &commit_bytes,
+            now_secs,
+        )?;
+        Ok(Some((event, target_epoch)))
     }
 
     /// Remove a group from local state (used after leaving or on desync reset).
@@ -640,12 +755,65 @@ pub(super) fn is_mandatory_group_component(component_id: u16) -> bool {
     )
 }
 
-/// Explicit allowlist predicate for `CommitBuilder::build` so admin commits
-/// include our own inline proposals (`ProposalOrRefType::Proposal`) while never
-/// blindly sweeping queued privileged proposals from non-admin members.
-pub(super) fn allow_safe_pending_proposal(qp: &QueuedProposal) -> bool {
+pub(super) fn snapshot_member_pubkeys(group: &MlsGroup) -> HashMap<LeafNodeIndex, String> {
+    group
+        .members()
+        .filter_map(|m| {
+            let pk = extract_basic_credential_identity(&m.credential).ok()?;
+            Some((m.index, pk))
+        })
+        .collect()
+}
+
+/// Whether a queued pending proposal in `proposal_store` is safe and authorized
+/// for this device (`own_leaf`) to commit:
+/// - `Proposal::SelfRemove`: strictly non-self (`leaver_idx != own_leaf`,
+///   RFC 9420 §12.2) AND non-admin (`!admins.contains(leaver_pk)`, Marmot
+///   member-departure policy).
+/// - `Proposal::Update`: strictly peer-sent (`sender_idx != own_leaf`).
+/// - All privileged proposals (`Add`, `Remove`, `AppDataUpdate`,
+///   `GroupContextExtensions`, etc.) are NEVER swept from the proposal store.
+pub(super) fn is_committable_queued_proposal(
+    member_pks: &HashMap<LeafNodeIndex, String>,
+    group_data: &MarmotGroupData,
+    own_leaf: LeafNodeIndex,
+    qp: &QueuedProposal,
+) -> bool {
+    if qp.proposal_or_ref_type() == ProposalOrRefType::Proposal {
+        return false;
+    }
+    match qp.proposal() {
+        Proposal::SelfRemove => {
+            let Sender::Member(leaver_idx) = qp.sender() else {
+                return false;
+            };
+            if *leaver_idx == own_leaf {
+                return false;
+            }
+            let Some(leaver_pk) = member_pks.get(leaver_idx) else {
+                return false;
+            };
+            !is_admin_pubkey(group_data, leaver_pk)
+        }
+        Proposal::Update(_) => {
+            matches!(qp.sender(), Sender::Member(idx) if *idx != own_leaf)
+        }
+        _ => false,
+    }
+}
+
+/// Allowlist predicate for admin commits (`stage_remove_member`,
+/// `stage_update_group_metadata`): always accepts the caller's own inline
+/// proposals plus safe committable queued proposals (`SelfRemove`/`Update`),
+/// never blindly sweeping arbitrary queued privileged proposals.
+pub(super) fn allow_safe_proposal_for_commit(
+    member_pks: &HashMap<LeafNodeIndex, String>,
+    group_data: &MarmotGroupData,
+    own_leaf: LeafNodeIndex,
+    qp: &QueuedProposal,
+) -> bool {
     qp.proposal_or_ref_type() == ProposalOrRefType::Proposal
-        || matches!(qp.proposal(), Proposal::SelfRemove | Proposal::Update(_))
+        || is_committable_queued_proposal(member_pks, group_data, own_leaf, qp)
 }
 
 pub(super) fn classify_group_profile(
@@ -751,7 +919,17 @@ pub(super) fn validate_proposal_authorization(
     let admin_authorized = proposer_is_admin && committer_is_admin.unwrap_or(true);
 
     match proposal {
-        Proposal::SelfRemove => Ok(()),
+        Proposal::SelfRemove => {
+            let leaver = proposer_pk.ok_or_else(|| {
+                "MLS SelfRemove proposal sender has no valid BasicCredential".to_string()
+            })?;
+            if is_admin_pubkey(group_data, &leaver) {
+                return Err(format!(
+                    "rejecting MLS SelfRemove from active admin `{leaver}`; admin must demote first"
+                ));
+            }
+            Ok(())
+        }
         Proposal::Update(update) => {
             let expected_sender = proposer_pk.ok_or_else(|| {
                 "MLS Update proposal sender has no valid BasicCredential".to_string()

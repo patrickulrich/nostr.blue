@@ -34,6 +34,9 @@ use crate::stores::onboarding::{
     FUNDS_SCHEMA_V2,
 };
 use crate::stores::social::packs_store::{self, StarterPack};
+#[cfg(feature = "scripture")]
+use crate::stores::ui::settings_store;
+use crate::stores::ui::settings_store::FaithTradition;
 use crate::stores::ui::sidebar_store::{self, SidebarItem};
 use crate::stores::{auth_store, blossom_store, nostr_client, profiles, relay};
 
@@ -128,6 +131,14 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
             SidebarItem::Recipes,
         ],
     },
+    #[cfg(feature = "scripture")]
+    FeatureHubPreset {
+        id: "faith",
+        title: "Faith & Scripture",
+        description: "Bible & Quran readers, study tools, Verse of the Day, and NIP-84 highlights",
+        default_on: false,
+        items: &[SidebarItem::Faith],
+    },
 ];
 
 #[component]
@@ -176,6 +187,7 @@ pub fn Welcome() -> Element {
             .map(|h| h.id.to_string())
             .collect::<HashSet<String>>()
     });
+    let mut selected_faith_traditions = use_signal(|| vec![FaithTradition::Bible]);
     let mut publish_missing_defaults = use_signal(|| true);
     let mut finish_busy = use_signal(|| false);
     let mut finish_error = use_signal(|| Option::<String>::None);
@@ -858,31 +870,71 @@ pub fn Welcome() -> Element {
                                     for preset in FEATURE_HUB_PRESETS.iter() {
                                         {
                                             let id = preset.id.to_string();
+                                            let is_faith = preset.id == "faith";
                                             let active = enabled_hubs.read().contains(&id);
                                             rsx! {
-                                                label {
+                                                div {
                                                     key: "{preset.id}",
                                                     class: if active {
-                                                        "p-3 rounded-xl border border-primary bg-primary/5 cursor-pointer flex items-start gap-2.5"
+                                                        "p-3 rounded-xl border border-primary bg-primary/5 space-y-2.5"
                                                     } else {
-                                                        "p-3 rounded-xl border border-border bg-background cursor-pointer flex items-start gap-2.5"
+                                                        "p-3 rounded-xl border border-border bg-background space-y-2.5"
                                                     },
-                                                    input {
-                                                        r#type: "checkbox",
-                                                        class: "mt-0.5 rounded border-border",
-                                                        checked: active,
-                                                        onchange: move |evt| {
-                                                            let mut set = enabled_hubs.write();
-                                                            if evt.checked() {
-                                                                set.insert(id.clone());
-                                                            } else {
-                                                                set.remove(&id);
-                                                            }
-                                                        },
+                                                    label {
+                                                        class: "cursor-pointer flex items-start gap-2.5",
+                                                        input {
+                                                            r#type: "checkbox",
+                                                            class: "mt-0.5 rounded border-border",
+                                                            checked: active,
+                                                            onchange: move |evt| {
+                                                                let mut set = enabled_hubs.write();
+                                                                if evt.checked() {
+                                                                    set.insert(id.clone());
+                                                                } else {
+                                                                    set.remove(&id);
+                                                                }
+                                                            },
+                                                        }
+                                                        div {
+                                                            p { class: "text-xs font-semibold text-foreground", "{preset.title}" }
+                                                            p { class: "text-[11px] text-muted-foreground", "{preset.description}" }
+                                                        }
                                                     }
-                                                    div {
-                                                        p { class: "text-xs font-semibold text-foreground", "{preset.title}" }
-                                                        p { class: "text-[11px] text-muted-foreground", "{preset.description}" }
+                                                    if is_faith && active {
+                                                        div { class: "pl-6 pt-1 border-t border-border/60 space-y-1.5",
+                                                            p { class: "text-[11px] font-medium text-muted-foreground",
+                                                                "Choose your scripture(s) — adapts the sidebar and reading experience:"
+                                                            }
+                                                            div { class: "flex flex-wrap gap-1.5",
+                                                                for trad in FaithTradition::ALL.iter().copied() {
+                                                                    {
+                                                                        let checked = selected_faith_traditions.read().contains(&trad);
+                                                                        rsx! {
+                                                                            button {
+                                                                                key: "{trad.id()}",
+                                                                                r#type: "button",
+                                                                                class: if checked {
+                                                                                    "px-2.5 py-1 text-xs font-semibold rounded-lg bg-primary text-primary-foreground transition"
+                                                                                } else {
+                                                                                    "px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background text-muted-foreground hover:text-foreground transition"
+                                                                                },
+                                                                                onclick: move |_| {
+                                                                                    let mut list = selected_faith_traditions.write();
+                                                                                    if let Some(pos) = list.iter().position(|t| *t == trad) {
+                                                                                        if list.len() > 1 {
+                                                                                            list.remove(pos);
+                                                                                        }
+                                                                                    } else {
+                                                                                        list.push(trad);
+                                                                                    }
+                                                                                },
+                                                                                if checked { "✓ {trad.display_name()}" } else { "{trad.display_name()}" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -921,9 +973,24 @@ pub fn Welcome() -> Element {
                                             finish_busy.set(true);
                                             finish_error.set(None);
                                             let chosen = enabled_hubs.read().clone();
+                                            let faith_traditions = selected_faith_traditions.read().clone();
                                             let publish_defaults = *publish_missing_defaults.read();
                                             let disc = discovery.read().clone();
                                             spawn(async move {
+                                                // Persist Faith & Scripture preference from Step 5.
+                                                #[cfg(feature = "scripture")]
+                                                {
+                                                    let mut faith = settings_store::SETTINGS.peek().faith.clone();
+                                                    faith.enabled = chosen.contains("faith");
+                                                    faith.configured = true;
+                                                    if !faith_traditions.is_empty() {
+                                                        faith.primary_tradition = faith_traditions.first().copied();
+                                                        faith.traditions = faith_traditions;
+                                                    }
+                                                    settings_store::update_faith_settings(faith).await;
+                                                }
+                                                #[cfg(not(feature = "scripture"))]
+                                                let _ = faith_traditions;
                                                 // Build prioritized sidebar order from selected hubs.
                                                 let mut ordered: Vec<SidebarItem> = Vec::new();
                                                 for preset in FEATURE_HUB_PRESETS {

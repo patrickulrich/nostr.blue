@@ -112,11 +112,13 @@ pub use fetching::{
     fetch_events_from_connected_relays,
     fetch_events_from_connected_relays_background,
     fetch_events_from_connected_relays_background_with_client, fetch_events_from_relays,
-    fetch_events_quorum, fetch_metadata_from_indexers, fetch_metadata_targeted,
+    fetch_events_quorum, fetch_events_quorum_targeted, fetch_metadata_from_indexers,
+    fetch_metadata_targeted,
     fetch_newest_with_quorum,
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
     fetch_profile_events_targeted,
-    fetch_radio_events, fetch_radio_events_multi, fetch_nest_events, fetch_topic_events,
+    fetch_radio_events, fetch_radio_events_multi, fetch_radio_events_targeted_only,
+    fetch_radio_search_events, fetch_nest_events, fetch_topic_events,
     parse_metadata_content, query_nest_db_cache, RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
@@ -152,6 +154,7 @@ pub use signals::{
     CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE,
     NOSTR_CLIENT,
 };
+pub(crate) use signals::mute_list_hydration_ready;
 pub use streaming::{
     stream_events_batched, stream_events_from,
     stream_events_from_connected_relays_batched,
@@ -198,6 +201,43 @@ pub fn subscribe_monitor() -> Option<tokio::sync::broadcast::Receiver<nostr_sdk:
 /// yet waiting when the rebuild happened, and the generation check raced)
 /// still re-attaches after this long instead of hanging.
 const CLIENT_REBUILD_WATCHDOG_MS: u64 = 30_000;
+
+/// Type alias for the SDK's boxed notification stream handed off from
+/// `initialize_client` / `rebuild_client` to `NotificationDispatcher`.
+pub type ClientNotificationStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = nostr_sdk::client::ClientNotification> + Send>>;
+
+static PENDING_NOTIFICATION_STREAM: LazyLock<
+    std::sync::Mutex<Option<(u64, usize, ClientNotificationStream)>>,
+> = LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn stash_initial_notification_stream(
+    generation: u64,
+    client: &Arc<Client>,
+    stream: ClientNotificationStream,
+) {
+    let ptr = Arc::as_ptr(client) as usize;
+    *PENDING_NOTIFICATION_STREAM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((generation, ptr, stream));
+}
+
+/// Take the pre-connect notification stream captured for `(generation, client)`
+/// before `connect().await` ran, avoiding missed early relay frames during
+/// boot and login/logout client rebuilds.
+pub fn take_initial_notification_stream(
+    generation: u64,
+    client: &Arc<Client>,
+) -> Option<ClientNotificationStream> {
+    let ptr = Arc::as_ptr(client) as usize;
+    let mut slot = PENDING_NOTIFICATION_STREAM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some((g, p, _)) if *g == generation && *p == ptr => slot.take().map(|(_, _, s)| s),
+        _ => None,
+    }
+}
 
 /// The current client generation.
 pub fn client_generation() -> u64 {
@@ -884,7 +924,8 @@ static PROXY_URL_MIRROR: LazyLock<std::sync::RwLock<Option<String>>> =
 /// Parse a user-supplied SOCKS5/Tor proxy string into `(SocketAddr, onion_only)`.
 ///
 /// Accepts `socks5h://127.0.0.1:9050`, `socks5://127.0.0.1:9050`,
-/// `onion://127.0.0.1:9050` (Tor `.onion`-only), or bare `127.0.0.1:9050`.
+/// `socks5h://localhost:9050`, `onion://127.0.0.1:9050` (Tor `.onion`-only),
+/// or bare `127.0.0.1:9050` / `localhost:9050`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse_proxy_config(raw: &str) -> Option<(std::net::SocketAddr, bool)> {
     let trimmed = raw.trim();
@@ -901,10 +942,51 @@ pub fn parse_proxy_config(raw: &str) -> Option<(std::net::SocketAddr, bool)> {
         (false, trimmed)
     };
     let host_port = rest.trim_end_matches('/');
-    host_port
-        .parse::<std::net::SocketAddr>()
-        .ok()
-        .map(|addr| (addr, onion_only))
+    if let Ok(addr) = host_port.parse::<std::net::SocketAddr>() {
+        return Some((addr, onion_only));
+    }
+    // Support `localhost:<port>` without touching OS DNS.
+    if let Some(port_str) = host_port
+        .strip_prefix("localhost:")
+        .or_else(|| host_port.strip_prefix("LOCALHOST:"))
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Some((
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            onion_only,
+        ));
+    }
+    None
+}
+
+/// Build the SDK [`nostr_sdk::proxy::Proxy`] for the active mirror state.
+///
+/// Fails **closed** when `PROXY_URL_MIRROR` holds an unparseable non-empty
+/// specification by pointing at an unroutable closed loopback sentinel port
+/// (`127.0.0.1:0` -> `127.0.0.1:1`) so relays never silently connect direct.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
+    let mirror = PROXY_URL_MIRROR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let raw = mirror.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    match parse_proxy_config(raw) {
+        Some((addr, true)) => Some(nostr_sdk::proxy::Proxy::onion(addr)),
+        Some((addr, false)) => Some(nostr_sdk::proxy::Proxy::all(addr)),
+        None => {
+            log::error!(
+                "Invalid configured relay proxy '{raw}'; failing closed instead of connecting direct"
+            );
+            let dead = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+            if raw.starts_with("onion://") {
+                Some(nostr_sdk::proxy::Proxy::onion(dead))
+            } else {
+                Some(nostr_sdk::proxy::Proxy::all(dead))
+            }
+        }
+    }
 }
 
 /// Update the runtime-free proxy URL mirror (called on boot and settings update).
@@ -917,7 +999,8 @@ pub fn set_proxy_mirror(proxy_url: Option<String>) {
         .unwrap_or_else(|e| e.into_inner()) = cleaned;
 }
 
-/// Whether a valid native SOCKS5/Tor proxy is currently configured.
+/// Whether a native SOCKS5/Tor proxy is currently configured (returns `true`
+/// for any non-empty configured proxy, including fail-closed invalid specs).
 pub fn is_native_proxy_configured() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -929,8 +1012,8 @@ pub fn is_native_proxy_configured() -> bool {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
-            .and_then(parse_proxy_config)
-            .is_some()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     }
 }
 
@@ -952,17 +1035,7 @@ pub fn active_relay_options_with_proxy() -> nostr_sdk::relay::RelayOptions {
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut opts = nostr_sdk::relay::RelayOptions::default();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((addr, onion_only)) = PROXY_URL_MIRROR
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        .and_then(parse_proxy_config)
-    {
-        let proxy = if onion_only {
-            nostr_sdk::proxy::Proxy::onion(addr)
-        } else {
-            nostr_sdk::proxy::Proxy::all(addr)
-        };
+    if let Some(proxy) = resolve_sdk_proxy() {
         opts = opts.proxy(proxy).max_avg_latency(None);
     }
     opts
@@ -976,17 +1049,7 @@ pub(crate) fn apply_proxy_to_client_builder(
     mut builder: nostr_sdk::client::ClientBuilder,
 ) -> nostr_sdk::client::ClientBuilder {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((addr, onion_only)) = PROXY_URL_MIRROR
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        .and_then(parse_proxy_config)
-    {
-        let proxy = if onion_only {
-            nostr_sdk::proxy::Proxy::onion(addr)
-        } else {
-            nostr_sdk::proxy::Proxy::all(addr)
-        };
+    if let Some(proxy) = resolve_sdk_proxy() {
         builder = builder.proxy(proxy);
     }
     builder
@@ -1047,8 +1110,9 @@ fn base_client_builder(
         // (the SDK's match includes `since`, so stored-event delivery on
         // `since`-bearing live subs bans the relay terminally).
         .ban_relay_on_mismatch(false)
+        .notification_channel_size(NonZeroUsize::new(32_768).expect("non-zero"))
         .sleep_when_idle(SleepWhenIdle::Enabled {
-            timeout: Duration::from_secs(30),
+            timeout: Duration::from_secs(90),
         })
         .monitor(shared.monitor.clone())
         .relay_limits(crate::services::admission_policy::relay_limits())
@@ -1204,12 +1268,17 @@ async fn rebuild_client(
     let _rebuild_serial = REBUILD_LOCK.lock().await;
     let shared = SHARED.get().ok_or("Shared resources not initialized")?;
     let new_client = Arc::new(base_client_builder(shared, authenticator).build());
+    // Capture the notification stream BEFORE connecting so early frames
+    // (AUTH challenges, initial EOSEs, fast backfill events) are buffered
+    // for NotificationDispatcher rather than dropped before it re-attaches.
+    let pre_rx = new_client.notifications();
     bootstrap_relay_pool(&new_client).await;
     new_client.connect().await;
     let old = NOSTR_CLIENT.read().clone();
     // Increment before swapping the signal so every reactive observer woken
     // by `NOSTR_CLIENT` immediately reads the incremented generation.
-    CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let new_gen = CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    stash_initial_notification_stream(new_gen, &new_client, pre_rx);
     set_nostr_client(Some(new_client.clone()));
     CLIENT_REBUILT.notify_waiters();
     if let Some(old_client) = old {
@@ -1238,6 +1307,9 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     }
     let shared = SHARED.get().expect("just set");
     let client = Arc::new(base_client_builder(shared, None).build());
+    // Capture the notification stream before connecting so NotificationDispatcher
+    // drains early boot frames instead of missing everything sent during boot.
+    let pre_rx = client.notifications();
     bootstrap_relay_pool(&client).await;
 
     // Use fast connection with 2-second timeout for quick initial connection
@@ -1287,8 +1359,13 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
                 }
         });
     }
+    // Bump CLIENT_GENERATION on initial client creation too so hooks/watchers
+    // keyed on generation re-run once the initial client attaches.
+    let init_gen = CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    stash_initial_notification_stream(init_gen, &client, pre_rx);
     set_nostr_client(Some(client.clone()));
     *CLIENT_INITIALIZED.write() = true;
+    CLIENT_REBUILT.notify_waiters();
     notify_readiness_gates();
     #[cfg(feature = "native")]
     {

@@ -10,6 +10,10 @@ pub enum Route {
     Home { list: String },
     #[route("/welcome")]
     Welcome {},
+    #[route("/maps?:..query")]
+    Maps { query: MapQuery },
+    #[route("/map?:..query")]
+    MapAlias { query: MapQuery },
     #[route("/explore")]
     Explore {},
     #[route("/trending?:source")]
@@ -372,8 +376,8 @@ pub enum Route {
     CalendarEventDetail { naddr: String, from: Option<String> },
     #[route("/calendar")]
     Calendar {},
-    #[route("/calendar/new?:edit_naddr")]
-    CalendarEventNew { edit_naddr: Option<String> },
+    #[route("/calendar/new?:edit_naddr&:g")]
+    CalendarEventNew { edit_naddr: Option<String>, g:Option<String> },
     #[cfg(feature = "marketplace")]
     #[route("/marketplace")]
     ShopHome {},
@@ -476,6 +480,27 @@ pub enum Route {
     Nip19Handler { identifier: String },
     #[route("/blossom")]
     BlossomPage {},
+    #[cfg(feature = "scripture")]
+    #[route("/faith?:tab")]
+    FaithHome { tab: Option<String> },
+    #[cfg(feature = "scripture")]
+    #[route("/faith/bible/:translation/:book/:chapter?:verse")]
+    FaithBibleChapter {
+        translation: String,
+        book: String,
+        chapter: u32,
+        verse: Option<u32>,
+    },
+    #[cfg(feature = "scripture")]
+    #[route("/faith/bible/search")]
+    FaithBibleSearch {},
+    #[cfg(feature = "scripture")]
+    #[route("/faith/quran/search")]
+    FaithQuranSearch {},
+    #[cfg(feature = "scripture")]
+    #[route("/faith/quran/:surah?:ayah")]
+    FaithQuranSurah { surah: u32, ayah: Option<u32> },
+    // Legacy scripture paths — redirected to `/faith/...` via `routes/redirects.rs`
     #[cfg(feature = "scripture")]
     #[route("/bible")]
     BibleHome {},
@@ -631,6 +656,7 @@ pub enum Section {
     Home,
     /// Explore, with the two map pages.
     Explore,
+    Maps,
     Trending,
     Articles,
     Videos,
@@ -677,9 +703,7 @@ pub enum Section {
     Lists,
     Blossom,
     #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
-    Bible,
-    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
-    Quran,
+    Faith,
     Settings,
     /// The relay pages under settings.
     Relays,
@@ -700,7 +724,8 @@ impl Section {
     pub fn is_wide(self) -> bool {
         matches!(
             self,
-            Self::DMs
+            Self::Maps
+                | Self::DMs
                 | Self::Videos
                 | Self::VideosLive
                 | Self::Wallet
@@ -724,8 +749,7 @@ impl Section {
                 | Self::Publications
                 | Self::Shop
                 | Self::Blossom
-                | Self::Bible
-                | Self::Quran
+                | Self::Faith
                 | Self::Weather
                 | Self::Topics
                 | Self::ZapGoals
@@ -741,6 +765,7 @@ impl Route {
             | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
             | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
             | Route::About { .. } | Route::Welcome { .. } | Route::AddressViewer { .. } => Section::Home,
+        Route::Maps { .. } | Route::MapAlias { .. } => Section::Maps,
         Route::Explore { .. } => Section::Explore,
         #[cfg(feature = "places")]
         Route::PlacesHome { .. } | Route::PlacesMap { .. } | Route::DeflockHome { .. } => Section::Explore,
@@ -835,9 +860,17 @@ impl Route {
         Route::Lists { .. } | Route::ListDetail { .. } => Section::Lists,
         Route::BlossomPage { .. } => Section::Blossom,
         #[cfg(feature = "scripture")]
-        Route::BibleHome { .. } | Route::BibleChapter { .. } | Route::BibleSearch { .. } => Section::Bible,
-        #[cfg(feature = "scripture")]
-        Route::QuranHome { .. } | Route::QuranSearch { .. } | Route::QuranSurah { .. } => Section::Quran,
+        Route::FaithHome { .. }
+            | Route::FaithBibleChapter { .. }
+            | Route::FaithBibleSearch { .. }
+            | Route::FaithQuranSearch { .. }
+            | Route::FaithQuranSurah { .. }
+            | Route::BibleHome { .. }
+            | Route::BibleChapter { .. }
+            | Route::BibleSearch { .. }
+            | Route::QuranHome { .. }
+            | Route::QuranSearch { .. }
+            | Route::QuranSurah { .. } => Section::Faith,
         Route::Settings { .. } | Route::SettingsBlocklist { .. }
             | Route::SettingsDownloads { .. } | Route::SettingsMuted { .. }
             | Route::SettingsRelays { .. } => Section::Settings,
@@ -901,6 +934,7 @@ impl Route {
             Section::Home => Route::Home {
                 list: String::new(),
             },
+            Section::Maps => Route::Maps { query: Default::default() },
             Section::Explore => Route::Explore {},
             Section::Articles => Route::Articles {},
             Section::Videos => Route::Videos {},
@@ -947,13 +981,9 @@ impl Route {
             Section::Workouts => Route::Workouts {},
             Section::Lists => Route::Lists {},
             #[cfg(feature = "scripture")]
-            Section::Bible => Route::BibleHome {},
+            Section::Faith => Route::FaithHome { tab: None },
             #[cfg(not(feature = "scripture"))]
-            Section::Bible => return None,
-            #[cfg(feature = "scripture")]
-            Section::Quran => Route::QuranHome {},
-            #[cfg(not(feature = "scripture"))]
-            Section::Quran => return None,
+            Section::Faith => return None,
             Section::Settings => Route::Settings {},
             Section::Relays => Route::SettingsRelays {},
             Section::ZapGoals => Route::ZapGoalsHome {},
@@ -1041,7 +1071,7 @@ mod tests {
     #[test]
     fn every_page_of_a_section_shares_its_layout_and_its_back_target() {
         assert!(Route::CommunityNew {}.is_wide_layout());
-        assert!(Route::CalendarEventNew { edit_naddr: None }.is_wide_layout());
+        assert!(Route::CalendarEventNew { edit_naddr: None, g:None }.is_wide_layout());
         #[cfg(feature = "mostro")]
         for page in [Route::MostroAdminDisputes {}, Route::MostroAdminSolvers {}] {
             assert_eq!(page.fallback_route(), Some(Route::MostroHome {}));
@@ -1097,7 +1127,7 @@ mod tests {
             assert_eq!(page.section(), Section::Relays);
         }
         assert_eq!(Route::CommunityNew {}.section(), Section::Communities);
-        assert_eq!(Route::CalendarEventNew { edit_naddr: None }.section(), Section::Calendar);
+        assert_eq!(Route::CalendarEventNew { edit_naddr: None, g:None }.section(), Section::Calendar);
         assert_eq!(Route::Events {}.section(), Section::Events);
     }
 
@@ -1113,7 +1143,7 @@ mod tests {
                 },
                 Route::MusicHome {},
             ),
-            (Route::CalendarEventNew { edit_naddr: None }, Route::Calendar {}),
+            (Route::CalendarEventNew { edit_naddr: None, g:None }, Route::Calendar {}),
             (Route::RelayDetail { relay_id: String::new() }, Route::SettingsRelays {}),
             (Route::RelayExplorer {}, Route::SettingsRelays {}),
             (Route::Search { q: String::new() }, Route::Home { list: String::new() }),

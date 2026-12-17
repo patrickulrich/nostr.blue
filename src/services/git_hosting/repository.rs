@@ -11,11 +11,12 @@ use std::time::Duration;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fetch a repository by its naddr coordinate
 pub async fn fetch_repository(naddr: &str) -> Result<Repository, String> {
-    if let Some(repo) = get_cached_repo(naddr) {
-        return Ok(repo);
-    }
     let parsed = crate::utils::nips::nip19::parse_naddr(naddr)
         .map_err(|e| format!("Invalid naddr: {}", e))?;
+    let coord_key = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
+    if let Some(repo) = get_cached_repo(&coord_key) {
+        return Ok(repo);
+    }
     let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
         parsed.kind,
         parsed.pubkey,

@@ -69,6 +69,11 @@ pub fn CitationCard(
     #[props(default = None)]
     on_click: Option<EventHandler<CachedCitation>>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(citation.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let base = citation.citation.base();
     let citation_type = citation.citation.citation_type();
     let title = base.title.clone();

@@ -61,25 +61,27 @@ fn list_key(pk: &PublicKey, list: &str) -> String {
 // Mirror persistence (call after every network refresh / settings change)
 // ---------------------------------------------------------------------------
 
+fn has_real_metadata_timestamp(meta: &RelayListMetadata) -> bool {
+    meta.updated_at > 0 || meta.dm_relays_updated_at > 0
+}
+
 /// Whether the localStorage metadata mirror should be overwritten with
 /// `incoming`, given the currently-mirrored list (if any).
 ///
-/// `updated_at == 0` is the defaults sentinel: the `init_user_relay_lists`
-/// failure fallback stores the DEFAULT relay set in `USER_RELAY_METADATA`
-/// with `updated_at: 0` (real network fetches always carry the event's
-/// `created_at`). A defaults snapshot must never durably overwrite a real
-/// mirrored list — the mirror wins the boot seed
-/// (`mirror_metadata.or(db_metadata)`), so one offline boot would otherwise
-/// replace the user's relay list with defaults across sessions.
+/// Both `updated_at == 0` AND `dm_relays_updated_at == 0` is the defaults
+/// sentinel: a failure fallback stores DEFAULT relays with zero timestamps
+/// (real network fetches carry the kind-10002 `updated_at` and/or kind-10050
+/// `dm_relays_updated_at`). A defaults snapshot must never durably overwrite
+/// a real mirrored list — including users who only published kind-10050.
 fn should_persist_metadata(
     incoming: &RelayListMetadata,
     existing: Option<&RelayListMetadata>,
 ) -> bool {
-    if incoming.updated_at > 0 {
+    if has_real_metadata_timestamp(incoming) {
         return true;
     }
     match existing {
-        Some(existing) => existing.updated_at == 0,
+        Some(existing) => !has_real_metadata_timestamp(existing),
         None => true,
     }
 }
@@ -554,5 +556,16 @@ mod tests {
         assert!(should_persist_metadata(&defaults, None));
         assert!(should_persist_metadata(&defaults, Some(&defaults)));
         assert!(!should_persist_metadata(&defaults, Some(&real)));
+
+        // Kind-10050-only metadata (`updated_at == 0, dm_relays_updated_at > 0`)
+        // is real data and must neither be skipped nor overwritten by defaults.
+        let dm_only = RelayListMetadata {
+            relays: vec![],
+            dm_relays: vec!["wss://dm.example".to_string()],
+            updated_at: 0,
+            dm_relays_updated_at: 1_700_000_000,
+        };
+        assert!(should_persist_metadata(&dm_only, Some(&defaults)));
+        assert!(!should_persist_metadata(&defaults, Some(&dm_only)));
     }
 }

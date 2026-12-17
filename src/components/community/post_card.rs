@@ -35,6 +35,8 @@ pub fn CommunityPostCard(
     #[props(default)]
     on_moderation_complete: Option<EventHandler<()>>,
 ) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(post.event.clone());
     let open = use_signal(|| true);
     let mut approving = use_signal(|| false);
     let mut removing = use_signal(|| false);
@@ -130,6 +132,9 @@ pub fn CommunityPostCard(
             removing.set(false);
         });
     };
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "p-4 hover:bg-accent/50 transition {indent_class}",
             if let Some(err) = error.read().as_ref() {

@@ -7,7 +7,10 @@ use crate::services::podcast_index::{Episode as PodcastIndexEpisode, PodcastFeed
 use crate::services::wavlake::WavlakeTrack;
 use crate::stores::nostr_music::{NostrTrack, TrackSource, KIND_MUSIC_TRACK};
 use crate::stores::auth_store;
-use crate::utils::radio::{select_best_stream, NowPlaying, RadioStation, KIND_RADIO_STATION};
+use crate::utils::radio::{
+    build_playback_candidates, is_cleartext_stream_blocked, select_best_stream, NowPlaying,
+    PlaybackStreamCandidate, RadioStation, KIND_RADIO_STATION,
+};
 use dioxus::prelude::*;
 use dioxus_stores::Store;
 use nostr::nips::nip01::Coordinate;
@@ -226,13 +229,17 @@ impl MusicTrack {
                 book,
                 chapter,
                 ..
-            } => Some(Route::BibleChapter {
+            } => Some(Route::FaithBibleChapter {
                 translation: translation.clone(),
                 book: book.clone(),
                 chapter: *chapter,
+                verse: None,
             }),
             #[cfg(feature = "scripture")]
-            TrackSource::Quran { surah, .. } => Some(Route::QuranSurah { surah: *surah }),
+            TrackSource::Quran { surah, .. } => Some(Route::FaithQuranSurah {
+                surah: *surah,
+                ayah: None,
+            }),
             _ => None,
         }
     }
@@ -336,10 +343,10 @@ impl MusicTrack {
                         name: d.name.clone(),
                         recipient_type: d.dest_type.clone().unwrap_or_else(|| "node".to_string()),
                         address: d.address.clone().unwrap_or_default(),
-                        custom_key: None,
-                        custom_value: None,
+                        custom_key: d.custom_key.clone(),
+                        custom_value: d.custom_value.clone(),
                         split: d.split.unwrap_or(100),
-                        fee: None,
+                        fee: d.fee,
                     })
                     .collect(),
             }
@@ -426,9 +433,13 @@ pub struct MusicPlayerState {
     /// Current stream index for fallback logic
     #[serde(skip)]
     pub current_stream_index: usize,
-    /// All available streams for current track (for fallback)
+    /// All available stream candidates for current track (for fallback + HLS detection)
     #[serde(skip)]
-    pub available_streams: Vec<String>,
+    pub available_streams: Vec<PlaybackStreamCandidate>,
+    /// True when the active radio station only offered unencrypted `http://` streams
+    /// (used to show an accurate error message on HTTPS Web / Android).
+    #[serde(skip)]
+    pub all_streams_http_only: bool,
     /// Now playing metadata from HLS ID3 tags (for radio streams)
     #[serde(skip)]
     pub now_playing: Option<NowPlaying>,
@@ -450,6 +461,9 @@ pub struct MusicPlayerState {
     /// Position of the floating player pill (x, y) in viewport coordinates
     #[serde(skip)]
     pub floating_pos: (f64, f64),
+    /// Monotonic counter bumped when `LoopMode::Track` restarts the current track.
+    #[serde(skip)]
+    pub replay_seq: u64,
 }
 fn default_playback_speed() -> f64 {
     1.0
@@ -473,6 +487,7 @@ impl Default for MusicPlayerState {
             is_buffering: false,
             current_stream_index: 0,
             available_streams: Vec::new(),
+            all_streams_http_only: false,
             now_playing: None,
             stop_at_end: false,
             loop_mode: LoopMode::None,
@@ -480,6 +495,7 @@ impl Default for MusicPlayerState {
             shuffle_order: Vec::new(),
             view_mode: PlayerViewMode::Bar,
             floating_pos: (16.0, 16.0),
+            replay_seq: 0,
         }
     }
 }
@@ -730,11 +746,37 @@ pub fn queue_save_gen() -> u64 {
     QUEUE_SAVE_GEN.load(Ordering::SeqCst)
 }
 
-/// Play a track
+/// Play a track (resets any stale radio fallback streams and playback errors).
 pub fn play_track(
     track: MusicTrack,
     playlist: Option<Vec<MusicTrack>>,
     index_override: Option<usize>,
+) {
+    play_track_internal(track, playlist, index_override, Vec::new(), false);
+}
+
+/// Atomically play a radio station with unified stream ranking, HLS metadata,
+/// and HTTPS upgrade fallback candidates.
+pub fn play_radio_station(station: &RadioStation, preferred_stream_idx: Option<usize>) {
+    let cleartext_blocked = is_cleartext_stream_blocked();
+    let (candidates, all_http_only) =
+        build_playback_candidates(&station.streams, preferred_stream_idx, cleartext_blocked);
+    if candidates.is_empty() {
+        log::warn!("Station has no playable streams: {}", station.name);
+        set_playback_error(Some("Station has no playable streams".to_string()));
+        return;
+    }
+    let mut track: MusicTrack = station.clone().into();
+    track.media_url = candidates[0].url.clone();
+    play_track_internal(track, None, None, candidates, all_http_only);
+}
+
+fn play_track_internal(
+    track: MusicTrack,
+    playlist: Option<Vec<MusicTrack>>,
+    index_override: Option<usize>,
+    available_streams: Vec<PlaybackStreamCandidate>,
+    all_streams_http_only: bool,
 ) {
     // Mutable only for the native resolver rewrite below.
     #[allow(unused_mut)]
@@ -762,6 +804,10 @@ pub fn play_track(
     state.view_mode = PlayerViewMode::Bar;
     state.current_time = 0.0;
     state.now_playing = None;
+    state.playback_error = None;
+    state.available_streams = available_streams;
+    state.current_stream_index = 0;
+    state.all_streams_http_only = all_streams_http_only;
     if state.shuffle_enabled {
         state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), index);
     }
@@ -1003,6 +1049,8 @@ pub fn next_track() {
     match state.loop_mode {
         LoopMode::Track => {
             state.current_time = 0.0;
+            state.is_playing = true;
+            state.replay_seq = state.replay_seq.wrapping_add(1);
             if let Some(track) = state.current_track.clone() {
                 spawn(async move {
                     publish_music_status(&track).await;
@@ -1524,6 +1572,28 @@ pub fn set_playback_error(error: Option<String>) {
 pub fn set_buffering(buffering: bool) {
     *MUSIC_PLAYER.resolve().is_buffering().write() = buffering;
 }
+fn exhausted_streams_error(all_http_only: bool) -> String {
+    if all_http_only && is_cleartext_stream_blocked() {
+        "This station only provides an unencrypted HTTP stream, which cannot play over HTTPS or on Android"
+            .to_string()
+    } else {
+        "All streams failed - station may be offline".to_string()
+    }
+}
+
+/// Whether the currently active stream candidate is HLS (from MIME metadata or URL).
+#[cfg(not(feature = "mobile_platform"))]
+pub fn current_stream_is_hls() -> bool {
+    let state = MUSIC_PLAYER.read();
+    if let Some(candidate) = state.available_streams.get(state.current_stream_index) {
+        return candidate.is_hls;
+    }
+    state
+        .current_track
+        .as_ref()
+        .is_some_and(|t| crate::utils::radio::StreamFormat::from_url(&t.media_url).is_hls())
+}
+
 /// Try next available stream when current one fails
 /// Returns true if there's a fallback stream to try, false if all failed
 #[cfg(not(feature = "mobile_platform"))]
@@ -1534,14 +1604,19 @@ pub fn try_next_stream() -> bool {
     }
     let next_idx = state.current_stream_index + 1;
     if next_idx >= state.available_streams.len() {
-        state.playback_error = Some("All streams failed - station may be offline".to_string());
+        let msg = exhausted_streams_error(state.all_streams_http_only);
+        state.playback_error = Some(msg);
         return false;
     }
-    let new_url = state.available_streams[next_idx].clone();
+    let new_url = state.available_streams[next_idx].url.clone();
     let total_streams = state.available_streams.len();
     state.current_stream_index = next_idx;
     if let Some(ref mut track) = state.current_track {
-        track.media_url = new_url;
+        track.media_url = new_url.clone();
+    }
+    let idx = state.current_index;
+    if let Some(playlist_track) = state.playlist.get_mut(idx) {
+        playlist_track.media_url = new_url;
     }
     log::info!("Falling back to stream {}/{}", next_idx + 1, total_streams);
     true
@@ -1559,21 +1634,24 @@ pub fn try_next_stream_mobile() -> bool {
         let next_idx = prev_idx + 1;
         let stream_count = store.available_streams().peek().len();
         if next_idx >= stream_count {
+            let msg = exhausted_streams_error(*store.all_streams_http_only().peek());
             *store.is_buffering().write() = false;
-            *store.playback_error().write() =
-                Some("All streams failed - station may be offline".to_string());
+            *store.playback_error().write() = Some(msg);
             return false;
         }
-        let new_url = store.available_streams().peek()[next_idx].clone();
+        let new_url = store.available_streams().peek()[next_idx].url.clone();
         let total_streams = stream_count;
         *store.current_stream_index().write() = next_idx;
         *store.playback_error().write() = None;
         *store.is_buffering().write() = true;
         if let Some(ref mut track) = store.current_track().write().as_mut() {
-            track.media_url = new_url;
+            track.media_url = new_url.clone();
+        }
+        let index = *store.current_index().peek();
+        if let Some(playlist_track) = store.playlist().write().get_mut(index) {
+            playlist_track.media_url = new_url;
         }
         let playlist = store.playlist().peek().clone();
-        let index = *store.current_index().peek();
         (playlist, index, next_idx, total_streams)
     };
     log::info!(
@@ -1600,13 +1678,6 @@ pub fn try_next_stream_mobile() -> bool {
         }
     });
     true
-}
-
-/// Set available streams for fallback logic
-pub fn set_available_streams(streams: Vec<String>) {
-    let mut state = MUSIC_PLAYER.write();
-    state.available_streams = streams;
-    state.current_stream_index = 0;
 }
 /// Set now playing metadata from HLS ID3 tags
 #[cfg(not(feature = "mobile_platform"))]

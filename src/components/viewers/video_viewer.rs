@@ -225,11 +225,12 @@ fn LandscapePlayer(event: Event) -> Element {
     });
 
     {
+        let comment_since = crate::hooks::use_pinned_since(event_id);
         let comment_filter = Some(
             Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::Comment])
                 .event(event_id)
-                .since(Timestamp::now())
+                .since(comment_since)
                 .limit(0),
         );
         use_relay_subscription(comment_filter, move |event: &nostr::event::Event| {
@@ -896,7 +897,10 @@ fn VideoInfo(
     let mut loading_comments = use_signal(|| false);
     let mut show_share_modal = use_signal(|| false);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
+    let allowed_zap_recipients_for_counts =
+        crate::services::aggregation::allowed_zap_recipients(&event);
     use_effect(use_reactive(&event_id_counts, move |event_id_for_counts| {
+        let allowed_recipients = allowed_zap_recipients_for_counts.clone();
         spawn(async move {
             let client = match nostr_client::get_client() {
                 Some(c) => c,
@@ -923,7 +927,8 @@ fn VideoInfo(
             .await
             {
                 let events_vec: Vec<Event> = events.into_iter().collect();
-                crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
+                crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                    .await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -944,10 +949,13 @@ fn VideoInfo(
                             }
                         }
                         Kind::ZapReceipt => {
-                            if let Some(zap) = crate::services::aggregation::verified_zap(
-                                &event,
-                                Some(&event_id_parsed),
-                            ) {
+                            if let Some(zap) =
+                                crate::services::aggregation::verified_zap_for_recipients(
+                                    &event,
+                                    Some(&event_id_parsed),
+                                    &allowed_recipients,
+                                )
+                            {
                                 total_sats += zap.amount_sats();
                             }
                         }
@@ -1276,7 +1284,10 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
     let mut zap_amount_sats = use_signal(|| 0u64);
     let mut is_liked = use_signal(|| false);
     let mut is_liking = use_signal(|| false);
+    let allowed_zap_recipients_for_interactions =
+        crate::services::aggregation::allowed_zap_recipients(&event);
     use_effect(use_reactive(&event_id_counts, move |event_id_for_counts| {
+        let allowed_recipients = allowed_zap_recipients_for_interactions.clone();
         spawn(async move {
             let client = match nostr_client::get_client() {
                 Some(c) => c,
@@ -1303,7 +1314,8 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
             .await
             {
                 let events_vec: Vec<Event> = events.into_iter().collect();
-                crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
+                crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                    .await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -1324,10 +1336,13 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
                             }
                         }
                         Kind::ZapReceipt => {
-                            if let Some(zap) = crate::services::aggregation::verified_zap(
-                                &event,
-                                Some(&event_id_parsed),
-                            ) {
+                            if let Some(zap) =
+                                crate::services::aggregation::verified_zap_for_recipients(
+                                    &event,
+                                    Some(&event_id_parsed),
+                                    &allowed_recipients,
+                                )
+                            {
                                 total_sats += zap.amount_sats();
                             }
                         }

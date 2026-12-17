@@ -183,7 +183,10 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
                     height = u32::try_from(h).ok();
                 }
             }
-            "image" | "thumb" if preview.is_none() && value.starts_with("http") => {
+            "image" | "thumb"
+                if preview.is_none()
+                    && crate::utils::validation::is_public_media_url(value) =>
+            {
                 preview = Some(value.to_string());
             }
             _ => {}
@@ -233,9 +236,22 @@ pub static STORIES: GlobalSignal<Vec<StoryGroup>> = Signal::global(Vec::new);
 /// Whether at least one fetch has completed (successfully or not).
 pub static STORIES_LOADED: GlobalSignal<bool> = Signal::global(|| false);
 
+/// Monotonic session epoch bumped on logout/reset so in-flight story fetches
+/// and view-receipt flushes cannot mutate signals or storage after sign-out.
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn session_generation() -> u64 {
+    SESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_session_generation() {
+    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Reset the stories rail (logout): stories and view receipts are per
 /// account (the receipts are cleared by `receipts::clear`).
 pub fn reset() {
+    bump_session_generation();
     *STORIES.write() = Vec::new();
     *STORIES_LOADED.write() = false;
 }
@@ -631,5 +647,31 @@ mod tests {
         assert_eq!(group.first_unseen(&seen_none), 0);
         let all_seen = |_: &str| true;
         assert_eq!(group.first_unseen(&all_seen), 0);
+    }
+
+    #[test]
+    fn non_public_preview_urls_are_dropped_while_valid_story_keeps_playing() {
+        for bad_preview in [
+            "http://cdn.example/poster.jpg",
+            "https://127.0.0.1/poster.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.168.1.10/poster.jpg",
+            "https://user:pass@cdn.example/poster.jpg",
+        ] {
+            let event = story_event(
+                wire::KIND_SHORT_VIDEO,
+                vec![
+                    "url https://cdn.example/video.mp4".to_string(),
+                    format!("image {bad_preview}"),
+                ],
+                vec![],
+                60,
+            );
+            let post = StoryPost::parse(&event).expect("story itself is valid");
+            assert_eq!(
+                post.media.preview, None,
+                "bad preview {bad_preview} must be stripped"
+            );
+        }
     }
 }

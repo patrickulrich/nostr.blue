@@ -455,15 +455,15 @@ pub(super) fn NostrBlueRssPodcastShowRenderer(podcast_id: String) -> Element {
                             .filter_map(|d| {
                                 Some(crate::utils::podcast::ValueRecipient {
                                     name: d.name.clone(),
-                                    custom_key: None,
-                                    custom_value: None,
+                                    custom_key: d.custom_key.clone(),
+                                    custom_value: d.custom_value.clone(),
                                     recipient_type: d
                                         .dest_type
                                         .clone()
                                         .unwrap_or_else(|| "node".to_string()),
                                     address: d.address.clone()?,
                                     split: d.split.unwrap_or(0),
-                                    fee: None,
+                                    fee: d.fee,
                                 })
                             })
                             .collect(),

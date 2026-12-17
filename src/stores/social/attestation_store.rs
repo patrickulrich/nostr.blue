@@ -225,6 +225,23 @@ async fn fetch_from_attestation_and_read_relays(
     extra_relays: &[String],
     profile: FetchProfile,
 ) -> Result<Vec<Event>, String> {
+    fetch_from_attestation_and_read_relays_inner(filters, extra_relays, profile, false).await
+}
+
+async fn fetch_from_attestation_and_read_relays_strict(
+    filters: Vec<Filter>,
+    extra_relays: &[String],
+    profile: FetchProfile,
+) -> Result<Vec<Event>, String> {
+    fetch_from_attestation_and_read_relays_inner(filters, extra_relays, profile, true).await
+}
+
+async fn fetch_from_attestation_and_read_relays_inner(
+    filters: Vec<Filter>,
+    extra_relays: &[String],
+    profile: FetchProfile,
+    strict_network: bool,
+) -> Result<Vec<Event>, String> {
     if filters.is_empty() {
         return Ok(Vec::new());
     }
@@ -235,17 +252,20 @@ async fn fetch_from_attestation_and_read_relays(
     .await;
     let client = nostr_client::get_client().ok_or_else(|| "Nostr client not initialized".to_string())?;
 
-    // 1. Instant local DB check (merged with network results below).
+    // 1. Instant local DB check (merged with network results below; skipped on strict RMW).
     let mut dedup: HashMap<String, Event> = HashMap::new();
-    for f in &filters {
-        if let Ok(local_events) = client.database().query(f.clone()).await {
-            for ev in local_events {
-                dedup.insert(ev.id.to_hex(), ev);
+    if !strict_network {
+        for f in &filters {
+            if let Ok(local_events) = client.database().query(f.clone()).await {
+                for ev in local_events {
+                    dedup.insert(ev.id.to_hex(), ev);
+                }
             }
         }
     }
 
-    // 2. Connect dedicated attestation relay (GOSSIP-only) + any extra relay hints.
+    // 2. Connect dedicated attestation relay (GOSSIP-only) + any extra relay hints
+    //    via an RAII ephemeral guard so hint relays are cleaned up on exit/cancel.
     let mut targeted_urls: Vec<RelayUrl> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
     if let Some(att_url) = relay::ensure_attestation_relay_connected(&client).await
@@ -257,6 +277,7 @@ async fn fetch_from_attestation_and_read_relays(
         }
     }
     let e2e_active = relay::e2e_override::active_e2e_relay().is_some();
+    let mut _hint_guard = None;
     if !e2e_active {
         let mut hint_strs = Vec::new();
         for raw in extra_relays {
@@ -272,21 +293,16 @@ async fn fetch_from_attestation_and_read_relays(
             }
         }
         if !hint_strs.is_empty() {
-            let parsed_hints: Vec<RelayUrl> = hint_strs
-                .iter()
-                .filter_map(|u| RelayUrl::parse(u).ok())
-                .collect();
-            let _ = relay::add_relays(&client, &parsed_hints).await;
-            for u in &parsed_hints {
-                let _ = client.connect_relay(u.clone()).await;
-            }
+            let guard = relay::coverage::connect_ephemeral_relays_guarded(&client, &hint_strs).await;
+            _hint_guard = Some(guard);
         }
     }
 
     // 3. Query targeted attestation/hint relays + general READ pool in parallel.
+    let has_targeted = !targeted_urls.is_empty();
     let targeted_fut = async {
-        if targeted_urls.is_empty() {
-            return Vec::new();
+        if !has_targeted {
+            return Ok(Vec::new());
         }
         let target_map: Vec<(RelayUrl, Vec<Filter>)> = targeted_urls
             .into_iter()
@@ -294,15 +310,32 @@ async fn fetch_from_attestation_and_read_relays(
             .collect();
         nostr_client::fetch_with_client(&client, FetchTarget::Targeted(target_map), profile)
             .await
-            .unwrap_or_default()
+            .map_err(|e| format!("{e}"))
     };
     let auto_fut = async {
         nostr_client::fetch_with_client(&client, FetchTarget::Auto(filters.clone()), profile)
             .await
-            .unwrap_or_default()
+            .map_err(|e| format!("{e}"))
     };
-    let (targeted_events, auto_events) = futures::future::join(targeted_fut, auto_fut).await;
-    for ev in targeted_events.into_iter().chain(auto_events) {
+    let (targeted_res, auto_res) = futures::future::join(targeted_fut, auto_fut).await;
+    if strict_network {
+        // Fail closed on read-modify-write when all attempted relay fetches fail
+        // so an offline/timeout error can never look like an empty list and wipe
+        // existing kind-10040 providers or recommendations.
+        let any_ok = auto_res.is_ok() || (has_targeted && targeted_res.is_ok());
+        if !any_ok {
+            let err = auto_res
+                .err()
+                .or_else(|| targeted_res.err())
+                .unwrap_or_else(|| "Relay query failed".to_string());
+            return Err(format!("Could not verify existing events from relays: {err}"));
+        }
+    }
+    for ev in targeted_res
+        .unwrap_or_default()
+        .into_iter()
+        .chain(auto_res.unwrap_or_default())
+    {
         dedup.insert(ev.id.to_hex(), ev);
     }
     Ok(dedup.into_values().collect())
@@ -545,11 +578,19 @@ pub async fn fetch_attestation_event_by_naddr(input: &str) -> Result<Option<Even
                 let events =
                     fetch_from_attestation_and_read_relays(vec![filter], &hints, FetchProfile::Std)
                         .await?;
-                return Ok(events.into_iter().max_by(|a, b| {
-                    a.created_at
-                        .cmp(&b.created_at)
-                        .then_with(|| b.id.cmp(&a.id))
-                }));
+                return Ok(events
+                    .into_iter()
+                    .filter(|ev| {
+                        ev.kind == coord.coordinate.kind
+                            && ev.pubkey == coord.coordinate.public_key
+                            && ev.tags.identifier().unwrap_or_default()
+                                == coord.coordinate.identifier
+                    })
+                    .max_by(|a, b| {
+                        a.created_at
+                            .cmp(&b.created_at)
+                            .then_with(|| b.id.cmp(&a.id))
+                    }));
             }
             Nip19::Event(ne) => {
                 let filter = Filter::new().id(ne.event_id).limit(1);
@@ -645,18 +686,35 @@ pub async fn fetch_target_assertion_event(target: &AssertionRef) -> Result<Optio
 
 /// Fetch `subject_pubkey_hex`'s newest NIP-85 kind-`10040` Trusted Providers event.
 pub async fn fetch_user_kind_10040(subject_pubkey_hex: &str) -> Result<Option<Event>, String> {
+    fetch_user_kind_10040_inner(subject_pubkey_hex, false).await
+}
+
+async fn fetch_user_kind_10040_strict(subject_pubkey_hex: &str) -> Result<Option<Event>, String> {
+    fetch_user_kind_10040_inner(subject_pubkey_hex, true).await
+}
+
+async fn fetch_user_kind_10040_inner(
+    subject_pubkey_hex: &str,
+    strict_network: bool,
+) -> Result<Option<Event>, String> {
     let pk = PublicKey::parse(subject_pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let filter = Filter::new()
         .author(pk)
         .kind(Kind::Custom(KIND_TRUSTED_PROVIDERS))
         .limit(5);
-    let events =
-        fetch_from_attestation_and_read_relays(vec![filter], &[], FetchProfile::Fast).await?;
-    Ok(events.into_iter().max_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
-            .then_with(|| b.id.cmp(&a.id))
-    }))
+    let events = if strict_network {
+        fetch_from_attestation_and_read_relays_strict(vec![filter], &[], FetchProfile::Fast).await?
+    } else {
+        fetch_from_attestation_and_read_relays(vec![filter], &[], FetchProfile::Fast).await?
+    };
+    Ok(events
+        .into_iter()
+        .filter(|e| e.pubkey == pk && e.kind.as_u16() == KIND_TRUSTED_PROVIDERS)
+        .max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        }))
 }
 
 /// Pure resolution of provider-published Trusted Lists (`30392..=30395`) for a
@@ -778,13 +836,24 @@ pub async fn resolve_trusted_attestors(
     let mut trust_map: HashMap<String, TrustedAttestorTrustReason> = HashMap::new();
 
     // Direct list (`30392..=30395` `t=trusted-attestors` + legacy `31874`).
+    // Exclude customer-specific lists (`t=subject:<other>`) so a provider's
+    // per-customer lists never leak into the provider's own direct trust policy,
+    // while preserving global (`None`) and self-targeted (`Some(subject_lower)`) lists.
     let parsed_tl_lists: Vec<ParsedTrustedAttestors> = direct_tl_events
         .iter()
         .filter_map(attestations::parse_trusted_attestors)
+        .filter(|p| {
+            p.subject_pubkey.is_none()
+                || p.subject_pubkey.as_deref() == Some(subject_lower.as_str())
+        })
         .collect();
     let parsed_legacy_lists: Vec<ParsedTrustedAttestors> = direct_legacy_events
         .iter()
         .filter_map(attestations::parse_trusted_attestors)
+        .filter(|p| {
+            p.subject_pubkey.is_none()
+                || p.subject_pubkey.as_deref() == Some(subject_lower.as_str())
+        })
         .collect();
     for direct_list in attestations::merge_trusted_attestors(&parsed_tl_lists, &parsed_legacy_lists) {
         if !direct_list.kinds.contains(&assertion_kind) {
@@ -879,12 +948,27 @@ pub async fn resolve_trusted_attestors(
         }
 
         if !provider_pks.is_empty() {
-            let provider_filter = Filter::new()
+            // Query personalized (`t=subject:<subject>`) and global-kind (`t=k:<kind>`)
+            // in two separate filters so a provider serving thousands of customers
+            // never evicts this user's personalized list behind a global limit.
+            let personalized_filter = Filter::new()
+                .authors(provider_pks.clone())
+                .kinds((KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).map(Kind::Custom))
+                .custom_tag(
+                    SingleLetterTag::LOWERCASE_T,
+                    format!("subject:{subject_lower}"),
+                )
+                .limit(50);
+            let global_kind_filter = Filter::new()
                 .authors(provider_pks)
                 .kinds((KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).map(Kind::Custom))
+                .custom_tag(
+                    SingleLetterTag::LOWERCASE_T,
+                    format!("k:{assertion_kind}"),
+                )
                 .limit(200);
             let provider_events = fetch_from_attestation_and_read_relays(
-                vec![provider_filter],
+                vec![personalized_filter, global_kind_filter],
                 &hint_relays,
                 FetchProfile::Ui,
             )
@@ -1068,15 +1152,68 @@ pub async fn publish_attestation_request(
     publish_attestation_builder(builder, "Attestation Request").await
 }
 
-/// Dual-write an attestor recommendation (`30392` `t=trusted-attestor` + legacy `31873`).
+/// Dual-write an attestor recommendation (`30392` `t=trusted-attestor` + legacy `31873`),
+/// preserving any previously recommended assertion kinds for `target_pubkey_hex`.
 pub async fn publish_attestor_recommendation(
     target_pubkey_hex: &str,
     assertion_kind: u16,
     reason: &str,
 ) -> Result<Event, String> {
+    let session_gen = auth_store::session_generation();
+    let self_pk_hex = auth_store::get_pubkey()
+        .ok_or_else(|| "Sign in required to recommend an attestor".to_string())?;
+    let self_pk =
+        PublicKey::parse(&self_pk_hex).map_err(|e| format!("Invalid signer pubkey: {e}"))?;
+    let target_pk = PublicKey::parse(target_pubkey_hex.trim())
+        .map_err(|e| format!("Invalid target pubkey: {e}"))?;
+    let target_lower = target_pk.to_hex();
+
+    // Fail-closed read-modify-write: load existing recommendations for this
+    // target so adding a new kind never clobbers previously recommended kinds.
+    let existing_filters = vec![
+        Filter::new()
+            .author(self_pk)
+            .kind(Kind::Custom(KIND_TRUSTED_LIST_MIN))
+            .identifier(format!("trusted-attestor:{target_lower}"))
+            .limit(5),
+        Filter::new()
+            .author(self_pk)
+            .kind(Kind::Custom(KIND_ATTESTOR_RECOMMENDATION))
+            .identifier(&target_lower)
+            .limit(5),
+    ];
+    let existing_events = fetch_from_attestation_and_read_relays_strict(
+        existing_filters,
+        &[],
+        FetchProfile::Fast,
+    )
+    .await?;
+
+    let mut merged_kinds: Vec<u16> = vec![assertion_kind];
+    for ev in &existing_events {
+        if ev.pubkey != self_pk {
+            continue;
+        }
+        if let Some(edge) = attestations::parse_trusted_attestor(ev)
+            && edge.target_pubkey == target_lower
+        {
+            for k in edge.kinds {
+                if !merged_kinds.contains(&k) {
+                    merged_kinds.push(k);
+                }
+            }
+        }
+    }
+    merged_kinds.sort_unstable();
+    merged_kinds.dedup();
+
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while publishing attestor recommendation".to_string());
+    }
+
     let (tl_builder, legacy_builder) = attestations::build_dual_write_recommendation_builders(
-        target_pubkey_hex,
-        &[assertion_kind],
+        &target_lower,
+        &merged_kinds,
         reason,
     )?;
     let primary = publish_attestation_builder(tl_builder, "Trusted Attestor").await?;
@@ -1130,11 +1267,15 @@ pub async fn update_trusted_list_provider_delegation(
     relay_hint: Option<&str>,
     add: bool,
 ) -> Result<Event, String> {
+    let session_gen = auth_store::session_generation();
     let self_pk = auth_store::get_pubkey()
         .ok_or_else(|| "Sign in required to update trusted provider delegations".to_string())?;
     let provider_pk = PublicKey::parse(provider_pubkey_hex.trim())
         .map_err(|e| format!("Invalid provider pubkey: {e}"))?;
-    let existing = fetch_user_kind_10040(&self_pk).await?;
+    let existing = fetch_user_kind_10040_strict(&self_pk).await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while updating trusted providers".to_string());
+    }
     let existing_tags: Vec<Tag> = existing
         .as_ref()
         .map(|ev| ev.tags.iter().cloned().collect())

@@ -63,7 +63,8 @@ mod quorum_termination {
     }
 
     /// Every reached relay answered (EOSE ∪ CLOSED): nothing more can
-    /// arrive, so an empty result is final without the 2s guard.
+    /// arrive, so the fetch exits immediately without waiting for either the
+    /// 2s empty-result guard or the min-collect floor.
     #[test]
     fn all_answered_exits_without_the_empty_guard() {
         assert!(quorum_break(3, 3, 2, true, false, 0));
@@ -71,8 +72,11 @@ mod quorum_termination {
         // A refusing relay alone is a complete answer when it was the only
         // target — the "one relay CLOSED holds the fetch" regression.
         assert!(quorum_break(1, 1, 1, true, false, 0));
-        // ... but the floor still applies.
-        assert!(!quorum_break(3, 3, 2, false, false, 10_000));
+        // Even before the min-collect floor, once every reached relay answered,
+        // waiting further is pure dead air.
+        assert!(quorum_break(3, 3, 2, false, false, 0));
+        // Partial quorum before the floor MUST still wait.
+        assert!(!quorum_break(2, 3, 2, false, true, 10_000));
     }
 
     /// A single CLOSED among three targets does not by itself end the

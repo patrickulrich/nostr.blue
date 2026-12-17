@@ -1061,12 +1061,10 @@ fn no_std_clock_outside_the_sanctioned_sites() {
 // map canvases and immersive fullscreen players belong on the allowlist.
 
 const RAW_OVERLAY_SANCTIONED: &[&str] = &[
-    "components/deflock/map_container.rs",
     "components/live/channel_chat.rs",
     "components/live/chat.rs",
     "components/media/lightbox.rs",
     "components/music/player/player_expanded.rs",
-    "components/places/map_container.rs",
     "components/stories/viewer.rs",
     "components/viewers/video_viewer.rs",
 ];

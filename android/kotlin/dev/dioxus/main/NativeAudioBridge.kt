@@ -3,10 +3,12 @@ package dev.dioxus.main
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
@@ -15,7 +17,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
@@ -31,7 +36,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 
@@ -338,7 +345,14 @@ object NativeAudioBridge {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .setUsage(C.USAGE_MEDIA)
             .build()
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(
+            okhttp3.Call.Factory { request -> MainActivity.getMediaHttpClient().newCall(request) }
+        )
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(context, okHttpDataSourceFactory)
+        )
         val p = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -391,12 +405,147 @@ object NativeAudioBridge {
         }
     }
 
+    private val trustedSystemMediaPackages = setOf(
+        "com.android.systemui",
+        "com.android.bluetooth",
+        "com.google.android.googlequicksearchbox",
+        "com.google.android.projection.gearhead",
+        "com.google.android.wearable.app",
+        "com.google.android.apps.automotive.media",
+    )
+
+    private fun isTrustedMediaController(
+        ctx: Context,
+        session: MediaSession,
+        controller: MediaSession.ControllerInfo
+    ): Boolean {
+        val pkg = controller.packageName
+        // Require kernel UID match for self-package so an unqueried third-party
+        // app cannot spoof `packageName = com.nostr.blue` under Android 11+
+        // package visibility (`PACKAGE_CANT_CHECK`).
+        if (controller.uid == Process.myUid() && pkg == ctx.packageName) return true
+        if (controller.uid == Process.SYSTEM_UID || controller.uid == Process.BLUETOOTH_UID) {
+            return true
+        }
+        if (session.isMediaNotificationController(controller) ||
+            session.isAutomotiveController(controller) ||
+            session.isAutoCompanionController(controller)
+        ) {
+            return true
+        }
+        if (pkg in trustedSystemMediaPackages) {
+            return try {
+                val appInfo = ctx.packageManager.getApplicationInfo(pkg, 0)
+                val mask = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+                appInfo.uid == controller.uid && (appInfo.flags and mask) != 0
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return false
+    }
+
+    private fun isPrivateOrSpecialIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 100 && b in 64..127) ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 192 && b == 0 && (octets[2] == 0 || octets[2] == 2)) ||
+            (a == 198 && b in 18..19) ||
+            a >= 224
+    }
+
+    private fun isPrivateOrSpecialIpv6(host: String): Boolean {
+        if (!host.contains(':')) return false
+        val lower = host.lowercase(Locale.ROOT).substringBefore('%')
+        if (lower == "::" || lower == "::1" || lower == "0:0:0:0:0:0:0:0" || lower == "0:0:0:0:0:0:0:1") {
+            return true
+        }
+        if (lower.startsWith("::ffff:")) {
+            val v4 = lower.removePrefix("::ffff:")
+            return isPrivateOrSpecialIpv4(v4) || !v4.contains('.')
+        }
+        val firstHextet = lower.substringBefore(':').toIntOrNull(16) ?: return true
+        // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+        return (firstHextet and 0xfe00) == 0xfc00 ||
+            (firstHextet and 0xffc0) == 0xfe80 ||
+            (firstHextet and 0xffc0) == 0xfec0 ||
+            (firstHextet and 0xff00) == 0xff00
+    }
+
+    private fun isSafePlayableUri(ctx: Context, uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        return when (scheme) {
+            "file" -> {
+                if (!uri.authority.isNullOrEmpty()) return false
+                val rawPath = uri.path ?: return false
+                try {
+                    val allowedRoot = File(ctx.filesDir, "nostr-blue/media").canonicalPath
+                    val target = File(rawPath).canonicalPath
+                    target.startsWith(allowedRoot + File.separator)
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            "http", "https" -> {
+                if (!uri.userInfo.isNullOrEmpty()) return false
+                val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
+                if (host.isEmpty()) return false
+                if (host == "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host.endsWith(".local") ||
+                    host.endsWith(".internal") ||
+                    host.endsWith(".lan") ||
+                    host.endsWith(".home.arpa")
+                ) {
+                    return false
+                }
+                if (isPrivateOrSpecialIpv4(host) || isPrivateOrSpecialIpv6(host)) {
+                    return false
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun resolveRequestedMediaItems(
+        ctx: Context,
+        mediaItems: List<MediaItem>
+    ): MutableList<MediaItem> {
+        val resolved = mutableListOf<MediaItem>()
+        for (req in mediaItems) {
+            val cached = BrowseCache.resolvePlayableItem(ctx, req.mediaId) ?: continue
+            val uri = cached.localConfiguration?.uri ?: continue
+            if (!isSafePlayableUri(ctx, uri)) {
+                Log.w(AUDIO_TAG, "Blocked unsafe MediaItem URI for mediaId=${req.mediaId}")
+                continue
+            }
+            resolved.add(cached)
+        }
+        return resolved
+    }
+
     @Suppress("UnstableApiUsage")
     private val libraryCallback = object : MediaLibraryService.MediaLibrarySession.Callback {
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
+            val ctx = appContext
+            if (ctx == null || !isTrustedMediaController(ctx, session, controller)) {
+                Log.w(AUDIO_TAG, "Rejected untrusted MediaSession controller: pkg=${controller.packageName} uid=${controller.uid}")
+                return MediaSession.ConnectionResult.reject()
+            }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands)
@@ -481,7 +630,8 @@ object NativeAudioBridge {
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>
         ): ListenableFuture<MutableList<MediaItem>> {
-            return Futures.immediateFuture(mediaItems)
+            val ctx = appContext ?: return Futures.immediateFuture(mutableListOf())
+            return Futures.immediateFuture(resolveRequestedMediaItems(ctx, mediaItems))
         }
 
         @Suppress("UnstableApiUsage")
@@ -492,9 +642,19 @@ object NativeAudioBridge {
             startIndex: Int,
             startPositionMs: Long
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            val index = if (startIndex == C.INDEX_UNSET) 0 else startIndex
+            val ctx = appContext ?: return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L)
+            )
+            val resolved = resolveRequestedMediaItems(ctx, mediaItems)
+            if (resolved.isEmpty()) {
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L)
+                )
+            }
+            val index = if (startIndex == C.INDEX_UNSET) 0 else startIndex.coerceIn(0, resolved.size - 1)
             return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(mediaItems, index, startPositionMs))
+                MediaSession.MediaItemsWithStartPosition(resolved, index, startPositionMs.coerceAtLeast(0L))
+            )
         }
 
         @Suppress("UnstableApiUsage")
@@ -505,7 +665,11 @@ object NativeAudioBridge {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val context = appContext ?: return Futures.immediateFuture(
                 MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0))
-            val lastItem = BrowseCache.getContinueListeningItems(context).firstOrNull()
+            val lastItem = BrowseCache.getContinueListeningItems(context)
+                .firstOrNull { item ->
+                    val uri = item.localConfiguration?.uri
+                    uri != null && isSafePlayableUri(context, uri)
+                }
             return if (lastItem != null) {
                 val position = BrowseCache.getLastPosition(context, lastItem.mediaId)
                 Futures.immediateFuture(

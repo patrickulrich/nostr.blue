@@ -1,6 +1,6 @@
 use crate::components::icons::{MaximizeIcon, XIcon};
 use crate::components::{EmojiPicker, RichContent};
-use crate::hooks::{use_mute_block_cache, use_relay_subscription_to};
+use crate::hooks::{use_mute_block_cache, use_relay_subscription, use_relay_subscription_to};
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client, HAS_SIGNER};
 use crate::stores::profiles;
@@ -56,17 +56,18 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
     let a_tag_for_send_click = a_tag.clone();
     let chat_id_for_auto_scroll = chat_container_id.clone();
     let mut ephemeral_relays = use_signal(Vec::<String>::new);
+    let mut connected_stream_relays = use_signal(Vec::<String>::new);
     let connected_relays: std::sync::Arc<std::sync::Mutex<Vec<String>>> = use_hook(|| {
         std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()))
     });
     let connected_relays_clone = connected_relays.clone();
-    let relay_urls_for_sub = stream_relays.clone();
-    let relay_urls_for_sub_clone = relay_urls_for_sub.clone();
+    let has_explicit_stream_relays = !stream_relays.is_empty();
     use_effect(use_reactive(
         (&stream_author_pubkey, &stream_d_tag, &stream_relays),
         move |(author, dtag, relays)| {
             let tag = format!("30311:{}:{}", author, dtag);
             messages.set(Vec::new());
+            connected_stream_relays.set(Vec::new());
             loading.set(true);
             let connected_relays = connected_relays_clone.clone();
             spawn(async move {
@@ -81,15 +82,24 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
                         return;
                     }
                 };
+                // Clean up any ephemeral relays added by a previous stream before
+                // connecting new ones so switching streams never leaks relays.
+                let prev_ephemeral = {
+                    let mut guard = connected_relays.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *guard)
+                };
+                if !prev_ephemeral.is_empty() {
+                    cleanup_ephemeral_relays(&client, &prev_ephemeral).await;
+                }
                 let mut resolved_relays: Vec<String> = Vec::new();
                 if !relays.is_empty() {
                     let ephemeral = connect_ephemeral_relays(&client, &relays).await;
                     if !ephemeral.newly_added.is_empty() {
                         let mut guard = connected_relays.lock().unwrap_or_else(|e| e.into_inner());
                         *guard = ephemeral.newly_added.clone();
-                        drop(guard);
                     }
                     resolved_relays = ephemeral.connected;
+                    connected_stream_relays.set(resolved_relays.clone());
                 }
                 if resolved_relays.is_empty() {
                     resolved_relays = client
@@ -137,7 +147,24 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
                 };
                 match result {
                     Ok(events) => {
-                        let mut sorted_messages: Vec<Event> = events.into_iter().collect();
+                        let viewer_pk = crate::stores::auth_store::get_pubkey();
+                        let mut sorted_messages: Vec<Event> = events
+                            .into_iter()
+                            .filter(|ev| {
+                                let pk = ev.pubkey.to_hex();
+                                let trusted = viewer_pk
+                                    .as_deref()
+                                    .is_some_and(|me| me.eq_ignore_ascii_case(&pk))
+                                    || nostr_client::is_following_cached(&pk)
+                                    || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                                matches!(
+                                    crate::stores::social::content_policy::check_broadcast_spam(
+                                        ev, trusted
+                                    ),
+                                    nostrblue_protocol::anti_spam::SpamVerdict::Clean
+                                )
+                            })
+                            .collect();
                         sorted_messages.sort_by_key(|a| a.created_at);
                         messages.set(sorted_messages);
                         log::info!("Loaded {} chat messages", messages.read().len());
@@ -153,8 +180,7 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
 
     {
         let a_tag = format!("30311:{}:{}", stream_author_pubkey, stream_d_tag);
-        let relay_urls = relay_urls_for_sub_clone.clone();
-        let chat_filter = if PublicKey::parse(&stream_author_pubkey).is_ok() {
+        let base_filter = if PublicKey::parse(&stream_author_pubkey).is_ok() {
             Some(
                 Filter::new()
                     .kind(Kind::from(1311))
@@ -164,7 +190,27 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
         } else {
             None
         };
-        use_relay_subscription_to(chat_filter, None, relay_urls, move |event: &nostr::event::Event| {
+        let targeted_urls = connected_stream_relays.read().clone();
+        let use_targeted = has_explicit_stream_relays && !targeted_urls.is_empty();
+        let targeted_filter = if use_targeted { base_filter.clone() } else { None };
+        let pool_filter = if !has_explicit_stream_relays { base_filter } else { None };
+
+        fn push_live_chat_event(
+            mut messages: Signal<Vec<Event>>,
+            event: &nostr::event::Event,
+        ) {
+            let pk = event.pubkey.to_hex();
+            let trusted = crate::stores::auth_store::get_pubkey()
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(&pk))
+                || nostr_client::is_following_cached(&pk)
+                || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+            if !matches!(
+                crate::stores::social::content_policy::check_broadcast_spam(event, trusted),
+                nostrblue_protocol::anti_spam::SpamVerdict::Clean
+            ) {
+                return;
+            }
             let already_exists = messages.read().iter().any(|e| e.id == event.id);
             if !already_exists {
                 log::info!("New chat message via streaming: {}", event.id.to_hex());
@@ -179,6 +225,13 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
                     msgs.drain(0..(len - 200));
                 }
             }
+        }
+
+        use_relay_subscription_to(targeted_filter, None, targeted_urls, move |event| {
+            push_live_chat_event(messages, event);
+        });
+        use_relay_subscription(pool_filter, move |event| {
+            push_live_chat_event(messages, event);
         });
     }
     let ephemeral_relays_for_send_keydown = ephemeral_relays.read().clone();

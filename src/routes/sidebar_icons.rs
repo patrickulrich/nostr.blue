@@ -215,14 +215,21 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::CloudIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Bible => {
-            rsx! {
-                crate::components::icons::BibleIcon { class: class.to_string() }
-            }
-        }
-        SidebarItem::Quran => {
-            rsx! {
-                crate::components::icons::QuranIcon { class: class.to_string() }
+        SidebarItem::Faith => {
+            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+            let faith = SETTINGS.resolve().faith().cloned();
+            if faith.is_bible_only() {
+                rsx! {
+                    crate::components::icons::BibleIcon { class: class.to_string() }
+                }
+            } else if faith.is_quran_only() {
+                rsx! {
+                    crate::components::icons::QuranIcon { class: class.to_string() }
+                }
+            } else {
+                rsx! {
+                    crate::components::icons::BookOpenIcon { class: class.to_string() }
+                }
             }
         }
         SidebarItem::Highlights => {
@@ -260,9 +267,9 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MapPinIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Deflock => {
+        SidebarItem::Maps => {
             rsx! {
-                crate::components::icons::EyeIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
     }

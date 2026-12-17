@@ -83,41 +83,19 @@ async fn zap_with_nwc(
     mut loading: Signal<bool>,
 ) -> Result<bool, String> {
     check_zap_invoice(invoice, amount_msats, zap_request_json)?;
-    match nwc_store::pay_invoice(invoice.to_string()).await {
-        Ok(_) => {
+    match nwc_store::pay_invoice_verified(invoice.to_string()).await {
+        nwc_store::NwcPayOutcome::Paid { .. } => {
             log::info!("NWC payment successful");
             loading.set(false);
             zap_sent(&toast, "Nostr Wallet Connect");
             Ok(true)
         }
-        Err(e) => {
-            log::warn!("NWC payment error (checking lookup_invoice before fallback): {}", e);
-            // Guard against double-paying when an NWC request timed out after
-            // the wallet already settled or accepted the invoice.
-            if let Ok(status) = nwc_store::lookup_invoice(Some(invoice.to_string()), None).await {
-                use nostr::nips::nip47::TransactionState;
-                match status.state {
-                    Some(TransactionState::Settled | TransactionState::Accepted) => {
-                        log::info!("NWC lookup_invoice confirmed payment settled/accepted");
-                        loading.set(false);
-                        zap_sent(&toast, "Nostr Wallet Connect");
-                        return Ok(true);
-                    }
-                    Some(TransactionState::Pending) => {
-                        loading.set(false);
-                        return Err(
-                            "NWC payment is still pending at your wallet; refusing to retry with another wallet to prevent double payment."
-                                .to_string(),
-                        );
-                    }
-                    Some(TransactionState::Failed | TransactionState::Expired) | None => {}
-                }
-            } else if e.to_ascii_lowercase().contains("timeout") {
-                loading.set(false);
-                return Err(format!(
-                    "NWC payment timed out and status could not be confirmed ({e}). Check your wallet before retrying to avoid double payment."
-                ));
-            }
+        nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+            loading.set(false);
+            Err(msg)
+        }
+        nwc_store::NwcPayOutcome::Failed(e) => {
+            log::warn!("NWC payment failed (safe to fall back): {}", e);
             Ok(false)
         }
     }
@@ -470,12 +448,21 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     let mut paid = 0usize;
                     let mut unpaid_manual = Vec::new();
                     for (label, share_sats, pr) in ready {
-                        let ok = if nwc_available {
-                            nwc_store::pay_invoice(pr.clone()).await.is_ok()
-                        } else {
-                            lightning::pay_webln(&pr).await.is_ok()
-                        };
-                        if ok {
+                        if nwc_available {
+                            match nwc_store::pay_invoice_verified(pr.clone()).await {
+                                nwc_store::NwcPayOutcome::Paid { .. } => {
+                                    paid += 1;
+                                }
+                                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                                    // Do NOT fall back to manual QR on ambiguous NWC status
+                                    // to avoid double-paying this split recipient.
+                                    failures.push(format!("{label}: {msg}"));
+                                }
+                                nwc_store::NwcPayOutcome::Failed(_) => {
+                                    unpaid_manual.push((label, share_sats, pr));
+                                }
+                            }
+                        } else if lightning::pay_webln(&pr).await.is_ok() {
                             paid += 1;
                         } else {
                             unpaid_manual.push((label, share_sats, pr));

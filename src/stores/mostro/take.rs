@@ -124,12 +124,16 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     let node = node_config::try_get()
         .ok_or_else(|| "Mostro node not configured. Visit /settings/mostro to pick a daemon.".to_string())?;
 
-    // Auto-configure from source tag
+    // Refuse to silently switch active daemons when an order's `source` tag
+    // targets a different Mostro daemon; callers must obtain explicit user
+    // confirmation via `check_source_tag_daemon_switch` first.
     let node = match auto_config_from_source(&node, &req.order).await {
         Some((cfg, false)) => cfg,
-        Some((cfg, true)) => {
-            let _ = node_config::save_config(cfg.clone()).await;
-            cfg
+        Some((_cfg, true)) => {
+            return Err(
+                "This order belongs to a different Mostro daemon. Please confirm switching daemons before taking it."
+                    .to_string(),
+            );
         }
         None => node,
     };

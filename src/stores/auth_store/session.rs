@@ -219,46 +219,52 @@ pub async fn restore_session_async() {
                 }
             }
             "remote_signer" => {
-                if let (Ok(bunker_uri), Some(app_keys_str)) = (
-                    crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI),
-                    crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_APP_KEYS),
-                ) {
-                    match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
-                        Ok((nostr_connect, public_key)) => {
-                            set_bunker_reconnect_error(None);
-                            let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
-                            match set_signer_with_pubkey(signer_type.clone(), public_key).await {
-                                Ok(_) => match nostr_client::set_signer(signer_type).await {
-                                    Ok(_) => {
-                                        run_post_login_init();
-                                        log::info!("Successfully restored remote signer session");
-                                    }
+                use crate::platform::secure_storage::SecretLookup;
+                let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI);
+                let app_keys_lookup =
+                    crate::platform::secure_storage::lookup_or_migrate(STORAGE_KEY_APP_KEYS);
+                match (bunker_uri, app_keys_lookup) {
+                    (Ok(bunker_uri), SecretLookup::Found(app_keys_str)) => {
+                        match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
+                            Ok((nostr_connect, public_key)) => {
+                                set_bunker_reconnect_error(None);
+                                let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
+                                match set_signer_with_pubkey(signer_type.clone(), public_key).await
+                                {
+                                    Ok(_) => match nostr_client::set_signer(signer_type).await {
+                                        Ok(_) => {
+                                            run_post_login_init();
+                                            log::info!("Successfully restored remote signer session");
+                                        }
+                                        Err(e) => {
+                                            log::error!(
+                                                "Failed to set remote signer on client: {}",
+                                                e
+                                            );
+                                            set_bunker_reconnect_error(Some(format!(
+                                                "Could not attach remote signer: {e}"
+                                            )));
+                                        }
+                                    },
                                     Err(e) => {
-                                        log::error!("Failed to set remote signer on client: {}", e);
+                                        log::error!("Failed to restore remote signer: {}", e);
                                         set_bunker_reconnect_error(Some(format!(
-                                            "Could not attach remote signer: {e}"
+                                            "Remote signer setup failed: {e}"
                                         )));
                                     }
-                                },
-                                Err(e) => {
-                                    log::error!("Failed to restore remote signer: {}", e);
-                                    set_bunker_reconnect_error(Some(format!(
-                                        "Remote signer setup failed: {e}"
-                                    )));
                                 }
                             }
-                        }
-                        Err(e) => {
-                            // Non-destructive recovery: keep saved bunker credentials intact
-                            // and surface a Reconnect banner instead of wiping auth state.
-                            log::warn!(
-                                "Failed to reconnect to remote signer (keeping credentials for retry): {}",
-                                e
-                            );
-                            if let Ok(cached_pk) =
-                                crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
-                                && let Ok(normalized_pk) =
-                                    crate::utils::nips::nip19::normalize_pubkey(&cached_pk)
+                            Err(e) => {
+                                // Non-destructive recovery: keep saved bunker credentials intact
+                                // and surface a Reconnect banner instead of wiping auth state.
+                                log::warn!(
+                                    "Failed to reconnect to remote signer (keeping credentials for retry): {}",
+                                    e
+                                );
+                                if let Ok(cached_pk) =
+                                    crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
+                                    && let Ok(normalized_pk) =
+                                        crate::utils::nips::nip19::normalize_pubkey(&cached_pk)
                                 {
                                     write_auth_state(AuthState {
                                         pubkey: Some(normalized_pk),
@@ -266,19 +272,44 @@ pub async fn restore_session_async() {
                                         login_method: Some(LoginMethod::RemoteSigner),
                                     });
                                 }
-                            set_bunker_reconnect_error(Some(e));
+                                set_bunker_reconnect_error(Some(e));
+                            }
                         }
                     }
-                } else {
-                    log::error!(
-                        "Cannot restore remote signer session: incomplete saved credentials (missing bunker URI or app keys)"
-                    );
-                    clear_auth();
-                    let _ = crate::platform::storage::delete(STORAGE_KEY_BUNKER_URI);
-                    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
-                    let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
-                    let _ = crate::platform::storage::delete(STORAGE_KEY_METHOD);
-                    let _ = crate::platform::storage::delete(STORAGE_KEY_NPUB);
+                    (_, SecretLookup::Error(err)) => {
+                        // Transient OS keyring / Android Keystore failure: preserve all
+                        // saved bunker credentials and let the user retry once storage is
+                        // unlocked/available.
+                        log::warn!(
+                            "Secure storage temporarily unavailable while restoring remote signer (keeping credentials): {}",
+                            err
+                        );
+                        if let Ok(cached_pk) =
+                            crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
+                            && let Ok(normalized_pk) =
+                                crate::utils::nips::nip19::normalize_pubkey(&cached_pk)
+                        {
+                            write_auth_state(AuthState {
+                                pubkey: Some(normalized_pk),
+                                is_authenticated: false,
+                                login_method: Some(LoginMethod::RemoteSigner),
+                            });
+                        }
+                        set_bunker_reconnect_error(Some(format!(
+                            "Secure storage temporarily unavailable: {err}"
+                        )));
+                    }
+                    _ => {
+                        log::error!(
+                            "Cannot restore remote signer session: incomplete saved credentials (missing bunker URI or app keys)"
+                        );
+                        clear_auth();
+                        let _ = crate::platform::storage::delete(STORAGE_KEY_BUNKER_URI);
+                        let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
+                        let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
+                        let _ = crate::platform::storage::delete(STORAGE_KEY_METHOD);
+                        let _ = crate::platform::storage::delete(STORAGE_KEY_NPUB);
+                    }
                 }
             }
             _ => {}
@@ -336,6 +367,37 @@ mod session_generation_tests {
 }
 
 
+/// Stop live session subscriptions and flush pending preference blobs within a
+/// bounded timeout while the outgoing session is still current (and its signer
+/// is still attached), then discard any stragglers and advance `SESSION_GENERATION`.
+pub(super) async fn stop_and_flush_session_before_supersede() {
+    crate::stores::notifications::stop_realtime_subscription().await;
+    crate::stores::relay::stop_relay_list_subscription().await;
+    // Live cross-device sync for the unified preference blobs: stop before
+    // the flush so a remote blob cannot land mid-flush, and before the
+    // client is rebuilt without a signer. Idempotent.
+    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+    // Flush pending unified preference blobs BEFORE superseding the session
+    // so `save::publish`'s session_current check allows the final flush to
+    // succeed while the outgoing signer is still attached. Bound to 5s so an
+    // unreachable NIP-46 bunker can never hang logout/account switch.
+    if crate::platform::future::with_timeout_ms(
+        crate::stores::user_prefs::sidecar::flush_all(),
+        5_000,
+    )
+    .await
+    .is_err()
+    {
+        log::warn!("Timed out flushing user_prefs before session teardown (5s)");
+        crate::stores::user_prefs::save::reset_in_flight();
+    }
+    // Drop anything that slipped in behind the flush so it can never be
+    // published under the next account's key.
+    crate::stores::user_prefs::save::discard_pending();
+    // Invalidate any in-flight post-login pipeline or background tasks.
+    supersede_session();
+}
+
 /// Logout and clear credentials.
 ///
 /// Returns an error if local AI chat history could not be cleared so the caller can
@@ -352,23 +414,9 @@ pub async fn logout() -> Result<(), String> {
             .await
             .map_err(|e| format!("Failed to clear AI chat history during logout: {}", e))?;
     }
-    // Invalidate any in-flight post-login pipeline first, so a load that is
-    // mid-fetch cannot apply the previous account's state after this point.
-    // (After the fallible step above: a failed clear keeps the user signed
-    // in, and that session's pipeline must keep running.)
-    supersede_session();
-    crate::stores::notifications::stop_realtime_subscription().await;
-    crate::stores::relay::stop_relay_list_subscription().await;
-    // Live cross-device sync for the unified preference blobs: stop before
-    // the flush so a remote blob cannot land mid-flush, and before the
-    // client is rebuilt without a signer. Idempotent.
-    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
-    // Flush any pending unified blob save before clearing auth state (also
-    // resets the queues' in_flight flags), then drop anything that slipped
-    // in behind the flush: it belongs to the account being logged out and
-    // must not be published under the next account's key.
-    crate::stores::user_prefs::sidecar::flush_all().await;
-    crate::stores::user_prefs::save::discard_pending();
+    // Stop live subscriptions, flush pending preference saves while the old
+    // signer & session are still active, discard stragglers, then supersede.
+    stop_and_flush_session_before_supersede().await;
     nostr_client::set_read_only()
         .await
         .map_err(|e| format!("Failed to set client to read-only during logout: {}", e))?;
@@ -386,10 +434,10 @@ pub async fn logout() -> Result<(), String> {
         crate::platform::storage::delete(storage_key)
             .map_err(|e| format!("Failed to delete {} during logout: {}", label, e))?;
     }
-    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+    let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
-    crate::stores::nwc_store::disconnect_nwc(false);
+    crate::stores::nwc_store::disconnect_nwc_async(false).await;
     // The background trade/dispute monitor subscriptions must not outlive
     // their owner (S8), and they must be gone before the account-state
     // registry clears the Mostro stores below: a monitor callback still
@@ -414,13 +462,16 @@ pub async fn logout() -> Result<(), String> {
     // preference-blob save or list decrypt could still prompt / sign with
     // the previous account.
     crate::stores::signer::clear_signer();
+    // Zeroize and drop the desktop in-memory secure vault cache on logout so
+    // secrets do not linger in RAM after sign-out.
+    crate::platform::secure_storage::clear_memory_cache();
     // The registry's awaiting resets (the AI-provider credentials'
     // IndexedDB delete on web, and the search-relay cache).
     crate::stores::account_reset::reset_all_account_state_async().await;
     Ok(())
 }
 /// Clear authentication state
-pub(super) fn clear_auth() {
+pub(crate) fn clear_auth() {
     write_auth_state(AuthState::default());
     *KEYS.write() = None;
     #[cfg(feature = "ai_chat")]
@@ -593,7 +644,7 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
                 if !public_key.to_hex().eq_ignore_ascii_case(&account.pubkey_hex) {
                     return Err("Remote signer returned a different account pubkey".to_string());
                 }
-                let _ = crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys);
+                let _ = crate::platform::secure_storage::set_secret_async(STORAGE_KEY_APP_KEYS, &app_keys).await;
                 let _ = crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &uri);
                 let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer");
                 let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &public_key.to_hex());

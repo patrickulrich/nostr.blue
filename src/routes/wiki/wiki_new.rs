@@ -95,14 +95,26 @@ pub fn WikiNew() -> Element {
             show_book_picker.set(true);
         }
     };
+    #[cfg(feature = "web")]
+    let utf16_to_utf8_offset = |s: &str, utf16_units: usize| -> usize {
+        let mut units = 0usize;
+        for (byte_idx, ch) in s.char_indices() {
+            if units >= utf16_units {
+                return byte_idx;
+            }
+            units += ch.len_utf16();
+        }
+        s.len()
+    };
     let sync_cursor_click = move |_: Event<MouseData>| {
         #[cfg(feature = "web")]
         if let Some(window) = web_sys::window()
             && let Some(document) = window.document()
                 && let Some(elem) = document.get_element_by_id("wiki-content-editor")
                     && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
-                        let pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
-                        cursor_position.set(pos);
+                        let utf16_pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
+                        let byte_pos = utf16_to_utf8_offset(&content.read(), utf16_pos);
+                        cursor_position.set(byte_pos);
                     }
     };
     let sync_cursor_keyup = move |_: Event<KeyboardData>| {
@@ -111,8 +123,9 @@ pub fn WikiNew() -> Element {
             && let Some(document) = window.document()
                 && let Some(elem) = document.get_element_by_id("wiki-content-editor")
                     && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>() {
-                        let pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
-                        cursor_position.set(pos);
+                        let utf16_pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
+                        let byte_pos = utf16_to_utf8_offset(&content.read(), utf16_pos);
+                        cursor_position.set(byte_pos);
                     }
     };
     let mut insert_at_cursor = move |text: &str| {
@@ -127,7 +140,8 @@ pub fn WikiNew() -> Element {
         } else {
             (current, pos)
         };
-        let (before, after) = adjusted_content.split_at(adjusted_pos.min(adjusted_content.len()));
+        let safe_pos = adjusted_content.floor_char_boundary(adjusted_pos.min(adjusted_content.len()));
+        let (before, after) = adjusted_content.split_at(safe_pos);
         let new_content = format!("{}{}{}", before, text, after);
         content.set(new_content);
     };

@@ -648,7 +648,7 @@ pub async fn fetch_track_zap_totals(
                 return Ok(totals.clone());
             }
     }
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filter = Filter::new().kind(Kind::ZapReceipt);
     if let Some(days) = since_days {
         let since = nostr::types::time::Timestamp::now() - Duration::from_secs(days as u64 * 24 * 60 * 60);
@@ -664,18 +664,26 @@ pub async fn fetch_track_zap_totals(
     let zap_events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(6))
         .await
         .map_err(|e| format!("Failed to fetch zap receipts: {}", e))?;
-    // Resolve the recipients' LNURL provider keys first, so the receipts can
-    // be verified in this pass (see `aggregation::verified_zap`).
-    let receipts: Vec<_> = zap_events.to_vec();
-    crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
-    // A receipt is remote input: only a verified one counts, and it credits
-    // the track its (verified) zap request names — not whatever `a` tag the
-    // receipt itself carries.
+    // Resolve allowed recipients (`{ track_author } ∪ zap splits`) per requested
+    // track coordinate and prime only those provider keys before verifying.
+    let mut allowed_by_coord: HashMap<String, Vec<nostr::key::PublicKey>> = HashMap::new();
+    let mut prime_keys: Vec<nostr::key::PublicKey> = Vec::new();
+    for coord in &track_coordinates {
+        let allowed = crate::services::aggregation::resolve_coordinate_zap_recipients(
+            Some(&client),
+            coord,
+        )
+        .await;
+        prime_keys.extend(allowed.iter().copied());
+        allowed_by_coord.insert(coord.clone(), allowed);
+    }
+    crate::services::aggregation::prime_zap_recipient_pubkeys(&prime_keys).await;
+    // A receipt is remote input: only a verified one bound to BOTH the track
+    // coordinate named in its zap request AND that track's legitimate recipients counts.
     let mut totals: HashMap<String, u64> = HashMap::new();
-    for (zap, coordinate) in zap_events
-        .iter()
-        .filter_map(crate::services::aggregation::verified_zap_for_coordinate)
-    {
+    for (zap, coordinate) in zap_events.iter().filter_map(|receipt| {
+        crate::services::aggregation::verified_zap_for_coordinate_map(receipt, &allowed_by_coord)
+    }) {
         *totals.entry(coordinate).or_default() += zap.amount_msats;
     }
     {

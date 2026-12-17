@@ -3,7 +3,14 @@ use super::*;
 async fn ensure_group_relay(relay_url: &str) -> std::result::Result<std::sync::Arc<Client>, String> {
     let client =
         crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let _ = client.add_relay(relay_url).await;
+    crate::services::admission_policy::record_relay_purpose(
+        relay_url,
+        crate::services::admission_policy::AuthRelayPurpose::Group,
+    );
+    let _ = client
+        .add_relay(relay_url)
+        .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+        .await;
     let _ = client.connect_relay(relay_url).await;
     crate::stores::relay::connection::ensure_relays_ready(&client).await;
     Ok(client)
@@ -18,13 +25,26 @@ fn select_newest_relay_event<'a>(
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
 }
 
+/// Authorize a NIP-29 privileged moderation/membership event (`9000`/`9001`/`9005`):
+/// MUST be authored by the verified relay signing key (`self` / `pubkey`) OR a
+/// known group admin. Always fails closed when neither is known!
+pub fn is_authorized_moderation_event(
+    event: &NostrEvent,
+    relay_pk: Option<PublicKey>,
+    admin_pks: &HashSet<String>,
+) -> bool {
+    let is_relay = relay_pk.is_some_and(|pk| event.pubkey == pk);
+    let is_admin = admin_pks.contains(&event.pubkey.to_hex());
+    is_relay || is_admin
+}
+
 pub async fn fetch_groups_from_relay(
     relay_url: &str,
 ) -> std::result::Result<Vec<Group>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
-    let filter = all_groups_filter();
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    let filter = all_groups_filter(relay_pk);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -35,9 +55,10 @@ pub async fn fetch_groups_from_relay(
     let mut newest_by_id: HashMap<String, NostrEvent> = HashMap::new();
     for event in events {
         if let Some(expected_pk) = relay_pk
-            && event.pubkey != expected_pk {
-                continue;
-            }
+            && event.pubkey != expected_pk
+        {
+            continue;
+        }
         if let Some(d_tag) = event.tags.identifier() {
             let replace = newest_by_id
                 .get(&d_tag)
@@ -50,9 +71,14 @@ pub async fn fetch_groups_from_relay(
             }
         }
     }
+    let verified = relay_pk.is_some();
     let groups: Vec<Group> = newest_by_id
         .values()
-        .filter_map(|e| parse_group_metadata(e, relay_url))
+        .filter_map(|e| {
+            let mut g = parse_group_metadata(e, relay_url)?;
+            g.relay_verified = verified;
+            Some(g)
+        })
         .collect();
     cache_groups(&groups);
     log::info!("Fetched {} groups from {}", groups.len(), relay_url);
@@ -68,8 +94,8 @@ pub async fn fetch_group_full(
     }
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
-    let filter = group_metadata_filter(group_id);
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    let filter = group_metadata_filter(group_id, relay_pk);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -82,17 +108,20 @@ pub async fn fetch_group_full(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_METADATA),
         relay_pk,
     );
+    // When NIP-11 is unavailable (e.g. Web CORS), prefer admin/member/role events
+    // sharing the kind-39000 metadata signer for consistency.
+    let effective_pk = relay_pk.or_else(|| newest_meta.map(|m| m.pubkey));
     let newest_admins = select_newest_relay_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ADMINS),
-        relay_pk,
+        effective_pk,
     );
     let newest_members = select_newest_relay_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_MEMBERS),
-        relay_pk,
+        effective_pk,
     );
     let newest_roles = select_newest_relay_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ROLES),
-        relay_pk,
+        effective_pk,
     );
 
     if let Some(admins_ev) = newest_admins {
@@ -105,9 +134,10 @@ pub async fn fetch_group_full(
     if let Some(roles_ev) = newest_roles {
         cache_roles(relay_url, group_id, parse_group_roles(roles_ev));
     }
-    let group = newest_meta
+    let mut group = newest_meta
         .and_then(|e| parse_group_metadata(e, relay_url))
         .ok_or_else(|| "Group metadata not found".to_string())?;
+    group.relay_verified = relay_pk.is_some();
     cache_group(&group);
     Ok(group)
 }
@@ -151,11 +181,14 @@ pub async fn fetch_group_members(
 ) -> std::result::Result<HashSet<String>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
-    let filter = Filter::new()
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_MEMBERS))
         .identifier(group_id)
-        .limit(5);
+        .limit(if relay_pk.is_some() { 5 } else { 50 });
+    if let Some(pk) = relay_pk {
+        filter = filter.author(pk);
+    }
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -177,11 +210,14 @@ pub async fn fetch_group_admins(
 ) -> std::result::Result<Vec<GroupAdmin>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
-    let filter = Filter::new()
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_ADMINS))
         .identifier(group_id)
-        .limit(5);
+        .limit(if relay_pk.is_some() { 5 } else { 50 });
+    if let Some(pk) = relay_pk {
+        filter = filter.author(pk);
+    }
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -217,11 +253,17 @@ pub async fn check_membership_status(
     }
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
     let admin_pks: HashSet<String> = admins
         .iter()
         .map(|a| a.pubkey.to_ascii_lowercase())
         .collect();
+    // Fail closed: never trust kind 9000/9001 membership mutations unless we
+    // have either the relay's verified NIP-11 signing key or verified admins.
+    if relay_pk.is_none() && admin_pks.is_empty() {
+        cache_membership(relay_url, group_id, GroupMembershipStatus::NotInGroup);
+        return Ok(GroupMembershipStatus::NotInGroup);
+    }
     let filter = Filter::new()
         .kinds(vec![
             Kind::Custom(KIND_PUT_USER),
@@ -241,16 +283,7 @@ pub async fn check_membership_status(
     // relay itself or by a verified group admin.
     let authorized_events: Vec<NostrEvent> = events
         .into_iter()
-        .filter(|e| {
-            let author_hex = e.pubkey.to_hex();
-            let is_relay = relay_pk.is_some_and(|pk| e.pubkey == pk);
-            let is_admin = admin_pks.contains(&author_hex);
-            if relay_pk.is_some() || !admin_pks.is_empty() {
-                is_relay || is_admin
-            } else {
-                true
-            }
-        })
+        .filter(|e| is_authorized_moderation_event(e, relay_pk, &admin_pks))
         .collect();
     if authorized_events.is_empty() {
         let members = get_cached_members(relay_url, group_id);
@@ -515,5 +548,41 @@ mod user_groups_list_tests {
             &[(url("wss://a.example"), 100), (url("wss://b.example"), 201)]
         ));
         assert!(relay_answered(&snapshot, &[(url("wss://b.example"), 999)]));
+    }
+
+    #[test]
+    fn nip29_moderation_authorization_fails_closed_without_relay_or_admin_key() {
+        let stranger = Keys::generate();
+        let relay = Keys::generate();
+        let admin = Keys::generate();
+        let ev = EventBuilder::new(Kind::Custom(KIND_PUT_USER), "")
+            .finalize(&stranger)
+            .unwrap();
+        let empty_admins = HashSet::new();
+        // Neither relay signing key nor admin list known -> MUST fail closed.
+        assert!(!is_authorized_moderation_event(&ev, None, &empty_admins));
+        // Wrong signer rejected.
+        assert!(!is_authorized_moderation_event(
+            &ev,
+            Some(relay.public_key()),
+            &HashSet::from([admin.public_key().to_hex()])
+        ));
+        // Relay signing key or listed admin accepted.
+        let relay_ev = EventBuilder::new(Kind::Custom(KIND_PUT_USER), "")
+            .finalize(&relay)
+            .unwrap();
+        assert!(is_authorized_moderation_event(
+            &relay_ev,
+            Some(relay.public_key()),
+            &empty_admins
+        ));
+        let admin_ev = EventBuilder::new(Kind::Custom(KIND_REMOVE_USER), "")
+            .finalize(&admin)
+            .unwrap();
+        assert!(is_authorized_moderation_event(
+            &admin_ev,
+            None,
+            &HashSet::from([admin.public_key().to_hex()])
+        ));
     }
 }

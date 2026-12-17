@@ -1,20 +1,102 @@
 use super::ViewerHeader;
 use crate::components::icons::{self, MoreHorizontalIcon};
-use crate::components::{ConfirmModal};
+use crate::components::{ConfirmModal, ShareKind, ShareModal, ShareTarget, UserAvatar};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack, MUSIC_PLAYER};
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::radio::{
-    delete_radio_station, fetch_station_by_naddr, get_ranked_stream_urls,
-    RadioStation as RadioStationData,
+    delete_radio_station_with_event_id, fetch_station_by_naddr, fetch_station_observation,
+    rank_streams, RadioStation as RadioStationData, StationHealthSummary, StationObservedTrack,
+    KIND_RADIO_STATION,
 };
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use nostr_sdk::prelude::{EventId, Filter};
-use std::collections::HashSet;
+use nostr_sdk::prelude::{
+    Event as NostrEvent, EventBuilder, EventId, Filter, Kind, PublicKey, SingleLetterTag, Tag,
+};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use crate::components::{ShareKind, ShareModal, ShareTarget};
+
+/// Fetch NIP-22 `kind 1111` comments targeting a radio station by addressable
+/// coordinate (`#A` / `#a`) and event id (`#e`) across `wss://relay.wavefunc.live`
+/// and the general `READ` pool.
+async fn fetch_station_comments(
+    coordinate: &str,
+    event_id_hex: &str,
+) -> Result<Vec<NostrEvent>, String> {
+    let mut filters = vec![
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(SingleLetterTag::UPPERCASE_A, coordinate.to_string())
+            .limit(100),
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(SingleLetterTag::from_char('a').unwrap(), coordinate.to_string())
+            .limit(100),
+    ];
+    if let Ok(eid) = EventId::from_hex(event_id_hex) {
+        filters.push(Filter::new().kind(Kind::Comment).event(eid).limit(100));
+    }
+    let events = nostr_client::fetch_radio_events_multi(filters, Duration::from_secs(8)).await?;
+    let mut by_id: HashMap<EventId, NostrEvent> = HashMap::new();
+    for ev in events {
+        if ev.kind == Kind::Comment {
+            by_id.insert(ev.id, ev);
+        }
+    }
+    let mut sorted: Vec<NostrEvent> = by_id.into_values().collect();
+    sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(sorted)
+}
+
+/// Publish a NIP-22 `kind 1111` comment on a radio station (WaveFunc interop
+/// tags: `A`, `K`, `P`, `a`, `k`, `p`, `e`) to both user write relays and the
+/// dedicated radio relay.
+async fn publish_station_comment(
+    station: &RadioStationData,
+    content: &str,
+) -> Result<NostrEvent, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Comment cannot be empty".to_string());
+    }
+    let kind_str = KIND_RADIO_STATION.to_string();
+    let mut tags = vec![
+        Tag::custom("A", vec![station.coordinate.clone()]),
+        Tag::custom("K", vec![kind_str.clone()]),
+        Tag::custom("P", vec![station.pubkey.clone()]),
+        Tag::custom("a", vec![station.coordinate.clone()]),
+        Tag::custom("k", vec![kind_str]),
+        Tag::custom("p", vec![station.pubkey.clone()]),
+    ];
+    if let Ok(eid) = EventId::from_hex(&station.event_id) {
+        tags.push(Tag::event(eid));
+    }
+    let builder = EventBuilder::new(Kind::Comment, trimmed).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign comment: {e}"))?;
+    if let Some(client) = nostr_client::get_client() {
+        crate::stores::relay::ensure_radio_relay_connected(&client).await;
+    }
+    let targets = crate::stores::relay::radio_publish_target_relays();
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
+    crate::stores::publish_queue::enqueue_and_await(
+        event.clone(),
+        crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
+        Some(targets),
+        metadata,
+    )
+    .await?;
+    Ok(event)
+}
+
 #[component]
 pub fn RadioViewer(naddr: String) -> Element {
     let mut station = use_signal(|| None::<RadioStationData>);
@@ -26,32 +108,102 @@ pub fn RadioViewer(naddr: String) -> Element {
     let mut show_delete_confirm = use_signal(|| false);
     let mut is_deleting = use_signal(|| false);
     let mut show_share_modal = use_signal(|| false);
+    let mut health = use_signal(|| None::<StationHealthSummary>);
+    let mut observed_track = use_signal(|| None::<StationObservedTrack>);
+    let mut comments = use_signal(Vec::<NostrEvent>::new);
+    let mut comments_loading = use_signal(|| false);
+    let mut comment_input = use_signal(String::new);
+    let mut comment_submitting = use_signal(|| false);
+    let load_guard = use_stale_guard();
     let toast = consume_toast();
     let nav = navigator();
+
+    // Lazy, detached favorites load gated on `HAS_SIGNER` so the heart reflects
+    // the user's list without opening a radio WebSocket during login warmup.
+    use_effect(move || {
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        if client_ready
+            && has_signer
+            && matches!(
+                crate::stores::audio::radio_favorites::RADIO_FAVORITES
+                    .peek()
+                    .status,
+                crate::stores::audio::radio_favorites::RadioFavoritesStatus::Idle
+                    | crate::stores::audio::radio_favorites::RadioFavoritesStatus::Failed(_)
+            )
+        {
+            crate::platform::spawn::spawn_forever_catch_unwind("radio_favorites_load", async {
+                let _ = crate::stores::audio::radio_favorites::load().await;
+            });
+        }
+    });
+
     let naddr_clone = naddr.clone();
     use_effect(use_reactive(&naddr_clone, move |naddr_val| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
+        if !client_initialized || nostr_client::NOSTR_CLIENT.read().is_none() {
             return;
         }
-        // Fire-and-forget favorites load (idempotent, signer-gated) so the
-        // heart reflects the user's list.
+        let stamp = load_guard.bump();
+        is_loading.set(true);
+        error.set(None);
+        health.set(None);
+        observed_track.set(None);
+        comments.set(Vec::new());
         spawn(async move {
-            let _ = crate::stores::audio::radio_favorites::load().await;
-        });
-        spawn(async move {
-            is_loading.set(true);
-            error.set(None);
             match fetch_station_by_naddr(&naddr_val).await {
                 Ok(fetched_station) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    let best_idx = rank_streams(&fetched_station.streams)
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    selected_stream_idx.set(best_idx);
+                    let coord = fetched_station.coordinate.clone();
+                    let event_id = fetched_station.event_id.clone();
                     station.set(Some(fetched_station));
+                    is_loading.set(false);
+
+                    // Fetch advisory health/now-playing & NIP-22 comments in parallel.
+                    comments_loading.set(true);
+                    let (obs_res, comments_res) = futures::future::join(
+                        fetch_station_observation(&coord),
+                        fetch_station_comments(&coord, &event_id),
+                    )
+                    .await;
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    health.set(obs_res.0);
+                    observed_track.set(obs_res.1);
+                    if let Ok(loaded_comments) = comments_res {
+                        let author_pks: Vec<String> = loaded_comments
+                            .iter()
+                            .map(|e| e.pubkey.to_hex())
+                            .collect::<HashSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !author_pks.is_empty() {
+                            spawn(async move {
+                                let _ = profiles::fetch_profiles_batch(author_pks).await;
+                            });
+                        }
+                        comments.set(loaded_comments);
+                    }
+                    comments_loading.set(false);
                 }
                 Err(e) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
                     log::error!("Failed to fetch radio station: {}", e);
                     error.set(Some(e));
+                    is_loading.set(false);
                 }
             }
-            is_loading.set(false);
         });
     }));
     let station_id = station
@@ -133,61 +285,72 @@ pub fn RadioViewer(naddr: String) -> Element {
                                                         is_broadcasting.set(true);
                                                         is_menu_open.set(false);
                                                         spawn(async move {
-                                                            let filter = Filter::new().id(
-                                                                EventId::from_hex(&eid).unwrap_or_else(|_| EventId::from_byte_array([0; 32]))
-                                                            ).limit(1);
-                                                            match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                                                                Ok(events) => {
-                                                                    if let Some(raw_event) = events.into_iter().next() {
-                                                                        let mut relay_urls = crate::stores::relay::get_write_relays();
-                                                                        relay_urls.extend(crate::stores::relay::BROADCAST_RELAYS.read().clone());
-                                                                        relay_urls.retain(|url| !crate::stores::relay::is_relay_blocked(url));
-                                                                        let mut seen = HashSet::new();
-                                                                        relay_urls.retain(|url| seen.insert(url.trim_end_matches('/').to_string()));
-                                                                        if relay_urls.is_empty() {
-                                                                            toast_api.warning(
-                                                                                "No relays configured".to_string(),
-                                                                                ToastOptions::new()
-                                                                                    .description("Add write relays or broadcast relays in Settings")
-                                                                                    .duration(Duration::from_secs(3))
-                                                                                    .permanent(false),
-                                                                            );
-                                                                        } else {
-                                                                            match nostr_client::broadcast_presigned_event(raw_event, relay_urls).await {
-                                                                                Ok(result) => {
-                                                                                    if result.is_success() {
-                                                                                        toast_api.success(
-                                                                                            "Broadcast queued".to_string(),
-                                                                                            ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
-                                                                                        );
-                                                                                    } else {
-                                                                                        toast_api.error(
-                                                                                            "Broadcast failed".to_string(),
-                                                                                            ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
-                                                                                        );
-                                                                                    }
-                                                                                }
-                                                                                Err(e) => {
-                                                                                    toast_api.error(
-                                                                                        "Broadcast failed".to_string(),
-                                                                                        ToastOptions::new().description(e).duration(Duration::from_secs(3)).permanent(false),
-                                                                                    );
-                                                                                }
+                                                            let Ok(parsed_eid) = EventId::from_hex(&eid) else {
+                                                                toast_api.error(
+                                                                    "Invalid station event ID".to_string(),
+                                                                    ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
+                                                                );
+                                                                is_broadcasting.set(false);
+                                                                return;
+                                                            };
+                                                            // Check local DB first (instant), then dual-path radio fetch
+                                                            // (includes GOSSIP-only `wss://relay.wavefunc.live`).
+                                                            let mut raw_event_opt = None;
+                                                            if let Some(client) = nostr_client::get_client()
+                                                                && let Ok(Some(ev)) = client.database().event_by_id(&parsed_eid).await
+                                                            {
+                                                                raw_event_opt = Some(ev);
+                                                            }
+                                                            if raw_event_opt.is_none() {
+                                                                let filter = Filter::new().id(parsed_eid).limit(1);
+                                                                if let Ok(events) = nostr_client::fetch_radio_events(filter, Duration::from_secs(10)).await {
+                                                                    raw_event_opt = events.into_iter().next();
+                                                                }
+                                                            }
+                                                            if let Some(raw_event) = raw_event_opt {
+                                                                let mut relay_urls = crate::stores::relay::radio_publish_target_relays();
+                                                                if crate::stores::relay::e2e_override::active_e2e_relay().is_none() {
+                                                                    relay_urls.extend(crate::stores::relay::BROADCAST_RELAYS.read().clone());
+                                                                }
+                                                                relay_urls.retain(|url| !crate::stores::relay::is_relay_blocked(url));
+                                                                let mut seen = HashSet::new();
+                                                                relay_urls.retain(|url| seen.insert(crate::services::admission_policy::relay_key(url)));
+                                                                if relay_urls.is_empty() {
+                                                                    toast_api.warning(
+                                                                        "No relays configured".to_string(),
+                                                                        ToastOptions::new()
+                                                                            .description("Add write relays or broadcast relays in Settings")
+                                                                            .duration(Duration::from_secs(3))
+                                                                            .permanent(false),
+                                                                    );
+                                                                } else {
+                                                                    match nostr_client::broadcast_presigned_event(raw_event, relay_urls).await {
+                                                                        Ok(result) => {
+                                                                            if result.is_success() {
+                                                                                toast_api.success(
+                                                                                    "Broadcast queued".to_string(),
+                                                                                    ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
+                                                                                );
+                                                                            } else {
+                                                                                toast_api.error(
+                                                                                    "Broadcast failed".to_string(),
+                                                                                    ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
+                                                                                );
                                                                             }
                                                                         }
-                                                                    } else {
-                                                                        toast_api.error(
-                                                                            "Event not found on relays".to_string(),
-                                                                            ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
-                                                                        );
+                                                                        Err(e) => {
+                                                                            toast_api.error(
+                                                                                "Broadcast failed".to_string(),
+                                                                                ToastOptions::new().description(e).duration(Duration::from_secs(3)).permanent(false),
+                                                                            );
+                                                                        }
                                                                     }
                                                                 }
-                                                                Err(e) => {
-                                                                    toast_api.error(
-                                                                        "Failed to fetch event".to_string(),
-                                                                        ToastOptions::new().description(e).duration(Duration::from_secs(3)).permanent(false),
-                                                                    );
-                                                                }
+                                                            } else {
+                                                                toast_api.error(
+                                                                    "Event not found on relays".to_string(),
+                                                                    ToastOptions::new().duration(Duration::from_secs(3)).permanent(false),
+                                                                );
                                                             }
                                                             is_broadcasting.set(false);
                                                         });
@@ -307,20 +470,10 @@ pub fn RadioViewer(naddr: String) -> Element {
                                                 return;
                                             }
                                         drop(player_state);
-                                        let ranked_streams = get_ranked_stream_urls(&play_station.streams);
-                                        if ranked_streams.is_empty() {
-                                            log::warn!(
-                                                "Station has no available streams: {}",
-                                                play_station.name
-                                            );
-                                            return;
-                                        }
-                                        music_player::set_available_streams(ranked_streams);
-                                        let mut music_track: MusicTrack = play_station.clone().into();
-                                        if let Some(stream) = play_station.streams.get(stream_idx) {
-                                            music_track.media_url = stream.url.clone();
-                                        }
-                                        music_player::play_track(music_track, None, None);
+                                        music_player::play_radio_station(
+                                            &play_station,
+                                            Some(stream_idx),
+                                        );
                                     }
                                 },
                                 div {
@@ -337,6 +490,42 @@ pub fn RadioViewer(naddr: String) -> Element {
                             h1 { class: "text-2xl font-bold", "{s.name}" }
                             if let Some(location) = s.location.as_ref().or(s.country_code.as_ref()) {
                                 p { class: "text-muted-foreground", "{location}" }
+                            }
+                            if let Some(obs_health) = health.read().as_ref() {
+                                {
+                                    let (badge_cls, label) = match obs_health.status.as_str() {
+                                        "up" => ("bg-emerald-500/15 text-emerald-500", "Signal Online"),
+                                        "degraded" => ("bg-amber-500/15 text-amber-500", "Signal Degraded"),
+                                        "down" => ("bg-red-500/15 text-red-500", "Signal Down"),
+                                        _ => ("bg-muted text-muted-foreground", "Signal Unknown"),
+                                    };
+                                    let score_pct = obs_health.score.round() as u32;
+                                    let latency_label = obs_health
+                                        .latency_ms
+                                        .map(|ms| format!(" · {}ms", ms))
+                                        .unwrap_or_default();
+                                    rsx! {
+                                        div { class: "flex flex-wrap items-center justify-center gap-2 pt-1",
+                                            span { class: "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium {badge_cls}",
+                                                "{label} · {score_pct}/100{latency_label}"
+                                            }
+                                            if obs_health.insecure {
+                                                span { class: "inline-flex items-center px-2 py-0.5 rounded-full text-xs bg-amber-500/15 text-amber-500",
+                                                    "HTTP stream"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(track_line) = observed_track
+                                .read()
+                                .as_ref()
+                                .and_then(|t| t.display_string())
+                            {
+                                p { class: "text-xs text-primary font-medium",
+                                    "Now playing: {track_line}"
+                                }
                             }
                             if !s.genres.is_empty() {
                                 div { class: "flex flex-wrap justify-center gap-2 mt-3",
@@ -374,9 +563,20 @@ pub fn RadioViewer(naddr: String) -> Element {
                                                     }
                                                 }
                                             }
-                                            if stream.is_primary {
-                                                span { class: "text-xs px-2 py-0.5 bg-primary/20 text-primary rounded-full",
-                                                    "Primary"
+                                            div { class: "flex items-center gap-2",
+                                                if stream.url.trim().to_lowercase().starts_with("https://") {
+                                                    span { class: "text-[10px] px-1.5 py-0.5 bg-emerald-500/15 text-emerald-500 rounded font-medium uppercase",
+                                                        "HTTPS"
+                                                    }
+                                                } else if stream.url.trim().to_lowercase().starts_with("http://") {
+                                                    span { class: "text-[10px] px-1.5 py-0.5 bg-amber-500/15 text-amber-500 rounded font-medium uppercase",
+                                                        "HTTP"
+                                                    }
+                                                }
+                                                if stream.is_primary {
+                                                    span { class: "text-xs px-2 py-0.5 bg-primary/20 text-primary rounded-full",
+                                                        "Primary"
+                                                    }
                                                 }
                                             }
                                         }
@@ -467,6 +667,132 @@ pub fn RadioViewer(naddr: String) -> Element {
                                 "Zap"
                             }
                         }
+                        div { class: "pt-6 border-t border-border space-y-4",
+                            {
+                                let comment_count = comments.read().len();
+                                let has_signer = *nostr_client::HAS_SIGNER.read();
+                                let station_for_comment = s.clone();
+                                let toast_for_comment = toast;
+                                rsx! {
+                                    div { class: "flex items-center justify-between",
+                                        h3 { class: "text-lg font-semibold",
+                                            if comment_count > 0 {
+                                                "Comments ({comment_count})"
+                                            } else {
+                                                "Comments"
+                                            }
+                                        }
+                                    }
+                                    if has_signer {
+                                        form {
+                                            class: "flex gap-2",
+                                            onsubmit: move |e: Event<FormData>| {
+                                                e.prevent_default();
+                                                if *comment_submitting.read() {
+                                                    return;
+                                                }
+                                                let body = comment_input.read().trim().to_string();
+                                                if body.is_empty() {
+                                                    return;
+                                                }
+                                                comment_submitting.set(true);
+                                                let st = station_for_comment.clone();
+                                                let toast_api = toast_for_comment;
+                                                spawn(async move {
+                                                    match publish_station_comment(&st, &body).await {
+                                                        Ok(ev) => {
+                                                            comment_input.set(String::new());
+                                                            let mut next = comments.read().clone();
+                                                            if !next.iter().any(|c| c.id == ev.id) {
+                                                                next.push(ev);
+                                                                comments.set(next);
+                                                            }
+                                                            toast_api.success(
+                                                                "Comment posted".to_string(),
+                                                                ToastOptions::new().duration(Duration::from_secs(2)).permanent(false),
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            toast_api.error(
+                                                                "Comment failed".to_string(),
+                                                                ToastOptions::new().description(err).duration(Duration::from_secs(3)).permanent(false),
+                                                            );
+                                                        }
+                                                    }
+                                                    comment_submitting.set(false);
+                                                });
+                                            },
+                                            input {
+                                                r#type: "text",
+                                                class: "flex-1 px-3 py-2 bg-muted border border-border rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                                placeholder: "Leave a comment about this station...",
+                                                value: "{comment_input}",
+                                                oninput: move |e| comment_input.set(e.value()),
+                                            }
+                                            button {
+                                                r#type: "submit",
+                                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition disabled:opacity-50",
+                                                disabled: *comment_submitting.read() || comment_input.read().trim().is_empty(),
+                                                if *comment_submitting.read() { "Posting..." } else { "Post" }
+                                            }
+                                        }
+                                    }
+                                    if *comments_loading.read() && comments.read().is_empty() {
+                                        p { class: "text-sm text-muted-foreground py-4 text-center",
+                                            "Loading comments..."
+                                        }
+                                    } else if comments.read().is_empty() {
+                                        p { class: "text-sm text-muted-foreground py-4 text-center",
+                                            "No comments yet. Be the first to share your thoughts!"
+                                        }
+                                    } else {
+                                        div { class: "space-y-3",
+                                            for comment_ev in comments.read().iter() {
+                                                {
+                                                    let pk_hex = comment_ev.pubkey.to_hex();
+                                                    let profile = profiles::get_profile(&pk_hex);
+                                                    let author_name = profile
+                                                        .as_ref()
+                                                        .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                                                        .unwrap_or_else(|| {
+                                                            let short_end = pk_hex.len().min(8);
+                                                            format!("{}...", &pk_hex[..short_end])
+                                                        });
+                                                    let avatar = profile.as_ref().and_then(|p| p.picture.clone());
+                                                    let rel_time = crate::utils::time::format_relative_time(comment_ev.created_at);
+                                                    let body = comment_ev.content.clone();
+                                                    let comment_id = comment_ev.id.to_hex();
+                                                    let profile_pk = PublicKey::from_hex(&pk_hex)
+                                                        .ok()
+                                                        .map(|_| pk_hex.clone());
+                                                    rsx! {
+                                                        div {
+                                                            key: "{comment_id}",
+                                                            class: "p-3 rounded-lg bg-muted/40 border border-border/60 space-y-1.5",
+                                                            div { class: "flex items-center justify-between gap-2",
+                                                                div { class: "flex items-center gap-2 min-w-0",
+                                                                    UserAvatar {
+                                                                        picture: avatar,
+                                                                        name: author_name.clone(),
+                                                                        class: "w-6 h-6 rounded-full".to_string(),
+                                                                        disc_class: "bg-accent text-foreground text-[10px] font-bold".to_string(),
+                                                                        alt: author_name.clone(),
+                                                                        author_pubkey: profile_pk,
+                                                                    }
+                                                                    span { class: "text-sm font-medium truncate", "{author_name}" }
+                                                                }
+                                                                span { class: "text-xs text-muted-foreground shrink-0", "{rel_time}" }
+                                                            }
+                                                            p { class: "text-sm whitespace-pre-wrap break-words", "{body}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -498,11 +824,15 @@ pub fn RadioViewer(naddr: String) -> Element {
                     on_confirm: move |_| {
                         show_delete_confirm.set(false);
                         is_deleting.set(true);
-                        let coord = station.read().as_ref().map(|s| s.coordinate.clone()).unwrap_or_default();
+                        let (coord, event_id) = station
+                            .read()
+                            .as_ref()
+                            .map(|s| (s.coordinate.clone(), Some(s.event_id.clone())))
+                            .unwrap_or_default();
                         let toast_api = toast;
                         let nav_clone = nav;
                         spawn(async move {
-                            match delete_radio_station(&coord).await {
+                            match delete_radio_station_with_event_id(&coord, event_id.as_deref()).await {
                                 Ok(_) => {
                                     toast_api.success(
                                         "Deletion requested".to_string(),

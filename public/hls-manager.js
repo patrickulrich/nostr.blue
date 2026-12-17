@@ -236,10 +236,15 @@ window.hlsManager = window.hlsManager || {
 
         const hls = new Hls({
             enableWorker: true,
-            lowLatencyMode: true,
+            lowLatencyMode: false,
             backBufferLength: 30,
             maxBufferLength: 60,
             maxMaxBufferLength: 120,
+            // Bounded retries so offline HLS radio streams fail over quickly
+            // into the player's fallback stream list instead of hanging.
+            manifestLoadingMaxRetry: 1,
+            levelLoadingMaxRetry: 1,
+            fragLoadingMaxRetry: 1,
             // Radio stream optimizations
             liveSyncDurationCount: 3,
             liveMaxLatencyDurationCount: 10,
@@ -251,7 +256,9 @@ window.hlsManager = window.hlsManager || {
         // Check if this attach is still valid before setting up
         if (this.activeAttachMap.get(elementId) !== attachId) {
             hls.destroy();
-            this.instances.delete(elementId);
+            if (this.instances.get(elementId) === hls) {
+                this.instances.delete(elementId);
+            }
             this.settlePendingAttach(elementId, { type: 'cancelled', url: streamUrl }, attachId);
             return;
         }
@@ -292,7 +299,9 @@ window.hlsManager = window.hlsManager || {
             // Check if this attach is still valid
             if (this.activeAttachMap.get(elementId) !== attachId) {
                 clearTimeout(timeout);
-                this.instances.delete(elementId);
+                if (this.instances.get(elementId) === hls) {
+                    this.instances.delete(elementId);
+                }
                 hls.destroy();
                 return;
             }

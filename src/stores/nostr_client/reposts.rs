@@ -60,14 +60,10 @@ pub async fn publish_repost_tracked(
         .await
         .map_err(|e| format!("Failed to sign repost: {}", e))?;
     let event_id = signed_event.id.to_hex();
-    let write_relays: Vec<String> = write_relay_urls
-        .into_iter()
-        .map(|u| u.to_string())
-        .collect();
     let queue_id = crate::stores::publish_queue::enqueue(
         signed_event,
         crate::stores::publish_queue::types::QueueEventType::Repost,
-        Some(write_relays),
+        None,
         std::collections::HashMap::new(),
     ).await;
     let result = PublishResult::queued(queue_id, event_id);
@@ -112,17 +108,10 @@ pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), S
     let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-    let write_relays: Vec<String> = client
-        .relays()
-        .with_capabilities(RelayCapabilities::WRITE)
-        .await
-        .into_keys()
-        .map(|u| u.to_string())
-        .collect();
     crate::stores::publish_queue::enqueue(
         signed_event,
         crate::stores::publish_queue::types::QueueEventType::Repost,
-        Some(write_relays),
+        None,
         std::collections::HashMap::new(),
     ).await;
     log::info!("Repost deletion queued");

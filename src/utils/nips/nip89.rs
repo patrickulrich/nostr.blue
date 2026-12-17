@@ -1,5 +1,5 @@
 use dioxus::prelude::ReadableExt;
-use nostr_sdk::prelude::{EventBuilder, Tag};
+use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
 
 pub const CLIENT_NAME: &str = "nostr.blue";
 
@@ -13,15 +13,46 @@ pub fn should_publish_client_tag() -> bool {
         .publish_client_tag
 }
 
+/// Private, encrypted, authentication, and strict protocol event kinds that
+/// MUST NEVER carry a NIP-89 `["client", ...]` tag.
+///
+/// Note: kind `16` (`GenericRepost`) is intentionally NOT excluded here
+/// because public reposts may carry a client tag; private marketplace order
+/// rumors omit `tag_event_builder` directly at construction.
+pub fn should_skip_client_tag_for_kind(kind: Kind) -> bool {
+    matches!(
+        kind.as_u16(),
+        4 | 5
+            | 13
+            | 14
+            | 15
+            | 62
+            | 444
+            | 445
+            | 450
+            | 1_059
+            | 7_374
+            | 7_375
+            | 7_376
+            | 17_375
+            | 22_242
+            | 23_194
+            | 24_242
+            | 27_235
+            | 30_078
+            | 31_234
+    )
+}
+
 pub fn tag_event_builder_with_enabled(
-    builder: EventBuilder,
+    mut builder: EventBuilder,
     publish_client_tag: bool,
 ) -> EventBuilder {
-    if publish_client_tag {
-        builder.tag(client_tag())
-    } else {
-        builder
+    builder.tags.retain(|tag| tag.kind() != "client");
+    if publish_client_tag && !should_skip_client_tag_for_kind(builder.kind) {
+        builder.tags.push(client_tag());
     }
+    builder
 }
 
 pub fn tag_event_builder(builder: EventBuilder) -> EventBuilder {
@@ -36,7 +67,10 @@ pub fn strip_client_tags(tags: Vec<Tag>) -> Vec<Tag> {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_tag, strip_client_tags, tag_event_builder_with_enabled, CLIENT_NAME};
+    use super::{
+        client_tag, should_skip_client_tag_for_kind, strip_client_tags,
+        tag_event_builder_with_enabled, CLIENT_NAME,
+    };
     use crate::stores::settings_store::AppSettings;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
 
@@ -70,15 +104,61 @@ mod tests {
             tag_event_builder_with_enabled(EventBuilder::new(Kind::TextNote, "tagged"), true)
                 .finalize(&keys)
                 .unwrap();
-        assert!(tagged.tags.iter().any(|tag| tag.kind() == "client"));
+        assert_eq!(
+            tagged.tags.iter().filter(|tag| tag.kind() == "client").count(),
+            1
+        );
 
         let untagged =
             tag_event_builder_with_enabled(EventBuilder::new(Kind::TextNote, "plain"), false)
                 .finalize(&keys)
                 .unwrap();
-        assert!(!untagged
-            .tags
-            .iter()
-            .any(|tag| tag.kind() == "client"));
+        assert!(!untagged.tags.iter().any(|tag| tag.kind() == "client"));
+    }
+
+    #[test]
+    fn repeated_tagging_is_idempotent_and_strips_old_client_tags() {
+        let keys = Keys::generate();
+        let once =
+            tag_event_builder_with_enabled(EventBuilder::new(Kind::ContactList, ""), true);
+        let twice = tag_event_builder_with_enabled(once, true)
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            twice.tags.iter().filter(|tag| tag.kind() == "client").count(),
+            1
+        );
+
+        // Disabling the toggle strips pre-existing client tags on re-publish.
+        let existing = EventBuilder::new(Kind::ContactList, "").tag(client_tag());
+        let cleared = tag_event_builder_with_enabled(existing, false)
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            cleared.tags.iter().filter(|tag| tag.kind() == "client").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn private_and_protocol_kinds_never_get_client_tag() {
+        let keys = Keys::generate();
+        for kind_num in [
+            4u16, 5, 13, 14, 15, 62, 444, 445, 450, 1_059, 7_374, 7_375, 7_376, 17_375, 22_242,
+            23_194, 24_242, 27_235, 30_078, 31_234,
+        ] {
+            let kind = Kind::from_u16(kind_num);
+            assert!(should_skip_client_tag_for_kind(kind));
+            let event = tag_event_builder_with_enabled(EventBuilder::new(kind, ""), true)
+                .finalize(&keys)
+                .unwrap();
+            assert_eq!(
+                event.tags.iter().filter(|tag| tag.kind() == "client").count(),
+                0,
+                "kind {kind_num} must not carry a client tag"
+            );
+        }
+        // Kind 16 (GenericRepost) remains eligible.
+        assert!(!should_skip_client_tag_for_kind(Kind::GenericRepost));
     }
 }

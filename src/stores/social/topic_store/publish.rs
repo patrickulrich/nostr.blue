@@ -147,16 +147,18 @@ pub async fn create_topic_post_with_media(
         .into_event_builder();
 
     for url in &media_urls {
+        if let Some(fields) = crate::stores::media::imeta::peek_imeta_fields_for(url) {
+            builder = builder.tag(Tag::custom("imeta", fields));
+            continue;
+        }
         let mut imeta_fields = vec![format!("url {}", url)];
-        if let Some(mime) =
-            crate::stores::nostr_client::detect_mime_type(url)
-        {
+        if let Some(mime) = crate::stores::nostr_client::detect_mime_type(url) {
             imeta_fields.push(format!("m {}", mime));
         }
-        builder = builder.tag(Tag::custom(
-            "imeta",
-            imeta_fields,
-        ));
+        // NIP-92: an `imeta` tag MUST contain `url` plus at least one other field.
+        if imeta_fields.len() >= 2 {
+            builder = builder.tag(Tag::custom("imeta", imeta_fields));
+        }
     }
 
     let event = crate::stores::publish_queue::enqueue_builder(
@@ -188,24 +190,27 @@ pub async fn reply_to_topic_post_with_media(
 
     let comment_to = CommentTarget::event(parent_id, Kind::Comment, Some(parent_pk), None);
 
-    let root = extract_root_external_content(&parent.event)
-        .map(|cid| CommentTarget::external(Cow::Owned(cid), None));
+    let root_cid = extract_root_external_content(&parent.event)
+        .unwrap_or_else(|| ExternalContentId::Hashtag(parent.topic.clone()));
+    let root = CommentTarget::external(Cow::Owned(root_cid), None);
 
-    let mut builder = CommentBuilder::new(content, comment_to);
-    if let Some(root) = root {
-        builder = builder.root(root);
-    }
-    let mut builder = builder.into_event_builder();
+    let mut builder = CommentBuilder::new(content, comment_to)
+        .root(root)
+        .into_event_builder();
 
     for url in &media_urls {
+        if let Some(fields) = crate::stores::media::imeta::peek_imeta_fields_for(url) {
+            builder = builder.tag(Tag::custom("imeta", fields));
+            continue;
+        }
         let mut imeta_fields = vec![format!("url {}", url)];
         if let Some(mime) = crate::stores::nostr_client::detect_mime_type(url) {
             imeta_fields.push(format!("m {}", mime));
         }
-        builder = builder.tag(Tag::custom(
-            "imeta",
-            imeta_fields,
-        ));
+        // NIP-92: an `imeta` tag MUST contain `url` plus at least one other field.
+        if imeta_fields.len() >= 2 {
+            builder = builder.tag(Tag::custom("imeta", imeta_fields));
+        }
     }
 
     let event = crate::stores::publish_queue::enqueue_builder(

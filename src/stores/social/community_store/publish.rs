@@ -41,17 +41,27 @@ pub async fn create_community(
     Ok(event_id)
 }
 
-pub async fn post_to_community(
+pub(crate) fn build_community_post_builder(
     community: &Community,
     content: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<EventBuilder, String> {
     let coord = Coordinate::new(
         Kind::Custom(KIND_COMMUNITY_DEFINITION),
         PublicKey::from_hex(&community.pubkey).map_err(|e| e.to_string())?,
     )
     .identifier(&community.d_tag);
-    let target = CommentTarget::coordinate(Cow::Owned(coord), None);
-    let builder = CommentBuilder::new(content, target).into_event_builder();
+    let root_target = CommentTarget::coordinate(Cow::Owned(coord.clone()), None);
+    let parent_target = CommentTarget::coordinate(Cow::Owned(coord), None);
+    Ok(CommentBuilder::new(content, parent_target)
+        .root(root_target)
+        .into_event_builder())
+}
+
+pub async fn post_to_community(
+    community: &Community,
+    content: &str,
+) -> std::result::Result<String, String> {
+    let builder = build_community_post_builder(community, content)?;
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
@@ -63,11 +73,11 @@ pub async fn post_to_community(
     Ok(event_id)
 }
 
-pub async fn reply_to_post(
+pub(crate) fn build_community_reply_builder(
     community: &Community,
     parent_post: &CommunityPost,
     content: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<EventBuilder, String> {
     let community_coord = Coordinate::new(
         Kind::Custom(KIND_COMMUNITY_DEFINITION),
         PublicKey::from_hex(&community.pubkey).map_err(|e| e.to_string())?,
@@ -78,10 +88,23 @@ pub async fn reply_to_post(
     let parent_pubkey = PublicKey::from_hex(&parent_post.pubkey)
         .map_err(|e| format!("Invalid parent pubkey: {}", e))?;
     let root_target = CommentTarget::coordinate(Cow::Owned(community_coord), None);
-    let parent_target = CommentTarget::event(parent_id, Kind::Comment, Some(parent_pubkey), None);
-    let builder = CommentBuilder::new(content, parent_target)
+    let parent_target = CommentTarget::event(
+        parent_id,
+        Kind::from_u16(parent_post.kind),
+        Some(parent_pubkey),
+        None,
+    );
+    Ok(CommentBuilder::new(content, parent_target)
         .root(root_target)
-        .into_event_builder();
+        .into_event_builder())
+}
+
+pub async fn reply_to_post(
+    community: &Community,
+    parent_post: &CommunityPost,
+    content: &str,
+) -> std::result::Result<String, String> {
+    let builder = build_community_reply_builder(community, parent_post, content)?;
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
@@ -451,5 +474,77 @@ mod tests {
         add_member(&mut list, &"ef".repeat(32));
         assert_eq!(list.len(), length + 1);
         assert!(list.contains(&"ef".repeat(32)));
+    }
+
+    #[test]
+    fn community_post_and_reply_emit_nip22_root_and_parent_tags() {
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let replier = Keys::generate();
+        let a_tag = format!("{}:{}:rust", KIND_COMMUNITY_DEFINITION, owner.public_key().to_hex());
+        let comm_event = EventBuilder::new(Kind::Custom(KIND_COMMUNITY_DEFINITION), "")
+            .tag(Tag::identifier("rust"))
+            .finalize(&owner)
+            .unwrap();
+        let community = Community {
+            id: comm_event.id.to_hex(),
+            pubkey: owner.public_key().to_hex(),
+            d_tag: "rust".to_string(),
+            name: Some("Rust".to_string()),
+            description: None,
+            image: None,
+            banner: None,
+            rules: None,
+            moderators: Vec::new(),
+            a_tag: a_tag.clone(),
+            naddr: String::new(),
+            created_at: 0,
+            event: comm_event,
+        };
+
+        let top_event = build_community_post_builder(&community, "hello community")
+            .unwrap()
+            .finalize(&author)
+            .unwrap();
+        assert!(top_event.tags.iter().any(|t| t.kind() == "A" && t.content() == Some(a_tag.as_str())));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "a" && t.content() == Some(a_tag.as_str())));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "K" && t.content() == Some("34550")));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "k" && t.content() == Some("34550")));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "P"));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "p"));
+        assert!(!top_event.tags.iter().any(|t| t.kind() == "e"));
+
+        let parsed_top = parse_community_post(&top_event, &a_tag).expect("top-level post parses");
+        assert!(parsed_top.is_top_level);
+        assert!(parsed_top.parent_id.is_none());
+
+        // Top-level post from another client that also includes a lowercase `e` pointing to the
+        // community definition must still keep parent_id = None when A == a.
+        let top_with_e = EventBuilder::new(Kind::Comment, "external client post")
+            .tags(vec![
+                Tag::custom("A", vec![a_tag.clone()]),
+                Tag::custom("a", vec![a_tag.clone()]),
+                Tag::event(EventId::from_byte_array([0x11; 32])),
+            ])
+            .finalize(&author)
+            .unwrap();
+        let parsed_ext = parse_community_post(&top_with_e, &a_tag).expect("external post parses");
+        assert!(parsed_ext.is_top_level);
+        assert!(parsed_ext.parent_id.is_none());
+
+        // Legacy kind-1 post with only lowercase `a` tag still parses and replies carry k="1".
+        let legacy_kind1 = EventBuilder::new(Kind::TextNote, "legacy kind 1 post")
+            .tag(Tag::custom("a", vec![a_tag.clone()]))
+            .finalize(&author)
+            .unwrap();
+        let parsed_legacy = parse_community_post(&legacy_kind1, &a_tag).expect("legacy kind-1 parses");
+        assert_eq!(parsed_legacy.kind, 1);
+        assert!(parsed_legacy.is_top_level);
+        let reply_to_legacy = build_community_reply_builder(&community, &parsed_legacy, "reply")
+            .unwrap()
+            .finalize(&replier)
+            .unwrap();
+        assert!(reply_to_legacy.tags.iter().any(|t| t.kind() == "k" && t.content() == Some("1")));
+        assert!(reply_to_legacy.tags.iter().any(|t| t.kind() == "A" && t.content() == Some(a_tag.as_str())));
     }
 }

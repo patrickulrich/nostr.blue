@@ -189,7 +189,93 @@ pub fn clear_refusals() {
 pub fn reset_for_session(has_signer: bool) {
     clear_refusals();
     clear_rate_limits();
+    clear_learned_capabilities();
     set_auth_available(has_signer);
+}
+
+/// Learned per-relay refusal hints (e.g. max filter limit reported via
+/// machine-readable `CLOSED`/`OK` reasons). Bounded by TTL and cleared on
+/// session change so transient rejections never permanently ban a relay.
+#[derive(Clone, Debug, Default)]
+pub struct LearnedRelayHints {
+    pub max_filter_limit: Option<usize>,
+    pub expires_at_ms: u64,
+}
+
+static LEARNED_HINTS: LazyLock<Mutex<HashMap<RelayUrl, LearnedRelayHints>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn clear_learned_capabilities() {
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Record a learned relay limit or kind-rejection hint from a `CLOSED` or `OK`
+/// error message when a recognizable pattern appears.
+pub fn record_learned_hint_from_message(relay_url: &RelayUrl, message: &str) {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    let is_rate_limited =
+        lower.contains("rate-limited") || lower.contains("too fast") || lower.contains("rate limit");
+    let is_limit_too_high = lower.contains("limit too high") || lower.contains("max limit");
+    if is_limit_too_high {
+        let now_ms = clock_now_ms();
+        let mut map = LEARNED_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, h| h.expires_at_ms > now_ms);
+        let entry = map.entry(relay_url.clone()).or_default();
+        entry.max_filter_limit = Some(entry.max_filter_limit.map_or(200, |cur| cur.min(200)));
+        entry.expires_at_ms = now_ms.saturating_add(REFUSAL_TTL_MS);
+    }
+    if is_rate_limited {
+        record_rate_limit(relay_url, DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+    }
+}
+
+/// Return any learned max filter limit for `relay_url` if still within TTL.
+#[allow(dead_code)]
+pub fn learned_max_limit(relay_url: &RelayUrl) -> Option<usize> {
+    let now_ms = clock_now_ms();
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(relay_url)
+        .filter(|h| h.expires_at_ms > now_ms)
+        .and_then(|h| h.max_filter_limit)
+}
+
+/// Filter `relays` to omit currently refused or rate-limited relays whenever at
+/// least one healthy relay remains.
+///
+/// Fail-closed guarantee: if ALL candidate relays are currently rate-limited
+/// (and not structurally refused), returns the single relay with the shortest
+/// remaining rate-limit cooldown rather than an empty list so targeted callers
+/// never degrade to public relays or return blank screens.
+pub fn filter_available_relays(relays: Vec<RelayUrl>) -> Vec<RelayUrl> {
+    if relays.is_empty() {
+        return relays;
+    }
+    let available: Vec<RelayUrl> = relays
+        .iter()
+        .filter(|u| !is_recently_refused(u) && !is_rate_limited(u))
+        .cloned()
+        .collect();
+    if !available.is_empty() {
+        return available;
+    }
+    // Every candidate is either refused or rate-limited: prefer the
+    // non-refused relay with the shortest remaining rate-limit cooldown.
+    if let Some(best) = relays
+        .into_iter()
+        .filter(|u| !is_recently_refused(u))
+        .min_by_key(rate_limit_remaining_ms)
+    {
+        return vec![best];
+    }
+    Vec::new()
 }
 
 /// Default cooldown (ms) when a relay answers `rate-limited:`.

@@ -93,3 +93,70 @@ where
         }
     });
 }
+
+/// Spawn a runtime-free async cleanup task from `Drop` guards without panicking
+/// when dropped outside a Dioxus `VirtualDom` runtime (e.g. Tokio tasks, host
+/// unit tests, or shutdown teardown).
+///
+/// The cleanup future MUST NOT read or write Dioxus `GlobalSignal`/`GlobalStore`
+/// values because on fallback paths it runs outside the Dioxus runtime.
+#[cfg(feature = "native")]
+pub fn spawn_cleanup_catch_unwind<F>(name: &'static str, future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if dioxus_core::Runtime::try_current().is_some() {
+        spawn_forever_catch_unwind(name, future);
+    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            use futures::FutureExt;
+            use std::panic::AssertUnwindSafe;
+            if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
+                log_caught_panic(name, p);
+            }
+        });
+    } else {
+        log::debug!(
+            "Skipping async cleanup task '{}': no active Dioxus or Tokio runtime",
+            name
+        );
+    }
+}
+
+/// Web/non-native variant of [`spawn_cleanup_catch_unwind`].
+///
+/// Uses Dioxus root scope when mounted, falls back to `wasm_bindgen_futures::spawn_local`
+/// on `wasm32`, and logs a harmless no-op in host `--features web` unit tests where
+/// `wasm-bindgen` imports would panic.
+#[cfg(not(feature = "native"))]
+pub fn spawn_cleanup_catch_unwind<F>(name: &'static str, future: F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    if dioxus_core::Runtime::try_current().is_some() {
+        spawn_forever_catch_unwind(name, future);
+    } else {
+        #[cfg(target_arch = "wasm32")]
+        {
+            spawn_local_catch_unwind(name, future);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            drop(future);
+            log::debug!(
+                "Skipping async cleanup task '{}': no active Dioxus runtime on non-wasm host",
+                name
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_cleanup_catch_unwind_does_not_panic_without_runtime() {
+        spawn_cleanup_catch_unwind("test_no_runtime_cleanup", async {});
+    }
+}

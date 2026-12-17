@@ -198,6 +198,7 @@ pub fn WorkoutCard(
     #[props(default = None)] replies_count: Option<usize>,
     #[props(default = None)] on_comment_created: Option<EventHandler<NostrEvent>>,
 ) -> Element {
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let workout = match nip101e::parse_workout(&event) {
         Ok(w) => w,
         Err(_) => return rsx! {},
@@ -286,6 +287,9 @@ pub fn WorkoutCard(
     let event_id_for_nav = event.id.to_hex();
     let author_for_nav = event.pubkey.to_hex();
     let source_badge = workout.source_or_client().map(|s| s.to_uppercase());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div {
             class: "p-4 hover:bg-accent/50 transition border-b border-border cursor-pointer",

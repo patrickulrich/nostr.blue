@@ -183,6 +183,8 @@ pub fn ThreadedComment(
     {
         let event_id_counts = event_id.clone();
         let skip = has_precomputed;
+        let allowed_zap_recipients_for_counts =
+            crate::services::aggregation::allowed_zap_recipients(event);
         use_effect(move || {
             if skip {
                 return;
@@ -195,6 +197,7 @@ pub fn ThreadedComment(
                 return;
             }
             let event_id_for_counts = event_id_counts.clone();
+            let allowed_recipients = allowed_zap_recipients_for_counts.clone();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -221,7 +224,8 @@ pub fn ThreadedComment(
                 .await
                 {
                     let events_vec: Vec<nostr::event::Event> = events.into_iter().collect();
-                    crate::services::aggregation::prime_zap_recipient_keys(&events_vec).await;
+                    crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                        .await;
                     let mut replies = 0usize;
                     let mut reposts = 0usize;
                     let mut total_sats = 0u64;
@@ -238,10 +242,13 @@ pub fn ThreadedComment(
                                 }
                             }
                             Kind::ZapReceipt => {
-                                if let Some(zap) = crate::services::aggregation::verified_zap(
-                                    &event,
-                                    Some(&event_id_parsed),
-                                ) {
+                                if let Some(zap) =
+                                    crate::services::aggregation::verified_zap_for_recipients(
+                                        &event,
+                                        Some(&event_id_parsed),
+                                        &allowed_recipients,
+                                    )
+                                {
                                     total_sats += zap.amount_sats();
                                 }
                             }
@@ -363,11 +370,9 @@ pub fn ThreadedComment(
 
     let author_is_trusted = crate::stores::nostr_client::is_following_cached(&author_pubkey_str)
         || crate::stores::social::wot_store::is_known_or_trusted(&author_pubkey_str);
-    let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::new(16);
-    let spam_reason = match nostrblue_protocol::anti_spam::classify_spam(
+    let spam_reason = match crate::stores::social::content_policy::check_broadcast_spam_readonly(
         event,
         author_is_trusted,
-        &mut spam_window,
     ) {
         nostrblue_protocol::anti_spam::SpamVerdict::Clean => None,
         nostrblue_protocol::anti_spam::SpamVerdict::HashtagStuffing { .. } => {
@@ -415,6 +420,38 @@ pub fn ThreadedComment(
             local_collapsed.set(!cur);
         }
     };
+
+    let is_deleted = crate::stores::event_cache::is_event_deleted_tracked(&event.id, &event.pubkey);
+    let is_vanished = crate::stores::event_cache::is_author_vanished_tracked(
+        &event.pubkey,
+        event.created_at.as_secs(),
+    );
+    if is_deleted || is_vanished {
+        if children.is_empty() {
+            return rsx! {};
+        }
+        return rsx! {
+            div { class: "comment-thread", style: "margin-left: {margin_left}px;",
+                div { class: "border-l-2 border-border pl-3 py-2 text-xs text-muted-foreground italic",
+                    if is_vanished { "Reply removed (author vanished)" } else { "This reply was deleted" }
+                }
+                for child in children {
+                    ThreadedComment {
+                        key: "{child.event.id}",
+                        node: child.clone(),
+                        depth: depth + 1,
+                        on_reply,
+                        precomputed_counts: None,
+                        root_event: root_event.clone(),
+                        cached_muted_posts: cached_muted_posts.clone(),
+                        cached_blocked_users: cached_blocked_users.clone(),
+                        cached_muted_words: cached_muted_words.clone(),
+                        collapsed_ids,
+                    }
+                }
+            }
+        };
+    }
 
     rsx! {
         UseGlobalInteraction { event_id: event_id.clone() }

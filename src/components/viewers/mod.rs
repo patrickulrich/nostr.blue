@@ -22,6 +22,7 @@ pub mod code_repo_viewer;
 pub mod code_snippet_viewer;
 pub mod emoji_pack_viewer;
 pub mod exercise_template_viewer;
+pub mod highlight_viewer;
 pub mod livestream_viewer;
 pub mod music_track_viewer;
 #[cfg(feature = "nests")]
@@ -81,6 +82,7 @@ pub use code_repo_viewer::CodeRepoViewer;
 pub use code_snippet_viewer::CodeSnippetViewer;
 pub use emoji_pack_viewer::EmojiPackViewer;
 pub use exercise_template_viewer::ExerciseTemplateViewer;
+pub use highlight_viewer::HighlightViewer;
 pub use livestream_viewer::LiveStreamViewer;
 pub use music_track_viewer::MusicTrackViewer;
 #[cfg(feature = "nests")]

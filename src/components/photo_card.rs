@@ -86,6 +86,7 @@ pub fn PhotoCard(
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
 ) -> Element {
     let images = parse_imeta_tags(&event);
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let title = get_title(&event);
     let description = &event.content;
     let author_pubkey = event.pubkey.to_string();
@@ -140,6 +141,8 @@ pub fn PhotoCard(
     }));
     let has_precomputed = precomputed_counts.is_some();
     let client_initialized = *CLIENT_INITIALIZED.read();
+    let allowed_zap_recipients_for_counts =
+        crate::services::aggregation::allowed_zap_recipients(&event);
     use_effect(use_reactive(
         &(event_id_counts, has_precomputed, client_initialized),
         move |(event_id_for_counts, has_precomputed, client_ready)| {
@@ -147,6 +150,7 @@ pub fn PhotoCard(
                 return;
             }
             let fetch_gen = counts_fetch_gen.bump();
+            let allowed_recipients = allowed_zap_recipients_for_counts.clone();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -221,7 +225,8 @@ pub fn PhotoCard(
                     // its zap request, signed by the recipient's LNURL provider
                     // — see `utils::nips::nip57_verify`). Resolve the recipients'
                     // provider keys first so they verify in this pass.
-                    crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
+                    crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                        .await;
                     let current_user_pubkey = SIGNER_INFO
                         .read()
                         .as_ref()
@@ -230,9 +235,10 @@ pub fn PhotoCard(
                     let total_sats: u64 = zaps
                         .iter()
                         .filter_map(|zap_event| {
-                            crate::services::aggregation::verified_zap(
+                            crate::services::aggregation::verified_zap_for_recipients(
                                 zap_event,
                                 Some(&event_id_parsed),
+                                &allowed_recipients,
                             )
                         })
                         .map(|zap| {
@@ -265,6 +271,9 @@ pub fn PhotoCard(
         .and_then(|m| m.picture.clone());
     let nav = use_navigator();
     let event_id_nav = event_id.clone();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div {
             class: "border-b border-border bg-background mb-4 cursor-pointer hover:bg-accent/5 transition",

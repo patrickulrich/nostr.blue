@@ -13,7 +13,7 @@ use crate::stores::ui::settings_store::AppSettings;
 use crate::stores::ui::sidebar_store::SidebarPreferencesData;
 use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
-use crate::stores::user_prefs::save::{PendingSave, Queue};
+use crate::stores::user_prefs::save::{Queue, SaveQueue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAIN_SLOT, SIDEBAR_SCHEMA_VERSION};
 
 /// Wire-compatible AI credentials payload. Full builds deserialize directly into
@@ -236,7 +236,7 @@ impl UserPrefsBlob {
 }
 
 /// This blob's save queue (see [`super::save`]).
-static QUEUE: Mutex<PendingSave<UserPrefsBlob>> = Mutex::new(PendingSave::new());
+static QUEUE: SaveQueue<UserPrefsBlob> = SaveQueue::new();
 
 impl PrefsBlob for UserPrefsBlob {
     const SLOT: BlobSlot = MAIN_SLOT;

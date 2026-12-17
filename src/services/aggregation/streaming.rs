@@ -70,9 +70,21 @@ impl Drop for InteractionStreamHandle {
             return;
         };
         // `slot` is the reference this handle held; every other live handle
-        // holds one more. Cancel only when this was the last.
+        // holds one more. Cancel and close the relay REQ only when this was the last.
         if std::rc::Rc::strong_count(&slot) == 1 {
             slot.cancel();
+            if !std::thread::panicking() {
+                let sub_id = self.subscription_id.clone();
+                crate::platform::spawn::spawn_cleanup_catch_unwind(
+                    "interaction_stream_drop_unsub",
+                    async move {
+                        if let Some(client) = crate::stores::nostr_client::get_client() {
+                            crate::stores::subscription_manager::unsubscribe(&client, &sub_id)
+                                .await;
+                        }
+                    },
+                );
+            }
         }
     }
 }
@@ -159,8 +171,9 @@ pub fn increment_cached_counts(
         poisoned.into_inner()
     });
     let cache_ttl = cache.ttl;
+    let current_session_gen = crate::stores::auth_store::session_generation();
     if let Some(cached) = cache.cache.get_mut(event_id) {
-        if cached.cached_at.elapsed() > cache_ttl {
+        if cached.session_gen != current_session_gen || cached.cached_at.elapsed() > cache_ttl {
             cache.cache.pop(event_id);
             return None;
         }
@@ -335,7 +348,7 @@ async fn stream_interaction_counts_since_inner(
     delta_ledger: Option<StreamDeltaRecorder>,
     include_zaps: bool,
 ) -> Result<InteractionStreamHandle, String> {
-    use nostr_sdk::relay::{RelayStatus as PoolRelayStatus, ReqExitPolicy, SubscribeAutoCloseOptions};
+    use nostr_sdk::relay::{RelayCapabilities, RelayStatus as PoolRelayStatus};
     if event_ids.is_empty() {
         return Err("No event IDs to stream".to_string());
     }
@@ -370,11 +383,14 @@ async fn stream_interaction_counts_since_inner(
     let mut attempts = 0;
     const MAX_ATTEMPTS: u32 = 5;
     let connected_urls = loop {
-        let relays = client.relays().all().await;
+        let relays = client
+            .relays()
+            .with_capabilities(RelayCapabilities::READ)
+            .await;
         let urls: Vec<nostr::types::url::RelayUrl> = relays
             .iter()
             .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
-            .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
+            .map(|(url, _)| url.clone())
             .collect();
         if !urls.is_empty() || attempts >= MAX_ATTEMPTS {
             break urls;
@@ -391,12 +407,10 @@ async fn stream_interaction_counts_since_inner(
         return Err("No connected relays for interaction streaming after retries".to_string());
     }
     log::info!(
-        "Fast interaction streaming: subscribing to {} connected relays (bypassing gossip)",
+        "Fast interaction streaming: subscribing to {} connected READ relays",
         connected_urls.len()
     );
     let timeout = Duration::from_secs(post_eose_timeout_secs.unwrap_or(600));
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitDurationAfterEOSE(timeout));
     let targets: Vec<_> = connected_urls
         .into_iter()
         .map(|u| (u, vec![interaction_filter.clone(), quote_filter.clone()]))
@@ -405,10 +419,11 @@ async fn stream_interaction_counts_since_inner(
     // connected-snapshot above and the subscribe would fail the WHOLE
     // targeted REQ (`RelayNotFound`), dropping the stream to cache-only
     // ("Failed to start interaction stream"). subscribe_target intersects
-    // with current membership and retries, degrading to pool-auto only if
-    // nothing survives.
+    // with current membership and retries.
     // The listener is registered before the REQ goes out, so no event is
-    // dropped for want of a subscriber.
+    // dropped for want of a subscriber. Never pass `.close_on(...)` so
+    // `unsubscribe()` always sends an immediate `CLOSE` frame; enforce the
+    // lifetime cap inside the listener task below instead.
     let subscription_id = SubscriptionId::generate();
     let Some((listener, mut events)) = DispatcherHandle::create(subscription_id.clone()) else {
         return Err("Notification dispatcher not available".to_string());
@@ -416,7 +431,7 @@ async fn stream_interaction_counts_since_inner(
     if let Err(e) = subscribe_target_with_id(
         &client,
         SubTarget::Targeted(targets),
-        Some(auto_close),
+        None,
         subscription_id.clone(),
     )
     .await
@@ -442,11 +457,28 @@ async fn stream_interaction_counts_since_inner(
                 return;
             }
         };
-        // Events arrive on the dispatcher's channel for this REQ alone, each
-        // once: the dispatcher consumes both notification shapes and
-        // deduplicates by event id (R4 — the pool can notify the same new
-        // event twice when two relays pass its save race).
-        while let Some(event) = events.recv().await {
+        // Task-local cache of allowed NIP-57 zap recipients per anchor event id
+        // (`{ author } ∪ zap split pubkeys`), populated lazily from event_cache/DB.
+        let mut anchor_recipients_cache: HashMap<String, Vec<nostr::key::PublicKey>> =
+            HashMap::new();
+        // App-enforced lifetime cap replacing SDK `.close_on(...)` so
+        // `unsubscribe()` always sends an immediate `CLOSE` frame while idle
+        // tabs still release relay REQs after `timeout`.
+        let lifetime = crate::platform::timer::sleep(timeout);
+        tokio::pin!(lifetime);
+        loop {
+            let event = tokio::select! {
+                _ = &mut lifetime => {
+                    log::debug!("Interaction stream reached lifetime cap ({:?}), closing", timeout);
+                    break;
+                }
+                maybe_event = events.recv() => {
+                    match maybe_event {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                }
+            };
             let referenced_ids = extract_referenced_events_for_streaming(&event, &tracked_ids);
             if referenced_ids.is_empty() {
                 continue;
@@ -467,15 +499,42 @@ async fn stream_interaction_counts_since_inner(
                 None
             };
             for (referenced_id, is_quote) in referenced_ids {
-                // Zap receipts are remote input: verify per anchor so a receipt
-                // carrying extra unrelated `e` tags can never credit any note
-                // other than the one named in its signed kind-9734 request.
+                // Zap receipts are remote input: verify per anchor AND bind to
+                // the anchor's legitimate recipients (author or NIP-57 splits).
+                // Fails closed if the anchor event cannot be resolved locally.
                 let (is_current_user, zap_amount) = if event.kind == Kind::ZapReceipt {
                     if is_quote {
                         continue;
                     }
-                    let target = nostr::event::EventId::from_hex(&referenced_id).ok();
-                    let Some(zap) = super::counting::verified_zap(&event, target.as_ref()) else {
+                    let Some(target) = nostr::event::EventId::from_hex(&referenced_id).ok() else {
+                        continue;
+                    };
+                    let allowed = if let Some(cached) = anchor_recipients_cache.get(&referenced_id)
+                    {
+                        cached.as_slice()
+                    } else {
+                        let resolved = crate::stores::event_cache::get_note(&target)
+                            .map(|n| (*n.event).clone());
+                        let anchor_event = match resolved {
+                            Some(ev) => Some(ev),
+                            None => client.database().event_by_id(&target).await.ok().flatten(),
+                        };
+                        if let Some(ev) = anchor_event {
+                            let list = super::counting::allowed_zap_recipients(&ev);
+                            anchor_recipients_cache.insert(referenced_id.clone(), list);
+                            anchor_recipients_cache
+                                .get(&referenced_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    let Some(zap) = super::counting::verified_zap_for_recipients(
+                        &event,
+                        Some(&target),
+                        allowed,
+                    ) else {
                         continue;
                     };
                     let sender_is_me = zap

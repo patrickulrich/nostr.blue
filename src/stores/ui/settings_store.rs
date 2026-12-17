@@ -27,6 +27,182 @@ pub enum LinkPreviewPolicy {
     Always,
 }
 
+/// Supported scripture traditions inside the unified `/faith` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaithTradition {
+    Bible,
+    Quran,
+}
+
+impl FaithTradition {
+    pub const ALL: &'static [Self] = &[Self::Bible, Self::Quran];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Bible => "bible",
+            Self::Quran => "quran",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Bible => "Bible",
+            Self::Quran => "Quran",
+        }
+    }
+
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Bible => "Christian Scripture, study tools & verse fellowship",
+            Self::Quran => "Noble Quran, Arabic recitation, translations & reflections",
+        }
+    }
+}
+
+/// Typography choice for the `/faith` scripture reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderFontFamily {
+    #[default]
+    Serif,
+    Sans,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_reader_font_size() -> u8 {
+    1
+}
+
+fn default_quran_display_mode() -> String {
+    "translation".to_string()
+}
+
+fn default_faith_traditions() -> Vec<FaithTradition> {
+    vec![FaithTradition::Bible]
+}
+
+/// Reader typography & display preferences synced across devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaithReaderPrefs {
+    /// 0 = Compact, 1 = Standard (default), 2 = Large, 3 = Extra Large.
+    #[serde(default = "default_reader_font_size")]
+    pub font_size: u8,
+    #[serde(default)]
+    pub font_family: ReaderFontFamily,
+    #[serde(default = "default_true")]
+    pub show_verse_numbers: bool,
+    #[serde(default = "default_true")]
+    pub show_red_letter: bool,
+    #[serde(default = "default_true")]
+    pub show_community_highlights: bool,
+    #[serde(default = "default_true")]
+    pub auto_follow_audio: bool,
+    /// `"arabic"` | `"translation"` | `"both"`.
+    #[serde(default = "default_quran_display_mode")]
+    pub quran_display_mode: String,
+    /// Remembers whether the user last saved a highlight privately (encrypted)
+    /// or publicly (NIP-84).
+    #[serde(default)]
+    pub default_highlight_private: bool,
+}
+
+impl Default for FaithReaderPrefs {
+    fn default() -> Self {
+        Self {
+            font_size: default_reader_font_size(),
+            font_family: ReaderFontFamily::Serif,
+            show_verse_numbers: true,
+            show_red_letter: true,
+            show_community_highlights: true,
+            auto_follow_audio: true,
+            quran_display_mode: default_quran_display_mode(),
+            default_highlight_private: false,
+        }
+    }
+}
+
+/// User configuration for the unified `/faith` section (Bible / Quran).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaithSettings {
+    /// Whether `/faith` appears in navigation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Set once the user explicitly configures Faith (via Welcome or Settings)
+    /// so one-time legacy migration never overrides a deliberate off choice.
+    #[serde(default)]
+    pub configured: bool,
+    /// Which faith tradition(s) the user enabled.
+    #[serde(default = "default_faith_traditions")]
+    pub traditions: Vec<FaithTradition>,
+    /// Preferred landing tradition when multiple are enabled.
+    #[serde(default)]
+    pub primary_tradition: Option<FaithTradition>,
+    /// Reader typography and study preferences.
+    #[serde(default)]
+    pub reader: FaithReaderPrefs,
+}
+
+impl Default for FaithSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            configured: false,
+            traditions: default_faith_traditions(),
+            primary_tradition: None,
+            reader: FaithReaderPrefs::default(),
+        }
+    }
+}
+
+impl FaithSettings {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.traditions.is_empty()
+    }
+
+    pub fn has(&self, tradition: FaithTradition) -> bool {
+        self.traditions.contains(&tradition)
+    }
+
+    pub fn has_bible(&self) -> bool {
+        self.has(FaithTradition::Bible)
+    }
+
+    pub fn has_quran(&self) -> bool {
+        self.has(FaithTradition::Quran)
+    }
+
+    pub fn is_bible_only(&self) -> bool {
+        self.has_bible() && !self.has_quran()
+    }
+
+    pub fn is_quran_only(&self) -> bool {
+        self.has_quran() && !self.has_bible()
+    }
+
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+    pub fn has_both(&self) -> bool {
+        self.has_bible() && self.has_quran()
+    }
+
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+    pub fn effective_primary(&self) -> FaithTradition {
+        if let Some(p) = self.primary_tradition
+            && self.traditions.contains(&p)
+        {
+            return p;
+        }
+        self.traditions
+            .first()
+            .copied()
+            .unwrap_or(FaithTradition::Bible)
+    }
+}
+
 /// App settings stored on Nostr via encrypted NIP-78 user preferences.
 /// Note: Relay configuration is now stored via NIP-65 (kind 10002) and NIP-17 (kind 10050)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Store)]
@@ -72,10 +248,24 @@ pub struct AppSettings {
     /// Enable Brainstorm Web-of-Trust ranking (ORE API & NIP-50 observer lens).
     #[serde(default = "default_enable_brainstorm_wot")]
     pub enable_brainstorm_wot: bool,
+    /// Automatically mirror uploaded public media to backup Blossom servers
+    /// via BUD-04 `/mirror` (only when using a local signer; never mirrors
+    /// encrypted DM/MLS blobs).
+    #[serde(default = "default_blossom_auto_mirror")]
+    pub blossom_auto_mirror: bool,
+    /// Unified `/faith` section settings (enabled state, tradition selections,
+    /// and scripture reader preferences).
+    #[serde(default)]
+    pub faith: FaithSettings,
+    #[serde(default)]
+    pub maps: crate::stores::map_store::MapSettings,
     #[serde(default)]
     pub version: u32,
 }
 fn default_enable_brainstorm_wot() -> bool {
+    true
+}
+fn default_blossom_auto_mirror() -> bool {
     true
 }
 fn default_mempool_endpoint() -> String {
@@ -112,6 +302,9 @@ impl Default for AppSettings {
             workout_units: String::new(),
             locale: None,
             enable_brainstorm_wot: default_enable_brainstorm_wot(),
+            blossom_auto_mirror: default_blossom_auto_mirror(),
+            faith: FaithSettings::default(),
+            maps: Default::default(),
             version: 7,
         }
     }
@@ -215,6 +408,15 @@ pub fn apply_settings_granular(next: &AppSettings) {
             .enable_brainstorm_wot()
             .set(next.enable_brainstorm_wot);
     }
+    if cur.blossom_auto_mirror != next.blossom_auto_mirror {
+        store.blossom_auto_mirror().set(next.blossom_auto_mirror);
+    }
+    if cur.maps != next.maps {
+        store.maps().set(next.maps.clone());
+    }
+    if cur.faith != next.faith {
+        store.faith().set(next.faith.clone());
+    }
     if cur.version != next.version {
         store.version().set(next.version);
     }
@@ -265,6 +467,23 @@ async fn drain_publish_client_tag_queue() {
 
     SETTINGS_LOADING.write().clone_from(&false);
 }
+fn detect_legacy_faith_traditions() -> Vec<FaithTradition> {
+    let mut detected = Vec::new();
+    let has_bible_favs = storage::get::<Vec<String>>("nostr_blue_bible_favorite_translations")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_quran_favs = storage::get::<Vec<String>>("nostr_blue_quran_favorite_editions")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if has_bible_favs {
+        detected.push(FaithTradition::Bible);
+    }
+    if has_quran_favs {
+        detected.push(FaithTradition::Quran);
+    }
+    detected
+}
+
 /// Initialize settings from localStorage cache (synchronous, for instant UI)
 /// Call this during app init BEFORE async client initialization
 pub fn init_settings_from_cache() {
@@ -284,8 +503,20 @@ pub fn init_settings_from_cache() {
                 save_device_proxy_url(Some(legacy_proxy));
                 device_proxy = Some(legacy_proxy.to_string());
             }
+            if !cached.faith.configured && !cached.faith.enabled {
+                let legacy = detect_legacy_faith_traditions();
+                if !legacy.is_empty() {
+                    cached.faith.enabled = true;
+                    cached.faith.configured = true;
+                    cached.faith.primary_tradition = legacy.first().copied();
+                    cached.faith.traditions = legacy;
+                    cache_settings(&cached);
+                }
+            }
             cached.proxy_url = device_proxy.clone();
-            let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
+            if let Err(e) = crate::platform::http::set_http_proxy(device_proxy.as_deref()) {
+                log::error!("Failed to initialize HTTP proxy (failing closed): {e}");
+            }
             crate::stores::nostr_client::set_proxy_mirror(device_proxy);
             apply_settings_granular(&cached);
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
@@ -293,9 +524,21 @@ pub fn init_settings_from_cache() {
         None => {
             log::debug!("No settings cache found or failed to parse");
             if device_proxy.is_some() {
-                let _ = crate::platform::http::set_http_proxy(device_proxy.as_deref());
+                if let Err(e) = crate::platform::http::set_http_proxy(device_proxy.as_deref()) {
+                    log::error!("Failed to initialize HTTP proxy (failing closed): {e}");
+                }
                 crate::stores::nostr_client::set_proxy_mirror(device_proxy.clone());
                 SETTINGS.resolve().proxy_url().set(device_proxy);
+            }
+            let legacy = detect_legacy_faith_traditions();
+            if !legacy.is_empty() {
+                let mut migrated = SETTINGS.peek().clone();
+                migrated.faith.enabled = true;
+                migrated.faith.configured = true;
+                migrated.faith.primary_tradition = legacy.first().copied();
+                migrated.faith.traditions = legacy;
+                cache_settings(&migrated);
+                apply_settings_granular(&migrated);
             }
             *SETTINGS_STATE.write() = Nip78LoadState::Pending;
         }
@@ -606,6 +849,82 @@ pub async fn update_story_view_receipts(enabled: bool) {
     .await;
 }
 
+pub async fn update_blossom_auto_mirror(enabled: bool) {
+    update_and_publish("the Blossom auto-mirror setting", |settings| {
+        settings.blossom_auto_mirror = enabled;
+    })
+    .await;
+}
+
+pub async fn update_maps(change: impl FnOnce(&mut crate::stores::map_store::MapSettings)) {
+    let mut next = SETTINGS.peek().clone();
+    change(&mut next.maps);
+    cache_settings(&next);
+    apply_settings_granular(&next);
+    if let Err(err) = save_settings(&next).await {
+        log::warn!("Map preference sync failed: {err}");
+    }
+}
+
+/// Update unified `/faith` settings, persisting immediately to local cache (even
+/// for guests) and enqueueing encrypted NIP-78 sync when signed in.
+#[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+pub async fn update_faith_settings(mut faith: FaithSettings) {
+    faith.configured = true;
+    // Deduplicate traditions while preserving order.
+    let mut deduped = Vec::new();
+    for t in faith.traditions {
+        if !deduped.contains(&t) {
+            deduped.push(t);
+        }
+    }
+    faith.traditions = deduped;
+    if faith.traditions.is_empty() {
+        faith.enabled = false;
+    }
+    if let Some(primary) = faith.primary_tradition
+        && !faith.traditions.contains(&primary)
+    {
+        faith.primary_tradition = faith.traditions.first().copied();
+    }
+    let mut settings = SETTINGS.peek().clone();
+    settings.faith = faith;
+    cache_settings(&settings);
+    apply_settings_granular(&settings);
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save the Faith settings: {e}");
+    }
+}
+
+/// Update only the reader typography/display preferences inside `/faith`.
+#[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+pub async fn update_faith_reader_prefs(reader: FaithReaderPrefs) {
+    let mut settings = SETTINGS.peek().clone();
+    settings.faith.reader = reader;
+    cache_settings(&settings);
+    apply_settings_granular(&settings);
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save Faith reader preferences: {e}");
+    }
+}
+
+/// Enable `/faith` with the given tradition(s) in one call (used by Welcome &
+/// quick-enable banners).
+#[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+pub async fn enable_faith_with_traditions(traditions: Vec<FaithTradition>) {
+    let mut faith = SETTINGS.peek().faith.clone();
+    let list = if traditions.is_empty() {
+        vec![FaithTradition::Bible]
+    } else {
+        traditions
+    };
+    faith.enabled = true;
+    faith.configured = true;
+    faith.primary_tradition = list.first().copied();
+    faith.traditions = list;
+    update_faith_settings(faith).await;
+}
+
 /// Update link-preview auto-fetch privacy policy (Never / FollowsOnly / Always).
 pub async fn update_link_preview_policy(policy: LinkPreviewPolicy) {
     update_and_publish("the link-preview privacy policy", |settings| {
@@ -690,5 +1009,44 @@ mod tests {
         .expect("valid v7 settings with locale");
         assert_eq!(with_locale.locale.as_deref(), Some("es"));
         assert!(with_locale.enable_brainstorm_wot);
+        assert!(!with_locale.faith.enabled);
+        assert_eq!(with_locale.faith.traditions, vec![super::FaithTradition::Bible]);
+    }
+
+    #[test]
+    fn faith_settings_helpers_distinguish_single_and_multi_traditions() {
+        use super::{FaithSettings, FaithTradition};
+        let bible_only = FaithSettings {
+            enabled: true,
+            configured: true,
+            traditions: vec![FaithTradition::Bible],
+            ..Default::default()
+        };
+        assert!(bible_only.is_active());
+        assert!(bible_only.is_bible_only());
+        assert!(!bible_only.is_quran_only());
+        assert!(!bible_only.has_both());
+        assert_eq!(bible_only.effective_primary(), FaithTradition::Bible);
+
+        let quran_only = FaithSettings {
+            enabled: true,
+            configured: true,
+            traditions: vec![FaithTradition::Quran],
+            ..Default::default()
+        };
+        assert!(quran_only.is_quran_only());
+        assert_eq!(quran_only.effective_primary(), FaithTradition::Quran);
+
+        let both = FaithSettings {
+            enabled: true,
+            configured: true,
+            traditions: vec![FaithTradition::Bible, FaithTradition::Quran],
+            primary_tradition: Some(FaithTradition::Quran),
+            ..Default::default()
+        };
+        assert!(both.has_both());
+        assert!(!both.is_bible_only());
+        assert!(!both.is_quran_only());
+        assert_eq!(both.effective_primary(), FaithTradition::Quran);
     }
 }

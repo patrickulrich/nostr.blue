@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::platform::storage;
-use crate::services::admission_policy::{is_blocked_relay, is_tier1_auto_approved, relay_key};
+use crate::services::admission_policy::{
+    is_blocked_relay, is_tier1_auto_approved, relay_key, relay_purpose, AuthRelayPurpose,
+};
 use crate::stores::relay::refusal;
 
 /// How long `admit_auth` waits for the user to respond to a Tier 3 banner
@@ -68,6 +70,8 @@ pub struct PendingAuthRequest {
     /// True if the initial 60s `admit_auth` wait timed out (late approval will
     /// trigger a relay reconnect so the relay re-challenges).
     pub timed_out: bool,
+    /// Why nostr.blue connected to this relay (surfaced in the Tier-3 banner).
+    pub purpose: AuthRelayPurpose,
 }
 
 struct PendingEntry {
@@ -115,6 +119,7 @@ fn build_snapshot(state: &CoordinatorState) -> Vec<PendingAuthRequest> {
                     relay_url: entry.relay_url.clone(),
                     challenge_count: entry.challenge_count,
                     timed_out: entry.timed_out,
+                    purpose: relay_purpose(&entry.relay_url),
                 },
             )
         })
@@ -259,6 +264,37 @@ async fn admit_auth_challenge_with_timeout(
 
     // Tier 3: enqueue (or coalesce into existing pending entry) and await user
     // approval up to `timeout`.
+    //
+    // Cancellation guard MUST be declared BEFORE `rx` so that if the SDK drops
+    // this future mid-await (e.g. its 15s internal auth deadline or a socket
+    // reset), `rx` drops first (decrementing `decision_tx.receiver_count()`)
+    // and then this guard observes 0 active waiters and marks `timed_out = true`
+    // so a late user click triggers `force_reconnect_relay`.
+    struct PendingAuthWaitGuard {
+        key: String,
+        armed: bool,
+    }
+    impl Drop for PendingAuthWaitGuard {
+        fn drop(&mut self) {
+            if !self.armed || std::thread::panicking() {
+                return;
+            }
+            let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = state.pending.get_mut(&self.key)
+                && entry.decision_tx.receiver_count() == 0
+                && !entry.timed_out
+            {
+                entry.timed_out = true;
+                publish_snapshot(&state);
+            }
+        }
+    }
+
+    let mut wait_guard = PendingAuthWaitGuard {
+        key: key.clone(),
+        armed: false,
+    };
+
     let mut rx = {
         let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
         // Re-check under write lock in case a decision raced in.
@@ -297,6 +333,7 @@ async fn admit_auth_challenge_with_timeout(
         publish_snapshot(&state);
         rx
     };
+    wait_guard.armed = true;
 
     let wait_decision = async {
         loop {
@@ -319,6 +356,7 @@ async fn admit_auth_challenge_with_timeout(
             _ = sleep_fut => None,
         }
     };
+    wait_guard.armed = false;
 
     match approved {
         Some(true) => {
@@ -432,8 +470,12 @@ pub fn resolve_auth_request(key_or_url: &str, decision: RelayAuthDecision) {
     }
 }
 
-/// Disconnect and reconnect `relay_url` so it issues a fresh NIP-42 `AUTH`
-/// challenge now that the user approved it.
+/// Force-rebuild `relay_url`'s pool entry so it opens a fresh socket and
+/// issues a new NIP-42 `AUTH` challenge now that the user approved it.
+///
+/// Uses [`crate::stores::relay::connection::force_reconnect_relay`] because
+/// `relay.disconnect()` permanently marks the relay `Terminated` in
+/// `nostr-sdk 0.45`, making a subsequent `relay.connect()` a no-op.
 fn reconnect_relay_for_auth(relay_url: RelayUrl) {
     if dioxus::core::Runtime::try_current().is_none() {
         return;
@@ -442,11 +484,11 @@ fn reconnect_relay_for_auth(relay_url: RelayUrl) {
         let Some(client) = crate::stores::nostr_client::get_client() else {
             return;
         };
-        if let Ok(Some(relay)) = client.relay(relay_url.clone()).await {
-            log::info!("Reconnecting {relay_url} after late NIP-42 AUTH approval");
-            relay.disconnect();
-            crate::platform::timer::sleep_ms(150).await;
-            relay.connect();
+        log::info!("Force-reconnecting {relay_url} after late NIP-42 AUTH approval");
+        if let Err(e) =
+            crate::stores::relay::connection::force_reconnect_relay(&client, &relay_url).await
+        {
+            log::warn!("Failed to force-reconnect {relay_url} after late NIP-42 AUTH approval: {e}");
         }
     });
 }
@@ -579,6 +621,44 @@ mod tests {
         assert_eq!(
             admit_auth_challenge_with_timeout(&relay, Duration::from_millis(50)).await,
             AdmitStatus::Success
+        );
+
+        reset_for_logout();
+        set_interactive_mode(false);
+    }
+
+    #[tokio::test]
+    async fn cancelling_auth_wait_marks_pending_entry_timed_out() {
+        let _guard = test_lock().await;
+        reset_for_logout();
+        seed_relays_for_tests(&[], &[]);
+        set_interactive_mode(true);
+
+        let relay = url("wss://cancelled.example/");
+        let r = relay.clone();
+        let handle = tokio::spawn(async move {
+            admit_auth_challenge_with_timeout(&r, Duration::from_secs(30)).await
+        });
+
+        // Wait until the pending entry is registered.
+        for _ in 0..50 {
+            if !pending_requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pending_requests().len(), 1);
+        assert!(!pending_requests()[0].timed_out);
+
+        // Cancel the waiting task (simulating SDK cancelling admit_auth on timeout/drop).
+        handle.abort();
+        let _ = handle.await;
+
+        let list = pending_requests();
+        assert_eq!(list.len(), 1);
+        assert!(
+            list[0].timed_out,
+            "cancelled auth waiter must mark banner entry timed_out so late click reconnects"
         );
 
         reset_for_logout();

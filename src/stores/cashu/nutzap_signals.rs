@@ -34,9 +34,36 @@ pub fn clear_nutzap_state() {
     *NUTZAP_ENABLED.write() = false;
     log::info!("Cleared nutzap state (auto-redeem preference preserved)");
 }
-/// Add a nutzap info to the cache
+const MAX_NUTZAP_INFO_CACHE: usize = 1_000;
+
+/// Add a nutzap info to the cache (bounded to [`MAX_NUTZAP_INFO_CACHE`]).
 pub fn cache_nutzap_info(pubkey: String, info: NutzapInfo) {
-    NUTZAP_INFO_CACHE.write().insert(pubkey, info);
+    let mut cache = NUTZAP_INFO_CACHE.write();
+    if cache.len() >= MAX_NUTZAP_INFO_CACHE && !cache.contains_key(&pubkey) {
+        let excess = cache.len() + 1 - MAX_NUTZAP_INFO_CACHE;
+        let keys: Vec<String> = cache.keys().take(excess).cloned().collect();
+        for k in keys {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(pubkey, info);
+}
+
+/// Trim the nutzap recipient info cache under memory pressure.
+pub fn trim_nutzap_info_cache(max_entries: usize) {
+    let mut cache = NUTZAP_INFO_CACHE.write();
+    if cache.len() <= max_entries {
+        return;
+    }
+    if max_entries == 0 {
+        cache.clear();
+        return;
+    }
+    let excess = cache.len() - max_entries;
+    let keys: Vec<String> = cache.keys().take(excess).cloned().collect();
+    for k in keys {
+        cache.remove(&k);
+    }
 }
 /// Get cached nutzap info for a pubkey
 pub fn get_cached_nutzap_info(pubkey: &str) -> Option<NutzapInfo> {

@@ -18,13 +18,28 @@ use std::time::Duration;
 
 /// The newest kind-10050 (NIP-17) inbox list of `recipient_pk` found in
 /// `events`, as relay URLs.
+///
+/// Selects the winner using NIP-01 replaceable tie-breaking
+/// `(created_at, Reverse(id))` and parses via `relay::nip65::parse_dm_relay_list`
+/// so both canonical `"relay"` tags and legacy `"r"` tags are honored.
 pub(super) fn inbox_relays_from(
     events: impl IntoIterator<Item = Event>,
 ) -> Vec<nostr::types::url::RelayUrl> {
-    let Some(newest) = events.into_iter().max_by_key(|event| event.created_at) else {
+    let Some(newest) = events
+        .into_iter()
+        .max_by_key(|event| (event.created_at, std::cmp::Reverse(event.id)))
+    else {
         return Vec::new();
     };
-    nip17::extract_relay_list(&newest).collect()
+    let mut urls = Vec::new();
+    for raw in relay::nip65::parse_dm_relay_list(&newest) {
+        if let Ok(parsed) = nostr::types::url::RelayUrl::parse(&raw)
+            && !urls.contains(&parsed)
+        {
+            urls.push(parsed);
+        }
+    }
+    urls
 }
 
 /// How long a recipient's cached kind-10050 DM inbox relay list is considered
@@ -63,25 +78,28 @@ pub(super) async fn fetch_recipient_inbox_relays_network(
         .author(recipient_pk)
         .kind(Kind::InboxRelays)
         .limit(1);
-    let relays = match nostr_client::fetch_with_client(
-        client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Fast,
-    )
-    .await
-    {
-        Ok(events) if !events.is_empty() => {
-            let relays = inbox_relays_from(events);
-            if relays.is_empty() {
-                recipient_inbox_relays_from_indexers(client, recipient_pk).await
-            } else {
-                relays
-            }
-        }
-        _ => recipient_inbox_relays_from_indexers(client, recipient_pk).await,
-    };
-    mark_recipient_inbox_refreshed(recipient_pk);
-    relays
+    // Query general READ relays AND DISCOVERY-only indexers in parallel so a
+    // stale copy on a READ relay never shadows a newer kind-10050 on indexers.
+    let (pool_res, indexer_res) = tokio::join!(
+        nostr_client::fetch_with_client(
+            client,
+            nostr_client::FetchTarget::Auto(vec![filter.clone()]),
+            nostr_client::FetchProfile::Fast,
+        ),
+        relay::nip65::fetch_events_from_indexers(client, filter, Duration::from_secs(5))
+    );
+    let any_succeeded = pool_res.is_ok() || indexer_res.is_ok();
+    let mut combined: Vec<Event> = Vec::new();
+    if let Ok(events) = pool_res {
+        combined.extend(events);
+    }
+    if let Ok(events) = indexer_res {
+        combined.extend(events);
+    }
+    if any_succeeded {
+        mark_recipient_inbox_refreshed(recipient_pk);
+    }
+    inbox_relays_from(combined)
 }
 
 /// The recipient's DM inbox relays (NIP-17 kind 10050), newest list first
@@ -122,36 +140,16 @@ pub(super) async fn recipient_inbox_relays(
     fetch_recipient_inbox_relays_network(client, recipient_pk).await
 }
 
+#[allow(dead_code)]
 pub(super) async fn recipient_inbox_relays_from_indexers(
     client: &nostr_sdk::client::Client,
     recipient_pk: PublicKey,
 ) -> Vec<nostr::types::url::RelayUrl> {
-    let indexer_urls = relay::nip65::get_indexer_relay_urls();
-    if indexer_urls.is_empty() {
-        return Vec::new();
-    }
-    let relay_urls: Vec<nostr::types::url::RelayUrl> = indexer_urls
-        .iter()
-        .filter_map(|s| nostr::types::url::RelayUrl::parse(s).ok())
-        .collect();
-    if relay_urls.is_empty() {
-        return Vec::new();
-    }
     let filter = Filter::new()
         .author(recipient_pk)
         .kind(Kind::InboxRelays)
         .limit(1);
-    let targets: Vec<_> = relay_urls
-        .into_iter()
-        .map(|u| (u, vec![filter.clone()]))
-        .collect();
-    match nostr_client::fetch_with_client(
-        client,
-        nostr_client::FetchTarget::Targeted(targets),
-        nostr_client::FetchProfile::Fast,
-    )
-    .await
-    {
+    match relay::nip65::fetch_events_from_indexers(client, filter, Duration::from_secs(5)).await {
         Ok(events) if !events.is_empty() => inbox_relays_from(events),
         _ => Vec::new(),
     }

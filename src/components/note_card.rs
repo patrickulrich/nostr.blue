@@ -9,7 +9,7 @@ use crate::components::{
     ReplyComposer, RichContent, ZapModal,
 };
 use crate::hooks::use_reaction::{reaction_emoji_from_counts, use_reaction_with_batch};
-use crate::hooks::{use_content_filter, ReactionEmoji, UseReaction};
+use crate::hooks::{ReactionEmoji, UseReaction};
 use crate::hooks::use_global_interaction::{get_global_interaction, UseGlobalInteraction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
@@ -228,9 +228,10 @@ pub fn NoteCard(
         },
     ));
     let event_id_for_global = event_id.clone();
-    let content_filter = use_content_filter(
+    let content_filter = crate::hooks::use_content_filter_with_reposter(
         event_id.clone(),
         author_pubkey.clone(),
+        repost_info.map(|(pk, _)| pk.to_hex()),
         content.clone(),
         event
             .tags

@@ -46,7 +46,7 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
         let mut counter = reaction_counter;
         let mut seen = seen_reaction_ids;
         let my_pk = crate::stores::auth_store::get_pubkey().unwrap_or_default();
-        let since_ts = use_hook(nostr::types::time::Timestamp::now);
+        let since_ts = crate::hooks::use_pinned_since(coordinate.clone());
         let reaction_filter = if coordinate.is_empty() {
             None
         } else {

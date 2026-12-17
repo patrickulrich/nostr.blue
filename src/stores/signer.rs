@@ -65,9 +65,33 @@ where
     }
 }
 
-/// Unwrap a NIP-59 gift wrap using the unified [`BlueSigner`] abstraction.
-///
-/// Unwrap and validate a NIP-59 gift wrap event using the unified [`BlueSigner`].
+/// Structured classification of NIP-59 gift-wrap unwrap failures so the
+/// cache distinguishes permanent structural/cryptographic errors (never retry)
+/// from transient external-signer timeouts or dismissed prompts (exponential backoff).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnwrapError {
+    Permanent(String),
+    Transient(String),
+}
+
+impl fmt::Display for UnwrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Permanent(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Whether the currently attached signer is a deterministic local `Keys` signer
+/// (no user permission prompt or remote NIP-46 network I/O).
+pub fn is_active_signer_local() -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    matches!(get_signer(), Some(SignerType::Keys(_)))
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event with typed error classification.
 ///
 /// Enforces all NIP-59 invariants:
 /// 1. Outer event has `Kind::GiftWrap` and valid id + Schnorr signature.
@@ -75,41 +99,84 @@ where
 ///    (prevents smuggling a relay-indexed signed event as a seal).
 /// 3. Decrypted rumor has a valid recomputed `id` (`UnsignedEvent::verify_id`) and
 ///    `rumor.pubkey == seal.pubkey`.
-pub async fn unwrap_gift_wrap(
+///
+/// Structural/cryptographic verification failures always return
+/// [`UnwrapError::Permanent`]. `nip44_decrypt` failures return `Permanent` when
+/// `is_local_deterministic_signer` is `true` (local `Keys`) and `Transient` for
+/// external signers (`BrowserExtension`, `NostrConnect`, `AndroidSigner`).
+pub async fn unwrap_gift_wrap_typed(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
-) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    is_local_deterministic_signer: bool,
+) -> Result<nostr::nips::nip59::UnwrappedGift, UnwrapError> {
     use nostr::event::Kind;
+    let classify_decrypt = |e: String| {
+        if is_local_deterministic_signer {
+            UnwrapError::Permanent(e)
+        } else {
+            UnwrapError::Transient(e)
+        }
+    };
     if gift_wrap.kind != Kind::GiftWrap {
-        return Err(format!("not a gift wrap event: kind {}", gift_wrap.kind));
+        return Err(UnwrapError::Permanent(format!(
+            "not a gift wrap event: kind {}",
+            gift_wrap.kind
+        )));
     }
-    gift_wrap.verify().map_err(|e| e.to_string())?;
+    gift_wrap
+        .verify()
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
     let seal_json = signer
         .nip44_decrypt(&gift_wrap.pubkey, &gift_wrap.content)
-        .await?;
-    let seal: Event = serde_json::from_str(&seal_json).map_err(|e| e.to_string())?;
+        .await
+        .map_err(classify_decrypt)?;
+    let seal: Event =
+        serde_json::from_str(&seal_json).map_err(|e| UnwrapError::Permanent(e.to_string()))?;
     if seal.kind != Kind::Seal {
-        return Err(format!("inner seal has wrong kind: {}", seal.kind));
+        return Err(UnwrapError::Permanent(format!(
+            "inner seal has wrong kind: {}",
+            seal.kind
+        )));
     }
     if !seal.tags.is_empty() {
-        return Err("NIP-59 seal must not carry tags".to_string());
+        return Err(UnwrapError::Permanent(
+            "NIP-59 seal must not carry tags".to_string(),
+        ));
     }
-    seal.verify().map_err(|e| e.to_string())?;
-    let rumor_json = signer.nip44_decrypt(&seal.pubkey, &seal.content).await?;
-    let mut rumor: UnsignedEvent = serde_json::from_str(&rumor_json).map_err(|e| e.to_string())?;
+    seal.verify()
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    let rumor_json = signer
+        .nip44_decrypt(&seal.pubkey, &seal.content)
+        .await
+        .map_err(classify_decrypt)?;
+    let mut rumor: UnsignedEvent =
+        serde_json::from_str(&rumor_json).map_err(|e| UnwrapError::Permanent(e.to_string()))?;
     rumor
         .verify_id()
-        .map_err(|e| format!("rumor id verification failed: {}", e))?;
+        .map_err(|e| UnwrapError::Permanent(format!("rumor id verification failed: {}", e)))?;
     // `verify_id()` succeeds when `rumor.id` is `None`; compute it so downstream
     // deduplication always keys by the canonical rumor ID rather than the outer wrap ID.
     rumor.ensure_id();
     if rumor.pubkey != seal.pubkey {
-        return Err("gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string());
+        return Err(UnwrapError::Permanent(
+            "gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string(),
+        ));
     }
     Ok(nostr::nips::nip59::UnwrappedGift {
         sender: seal.pubkey,
         rumor,
     })
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event using the unified [`BlueSigner`].
+#[allow(dead_code)]
+pub async fn unwrap_gift_wrap(
+    signer: &dyn BlueSigner,
+    gift_wrap: &Event,
+) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    unwrap_gift_wrap_typed(signer, gift_wrap, is_active_signer_local())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Wrap a rumor (NIP-59) for `receiver` using the unified [`BlueSigner`].

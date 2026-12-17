@@ -155,11 +155,9 @@ async fn create_repo_zap_invoice(
         None,
         &[],
     );
-    let zap_request = crate::stores::publish_queue::signing::sign_event_builder(
-        crate::utils::nips::nip89::tag_event_builder(builder),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign zap request: {}", e))?;
+    let zap_request = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign zap request: {}", e))?;
 
     let lnurl_param = if lud16.is_some() { None } else { lud06 };
     let invoice =
@@ -551,14 +549,26 @@ pub fn ZapDistribution(
                             }
                             continue;
                         }
-                        // Race payment against a 30s timeout
-                        match select(
-                            Box::pin(nwc_store::pay_invoice(invoice)),
+                        // Race verified payment against a 30s timeout; on timeout,
+                        // still verify via `lookup_invoice` so a settled payment is
+                        // promoted to Success and an ambiguous one blocks retry.
+                        let outcome = match select(
+                            Box::pin(nwc_store::pay_invoice_verified(invoice.clone())),
                             Box::pin(crate::platform::timer::sleep_ms(30_000)),
                         )
                         .await
                         {
-                            Either::Left((Ok(_), _)) => {
+                            Either::Left((outcome, _)) => outcome,
+                            Either::Right(_) => {
+                                nwc_store::verify_invoice_after_timeout(
+                                    invoice,
+                                    "Payment timed out after 30s".to_string(),
+                                )
+                                .await
+                            }
+                        };
+                        match outcome {
+                            nwc_store::NwcPayOutcome::Paid { .. } => {
                                 success_count += 1;
                                 let mut recips = recipients.write();
                                 if let Some(r) =
@@ -567,7 +577,17 @@ pub fn ZapDistribution(
                                     r.status = PaymentStatus::Success;
                                 }
                             }
-                            Either::Left((Err(e), _)) => {
+                            nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                                fail_count += 1;
+                                let mut recips = recipients.write();
+                                if let Some(r) =
+                                    recips.iter_mut().find(|r| r.pubkey == recip.pubkey)
+                                {
+                                    r.status = PaymentStatus::Timeout(msg);
+                                }
+                                timed_out_pubkeys.write().insert(recip.pubkey.clone());
+                            }
+                            nwc_store::NwcPayOutcome::Failed(e) => {
                                 fail_count += 1;
                                 let mut recips = recipients.write();
                                 if let Some(r) =
@@ -575,18 +595,6 @@ pub fn ZapDistribution(
                                 {
                                     r.status = PaymentStatus::Failed(e);
                                 }
-                            }
-                            Either::Right(_) => {
-                                fail_count += 1;
-                                let mut recips = recipients.write();
-                                if let Some(r) =
-                                    recips.iter_mut().find(|r| r.pubkey == recip.pubkey)
-                                {
-                                    r.status = PaymentStatus::Timeout(
-                                        "Payment timed out after 30s".to_string(),
-                                    );
-                                }
-                                timed_out_pubkeys.write().insert(recip.pubkey.clone());
                             }
                         }
                     }

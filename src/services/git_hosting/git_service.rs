@@ -104,12 +104,23 @@ impl GitService {
     }
     /// Select the best clone URL for a repository
     ///
-    /// Prefers GRASP/ngit URLs (CORS enabled), falls back to GitHub/GitLab
+    /// Prefers GRASP/ngit HTTPS URLs (CORS enabled), then the first public
+    /// `https://` URL (avoiding SSH/git:// URLs that browser/native HTTPS
+    /// clone cannot use), falling back to the first URL only if none match.
     fn select_clone_url(repo: &Repository) -> Option<String> {
         for url in &repo.clone {
-            if Self::is_grasp_url(url) {
+            if Self::is_grasp_url(url)
+                && nostrblue_protocol::validation::is_public_media_url(url)
+            {
                 return Some(url.clone());
             }
+        }
+        if let Some(https_url) = repo
+            .clone
+            .iter()
+            .find(|u| nostrblue_protocol::validation::is_public_media_url(u))
+        {
+            return Some(https_url.clone());
         }
         repo.clone.first().cloned()
     }
@@ -162,7 +173,10 @@ impl GitService {
             };
             let _guard = repo_lock.lock().await;
             let native_dir = Self::native_path(&dir);
-            if std::path::Path::new(&native_dir).join(".git").exists() {
+            let is_cloned_repo = |p: &std::path::Path| -> bool {
+                p.join(".git").exists() || (p.join("HEAD").exists() && p.join("objects").exists())
+            };
+            if is_cloned_repo(std::path::Path::new(&native_dir)) {
                 return Ok(dir);
             }
             log::info!("Cloning {} to {}", redact_url_for_log(&clone_url), dir);
@@ -170,12 +184,13 @@ impl GitService {
             let active_proxy = crate::stores::ui::settings_store::get_proxy_url();
             tokio::task::spawn_blocking(move || {
                 let path = std::path::Path::new(&dir_clone);
-                if path.join(".git").exists() {
+                if is_cloned_repo(path) {
                     return Ok(());
                 }
-                std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
                 let mut fetch_opts = git2::FetchOptions::new();
                 fetch_opts.depth(1);
+                // Block HTTP 301/302 redirect SSRF to private/loopback hosts.
+                fetch_opts.follow_redirects(git2::RemoteRedirect::None);
                 if let Some(ref spec) = active_proxy {
                     let trimmed = spec.trim();
                     let is_onion_target = url::Url::parse(&clone_url)
@@ -184,25 +199,64 @@ impl GitService {
                         .is_some_and(|h| h.ends_with(".onion"));
                     let proxy_url_for_git = if let Some(rest) = trimmed.strip_prefix("onion://") {
                         is_onion_target.then(|| format!("socks5h://{rest}"))
-                    } else if trimmed.contains("://") {
-                        Some(trimmed.to_string())
                     } else if !trimmed.is_empty() {
-                        Some(format!("socks5h://{trimmed}"))
+                        Some(trimmed.to_string())
                     } else {
                         None
                     };
                     if let Some(p_url) = proxy_url_for_git {
+                        // Vendored libgit2 only supports HTTP/HTTPS CONNECT proxies,
+                        // NOT socks5:// / socks5h://. Fail closed rather than
+                        // letting libgit2 fail cryptically or bypass the proxy.
+                        let lower = p_url.to_ascii_lowercase();
+                        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                            return Err(
+                                "Native Git cloning requires an HTTP CONNECT proxy (e.g. Tor HTTPTunnelPort http://127.0.0.1:8118); libgit2 does not support SOCKS5 proxies and refuses to connect directly."
+                                    .to_string(),
+                            );
+                        }
                         let mut proxy_opts = git2::ProxyOptions::new();
                         proxy_opts.url(&p_url);
                         fetch_opts.proxy_options(proxy_opts);
                     }
                 }
+                const MAX_CLONE_BYTES: usize = 100 * 1024 * 1024;
+                const MAX_CLONE_OBJECTS: usize = 50_000;
+                let limit_exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let limit_flag = limit_exceeded.clone();
+                let mut callbacks = git2::RemoteCallbacks::new();
+                callbacks.transfer_progress(move |stats| {
+                    if stats.received_bytes() > MAX_CLONE_BYTES
+                        || stats.received_objects() > MAX_CLONE_OBJECTS
+                        || stats.total_objects() > MAX_CLONE_OBJECTS
+                    {
+                        limit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return false;
+                    }
+                    true
+                });
+                fetch_opts.remote_callbacks(callbacks);
+                std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
                 let mut builder = git2::build::RepoBuilder::new();
+                // Bare clone: never checks out untrusted working-tree files/symlinks;
+                // `git_native` reads exclusively from git commit/tree/blob objects.
+                builder.bare(true);
                 builder.fetch_options(fetch_opts);
-                builder
-                    .clone(&clone_url, path)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                match builder.clone(&clone_url, path) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(path);
+                        if limit_exceeded.load(std::sync::atomic::Ordering::SeqCst) {
+                            Err(format!(
+                                "Repository clone aborted: exceeds safety limit ({} MiB / {} objects)",
+                                MAX_CLONE_BYTES / (1024 * 1024),
+                                MAX_CLONE_OBJECTS
+                            ))
+                        } else {
+                            Err(e.to_string())
+                        }
+                    }
+                }
             })
             .await
             .map_err(|e| e.to_string())??;

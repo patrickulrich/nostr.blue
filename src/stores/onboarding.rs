@@ -113,6 +113,12 @@ pub const CURATED_PACK_CATEGORIES: &[CuratedPackCategory] = &[
         description: "Cryptography researchers, self-hosters, and privacy advocates.",
         keywords: &["privacy", "security", "tor", "crypto", "linux", "selfhost"],
     },
+    CuratedPackCategory {
+        id: "faith",
+        label: "Faith & Scripture",
+        description: "Scripture readers, theologians, Christian & Quranic study communities.",
+        keywords: &["faith", "bible", "christian", "christ", "jesus", "church", "quran", "islam", "scripture", "prayer"],
+    },
 ];
 
 /// Curated hardwired starter pack `naddr1...` coordinates fetched in one batch

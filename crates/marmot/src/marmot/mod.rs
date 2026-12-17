@@ -132,6 +132,13 @@ const DEFAULT_MAX_PAST_EPOCHS: usize = 16;
 const DEFAULT_OUT_OF_ORDER_TOLERANCE: u32 = 100;
 const DEFAULT_MAX_FORWARD_DISTANCE: u32 = 1000;
 const MAX_RETAINED_EXPORTER_EPOCHS: usize = 16;
+/// Grace window (24h) before superseded `last_resort` KeyPackage private keys
+/// are deleted from OpenMLS storage so concurrent invites still decrypt.
+pub const RETIRED_KP_GRACE_SECS: u64 = 24 * 60 * 60;
+/// KeyPackage lifetime advertised on published kind-30443 events (30 days).
+pub const KEY_PACKAGE_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum persisted handled Welcome wrap IDs retained in the engine snapshot.
+const MAX_HANDLED_WELCOME_IDS: usize = 512;
 
 /// Maximum integer representable as an RFC 9000 QUIC variable-length integer (`2^62 - 1`).
 pub const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
@@ -156,5 +163,15 @@ pub struct MarmotEngine {
     retained_group_event_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
     /// Retained past-epoch `"encrypted-media"` 32-byte exporter secrets per group.
     retained_media_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
+    /// Stable random per-device `d`-slot ID for addressable kind-30443 KeyPackages
+    /// so multiple devices of the same Nostr account never overwrite each other.
+    kp_slot_id: String,
+    /// Most recently published KeyPackageRef hex (scheduled for 24h GC on rotation).
+    active_kp_ref_hex: Option<String>,
+    /// Superseded `(kp_ref_hex, retire_at_unix_secs)` awaiting 24h grace-window GC.
+    retired_key_packages: Vec<(String, u64)>,
+    /// Bounded FIFO of accepted/dismissed Welcome wrap event IDs so replayed
+    /// Welcomes never resurface or overwrite active group state across restarts.
+    handled_welcome_ids: Vec<String>,
 }
 

@@ -1,6 +1,6 @@
 use crate::stores::publish_queue;
 use crate::stores::publish_queue::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
+    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, RelayPublishOutcome,
 };
 use dioxus::prelude::*;
 
@@ -101,49 +101,93 @@ fn render_section(title: &str, events: &[&crate::stores::publish_queue::types::Q
                     let id_abort = e.id.clone();
                     let is_failed = matches!(
                         &e.status,
-                        QueueEventStatus::Failed { .. } | QueueEventStatus::MaxRetriesExceeded { .. }
+                        QueueEventStatus::Failed { .. }
+                            | QueueEventStatus::MaxRetriesExceeded { .. }
+                            | QueueEventStatus::PartialFailure
                     );
+                    let total_relays = e.relay_outcomes.len();
+                    let accepted_relays = e
+                        .relay_outcomes
+                        .values()
+                        .filter(|o| matches!(o, RelayPublishOutcome::Accepted))
+                        .count();
+                    let failed_relay_details: Vec<(String, String)> = e
+                        .relay_outcomes
+                        .iter()
+                        .filter_map(|(url, o)| match o {
+                            RelayPublishOutcome::Failed(err) => Some((url.clone(), err.clone())),
+                            RelayPublishOutcome::Accepted => None,
+                        })
+                        .collect();
                     rsx! {
                         div {
                             key: "{e.id}",
-                            class: "bg-card border border-border rounded-lg p-3 flex items-center justify-between",
-                            div { class: "flex-1 min-w-0",
-                                p { class: "text-sm font-medium truncate", "{format_event_type(&e.event_type)}" }
-                                p { class: "text-xs text-muted-foreground", "{display_id}" }
-                            }
-                            div { class: "flex items-center gap-2 ml-2",
-                                if e.retry_count > 0 {
-                                    span { class: "text-xs text-muted-foreground", "retry {e.retry_count}" }
-                                }
-                                if is_failed {
-                                    {
-                                        let id_r = id_retry.clone();
-                                        rsx! {
-                                            button {
-                                                class: "px-2 py-1 text-xs bg-accent text-accent-foreground rounded hover:bg-accent/80 transition",
-                                                onclick: move |_| {
-                                                    let id = id_r.clone();
-                                                    let _ = spawn(async move {
-                                                        publish_queue::retry(&id).await;
-                                                    });
-                                                },
-                                                "Retry"
+                            class: "bg-card border border-border rounded-lg p-3 flex flex-col gap-2",
+                            div { class: "flex items-center justify-between",
+                                div { class: "flex-1 min-w-0",
+                                    div { class: "flex items-center gap-2",
+                                        p { class: "text-sm font-medium truncate", "{format_event_type(&e.event_type)}" }
+                                        if matches!(e.status, QueueEventStatus::PartialFailure) {
+                                            span { class: "px-1.5 py-0.5 text-[11px] rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-medium",
+                                                "Partial ({accepted_relays}/{total_relays} relays)"
+                                            }
+                                        } else if total_relays > 0 {
+                                            span { class: "text-xs text-muted-foreground",
+                                                "{accepted_relays}/{total_relays} relays"
                                             }
                                         }
                                     }
-                                    {
-                                        let id_a = id_abort.clone();
-                                        rsx! {
-                                            button {
-                                                class: "px-2 py-1 text-xs bg-muted text-foreground rounded hover:bg-accent transition",
-                                                onclick: move |_| {
-                                                    let id = id_a.clone();
-                                                    let _ = spawn(async move {
-                                                        publish_queue::abort(&id).await;
-                                                    });
-                                                },
-                                                "Abort"
+                                    p { class: "text-xs text-muted-foreground", "{display_id}" }
+                                }
+                                div { class: "flex items-center gap-2 ml-2",
+                                    if e.retry_count > 0 {
+                                        span { class: "text-xs text-muted-foreground", "retry {e.retry_count}" }
+                                    }
+                                    if is_failed {
+                                        {
+                                            let id_r = id_retry.clone();
+                                            rsx! {
+                                                button {
+                                                    class: "px-2 py-1 text-xs bg-accent text-accent-foreground rounded hover:bg-accent/80 transition",
+                                                    onclick: move |_| {
+                                                        let id = id_r.clone();
+                                                        let _ = spawn(async move {
+                                                            publish_queue::retry(&id).await;
+                                                        });
+                                                    },
+                                                    if matches!(e.status, QueueEventStatus::PartialFailure) {
+                                                        "Retry Failed Relays"
+                                                    } else {
+                                                        "Retry"
+                                                    }
+                                                }
                                             }
+                                        }
+                                        {
+                                            let id_a = id_abort.clone();
+                                            rsx! {
+                                                button {
+                                                    class: "px-2 py-1 text-xs bg-muted text-foreground rounded hover:bg-accent transition",
+                                                    onclick: move |_| {
+                                                        let id = id_a.clone();
+                                                        let _ = spawn(async move {
+                                                            publish_queue::abort(&id).await;
+                                                        });
+                                                    },
+                                                    "Abort"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !failed_relay_details.is_empty() {
+                                ul { class: "text-xs text-muted-foreground border-t border-border/60 pt-1.5 space-y-0.5",
+                                    for (relay_url, err) in failed_relay_details {
+                                        li { key: "{relay_url}", class: "truncate",
+                                            span { class: "text-red-500 mr-1", "✕" }
+                                            span { class: "font-mono", "{relay_url}" }
+                                            span { " — {err}" }
                                         }
                                     }
                                 }

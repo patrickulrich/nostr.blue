@@ -416,75 +416,161 @@ pub async fn fetch_radio_events_multi(
 }
 /// Single-attempt radio fetch against a specific client instance.
 ///
-/// Quorum-EOSE collection via [`fetch_events_quorum_multi`]. The previous
-/// `client.fetch_events` (pool stream) waited for EVERY targeted relay's
-/// EOSE — over a 15+ relay pool that gates the paint on the slowest relay,
-/// commonly the full timeout. The quorum path exits once half the reached
-/// relays EOSE.
+/// Runs a dual-path fetch:
+/// 1. Single-relay `FetchTarget::Targeted` against the dedicated `GOSSIP`-only
+///    radio relay (`wss://relay.wavefunc.live`, or the local E2E relay when E2E
+///    override is active).
+/// 2. Concurrent `FetchTarget::Auto` against the general `READ` pool so stations
+///    published only to general relays remain discoverable (skipped in E2E mode
+///    to avoid double-querying the same mock relay).
 ///
-/// The old "quorum misses DB-persisted events" concern is obsolete: the SDK
-/// broadcasts every raw relay `Event` message externally
-/// (`RelayNotification::Message` → `ClientNotification::Message`, verified
-/// in nostr-sdk 0.45.4 `relay/inner.rs`), and `fetch_events_quorum_multi`
-/// consumes exactly those in addition to first-seen event notifications.
-///
-/// Relay reach is identical to the old path: both resolve Auto targets
-/// through the same `build_targets` gossip breakdown, and author-less radio
-/// filters broadcast to every READ-capable pool member — including the
-/// radio specialty relays, which `ensure_radio_relays_connected_bounded`
-/// adds (default READ|WRITE) before the REQ.
-///
-/// The 3s min-collect floor mirrors `FetchProfile::Discovery`: most pool
-/// relays hold few/no stations and EOSE instantly, while the corpus-bearing
-/// radio relays stream for longer — the floor stops the fast-empty quorum
-/// from closing the fetch before radio-relay content lands (live-measured:
-/// relay.wavefunc.live EOSEs in 0.8–1.1s with the full page). Events
-/// arriving after the break are still auto-persisted by the pool, so the
-/// DB-first paint and later refreshes pick them up.
+/// Results are merged and deduplicated by event ID. Succeeds if either path
+/// succeeds; propagates an error only if every attempted path fails.
 pub(super) async fn fetch_radio_events_once(
     client: &std::sync::Arc<Client>,
     filters: Vec<Filter>,
     timeout: Duration,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     // Dead-pool fast fail: a client shut down by a login/logout rebuild has
-    // an empty relay map (shutdown force-clears it), while any client
-    // visible via `NOSTR_CLIENT` was pool-bootstrapped before the swap and
-    // is never empty. Skip the pre-flight waits entirely so the caller's
-    // staleness retry fires in milliseconds instead of after the full
-    // ensure budget.
+    // an empty relay map (shutdown force-clears it). Skip pre-flight waits so
+    // the caller's staleness retry fires immediately on the current client.
     if client.relays().all().await.is_empty() {
         return Err("relay pool is empty (client shut down?)".to_string());
     }
-    // Bounded (~5s): `ensure_radio_relay` waits up to 30s per relay
-    // sequentially, which stalls the /radio critical path and widens the
-    // client-rebuild race window this helper's caller guards against.
-    relay::ensure_radio_relays_connected_bounded(client, Duration::from_secs(5)).await;
-    relay::connection::ensure_relays_ready(client).await;
 
-    let mut events: Vec<nostr::event::Event> = fetch_events_quorum_multi(
-        client,
-        filters.clone(),
-        timeout,
-        10_000,
-        Duration::from_secs(3),
-    )
-    .await?;
+    let radio_url = relay::ensure_radio_relay_connected(client).await;
+    let is_e2e = relay::e2e_override::active_e2e_relay().is_some();
 
-    if events.is_empty() {
-        log::info!("Radio fetch returned 0 events, waiting for relay and retrying...");
-        crate::platform::timer::sleep_ms(1000).await;
-        relay::ensure_radio_relays_connected_bounded(client, Duration::from_secs(5)).await;
-        relay::connection::ensure_relays_ready(client).await;
-        events = fetch_events_quorum_multi(
+    let targeted_profile = if timeout <= Duration::from_secs(3) {
+        super::facade::FetchProfile::Fast
+    } else if timeout <= Duration::from_secs(5) {
+        super::facade::FetchProfile::Ui
+    } else {
+        super::facade::FetchProfile::Std
+    };
+
+    let parsed_radio_url = radio_url
+        .as_deref()
+        .and_then(|u| RelayUrl::parse(u).ok());
+    let has_targeted = parsed_radio_url.is_some();
+    let run_auto = !is_e2e || !has_targeted;
+
+    let targeted_fut = async {
+        let Some(url) = parsed_radio_url else {
+            return Ok(Vec::new());
+        };
+        super::facade::fetch_with_client(
             client,
-            filters,
-            timeout,
-            10_000,
-            Duration::from_secs(3),
+            super::facade::FetchTarget::Targeted(vec![(url, filters.clone())]),
+            targeted_profile,
         )
-        .await?;
+        .await
+        .map_err(|e| e.to_string())
+    };
+    let auto_fut = async {
+        if !run_auto {
+            return Ok(Vec::new());
+        }
+        super::facade::fetch_with_client(
+            client,
+            super::facade::FetchTarget::Auto(filters.clone()),
+            super::facade::FetchProfile::Ui,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    };
+
+    let (targeted_res, auto_res) = futures::future::join(targeted_fut, auto_fut).await;
+    let any_ok = (has_targeted && targeted_res.is_ok()) || (run_auto && auto_res.is_ok());
+    if !any_ok {
+        let err = targeted_res
+            .err()
+            .or_else(|| auto_res.err())
+            .unwrap_or_else(|| "Radio relay fetch failed".to_string());
+        return Err(err);
     }
-    Ok(events)
+
+    let mut dedup: std::collections::HashMap<EventId, nostr::event::Event> =
+        std::collections::HashMap::new();
+    for ev in targeted_res
+        .unwrap_or_default()
+        .into_iter()
+        .chain(auto_res.unwrap_or_default())
+    {
+        dedup.insert(ev.id, ev);
+    }
+    Ok(dedup.into_values().collect())
+}
+
+/// Fetch radio-domain events exclusively from the dedicated radio relay
+/// (`wss://relay.wavefunc.live`, or the local E2E relay when active).
+///
+/// Used for queries that only make sense on the dedicated radio relay (NIP-50
+/// station search, observer rankings/health `31238`–`31240`, featured list
+/// indices `30078`) so general `READ` relays are never polluted.
+pub async fn fetch_radio_events_targeted_only(
+    filters: Vec<Filter>,
+    profile: super::facade::FetchProfile,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    let mut last_err = String::new();
+    for _attempt in 0..2 {
+        let Some(client) = get_client() else {
+            return Err("Client not initialized".to_string());
+        };
+        if client.relays().all().await.is_empty() {
+            last_err = "relay pool is empty (client shut down?)".to_string();
+            let stale = get_client()
+                .as_ref()
+                .map(|current| !std::sync::Arc::ptr_eq(current, &client))
+                .unwrap_or(false);
+            if stale {
+                continue;
+            }
+            return Err(last_err);
+        }
+        let Some(radio_url) = relay::ensure_radio_relay_connected(&client).await else {
+            return Err("Radio relay unavailable".to_string());
+        };
+        let parsed = RelayUrl::parse(&radio_url)
+            .map_err(|e| format!("Invalid radio relay URL {radio_url}: {e}"))?;
+        match super::facade::fetch_with_client(
+            &client,
+            super::facade::FetchTarget::Targeted(vec![(parsed, filters.clone())]),
+            profile,
+        )
+        .await
+        {
+            Ok(events) => return Ok(events),
+            Err(e) => {
+                let err = e.to_string();
+                let stale = get_client()
+                    .as_ref()
+                    .map(|current| !std::sync::Arc::ptr_eq(current, &client))
+                    .unwrap_or(false);
+                if !stale {
+                    return Err(err);
+                }
+                log::info!(
+                    "fetch_radio_events_targeted_only: client rebuilt mid-flight ({}), retrying",
+                    err
+                );
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Fetch NIP-50 station search results exclusively from the dedicated radio relay.
+///
+/// Forces `limit(100)` so even if a user manually placed `wss://relay.wavefunc.live`
+/// in their NIP-65 list (with `verify_subscriptions(true)`), Bleve's fixed 100-hit
+/// response cap can never trip `Error::limit_exceeded`.
+pub async fn fetch_radio_search_events(
+    filter: Filter,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    let capped = filter.limit(100);
+    fetch_radio_events_targeted_only(vec![capped], super::facade::FetchProfile::Search).await
 }
 /// Fetch events directly from relays, bypassing cache
 ///

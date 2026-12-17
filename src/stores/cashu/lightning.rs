@@ -441,7 +441,7 @@ pub async fn melt_tokens(
             e
         ));
     }
-    add_in_flight_melt_request(in_flight);
+    add_in_flight_melt_request(in_flight.clone());
     let (finalized, keep_proofs) = match super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
@@ -452,17 +452,51 @@ pub async fn melt_tokens(
         Ok(result) => result,
         Err(e) => {
             // The in-flight record is what lets recovery finish a melt whose
-            // outcome is unknown (pending at the mint, or the mint
-            // unreachable). It is only removed once the mint confirms the melt
-            // did not happen — or completed, in which case the proof-state
-            // sync above has already marked the inputs spent.
+            // outcome is unknown or whose paid change/spent proofs still need
+            // NIP-60 reconciliation. Only remove it on `Settled` (mint confirmed
+            // melt did NOT happen), or on `Paid` AFTER lock-free inline change
+            // + spent-proof reconciliation both succeed cleanly.
             match melt_outcome(&mint_url, &quote_id).await {
-                MeltOutcome::Settled | MeltOutcome::Paid => {
+                MeltOutcome::Settled => {
                     remove_in_flight_melt_request(&tx_id);
                     if let Err(persist_err) = persist_in_flight_melt_requests().await {
                         log::warn!(
                             "Failed to persist in-flight melt cleanup for tx_id={}: {} (state may diverge, recovery will handle on restart)",
                             tx_id, persist_err
+                        );
+                    }
+                }
+                MeltOutcome::Paid => {
+                    // `_lock_guard` is already held for `mint_url`, so run only
+                    // lock-free inline recovery helpers here (never
+                    // `recover_all_pending_melt_quotes`, which tries to re-acquire
+                    // the per-mint lock).
+                    let inline_ok = match cashu_cdk_bridge::get_wallet(&mint_url).await {
+                        Ok(wallet) => {
+                            let change_ok = super::recovery::recover_melt_change_deduplicated(
+                                &wallet,
+                                &in_flight,
+                            )
+                            .await
+                            .is_ok();
+                            let spent_ok = cleanup_spent_proofs_internal(&mint_url).await.is_ok();
+                            change_ok && spent_ok
+                        }
+                        Err(_) => false,
+                    };
+                    if inline_ok {
+                        remove_in_flight_melt_request(&tx_id);
+                        if let Err(persist_err) = persist_in_flight_melt_requests().await {
+                            log::warn!(
+                                "Failed to persist in-flight melt cleanup for tx_id={}: {}",
+                                tx_id, persist_err
+                            );
+                        }
+                    } else {
+                        log::warn!(
+                            "Melt {} reported Paid (tx_id={}) but inline reconciliation was incomplete; keeping recovery record for next sync",
+                            quote_id,
+                            tx_id
                         );
                     }
                 }
@@ -653,7 +687,7 @@ pub async fn preview_melt_fees(
 /// inputs), and an unreachable mint tells us nothing — both are kept for the
 /// recovery path, which re-checks until the quote settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeltOutcome {
+pub(super) enum MeltOutcome {
     /// `Unpaid` or `Failed`: the melt did not happen.
     Settled,
     /// `Paid`: the melt completed; the inputs are spent.
@@ -664,7 +698,7 @@ enum MeltOutcome {
     Unknown,
 }
 
-async fn melt_outcome(mint_url: &str, quote_id: &str) -> MeltOutcome {
+pub(super) async fn melt_outcome(mint_url: &str, quote_id: &str) -> MeltOutcome {
     match check_melt_quote_status(mint_url.to_string(), quote_id.to_string()).await {
         Ok(MeltQuoteState::Unpaid | MeltQuoteState::Failed) => MeltOutcome::Settled,
         Ok(MeltQuoteState::Paid) => MeltOutcome::Paid,
@@ -757,10 +791,10 @@ async fn execute_melt_with_retry(
                         Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
                     }
                     MeltOutcome::Paid => Err(format!(
-                        "Failed to melt: {e}. The mint reports the quote paid; the spent                          proofs will be reconciled and the change recovered on the next sync."
+                        "Failed to melt: {e}. The mint reports the quote paid; the spent proofs will be reconciled and the change recovered on the next sync."
                     )),
                     MeltOutcome::Pending | MeltOutcome::Unknown => Err(format!(
-                        "Failed to melt: {e}. The payment may still complete; the quote is                          kept and will be re-checked against the mint."
+                        "Failed to melt: {e}. The payment may still complete; the quote is kept and will be re-checked against the mint."
                     )),
                 }
             }

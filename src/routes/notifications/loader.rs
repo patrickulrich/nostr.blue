@@ -5,11 +5,15 @@ use nostr_sdk::prelude::{Event as NostrEvent, Filter, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-/// Zap amount in whole sats from a verified zap receipt (kind 9735). The
-/// bolt11 invoice is the only source of the amount, and only from a receipt
-/// that verifies (`utils::nips::nip57_verify`).
-pub(super) fn extract_zap_amount(event: &NostrEvent) -> Option<u64> {
-    crate::services::aggregation::verified_zap(event, None).map(|zap| zap.amount_sats())
+/// Zap amount in whole sats from a verified zap receipt (kind 9735) addressed
+/// to `my_pubkey`. The bolt11 invoice is the only source of the amount, and
+/// fails closed when `my_pubkey` is `None`.
+pub(super) fn extract_zap_amount(
+    event: &NostrEvent,
+    my_pubkey: Option<&nostr::key::PublicKey>,
+) -> Option<u64> {
+    let recipient = my_pubkey?;
+    crate::services::aggregation::extract_zap_amount_for_recipient(event, recipient)
 }
 /// Helper to get timestamp from notification
 pub(super) fn get_timestamp(notification: &NotificationType) -> u64 {

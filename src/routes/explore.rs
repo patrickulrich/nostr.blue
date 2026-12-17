@@ -164,18 +164,15 @@ pub fn Explore() -> Element {
             } else {
                 div { class: "divide-y divide-border",
                     {
-                        let mut spam_window =
-                            nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
                         let clean_events: Vec<_> = feed_events
                             .iter()
                             .filter(|event| {
                                 let pk = event.pubkey.to_hex();
                                 let trusted = nostr_client::is_following_cached(&pk)
                                     || crate::stores::social::wot_store::is_known_or_trusted(&pk);
-                                nostrblue_protocol::anti_spam::classify_spam(
+                                crate::stores::social::content_policy::check_broadcast_spam_readonly(
                                     event,
                                     trusted,
-                                    &mut spam_window,
                                 ) == nostrblue_protocol::anti_spam::SpamVerdict::Clean
                             })
                             .map(|event| {

@@ -92,16 +92,33 @@ pub async fn decrypt_private_tags(event: &Event) -> Result<Vec<Tag>, String> {
 ///
 /// Tags are serialized to JSON array format and encrypted using NIP-44.
 pub async fn encrypt_private_tags(tags: &[Tag]) -> Result<String, String> {
+    let pubkey = nostr_client::get_cached_pubkey()?;
+    encrypt_private_tags_for_pubkey(tags, pubkey).await
+}
+
+/// Encrypt tags for private storage in event content, verifying that the active
+/// signer matches `expected_pubkey` so a concurrent account switch can never
+/// encrypt Account A's private list items under Account B's key.
+pub async fn encrypt_private_tags_for_pubkey(
+    tags: &[Tag],
+    expected_pubkey: PublicKey,
+) -> Result<String, String> {
     if tags.is_empty() {
         return Ok(String::new());
     }
     let signer = crate::stores::signer::get_signer()
         .ok_or("Client not initialized")?
         .as_nostr_signer();
-    let pubkey = nostr_client::get_cached_pubkey()?;
+    let signer_pk = signer
+        .get_public_key()
+        .await
+        .map_err(|e| format!("Failed to verify signer public key: {}", e))?;
+    if signer_pk != expected_pubkey {
+        return Err("Active signer does not match the list owner's pubkey".to_string());
+    }
     let json = private_tags_to_json(tags)?;
     signer
-        .nip44_encrypt(&pubkey, &json)
+        .nip44_encrypt(&expected_pubkey, &json)
         .await
         .map_err(|e| format!("Failed to encrypt: {}", e))
 }

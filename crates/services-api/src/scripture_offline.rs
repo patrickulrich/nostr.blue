@@ -242,6 +242,71 @@ impl BibleOffline {
     pub async fn downloaded(&self) -> Result<Vec<String>, String> {
         self.0.ids().await
     }
+
+    /// Full-text search across every offline-downloaded Bible translation.
+    pub async fn search_downloaded(
+        &self,
+        query: &str,
+        preferred_translation: Option<&str>,
+        limit: usize,
+    ) -> Vec<OfflineBibleSearchHit> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 2 || limit == 0 {
+            return Vec::new();
+        }
+        let query_lower = trimmed.to_lowercase();
+        let mut ids = match self.downloaded().await {
+            Ok(ids) => ids,
+            Err(_) => return Vec::new(),
+        };
+        // Prioritize the reader's active translation first.
+        if let Some(pref) = preferred_translation
+            && let Some(pos) = ids.iter().position(|id| id == pref)
+        {
+            let first = ids.remove(pos);
+            ids.insert(0, first);
+        }
+        let mut hits = Vec::new();
+        for id in ids {
+            let Ok(Some(complete)) = self.0.get::<TranslationComplete>(&id).await else {
+                continue;
+            };
+            for book in &complete.books {
+                for ch in &book.chapters {
+                    for item in &ch.chapter.content {
+                        if let bible_api::ChapterContent::Verse { number, content } = item {
+                            let text = bible_api::verse_to_plain_text(content);
+                            if text.to_lowercase().contains(&query_lower) {
+                                hits.push(OfflineBibleSearchHit {
+                                    translation: complete.translation.id.clone(),
+                                    book: book.id.clone(),
+                                    book_name: book.common_name.clone(),
+                                    chapter: ch.chapter.number,
+                                    verse: *number,
+                                    text,
+                                });
+                                if hits.len() >= limit {
+                                    return hits;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+
+/// A full-text search hit from an offline-downloaded Bible translation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfflineBibleSearchHit {
+    pub translation: String,
+    pub book: String,
+    pub book_name: String,
+    pub chapter: u32,
+    pub verse: u32,
+    pub text: String,
 }
 
 /// The Quran's editions that are stored for offline reading.
@@ -276,6 +341,65 @@ impl QuranOffline {
     pub async fn downloaded(&self) -> Result<Vec<String>, String> {
         self.0.ids().await
     }
+
+    /// Full-text search across every offline-downloaded Quran edition.
+    pub async fn search_downloaded(
+        &self,
+        query: &str,
+        preferred_edition: Option<&str>,
+        limit: usize,
+    ) -> Vec<OfflineQuranSearchHit> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 2 || limit == 0 {
+            return Vec::new();
+        }
+        let query_lower = trimmed.to_lowercase();
+        let mut ids = match self.downloaded().await {
+            Ok(ids) => ids,
+            Err(_) => return Vec::new(),
+        };
+        if let Some(pref) = preferred_edition
+            && let Some(pos) = ids.iter().position(|id| id == pref)
+        {
+            let first = ids.remove(pos);
+            ids.insert(0, first);
+        }
+        let mut hits = Vec::new();
+        for id in ids {
+            let Ok(Some(complete)) = self.0.get::<CompleteQuranData>(&id).await else {
+                continue;
+            };
+            for surah in &complete.surahs {
+                for ayah in &surah.ayahs {
+                    if ayah.text.to_lowercase().contains(&query_lower) {
+                        hits.push(OfflineQuranSearchHit {
+                            surah: surah.number,
+                            surah_name: surah.english_name.clone(),
+                            ayah: ayah.number,
+                            ayah_in_surah: ayah.number_in_surah,
+                            text: ayah.text.clone(),
+                            edition: complete.edition.identifier.clone(),
+                        });
+                        if hits.len() >= limit {
+                            return hits;
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+
+/// A full-text search hit from an offline-downloaded Quran edition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfflineQuranSearchHit {
+    pub surah: u32,
+    pub surah_name: String,
+    pub ayah: u32,
+    pub ayah_in_surah: u32,
+    pub text: String,
+    pub edition: String,
 }
 
 #[cfg(all(test, feature = "native"))]

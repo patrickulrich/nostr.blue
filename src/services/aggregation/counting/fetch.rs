@@ -1,5 +1,5 @@
 use super::super::*;
-use super::zap_verify::{prime_zap_recipient_keys, verified_zap, LNURL_KEY_PRIME_BUDGET};
+use super::zap_verify::LNURL_KEY_PRIME_BUDGET;
 use super::{
     INTERACTION_EVENT_BATCH_SIZE, MAX_RELAY_LIMIT, ZAP_MAX_PAGES, ZAP_MAX_TOTAL, ZAP_PAGE_LIMIT,
 };
@@ -275,11 +275,15 @@ pub(super) async fn fetch_zap_receipt_counts(
 ) -> Result<InteractionCounts, String> {
     let client = get_client().ok_or("Client not initialized")?;
     let (zap_page_limit, zap_max_pages, zap_max_total) = zap_backfill_limits();
-    // 3c-8: zap receipts for a popular note reach the thousands — the
-    // targeted fetch matters most here (2500-event cap × the fan-out
-    // multiplier otherwise).
-    let anchor_authors =
-        resolve_anchor_authors(&client, std::slice::from_ref(event_id)).await;
+    // 3c-8: resolve anchor author + NIP-57 zap split recipients once from DB/cache
+    // so the fetch targets author-covering relays AND receipt verification binds
+    // strictly to this note's legitimate recipients.
+    let anchor_recipients =
+        resolve_anchor_recipients(&client, std::slice::from_ref(event_id)).await;
+    let anchor_authors: Vec<nostr::key::PublicKey> = anchor_recipients
+        .values()
+        .filter_map(|pks| pks.first().copied())
+        .collect();
     let events = fetch_paginated_interaction_events(
         &client,
         &[*event_id],
@@ -292,7 +296,12 @@ pub(super) async fn fetch_zap_receipt_counts(
         None,
     )
     .await?;
-    prime_zap_recipient_keys(&events).await;
+    let allowed: &[nostr::key::PublicKey] = anchor_recipients
+        .get(&event_id.to_hex())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let allowed_set: HashSet<nostr::key::PublicKey> = allowed.iter().copied().collect();
+    prime_zap_recipient_keys_filtered(&events, Some(&allowed_set)).await;
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()
@@ -300,9 +309,9 @@ pub(super) async fn fetch_zap_receipt_counts(
     let mut counts = InteractionCounts::default();
 
     for event in events {
-        // Only receipts whose zap request references this note count.
-        // Only receipts whose zap request references this note count.
-        if let Some(zap) = verified_zap(&event, Some(event_id)) {
+        // Only receipts whose zap request references this note AND one of its
+        // legitimate recipients (author or NIP-57 zap split) count.
+        if let Some(zap) = verified_zap_for_recipients(&event, Some(event_id), allowed) {
             counts.zaps += 1;
             counts.zap_amount_sats += zap.amount_sats();
             if current_user_pk == zap.sender {
@@ -314,39 +323,41 @@ pub(super) async fn fetch_zap_receipt_counts(
     Ok(counts)
 }
 
-/// Resolve the authors of the anchor events with one database query so
-/// the count backfill can target author-covering relays (3c-8). Feed
-/// anchors are saved by the SDK on receipt, so hits are the norm;
-/// misses simply drop out of the coverage ranking, and an empty result
-/// falls back to the broadcast fetch inside
-/// [`fetch_events_from_author_coverage_relays_with_client`].
-pub(super) async fn resolve_anchor_authors(
+/// Resolve allowed NIP-57 zap recipients (`{ author } ∪ zap splits`) for each
+/// anchor event in `ids` via one database query plus `event_cache::get_note`
+/// fallback. The first element of each `Vec` is always the anchor's author.
+pub(super) async fn resolve_anchor_recipients(
     client: &std::sync::Arc<Client>,
     ids: &[EventId],
-) -> Vec<nostr::key::PublicKey> {
+) -> HashMap<String, Vec<nostr::key::PublicKey>> {
+    let mut map: HashMap<String, Vec<nostr::key::PublicKey>> = HashMap::new();
     if ids.is_empty() {
-        return Vec::new();
+        return map;
     }
     let filter = Filter::new().ids(ids.to_vec());
     match client.database().query(filter).await {
         Ok(events) => {
-            let mut seen = HashSet::new();
-            let authors: Vec<nostr::key::PublicKey> = events
-                .into_iter()
-                .map(|event| event.pubkey)
-                .filter(|pk| seen.insert(*pk))
-                .collect();
-            log::debug!(
-                "Count backfill: resolved {} anchor authors from DB for {} anchors",
-                authors.len(),
-                ids.len()
-            );
-            authors
+            for event in events {
+                map.insert(event.id.to_hex(), allowed_zap_recipients(&event));
+            }
         }
         Err(e) => {
-            log::warn!("Count backfill: anchor author lookup failed: {}", e);
-            Vec::new()
+            log::warn!("Count backfill: anchor recipient lookup failed: {}", e);
         }
     }
+    for id in ids {
+        let hex = id.to_hex();
+        if !map.contains_key(&hex)
+            && let Some(note) = crate::stores::event_cache::get_note(id)
+        {
+            map.insert(hex, allowed_zap_recipients(&note.event));
+        }
+    }
+    log::debug!(
+        "Count backfill: resolved {} anchor recipient sets for {} anchors",
+        map.len(),
+        ids.len()
+    );
+    map
 }
 

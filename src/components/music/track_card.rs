@@ -187,15 +187,19 @@ fn artist_route(track: &MusicTrack) -> Option<Route> {
         #[cfg(feature = "scripture")]
         TrackSource::Bible {
             translation, book, chapter, ..
-        } => Some(Route::BibleChapter {
+        } => Some(Route::FaithBibleChapter {
             translation: translation.clone(),
             book: book.clone(),
             chapter: *chapter,
+            verse: None,
         }),
         #[cfg(not(feature = "scripture"))]
         TrackSource::Bible { .. } => None,
         #[cfg(feature = "scripture")]
-        TrackSource::Quran { surah, .. } => Some(Route::QuranSurah { surah: *surah }),
+        TrackSource::Quran { surah, .. } => Some(Route::FaithQuranSurah {
+            surah: *surah,
+            ayah: None,
+        }),
         #[cfg(not(feature = "scripture"))]
         TrackSource::Quran { .. } => None,
     }

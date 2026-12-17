@@ -69,34 +69,52 @@ pub fn get_cart_count() -> usize {
         .sum()
 }
 
+/// Calculate the exact satoshi total for a single cart item, including quantity
+/// and selected shipping cost. Fails closed if currency conversion (`to_sats()`)
+/// is unavailable (e.g. unloaded FX rate or unsupported currency) or overflows.
+pub fn calculate_item_total_sats(item: &CartItem) -> std::result::Result<u64, String> {
+    let unit_sats = item.product.price.to_sats().ok_or_else(|| {
+        format!(
+            "Unable to convert price {} {} to sats for '{}'",
+            item.product.price.amount, item.product.price.currency, item.product.title
+        )
+    })?;
+    let mut item_total = unit_sats
+        .checked_mul(item.quantity as u64)
+        .ok_or_else(|| format!("Price overflow for '{}'", item.product.title))?;
+    if let Some(shipping_naddr) = &item.selected_shipping {
+        let shipping = get_cached_shipping(shipping_naddr).ok_or_else(|| {
+            format!(
+                "Selected shipping option not loaded for '{}'",
+                item.product.title
+            )
+        })?;
+        let shipping_sats = shipping.to_sats().ok_or_else(|| {
+            format!(
+                "Unable to convert shipping {} {} to sats for '{}'",
+                shipping.base_price, shipping.currency, shipping.title
+            )
+        })?;
+        item_total = item_total
+            .checked_add(shipping_sats)
+            .ok_or_else(|| format!("Shipping total overflow for '{}'", item.product.title))?;
+    }
+    Ok(item_total)
+}
+
 /// Recalculate cart total (internal helper)
 pub(super) fn recalculate_cart_total() {
     let items = CART_ITEMS.read();
     let mut total: u64 = 0;
     for item in items.iter() {
-        if let Some(sats) = item.product.price.to_sats() {
-            total += sats * item.quantity as u64;
-        } else {
-            log::warn!(
-                "Unable to convert {} {} to sats for product {}",
-                item.product.price.amount,
-                item.product.price.currency,
-                item.product.title
-            );
-        }
-        if let Some(shipping_naddr) = &item.selected_shipping
-            && let Some(shipping) = get_cached_shipping(shipping_naddr) {
-                if let Some(shipping_sats) = shipping.to_sats() {
-                    total += shipping_sats;
-                } else {
-                    log::warn!(
-                        "Unable to convert shipping cost {} {} to sats for {}",
-                        shipping.base_price,
-                        shipping.currency,
-                        shipping.title
-                    );
-                }
+        match calculate_item_total_sats(item) {
+            Ok(item_sats) => {
+                total = total.saturating_add(item_sats);
             }
+            Err(e) => {
+                log::warn!("{}", e);
+            }
+        }
     }
     *CART_TOTAL_SATS.write() = total;
 }

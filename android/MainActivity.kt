@@ -14,9 +14,13 @@ import android.os.Bundle
 import android.util.Log
 import android.util.Base64InputStream
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -127,6 +131,7 @@ class MainActivity : WryActivity() {
                             pendingOperationEvent = null
                             pendingOperationPackage = null
                             pendingOperationRejected = null
+                            pendingOperationNonce = null
                             intentError = "Signer operation returned mismatched package"
                             Log.e(
                                 TAG,
@@ -205,10 +210,12 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
                     intentError = errorMsg
                 }
             } finally {
                 activeSignerRequest = null
+                launchedOperationNonce = null
                 intentInFlight = false
             }
         }
@@ -268,6 +275,17 @@ class MainActivity : WryActivity() {
         }
     }
 
+    // Google Drive OAuth consent resolution launcher - registered before STARTED
+    private val driveAuthLauncher: ActivityResultLauncher<IntentSenderRequest> =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            val deferred = synchronized(lock) {
+                val current = pendingDriveAuthDeferred
+                pendingDriveAuthDeferred = null
+                current
+            }
+            deferred?.complete(result)
+        }
+
     // Note: `instance` can be briefly null during Activity recreation (e.g., config
     // changes). Callers like launchGetPublicKey() return "no_instance" so Rust callers
     // should retry or handle gracefully.
@@ -324,12 +342,21 @@ class MainActivity : WryActivity() {
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            notifyTrimMemory(level)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
     override fun onDestroy() {
         unregisterNetworkCallback()
         synchronized(lock) {
             if (instance === this) {
                 instance = null
             }
+            pendingDriveAuthDeferred?.cancel()
+            pendingDriveAuthDeferred = null
         }
         try {
             unregisterReceiver(pipReceiver)
@@ -509,6 +536,9 @@ class MainActivity : WryActivity() {
 
         @JvmStatic
         external fun notifyNotificationRoute(route: String)
+
+        @JvmStatic
+        external fun notifyTrimMemory(level: Int)
 
         private var pendingNotificationRoute: String? = null
 
@@ -692,8 +722,12 @@ class MainActivity : WryActivity() {
                 }
 
                 activity.runOnUiThread {
-                    val chooser = Intent.createChooser(intent, "Open payment")
-                    activity.startActivity(chooser)
+                    try {
+                        val chooser = Intent.createChooser(intent, "Open payment")
+                        activity.startActivity(chooser)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "openUri UI launch failed for $uri", e)
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -732,8 +766,12 @@ class MainActivity : WryActivity() {
                 }
 
                 activity.runOnUiThread {
-                    val chooser = Intent.createChooser(intent, "Open Lightning payment")
-                    activity.startActivity(chooser)
+                    try {
+                        val chooser = Intent.createChooser(intent, "Open Lightning payment")
+                        activity.startActivity(chooser)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "openLightningUri UI launch failed for $uri", e)
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1155,6 +1193,8 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = null
                     intentError = null
                     launchedSignerPackage = null
                 }
@@ -1166,7 +1206,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching get_public_key Intent")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchGetPublicKey UI launch failed", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1221,7 +1271,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching package-scoped get_public_key Intent for $signerPackage")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchGetPublicKeyForPackage UI launch failed for $signerPackage", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1264,7 +1324,8 @@ class MainActivity : WryActivity() {
                     pendingOperationPackage = null
                     pendingOperationRejected = null
                     pendingOperationNonce = null
-                    launchedOperationNonce = null
+                    launchedOperationNonce = extras["nb_nonce"]?.takeIf { it.isNotEmpty() }
+                        ?: extras["id"]?.takeIf { it.isNotEmpty() }
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1280,7 +1341,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching signer operation request=$requestType for $signerPackage")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchSignerOperationIntent UI launch failed for $requestType/$signerPackage", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1288,6 +1359,7 @@ class MainActivity : WryActivity() {
                 synchronized(lock) {
                     intentInFlight = false
                     activeSignerRequest = null
+                    launchedOperationNonce = null
                     intentError = e.message ?: "Unknown error"
                 }
                 "error:${e.message}"
@@ -1639,6 +1711,34 @@ class MainActivity : WryActivity() {
             Log.d(TAG, "Cleared pending Intent state")
         }
 
+        private fun locationChooser(context: Context, intent: Intent, title: String): String {
+            return try {
+                if (intent.resolveActivity(context.packageManager) == null) return "error:no_handler"
+                context.startActivity(Intent.createChooser(intent, title).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                "launched"
+            } catch (_: Exception) {
+                "error:unavailable"
+            }
+        }
+
+        @JvmStatic
+        fun openGeoUri(context: Context, uri: String): String {
+            val target = Uri.parse(uri)
+            if (target.scheme != "geo") return "error:invalid"
+            return locationChooser(context, Intent(Intent.ACTION_VIEW, target), "Open in GPS")
+        }
+
+        @JvmStatic
+        fun shareLocationText(context: Context, title: String, text: String): String {
+            return locationChooser(context, Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                putExtra(Intent.EXTRA_TEXT, text)
+            }, "Share location")
+        }
+
         /**
          * Download file by writing to cache and triggering Share Intent.
          *
@@ -1800,7 +1900,15 @@ class MainActivity : WryActivity() {
 
                 // Launch file picker with common file types
                 activity.runOnUiThread {
-                    activity.filePickerLauncher.launch(arrayOf("*/*"))
+                    try {
+                        activity.filePickerLauncher.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        Log.e(TAG, "pickFile UI launch failed", e)
+                        synchronized(lock) {
+                            filePickInFlight = false
+                            filePickError = e.message ?: "Failed to launch file picker"
+                        }
+                    }
                 }
                 "picking"
             } catch (e: Exception) {
@@ -1837,7 +1945,15 @@ class MainActivity : WryActivity() {
                 }
 
                 activity.runOnUiThread {
-                    activity.imagePickerLauncher.launch("image/*")
+                    try {
+                        activity.imagePickerLauncher.launch("image/*")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "pickImage UI launch failed", e)
+                        synchronized(lock) {
+                            filePickInFlight = false
+                            filePickError = e.message ?: "Failed to launch image picker"
+                        }
+                    }
                 }
                 "picking"
             } catch (e: Exception) {
@@ -2009,44 +2125,196 @@ class MainActivity : WryActivity() {
         private const val NEST_NOTIFICATION_ID = 4102
 
         @Volatile
-        private var driveHttpClient: okhttp3.OkHttpClient = buildDriveHttpClient(null)
+        private var pendingDriveAuthDeferred: CompletableDeferred<ActivityResult>? = null
 
-        private fun buildDriveHttpClient(proxy: java.net.Proxy?): okhttp3.OkHttpClient {
-            val builder = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            if (proxy != null) {
-                builder.proxy(proxy)
+        @Volatile
+        private var driveHttpClient: okhttp3.OkHttpClient = buildDriveHttpClientForSpec(null)
+
+        @JvmStatic
+        fun getMediaHttpClient(): okhttp3.OkHttpClient = driveHttpClient
+
+        private class Socks5hSocket(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+            private val onionOnly: Boolean
+        ) : java.net.Socket() {
+            override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                val target = endpoint as? java.net.InetSocketAddress
+                    ?: throw IOException("Unsupported socket endpoint: $endpoint")
+                val targetHost = target.hostString
+                if (onionOnly && !targetHost.endsWith(".onion", ignoreCase = true)) {
+                    super.connect(target, timeout)
+                    return
+                }
+                val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                if (hostBytes.isEmpty() || hostBytes.size > 255) {
+                    throw IOException("Invalid SOCKS5h target host length: ${hostBytes.size}")
+                }
+                val targetPort = target.port
+                super.connect(java.net.InetSocketAddress(proxyHost, proxyPort), timeout)
+                val handshakeTimeout = if (timeout > 0) timeout else 15_000
+                soTimeout = handshakeTimeout
+                try {
+                    val out = getOutputStream()
+                    val inp = java.io.DataInputStream(getInputStream())
+                    // RFC 1928 method negotiation: VER=5, NMETHODS=1, NO AUTH(0x00)
+                    out.write(byteArrayOf(0x05, 0x01, 0x00))
+                    out.flush()
+                    val ver = inp.readUnsignedByte()
+                    val method = inp.readUnsignedByte()
+                    if (ver != 0x05 || method != 0x00) {
+                        throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                    }
+                    // RFC 1928 CONNECT request with ATYP=0x03 (DOMAINNAME) so DNS resolves at proxy
+                    val req = ByteArray(7 + hostBytes.size)
+                    req[0] = 0x05
+                    req[1] = 0x01 // CONNECT
+                    req[2] = 0x00 // RSV
+                    req[3] = 0x03 // DOMAINNAME
+                    req[4] = hostBytes.size.toByte()
+                    System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+                    req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
+                    req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                    out.write(req)
+                    out.flush()
+                    val repVer = inp.readUnsignedByte()
+                    val repCode = inp.readUnsignedByte()
+                    inp.readUnsignedByte() // RSV
+                    val atyp = inp.readUnsignedByte()
+                    if (repVer != 0x05 || repCode != 0x00) {
+                        throw IOException("SOCKS5h connect failed: ver=$repVer rep=$repCode")
+                    }
+                    val drainLen = when (atyp) {
+                        0x01 -> 4 + 2
+                        0x04 -> 16 + 2
+                        0x03 -> inp.readUnsignedByte() + 2
+                        else -> throw IOException("SOCKS5h unknown ATYP=$atyp")
+                    }
+                    inp.readFully(ByteArray(drainLen))
+                } finally {
+                    soTimeout = 0
+                }
             }
-            return builder.build()
         }
 
-        private fun parseJavaProxy(spec: String?): java.net.Proxy? {
-            val trimmed = spec?.trim().orEmpty()
-            if (trimmed.isEmpty() || trimmed.startsWith("onion://")) {
-                return null
+        private class Socks5hSocketFactory(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+            private val onionOnly: Boolean
+        ) : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly)
+
+            override fun createSocket(host: String, port: Int): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly).apply {
+                    connect(java.net.InetSocketAddress.createUnresolved(host, port), 15_000)
+                }
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: java.net.InetAddress,
+                localPort: Int
+            ): java.net.Socket = createSocket(host, port)
+
+            override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly).apply {
+                    connect(java.net.InetSocketAddress(host, port), 15_000)
+                }
+
+            override fun createSocket(
+                address: java.net.InetAddress,
+                port: Int,
+                localAddress: java.net.InetAddress,
+                localPort: Int
+            ): java.net.Socket = createSocket(address, port)
+        }
+
+        private class RemoteOnlyDns(private val onionOnly: Boolean) : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                if (onionOnly && !hostname.endsWith(".onion", ignoreCase = true)) {
+                    return okhttp3.Dns.SYSTEM.lookup(hostname)
+                }
+                return listOf(java.net.InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
             }
-            val (proxyType, hostPort) = when {
-                trimmed.startsWith("http://") -> java.net.Proxy.Type.HTTP to trimmed.removePrefix("http://")
-                trimmed.startsWith("socks5h://") -> java.net.Proxy.Type.SOCKS to trimmed.removePrefix("socks5h://")
-                trimmed.startsWith("socks5://") -> java.net.Proxy.Type.SOCKS to trimmed.removePrefix("socks5://")
-                else -> java.net.Proxy.Type.SOCKS to trimmed
-            }
+        }
+
+        private fun parseHostPort(hostPort: String): Pair<String, Int>? {
             val clean = hostPort.trimEnd('/')
             val colon = clean.lastIndexOf(':')
             if (colon <= 0) return null
             val host = clean.substring(0, colon).trim('[', ']')
             val port = clean.substring(colon + 1).toIntOrNull() ?: return null
             if (port !in 1..65535 || host.isEmpty()) return null
-            return java.net.Proxy(proxyType, java.net.InetSocketAddress.createUnresolved(host, port))
+            return host to port
+        }
+
+        private fun buildDriveHttpClientForSpec(spec: String?): okhttp3.OkHttpClient {
+            val builder = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val trimmed = spec?.trim().orEmpty()
+            if (trimmed.isEmpty()) {
+                return builder.build()
+            }
+            return when {
+                trimmed.startsWith("http://") -> {
+                    val parsed = parseHostPort(trimmed.removePrefix("http://"))
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid HTTP proxy configuration")
+                    } else {
+                        builder.proxy(
+                            java.net.Proxy(
+                                java.net.Proxy.Type.HTTP,
+                                java.net.InetSocketAddress.createUnresolved(parsed.first, parsed.second)
+                            )
+                        ).build()
+                    }
+                }
+                trimmed.startsWith("onion://") -> {
+                    val parsed = parseHostPort(trimmed.removePrefix("onion://"))
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid onion proxy configuration")
+                    } else {
+                        builder
+                            .proxy(java.net.Proxy.NO_PROXY)
+                            .socketFactory(Socks5hSocketFactory(parsed.first, parsed.second, onionOnly = true))
+                            .dns(RemoteOnlyDns(onionOnly = true))
+                            .build()
+                    }
+                }
+                trimmed.startsWith("socks5h://") || trimmed.startsWith("socks5://") || !trimmed.contains("://") -> {
+                    val raw = trimmed
+                        .removePrefix("socks5h://")
+                        .removePrefix("socks5://")
+                    val parsed = parseHostPort(raw)
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid SOCKS5h proxy configuration")
+                    } else {
+                        builder
+                            .proxy(java.net.Proxy.NO_PROXY)
+                            .socketFactory(Socks5hSocketFactory(parsed.first, parsed.second, onionOnly = false))
+                            .dns(RemoteOnlyDns(onionOnly = false))
+                            .build()
+                    }
+                }
+                else -> buildFailClosedClient("Unsupported proxy scheme in configuration")
+            }
+        }
+
+        private fun buildFailClosedClient(reason: String): okhttp3.OkHttpClient {
+            Log.e(TAG, "Proxy configuration error (failing closed): $reason")
+            return okhttp3.OkHttpClient.Builder()
+                .addInterceptor { throw IOException("$reason — failing closed to protect privacy") }
+                .build()
         }
 
         @JvmStatic
         fun setOkHttpProxy(spec: String?) {
-            val proxy = parseJavaProxy(spec)
-            driveHttpClient = buildDriveHttpClient(proxy)
-            WavlakeClient.setProxy(proxy)
+            val client = buildDriveHttpClientForSpec(spec)
+            driveHttpClient = client
+            WavlakeClient.setClient(client)
         }
 
         private fun jsonError(msg: String?): String =
@@ -2108,13 +2376,13 @@ class MainActivity : WryActivity() {
                         .createFrom(credential.data)
                     val idToken = parsed.idToken
 
-                    // Verify ID token signature, audience, and subject via Google's tokeninfo endpoint.
-                    val encodedToken = java.net.URLEncoder.encode(idToken, "UTF-8")
+                    // Verify ID token signature, audience, and subject via POST so the token
+                    // never appears in URLs, proxy logs, or server access logs.
                     val verifyReq = okhttp3.Request.Builder()
-                        .url("$GOOGLE_TOKENINFO_URL?id_token=$encodedToken")
-                        .get()
+                        .url(GOOGLE_TOKENINFO_URL)
+                        .post(okhttp3.FormBody.Builder().add("id_token", idToken).build())
                         .build()
-                    val sub = driveHttpClient.newCall(verifyReq).execute().use { verifyResp ->
+                    val (sub, verifiedEmail) = driveHttpClient.newCall(verifyReq).execute().use { verifyResp ->
                         if (!verifyResp.isSuccessful) {
                             return@withContext jsonError("Google ID token verification failed: ${verifyResp.code}")
                         }
@@ -2129,19 +2397,58 @@ class MainActivity : WryActivity() {
                         if (verifiedSub.isBlank()) {
                             return@withContext jsonError("Google ID token missing subject")
                         }
-                        verifiedSub
+                        val email = infoJson.optString("email", "").ifBlank { parsed.id }
+                        verifiedSub to email
                     }
 
-                    // Step 2: Get Drive access token via AuthorizationClient
+                    // Step 2: Get Drive access token via AuthorizationClient bound to the signed-in account
                     val authClient = com.google.android.gms.auth.api.identity.Identity
                         .getAuthorizationClient(activity)
-                    val authRequest = com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder()
+                    val authRequestBuilder = com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder()
                         .setRequestedScopes(listOf(com.google.android.gms.common.api.Scope(DRIVE_APPDATA_SCOPE)))
-                        .build()
+                    if (verifiedEmail.isNotBlank()) {
+                        authRequestBuilder.setAccount(android.accounts.Account(verifiedEmail, "com.google"))
+                    }
+                    val authRequest = authRequestBuilder.build()
 
                     val authResult = com.google.android.gms.tasks.Tasks.await(authClient.authorize(authRequest))
-                    val accessToken = authResult.accessToken
-                        ?: return@withContext jsonError("No access token returned")
+                    val accessToken = if (authResult.hasResolution()) {
+                        val intentSender = authResult.pendingIntent?.intentSender
+                            ?: return@withContext jsonError("Google Drive consent required but no resolution intent provided")
+                        val deferred = CompletableDeferred<ActivityResult>()
+                        synchronized(lock) {
+                            if (pendingDriveAuthDeferred != null) {
+                                return@withContext jsonError("Google Drive authorization already in progress")
+                            }
+                            pendingDriveAuthDeferred = deferred
+                        }
+                        try {
+                            activity.runOnUiThread {
+                                try {
+                                    activity.driveAuthLauncher.launch(
+                                        IntentSenderRequest.Builder(intentSender).build()
+                                    )
+                                } catch (e: Exception) {
+                                    deferred.completeExceptionally(e)
+                                }
+                            }
+                            val consentResult = withTimeout(120_000L) { deferred.await() }
+                            if (consentResult.resultCode != Activity.RESULT_OK || consentResult.data == null) {
+                                return@withContext jsonError("Google Drive authorization was cancelled")
+                            }
+                            authClient.getAuthorizationResultFromIntent(consentResult.data).accessToken
+                                ?: return@withContext jsonError("No access token returned after authorization")
+                        } finally {
+                            synchronized(lock) {
+                                if (pendingDriveAuthDeferred === deferred) {
+                                    pendingDriveAuthDeferred = null
+                                }
+                            }
+                        }
+                    } else {
+                        authResult.accessToken
+                            ?: return@withContext jsonError("No access token returned")
+                    }
 
                     org.json.JSONObject()
                         .put("sub", sub)

@@ -48,17 +48,37 @@ impl<T> PendingSave<T> {
     }
 }
 
-/// A save queue. A plain `std::sync::Mutex` (not tokio's) because every
-/// critical section is a handful of field writes with no `.await`, and the
-/// [`InFlightGuard`] has to reset the flag synchronously from `Drop`. The
-/// reference is `'static` because each queue is a module-level static.
-pub(crate) type Queue<T> = &'static Mutex<PendingSave<T>>;
+/// A save queue pairing its synchronous state mutex with an async drain lock
+/// so `debounce_and_publish`, `publish_now_with`, and `flush_slot` cannot
+/// race on concurrent seal/publish calls for the same preference slot.
+pub(crate) struct SaveQueue<T> {
+    state: Mutex<PendingSave<T>>,
+    drain_lock: tokio::sync::Mutex<()>,
+}
 
-/// Lock a queue, recovering from poisoning: the critical sections are tiny
-/// field writes whose invariants are trivially intact, and a poisoned queue
-/// would otherwise wedge every later save for the rest of the process.
+impl<T> SaveQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(PendingSave::new()),
+            drain_lock: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    pub(crate) async fn lock_drain(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.drain_lock.lock().await
+    }
+}
+
+/// A save queue reference. The reference is `'static` because each queue is a
+/// module-level static.
+pub(crate) type Queue<T> = &'static SaveQueue<T>;
+
+/// Lock a queue's synchronous state, recovering from poisoning: the critical
+/// sections are tiny field writes whose invariants are trivially intact, and
+/// a poisoned queue would otherwise wedge every later save for the rest of
+/// the process.
 fn lock<T: 'static>(queue: Queue<T>) -> MutexGuard<'static, PendingSave<T>> {
-    queue.lock().unwrap_or_else(|e| e.into_inner())
+    queue.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// RAII release for a queue's `in_flight` flag.
@@ -194,11 +214,24 @@ pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
 
 // ─── Publish now ────────────────────────────────────────────────────────
 
+/// Re-insert `blob` into `queue.latest` only if no newer snapshot arrived
+/// while the failed publish was in flight.
+fn requeue_if_empty<T: 'static>(queue: Queue<T>, blob: T) {
+    let mut q = lock(queue);
+    let _ = q.latest.get_or_insert(blob);
+}
+
 /// Queue-keyed form of [`publish_now`].
+///
+/// Serializes against `debounce_and_publish` and `flush_slot` via `drain_lock`
+/// and drains until empty so a concurrent edit arriving mid-publish is never
+/// stranded. On failure, re-inserts the failed snapshot via `get_or_insert`
+/// (preserving any newer concurrent edit) only if still in the same session,
+/// and breaks out of the loop instead of retrying indefinitely.
 async fn publish_now_with<T: 'static>(
     queue: Queue<T>,
     blob: T,
-    publish: impl FnOnce(
+    mut publish: impl FnMut(
         &T,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), String>> + '_>,
@@ -207,17 +240,25 @@ async fn publish_now_with<T: 'static>(
     let session_gen = crate::stores::auth_store::session_generation();
     // Whatever was waiting is replaced: `blob` is newer by construction.
     enqueue_in(queue, blob);
-    let Some((blob, _in_flight)) = take_from(queue) else {
-        return Ok(()); // A drain is in flight and took it; that drain publishes it.
-    };
-    let result = publish(&blob).await;
-    if result.is_err() && crate::stores::auth_store::session_current(session_gen) {
-        // Keep it for the next flush (route leave, logout) ONLY while still in
-        // the same account session — never re-enqueue Account A's secrets after
-        // logout/account switch!
-        enqueue_in(queue, blob);
+    let _drain = queue.lock_drain().await;
+    let mut last_result = Ok(());
+    while let Some((next_blob, _in_flight)) = take_from(queue) {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Session changed before publishing preference blob".to_string());
+        }
+        let result = publish(&next_blob).await;
+        if result.is_err() {
+            if crate::stores::auth_store::session_current(session_gen) {
+                // Keep it for the next flush (route leave, logout) ONLY while
+                // still in the same account session — and never overwrite a
+                // newer snapshot that arrived concurrently.
+                requeue_if_empty(queue, next_blob);
+            }
+            return result;
+        }
+        last_result = result;
     }
-    result
+    last_result
 }
 
 /// Publish a blob now instead of waiting out the debounce — for a change
@@ -239,6 +280,7 @@ pub async fn publish_now<B: PrefsBlob>(blob: B) -> Result<(), String> {
 /// report them to.
 pub async fn flush_slot<B: PrefsBlob>() {
     let session_gen = crate::stores::auth_store::session_generation();
+    let _drain = B::queue().lock_drain().await;
     while let Some((blob, _in_flight)) = take::<B>() {
         if !crate::stores::auth_store::session_current(session_gen) {
             break;
@@ -264,7 +306,7 @@ mod tests {
     /// A fresh queue per test: leaked, so the `&'static` the mechanics take
     /// is real and no two tests share a queue.
     fn fresh_queue() -> Queue<u32> {
-        Box::leak(Box::new(Mutex::new(PendingSave::new())))
+        Box::leak(Box::new(SaveQueue::new()))
     }
 
     fn in_flight(queue: Queue<u32>) -> bool {
@@ -417,5 +459,44 @@ mod tests {
         assert_eq!(blob, 2);
         drop(guard);
         assert!(take_from(q).is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_now_drains_concurrent_edit_and_preserves_newer_on_error() {
+        let q = fresh_queue();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let result = publish_now_with(q, 1, move |blob| {
+            let val = *blob;
+            let seen_c = seen_c.clone();
+            Box::pin(async move {
+                seen_c.lock().unwrap().push(val);
+                if val == 1 {
+                    // Simulate a newer edit landing mid-publish.
+                    enqueue_in(q, 2);
+                }
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+        assert_eq!(pending(q), None);
+
+        // On publish error, a newer edit that arrived mid-publish must NOT be
+        // clobbered by the failed older snapshot, and the loop must stop.
+        let err = publish_now_with(q, 10, move |blob| {
+            let val = *blob;
+            Box::pin(async move {
+                if val == 10 {
+                    enqueue_in(q, 11);
+                }
+                Err("transient error".to_string())
+            })
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(pending(q), Some(11));
+        assert!(!in_flight(q));
     }
 }

@@ -32,13 +32,13 @@ pub async fn send_group_reaction(
         .await
         .map_err(|e| format!("Failed to sign reaction: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     Ok(event_id)
 }
 
@@ -75,13 +75,13 @@ pub async fn send_group_message(
         .map_err(|e| format!("Failed to sign message: {}", e))?;
     let event_id = event.id.to_hex();
     super::track_previous_event(relay_url, group_id, &event_id);
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Group message sent: {}", event_id);
     Ok(event_id)
 }
@@ -107,13 +107,13 @@ pub async fn join_group(
         .await
         .map_err(|e| format!("Failed to sign join request: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     cache_membership(relay_url, group_id, GroupMembershipStatus::Pending);
     log::info!("Join request sent for group {}", group_id);
     Ok(event_id)
@@ -134,13 +134,13 @@ pub async fn leave_group(
         .await
         .map_err(|e| format!("Failed to sign leave request: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     {
         let mut members = GROUP_MEMBERS_CACHE
             .lock()
@@ -179,13 +179,13 @@ pub async fn add_user_to_group(
         .await
         .map_err(|e| format!("Failed to sign add user: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Added user {} to group {}", truncate_pubkey(pubkey), group_id);
     Ok(event_id)
 }
@@ -211,13 +211,13 @@ pub async fn remove_user_from_group(
         .await
         .map_err(|e| format!("Failed to sign remove user: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!(
         "Removed user {} from group {}",
         truncate_pubkey(pubkey),
@@ -261,13 +261,13 @@ pub async fn edit_group_metadata(
         .await
         .map_err(|e| format!("Failed to sign metadata edit: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     if let Some(mut cached) = get_cached_group(relay_url, group_id) {
         if let Some(n) = name {
             cached.name = Some(n.to_string());
@@ -307,13 +307,13 @@ pub async fn delete_group_event(
         .await
         .map_err(|e| format!("Failed to sign event deletion: {}", e))?;
     let queue_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Deleted event {} in group {}", event_id, group_id);
     Ok(queue_id)
 }
@@ -340,13 +340,13 @@ pub async fn add_permission(
         .await
         .map_err(|e| format!("Failed to sign add permission: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Added permission {} for {} in {}", permission, pubkey, group_id);
     Ok(event_id)
 }
@@ -373,13 +373,13 @@ pub async fn remove_permission(
         .await
         .map_err(|e| format!("Failed to sign remove permission: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Removed permission {} from {} in {}", permission, pubkey, group_id);
     Ok(event_id)
 }
@@ -436,13 +436,13 @@ pub async fn edit_group_status(
         .await
         .map_err(|e| format!("Failed to sign status edit: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Edited status for group {}", group_id);
     Ok(event_id)
 }
@@ -464,13 +464,13 @@ pub async fn delete_group(
         .await
         .map_err(|e| format!("Failed to sign delete group: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Deleted group {}", group_id);
     Ok(event_id)
 }
@@ -499,13 +499,13 @@ pub async fn create_group(
         .await
         .map_err(|e| format!("Failed to sign create group: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Group creation request sent to {} (h={})", relay_url, group_id);
     Ok(event_id)
 }
@@ -533,13 +533,13 @@ pub async fn create_invite(
         .await
         .map_err(|e| format!("Failed to sign invite: {}", e))?;
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
+        vec![relay_url.to_string()],
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Created invite for group {}", group_id);
     Ok(event_id)
 }

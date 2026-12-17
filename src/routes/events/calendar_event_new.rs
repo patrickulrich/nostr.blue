@@ -37,7 +37,7 @@ pub enum EventType {
     DateBased,
 }
 #[component]
-pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
+pub fn CalendarEventNew(edit_naddr: Option<String>,g:Option<String>) -> Element {
     let open = use_signal(|| true);
     let navigator = navigator();
     let mut title = use_signal(String::new);
@@ -48,7 +48,9 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
     let mut start_time = use_signal(|| "09:00".to_string());
     let mut end_date = use_signal(get_today);
     let mut end_time = use_signal(|| "10:00".to_string());
-    let mut location = use_signal(String::new);
+    let initial=g.as_deref().and_then(nostrblue_protocol::places::Bounds::decode).map(|b|b.center());
+    let mut location = use_signal(||initial.map(|p|format!("{:.5}, {:.5}",p.lat,p.lon)).unwrap_or_default());
+    let mut selected_point=use_signal(||initial.map(|p|(location.peek().clone(),p)));
     let mut locations = use_signal(Vec::<String>::new);
     let mut image_url = use_signal(String::new);
     let mut hashtags_input = use_signal(String::new);
@@ -195,7 +197,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         start_time.set(draft.start_time);
                         end_date.set(draft.end_date);
                         end_time.set(draft.end_time);
-                        location.set(draft.location);
+                        if initial.is_none(){location.set(draft.location);}
                         locations.set(draft.locations);
                         image_url.set(draft.image_url);
                         hashtags_input.set(draft.hashtags_input);
@@ -472,6 +474,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
         let start_time_val = start_time.read().clone();
         let end_date_val = end_date.read().clone();
         let end_time_val = end_time.read().clone();
+        let selected=selected_point.peek().clone();
         let locations_val = locations.read().clone();
         let single_location = location.read().clone();
         let image_val = image_url.read().clone();
@@ -498,6 +501,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             if !single_location.trim().is_empty() {
                 all_locations.push(single_location.trim().to_string());
             }
+            let point=selected.filter(|(label,_)|all_locations.contains(label)).map(|(_,p)|p);
             let hashtags: Vec<String> = hashtags_val
                 .split([',', ' ', '#'])
                 .map(|s| s.trim().to_string())
@@ -530,6 +534,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             Some(&image_val)
                         },
                         &all_locations,
+                        point,
                         &hashtags,
                         &participants_val,
                         edit_d_tag_val.as_deref(),
@@ -563,6 +568,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             Some(&image_val)
                         },
                         &all_locations,
+                        point,
                         &hashtags,
                         &participants_val,
                         if timezone_val.is_empty() {
@@ -860,6 +866,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                     for (idx, suggestion) in location_suggestions.read().iter().enumerate() {
                                         {
                                             let display = suggestion.display_name.clone();
+                                            let point=nostrblue_protocol::places::Point::new(suggestion.lat,suggestion.lon);
                                             rsx! {
                                                 button {
                                                     key: "{idx}-{display}",
@@ -868,6 +875,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                                     onclick: {
                                                         let display = display.clone();
                                                         move |_| {
+                                                            selected_point.set(point.map(|p|(display.clone(),p)));
                                                             location.set(display.clone());
                                                             show_location_dropdown.set(false);
                                                             location_suggestions.set(vec![]);

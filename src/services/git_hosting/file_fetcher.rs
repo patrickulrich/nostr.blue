@@ -39,52 +39,73 @@ struct GitHubContentResponse {
     content: Option<String>,
     encoding: Option<String>,
 }
-/// Extract owner and repo from GitHub URL
-fn parse_github_url(url: &str) -> Option<(String, String)> {
-    // Normalize SSH URLs (git@github.com:owner/repo.git) to HTTPS form
-    let url = if url.contains("github.com:") && !url.contains("://") {
-        let after_colon = url.split("github.com:").nth(1)?;
-        let normalized = format!("https://github.com/{}", after_colon);
-        return parse_github_url(&normalized);
+fn is_safe_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('?')
+        && !seg.contains('#')
+        && !seg.contains('@')
+}
+
+fn parse_host_owner_repo(url: &str, allowed_hosts: &[&str]) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    // Normalize SSH `git@host:owner/repo.git` form ONLY for exact allowed hosts.
+    let normalized = if !trimmed.contains("://") {
+        let mut matched = None;
+        for host in allowed_hosts {
+            let prefix = format!("git@{host}:");
+            if let Some(rest) = trimmed.strip_prefix(&prefix) {
+                matched = Some(format!("https://{host}/{}", rest.trim_start_matches('/')));
+                break;
+            }
+        }
+        matched?
     } else {
-        url
+        trimmed.to_string()
     };
-    let url = url.trim_end_matches(".git").trim_end_matches('/');
-    let parts: Vec<&str> = url.split('/').collect();
-    let github_idx = parts.iter().position(|&p| p.contains("github.com"))?;
-    if parts.len() > github_idx + 2 {
-        return Some((
-            parts[github_idx + 1].to_string(),
-            parts[github_idx + 2].to_string(),
-        ));
+    let parsed = url::Url::parse(&normalized).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
     }
-    None
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !allowed_hosts.iter().any(|&h| host == h) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let owner = segments[0];
+    let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+    if !is_safe_repo_segment(owner) || !is_safe_repo_segment(repo) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
 }
-/// Extract owner and repo from GitLab URL
+
+fn encode_repo_path(path: &str) -> String {
+    path.trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Extract owner and repo from GitHub URL (strict host & segment validation)
+fn parse_github_url(url: &str) -> Option<(String, String)> {
+    parse_host_owner_repo(url, &["github.com", "www.github.com"])
+}
+/// Extract owner and repo from GitLab URL (strict host & segment validation)
 fn parse_gitlab_url(url: &str) -> Option<(String, String)> {
-    let url = url.trim_end_matches(".git").trim_end_matches('/');
-    let parts: Vec<&str> = url.split('/').collect();
-    let gitlab_idx = parts.iter().position(|&p| p.contains("gitlab.com"))?;
-    if parts.len() > gitlab_idx + 2 {
-        return Some((
-            parts[gitlab_idx + 1].to_string(),
-            parts[gitlab_idx + 2].to_string(),
-        ));
-    }
-    None
+    parse_host_owner_repo(url, &["gitlab.com", "www.gitlab.com"])
 }
-/// Extract owner and repo from Codeberg URL
+/// Extract owner and repo from Codeberg URL (strict host & segment validation)
 fn parse_codeberg_url(url: &str) -> Option<(String, String)> {
-    let url = url.trim_end_matches(".git").trim_end_matches('/');
-    let parts: Vec<&str> = url.split('/').collect();
-    let codeberg_idx = parts.iter().position(|&p| p.contains("codeberg.org"))?;
-    if parts.len() > codeberg_idx + 2 {
-        return Some((
-            parts[codeberg_idx + 1].to_string(),
-            parts[codeberg_idx + 2].to_string(),
-        ));
-    }
-    None
+    parse_host_owner_repo(url, &["codeberg.org"])
 }
 /// Fetch file content from a repository
 pub async fn fetch_file(
@@ -98,27 +119,22 @@ pub async fn fetch_file(
     };
     for ref_name in refs_to_try {
         for url in &repo.clone {
-            if url.contains("github.com") {
-                if let Some((owner, repo_name)) = parse_github_url(url) {
-                    match fetch_github_file(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            if let Some((owner, repo_name)) = parse_github_url(url) {
+                match fetch_github_file(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
-            } else if url.contains("gitlab.com") {
-                if let Some((owner, repo_name)) = parse_gitlab_url(url) {
-                    match fetch_gitlab_file(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_gitlab_url(url) {
+                match fetch_gitlab_file(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
-            } else if url.contains("codeberg.org")
-                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
-                    match fetch_codeberg_file(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+                match fetch_codeberg_file(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
+            }
         }
     }
     Err("Failed to fetch file from any source".to_string())
@@ -136,27 +152,22 @@ pub async fn fetch_file_bytes(
     };
     for ref_name in refs_to_try {
         for url in &repo.clone {
-            if url.contains("github.com") {
-                if let Some((owner, repo_name)) = parse_github_url(url) {
-                    match fetch_github_file_bytes(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            if let Some((owner, repo_name)) = parse_github_url(url) {
+                match fetch_github_file_bytes(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
-            } else if url.contains("gitlab.com") {
-                if let Some((owner, repo_name)) = parse_gitlab_url(url) {
-                    match fetch_gitlab_file_bytes(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_gitlab_url(url) {
+                match fetch_gitlab_file_bytes(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
-            } else if url.contains("codeberg.org")
-                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
-                    match fetch_codeberg_file_bytes(&owner, &repo_name, path, ref_name).await {
-                        Ok(content) => return Ok(content),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+                match fetch_codeberg_file_bytes(&owner, &repo_name, path, ref_name).await {
+                    Ok(content) => return Ok(content),
+                    Err(_) => continue,
                 }
+            }
         }
     }
     Err("Failed to fetch file bytes from any source".to_string())
@@ -174,27 +185,22 @@ pub async fn fetch_directory(
     };
     for ref_name in refs_to_try {
         for url in &repo.clone {
-            if url.contains("github.com") {
-                if let Some((owner, repo_name)) = parse_github_url(url) {
-                    match fetch_github_tree(&owner, &repo_name, path, ref_name).await {
-                        Ok(entries) => return Ok(entries),
-                        Err(_) => continue,
-                    }
+            if let Some((owner, repo_name)) = parse_github_url(url) {
+                match fetch_github_tree(&owner, &repo_name, path, ref_name).await {
+                    Ok(entries) => return Ok(entries),
+                    Err(_) => continue,
                 }
-            } else if url.contains("gitlab.com") {
-                if let Some((owner, repo_name)) = parse_gitlab_url(url) {
-                    match fetch_gitlab_tree(&owner, &repo_name, path, ref_name).await {
-                        Ok(entries) => return Ok(entries),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_gitlab_url(url) {
+                match fetch_gitlab_tree(&owner, &repo_name, path, ref_name).await {
+                    Ok(entries) => return Ok(entries),
+                    Err(_) => continue,
                 }
-            } else if url.contains("codeberg.org")
-                && let Some((owner, repo_name)) = parse_codeberg_url(url) {
-                    match fetch_codeberg_tree(&owner, &repo_name, path, ref_name).await {
-                        Ok(entries) => return Ok(entries),
-                        Err(_) => continue,
-                    }
+            } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
+                match fetch_codeberg_tree(&owner, &repo_name, path, ref_name).await {
+                    Ok(entries) => return Ok(entries),
+                    Err(_) => continue,
                 }
+            }
         }
     }
     Err("Failed to fetch directory from any source".to_string())
@@ -312,7 +318,7 @@ async fn fetch_gitlab_file(
         "https://gitlab.com/api/v4/projects/{}/repository/files/{}/raw?ref={}",
         urlencoding::encode(&project_id),
         encoded_path,
-        git_ref,
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -338,7 +344,7 @@ async fn fetch_gitlab_tree(
     let url = format!(
         "https://gitlab.com/api/v4/projects/{}/repository/tree?ref={}&path={}",
         urlencoding::encode(&project_id),
-        git_ref,
+        urlencoding::encode(git_ref),
         urlencoding::encode(path),
     );
     let response = http_client()
@@ -382,7 +388,10 @@ async fn fetch_codeberg_file(
 ) -> Result<String, String> {
     let url = format!(
         "https://codeberg.org/api/v1/repos/{}/{}/raw/{}?ref={}",
-        owner, repo, path, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        encode_repo_path(path),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -406,7 +415,10 @@ async fn fetch_github_file_bytes(
 ) -> Result<Vec<u8>, String> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-        owner, repo, path, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        encode_repo_path(path),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -443,7 +455,7 @@ async fn fetch_gitlab_file_bytes(
         "https://gitlab.com/api/v4/projects/{}/repository/files/{}/raw?ref={}",
         urlencoding::encode(&project_id),
         encoded_path,
-        git_ref,
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -468,7 +480,10 @@ async fn fetch_codeberg_file_bytes(
 ) -> Result<Vec<u8>, String> {
     let url = format!(
         "https://codeberg.org/api/v1/repos/{}/{}/raw/{}?ref={}",
-        owner, repo, path, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        encode_repo_path(path),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -493,7 +508,10 @@ async fn fetch_codeberg_tree(
 ) -> Result<Vec<TreeEntry>, String> {
     let url = format!(
         "https://codeberg.org/api/v1/repos/{}/{}/contents/{}?ref={}",
-        owner, repo, path, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        encode_repo_path(path),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -544,13 +562,12 @@ pub async fn fetch_all_file_paths(
     };
     for ref_name in refs_to_try {
         for url in &repo.clone {
-            if url.contains("github.com")
-                && let Some((owner, repo_name)) = parse_github_url(url) {
-                    match fetch_github_all_paths(&owner, &repo_name, ref_name).await {
-                        Ok(paths) => return Ok(paths),
-                        Err(_) => continue,
-                    }
+            if let Some((owner, repo_name)) = parse_github_url(url) {
+                match fetch_github_all_paths(&owner, &repo_name, ref_name).await {
+                    Ok(paths) => return Ok(paths),
+                    Err(_) => continue,
                 }
+            }
         }
     }
     Err("Recursive file listing is only supported for GitHub repositories".to_string())
@@ -564,7 +581,9 @@ async fn fetch_github_all_paths(
 ) -> Result<Vec<String>, String> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
-        owner, repo, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?

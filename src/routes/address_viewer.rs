@@ -162,6 +162,9 @@ pub fn AddressViewer(address: String) -> Element {
         AddressState::Workout { note_id } => {
             rsx! { WorkoutViewer { note_id } }
         }
+        AddressState::Highlight { note_id, event } => {
+            rsx! { HighlightViewer { note_id, prefetched_event: event.map(|e| *e) } }
+        }
         AddressState::ExerciseTemplate { naddr } => {
             rsx! { ExerciseTemplateViewer { naddr } }
         }
@@ -375,6 +378,8 @@ enum AddressState {
     Poll { noteid: String },
     /// NIP-101e workout record (kind 1301).
     Workout { note_id: String },
+    /// NIP-84 highlight (kind 9802).
+    Highlight { note_id: String, event: Option<Box<nostr::event::Event>> },
     /// NIP-101e exercise template (kind 33401).
     ExerciseTemplate { naddr: String },
     LiveStream { note_id: String },
@@ -709,6 +714,10 @@ fn dispatch_by_event_kind(
         }),
         1301 => Ok(AddressState::Workout {
             note_id: id_str.to_string(),
+        }),
+        9802 => Ok(AddressState::Highlight {
+            note_id: id_str.to_string(),
+            event: event.map(Box::new),
         }),
         #[cfg(feature = "code_hosting")]
         1621 => Ok(AddressState::CodeIssue {

@@ -17,13 +17,39 @@ impl GitWorkerManager {
                 if (window.gitWorkerManager && window.gitWorkerManager.ready) {
                     return { success: true };
                 }
+                if (window.__gitWorkerInitPromise) {
+                    return window.__gitWorkerInitPromise;
+                }
 
-                return new Promise((resolveInit, rejectInit) => {
+                window.__gitWorkerInitPromise = new Promise((resolveInit, rejectInit) => {
+                    let settled = false;
+                    const settleResolve = (val) => {
+                        if (!settled) {
+                            settled = true;
+                            resolveInit(val);
+                        }
+                    };
+                    const settleReject = (err) => {
+                        if (!settled) {
+                            settled = true;
+                            window.__gitWorkerInitPromise = null;
+                            rejectInit(err);
+                        }
+                    };
+
                     const timeoutId = setTimeout(() => {
-                        rejectInit(new Error('Git worker initialization timed out after 30s'));
+                        if (window.gitWorkerManager && window.gitWorkerManager.worker) {
+                            try { window.gitWorkerManager.worker.terminate(); } catch (_) {}
+                            window.gitWorkerManager.ready = false;
+                        }
+                        settleReject(new Error('Git worker initialization timed out after 30s'));
                     }, 30000);
 
-                    window.gitWorkerManager = {
+                    if (window.gitWorkerManager && window.gitWorkerManager.worker) {
+                        try { window.gitWorkerManager.worker.terminate(); } catch (_) {}
+                    }
+
+                    const mgr = {
                         worker: new Worker('/git-worker.js', { type: 'module' }),
                         nextId: 0,
                         pending: new Map(),
@@ -37,23 +63,24 @@ impl GitWorkerManager {
                             });
                         }
                     };
+                    window.gitWorkerManager = mgr;
 
-                    window.gitWorkerManager.worker.onmessage = (e) => {
+                    mgr.worker.onmessage = (e) => {
                         const { id, type, result, error } = e.data;
                         if (type === 'ready') {
                             console.log('[GitWorker] Worker ready');
-                            window.gitWorkerManager.ready = true;
+                            mgr.ready = true;
                             clearTimeout(timeoutId);
-                            resolveInit({ success: true });
+                            settleResolve({ success: true });
                             return;
                         }
                         if (type === 'progress') {
                             console.log('[GitWorker] Progress:', e.data);
                             return;
                         }
-                        const handler = window.gitWorkerManager.pending.get(id);
+                        const handler = mgr.pending.get(id);
                         if (handler) {
-                            window.gitWorkerManager.pending.delete(id);
+                            mgr.pending.delete(id);
                             if (type === 'error') {
                                 handler.reject(new Error(error));
                             } else {
@@ -62,12 +89,21 @@ impl GitWorkerManager {
                         }
                     };
 
-                    window.gitWorkerManager.worker.onerror = (e) => {
+                    mgr.worker.onerror = (e) => {
                         console.error('[GitWorker] Worker error:', e);
                         clearTimeout(timeoutId);
-                        rejectInit(new Error('Git worker failed to load: ' + e.message));
+                        mgr.ready = false;
+                        const err = new Error('Git worker error: ' + (e.message || 'crashed'));
+                        for (const handler of mgr.pending.values()) {
+                            handler.reject(err);
+                        }
+                        mgr.pending.clear();
+                        window.__gitWorkerInitPromise = null;
+                        settleReject(err);
                     };
                 });
+
+                return window.__gitWorkerInitPromise;
             })()
         "#;
         let promise =

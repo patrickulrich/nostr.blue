@@ -1,13 +1,12 @@
 //! The comments on an event, as a viewer shows them: fetched once the
 //! event is known, joined live by the ones that arrive, and counted.
 
-use crate::hooks::use_relay_subscription;
-use crate::platform::timestamp::now_secs;
+use crate::hooks::{use_pinned_since, use_relay_subscription, use_stale_guard};
 use crate::services::aggregation::get_counts_with_count_fallback;
 use crate::stores::nostr_client;
 use crate::utils::thread_tree::invalidate_thread_tree_cache;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind, Timestamp};
+use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -62,6 +61,17 @@ pub fn merge_comments(existing: Vec<NostrEvent>, fetched: Vec<NostrEvent>) -> Ve
     merged
 }
 
+/// Whether `event` references `root_id` via a lowercase `e` or uppercase `E` tag.
+fn event_targets_root(event: &NostrEvent, root_id: EventId) -> bool {
+    let target_hex = root_id.to_hex();
+    event.tags.iter().any(|tag| {
+        matches!(tag.kind(), "e" | "E")
+            && tag
+                .content()
+                .is_some_and(|val| val.eq_ignore_ascii_case(&target_hex))
+    })
+}
+
 /// The comments on the event `root` names, once it is known: the kind-1111
 /// comments and the kind-1 replies that name it. They are fetched when
 /// the root becomes known and each time the viewer asks again, and a
@@ -72,14 +82,20 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
     let mut error = use_signal(|| None::<String>);
     let mut loading = use_signal(|| false);
     let mut total = use_signal(|| 0usize);
+    let mut last_root = use_signal(|| None::<EventId>);
+    let stale = use_stale_guard();
 
     let load = use_callback(move |event_id: EventId| {
+        let token = stale.bump();
         spawn(async move {
             if comments.read().is_empty() {
                 loading.set(true);
             }
             error.set(None);
             let counts = get_counts_with_count_fallback(&event_id, Duration::from_secs(10)).await;
+            if stale.is_stale(token) {
+                return;
+            }
             total.with_mut(|known| *known = (*known).max(counts.replies));
 
             let filter_lower = Filter::new()
@@ -95,6 +111,9 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
                 nostr_client::fetch_events_aggregated(filter_upper, Duration::from_secs(10)),
             )
             .await;
+            if stale.is_stale(token) {
+                return;
+            }
             match (res_lower, res_upper) {
                 (Ok(mut lower), Ok(upper)) => {
                     lower.extend(upper);
@@ -124,7 +143,16 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
     });
 
     use_effect(move || {
-        if let Some(event_id) = *root.read() {
+        let current_root = *root.read();
+        if *last_root.peek() != current_root {
+            let _ = stale.bump();
+            last_root.set(current_root);
+            comments.set(Vec::new());
+            error.set(None);
+            total.set(0);
+            loading.set(current_root.is_some());
+        }
+        if let Some(event_id) = current_root {
             load.call(event_id);
         }
     });
@@ -144,25 +172,35 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
         total.with_mut(|known| *known = known.saturating_add(1));
     });
 
-    let live_filter_lower = (*root.read()).map(|event_id| {
+    let current_root = *root.read();
+    let pinned_since = use_pinned_since(current_root);
+    let live_filter_lower = current_root.map(|event_id| {
         Filter::new()
             .kinds([Kind::Comment, Kind::TextNote])
             .event(event_id)
-            .since(Timestamp::from(now_secs()))
+            .since(pinned_since)
             .limit(0)
     });
     use_relay_subscription(live_filter_lower, move |event: &nostr::event::Event| {
-        add.call(event.clone());
+        if let Some(active_root) = *root.peek()
+            && event_targets_root(event, active_root)
+        {
+            add.call(event.clone());
+        }
     });
-    let live_filter_upper = (*root.read()).map(|event_id| {
+    let live_filter_upper = current_root.map(|event_id| {
         Filter::new()
             .kind(Kind::Comment)
             .custom_tag(nostr::filter::SingleLetterTag::UPPERCASE_E, event_id.to_hex())
-            .since(Timestamp::from(now_secs()))
+            .since(pinned_since)
             .limit(0)
     });
     use_relay_subscription(live_filter_upper, move |event: &nostr::event::Event| {
-        add.call(event.clone());
+        if let Some(active_root) = *root.peek()
+            && event_targets_root(event, active_root)
+        {
+            add.call(event.clone());
+        }
     });
 
     let refresh = use_callback(move |(): ()| {
@@ -185,7 +223,7 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
 mod tests {
     use super::*;
     use nostr::event::{EventBuilder, FinalizeEvent};
-    use nostr_sdk::prelude::Keys;
+    use nostr_sdk::prelude::{Keys, Timestamp};
 
     fn comment_at(secs: u64, content: &str) -> NostrEvent {
         EventBuilder::new(Kind::Comment, content)

@@ -73,8 +73,10 @@ fn without_nostr_scheme(input: &str) -> &str {
 }
 
 pub fn parse_naddr(naddr: &str) -> Result<ParsedNaddr, String> {
-    if naddr.starts_with("naddr") {
-        let nip19 = Nip19::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
+    let cleaned = without_nostr_scheme(naddr);
+    if cleaned.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("naddr")) {
+        let lower = cleaned.to_ascii_lowercase();
+        let nip19 = Nip19::from_bech32(&lower).map_err(|e| format!("Invalid naddr: {}", e))?;
         match nip19 {
             Nip19::Coordinate(coord) => Ok(ParsedNaddr {
                 kind: coord.coordinate.kind.as_u16(),
@@ -85,14 +87,16 @@ pub fn parse_naddr(naddr: &str) -> Result<ParsedNaddr, String> {
             _ => Err("Expected naddr coordinate".to_string()),
         }
     } else {
-        let parts: Vec<&str> = naddr.splitn(3, ':').collect();
+        let parts: Vec<&str> = cleaned.splitn(3, ':').collect();
         if parts.len() >= 3 {
             let kind = parts[0]
                 .parse::<u16>()
                 .map_err(|_| format!("Invalid kind: {}", parts[0]))?;
+            let pk = PublicKey::from_hex(parts[1])
+                .map_err(|_| format!("Invalid pubkey in coordinate: {}", parts[1]))?;
             Ok(ParsedNaddr {
                 kind,
-                pubkey: parts[1].to_string(),
+                pubkey: pk.to_hex(),
                 identifier: parts[2].to_string(),
                 relay_hints: vec![],
             })
@@ -138,5 +142,28 @@ mod tests {
         assert!(parsed.author.is_some());
         assert_eq!(parsed.relay_hints, vec!["wss://r.example".to_string()]);
         assert_eq!(parse_event_id("not an id"), None);
+    }
+
+    #[test]
+    fn parse_naddr_strips_scheme_normalizes_case_and_validates_pubkey() {
+        let pk = Keys::generate().public_key();
+        let coord = nostr::nips::nip19::Nip19Coordinate::new(
+            Coordinate::new(Kind::LongFormTextNote, pk).identifier("hello-world"),
+            vec![],
+        );
+        let bech32_upper = coord.to_bech32().unwrap().to_ascii_uppercase();
+        let parsed = parse_naddr(&format!("  NOSTR:{bech32_upper}  ")).unwrap();
+        assert_eq!(parsed.kind, 30023);
+        assert_eq!(parsed.pubkey, pk.to_hex());
+        assert_eq!(parsed.identifier, "hello-world");
+
+        let raw_upper = format!("30023:{}:my-slug", pk.to_hex().to_ascii_uppercase());
+        let parsed_raw = parse_naddr(&raw_upper).unwrap();
+        assert_eq!(parsed_raw.pubkey, pk.to_hex());
+        assert_eq!(parsed_raw.identifier, "my-slug");
+
+        assert!(parse_naddr("30023:not-a-valid-hex-pubkey:slug").is_err());
+        // Multi-byte UTF-8 crossing byte 5 must return Err cleanly without panicking.
+        assert!(parse_naddr("🎉🎉").is_err());
     }
 }

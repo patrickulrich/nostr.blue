@@ -33,6 +33,8 @@ pub struct ImetaAttachment {
     /// Pixel (width, height) (`dim` field, `"WxH"`).
     pub dim: Option<(u32, u32)>,
     pub blurhash: Option<String>,
+    /// Compact base64 ThumbHash placeholder (`thumbhash` field).
+    pub thumbhash: Option<String>,
     pub alt: Option<String>,
     /// Server-provided BUD-08 `nip94` descriptor fields (authoritative;
     /// keys not covered above — e.g. `magnet`, `i` — are passed through).
@@ -111,6 +113,7 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
             .map(|(w, h)| format!("{w}x{h}")),
     );
     push("blurhash", attachment.blurhash.clone());
+    push("thumbhash", attachment.thumbhash.clone());
     push("alt", attachment.alt.clone());
     // Any server-provided field we did not cover (magnet, i, fallback…).
     for (key, value) in &attachment.nip94 {
@@ -190,6 +193,7 @@ mod tests {
             size: Some(1234),
             dim: Some((800, 600)),
             blurhash: None,
+            thumbhash: None,
             alt: Some("A scenic photo overlooking the coast".to_string()),
             nip94: Vec::new(),
         }

@@ -1,9 +1,44 @@
 //! Bible API client for fetching translations, books, and chapters.
 //!
 //! Uses reqwest for cross-platform HTTP (works on web, desktop, and mobile).
+pub use crate::bible_datasets::{
+    active_verse_for_time, date_parts_from_unix_secs, days_since_epoch,
+    fetch_audio_timings_by_link, fetch_chapter_audio_timings, fetch_chapter_entities,
+    fetch_entity_detail, fetch_history_globe_chapter, fetch_interlinear_chapter,
+    fetch_lexicon_entry, fetch_theographic_chapter, fetch_verse_categories, fetch_verse_category,
+    fetch_verse_of_the_day_dataset, format_biblical_year, hash_verse_of_the_day_key,
+    normalize_strongs_id, pick_verse_of_the_day, resolve_api_url, AudioTimingsResponse,
+    CategorizedVerse, ChapterEntitiesData, ChapterEntitiesResponse, ChapterEntityEvent,
+    ChapterEntityPerson, ChapterEntityPlace, DatasetEvent, DatasetPerson, DatasetPlace,
+    DatasetSummary, EntityDetail, EntityRef, EntityVerseRef, InterlinearChapterData,
+    InterlinearChapterResponse, InterlinearVerse, InterlinearWord, LexiconEntry,
+    LexiconEntryResponse, LexiconSense, VerseCategoriesResponse, VerseCategoryDetail,
+    VerseCategoryDetailResponse, VerseCategoryHoliday, VerseCategorySummary, VerseCategoryVerse,
+    VerseOfTheDayDataset, VerseOfTheDayHoliday, VerseOfTheDayPick,
+};
+pub use crate::scripture_ref::{
+    bible_book_display_name, lookup_bible_book, normalize_bible_book_id, parse_bible_reference,
+    BibleBookMeta, ParsedBibleRef, CANONICAL_BIBLE_BOOKS,
+};
 use nostrblue_platform::http::get_with_timeout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Structured license terms carried on translations in Free Use Bible API V1.16+.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationLicense {
+    #[serde(default)]
+    pub attribution: String,
+    #[serde(default)]
+    pub commercial_use: String,
+    #[serde(default)]
+    pub derivatives: String,
+    #[serde(default)]
+    pub copyleft: bool,
+    #[serde(default)]
+    pub public_domain: bool,
+}
 
 /// HelloAO Bible API base URL
 const BIBLE_API_BASE: &str = "https://bible.helloao.org/api";
@@ -36,6 +71,8 @@ pub struct Translation {
     pub complete_translation_api_link: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub license: Option<TranslationLicense>,
 }
 /// Response wrapper for available translations
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +131,8 @@ pub struct CompleteChapterData {
     pub number_of_verses: u32,
     #[serde(default)]
     pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, String>>,
     pub chapter: ChapterData,
 }
 /// Full chapter response from the API
@@ -105,6 +144,10 @@ pub struct ChapterResponse {
     pub this_chapter_link: String,
     #[serde(default)]
     pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub this_chapter_words_link: Option<String>,
     #[serde(default)]
     pub next_chapter_api_link: Option<String>,
     #[serde(default)]
@@ -127,7 +170,10 @@ pub enum ChapterContent {
     Heading {
         content: Vec<String>,
     },
-    LineBreak,
+    LineBreak {
+        #[serde(default)]
+        paragraph: Option<String>,
+    },
     Verse {
         number: u32,
         content: Vec<VerseContent>,
@@ -196,6 +242,8 @@ pub struct InlineHeadingContent {
 #[serde(rename_all = "camelCase")]
 pub struct InlineLineBreakContent {
     pub line_break: bool,
+    #[serde(default)]
+    pub paragraph: Option<String>,
 }
 /// Footnote information
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -675,6 +723,8 @@ pub fn build_chapter_response_from_offline(
             translation_id, book_id, chapter_num
         ),
         this_chapter_audio_links: chapter_data.this_chapter_audio_links.clone(),
+        this_chapter_audio_timings: chapter_data.this_chapter_audio_timings.clone(),
+        this_chapter_words_link: None,
         next_chapter_api_link: next_link,
         previous_chapter_api_link: prev_link,
         number_of_verses: chapter_data.number_of_verses,
@@ -777,6 +827,7 @@ mod tests {
         CompleteChapterData {
             number_of_verses: 25,
             this_chapter_audio_links: None,
+            this_chapter_audio_timings: None,
             chapter: ChapterData {
                 number,
                 content: vec![],
@@ -806,6 +857,7 @@ mod tests {
                 number_of_apocryphal_books: None,
                 complete_translation_api_link: None,
                 sha256: None,
+                license: None,
             },
             books: vec![
                 CompleteBook {
@@ -933,6 +985,23 @@ mod tests {
         assert_eq!(
             resp.book.last_chapter_api_link,
             "/api/BSB/EXO/40.json"
+        );
+    }
+
+    #[test]
+    fn deserializes_plain_and_paragraph_line_breaks() {
+        let plain: ChapterContent =
+            serde_json::from_str(r#"{"type":"line_break"}"#).expect("plain line_break");
+        assert_eq!(plain, ChapterContent::LineBreak { paragraph: None });
+        let para: ChapterContent = serde_json::from_str(
+            r#"{"type":"line_break","paragraph":"p"}"#,
+        )
+        .expect("paragraph line_break");
+        assert_eq!(
+            para,
+            ChapterContent::LineBreak {
+                paragraph: Some("p".to_string())
+            }
         );
     }
 }

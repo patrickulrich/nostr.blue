@@ -509,6 +509,16 @@ async fn fetch_provider_key(recipient: &PublicKey) -> LnurlPubkeyState {
     }
 }
 
+/// RAII guard removing `recipient` from [`LNURL_PUBKEY_IN_FLIGHT`] on drop
+/// (including cancellation across `futures::select!` timeouts or panics).
+struct InFlightResolutionGuard(PublicKey);
+
+impl Drop for InFlightResolutionGuard {
+    fn drop(&mut self) {
+        lock(&LNURL_PUBKEY_IN_FLIGHT).remove(&self.0);
+    }
+}
+
 /// Resolve `recipient`'s provider key unless it is already cached. At most
 /// one attempt is made per call; concurrent callers for the same recipient
 /// collapse into the first attempt.
@@ -517,6 +527,7 @@ pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
         return known;
     }
     if begin_resolution(recipient) {
+        let _in_flight = InFlightResolutionGuard(*recipient);
         let state = fetch_provider_key(recipient).await;
         finish_resolution(recipient, state);
     }
@@ -687,6 +698,23 @@ mod validate_url_tests {
                 "{url} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn in_flight_resolution_guard_cleans_up_on_drop() {
+        let recipient = nostr::key::Keys::generate().public_key();
+        assert!(begin_resolution(&recipient));
+        assert!(
+            !resolution_due(&recipient),
+            "in-flight recipient must not be due while guard is alive"
+        );
+        {
+            let _guard = InFlightResolutionGuard(recipient);
+        }
+        assert!(
+            resolution_due(&recipient),
+            "dropping InFlightResolutionGuard must release LNURL_PUBKEY_IN_FLIGHT"
+        );
     }
 }
 

@@ -4,6 +4,7 @@ mod tests;
 mod types;
 
 use crate::components::icons::{CameraIcon, SendIcon, SettingsIcon, SparklesIcon, TrashIcon};
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::components::{
     ClientInitializing, ImageUploadDialog, PpqImportForm, Sheet, SheetContent,
     SheetDescription, SheetFooter, SheetHeader, SheetSide, SheetTitle,
@@ -24,7 +25,7 @@ use crate::stores::ai_provider_store::{
     PROVIDER_STATE_SAVE_EVENT,
 };
 use crate::stores::nostr_client;
-use crate::utils::markdown::render_markdown;
+use crate::utils::markdown::render_markdown_no_images;
 use dioxus::document;
 use dioxus::prelude::*;
 
@@ -50,6 +51,7 @@ pub fn AIChat() -> Element {
     let mut models = use_signal(Vec::<ChatModel>::new);
     let mut selected_model = use_signal(String::new);
     let mut pending_images = use_signal(Vec::<ChatImage>::new);
+    let mut pending_mcp_approval = use_signal(|| None::<PendingMcpApproval>);
     let mut show_image_upload = use_signal(|| false);
     let mut show_conversation_sheet = use_signal(|| false);
     let mut editing_conversation_id = use_signal(|| None::<String>);
@@ -202,6 +204,10 @@ pub fn AIChat() -> Element {
             return;
         }
         last_account_key.set(Some(account_key));
+        let pending = pending_mcp_approval.write().take();
+        if let Some(approval) = pending {
+            approval.resolve(false);
+        }
         messages.set(Vec::new());
         conversations.set(Vec::new());
         active_conversation_id.set(None);
@@ -368,6 +374,10 @@ pub fn AIChat() -> Element {
 
         conversations.set(next_conversations);
         active_conversation_id.set(Some(next_active_id));
+        let pending = pending_mcp_approval.write().take();
+        if let Some(approval) = pending {
+            approval.resolve(false);
+        }
         messages.set(next_messages);
         input.set(String::new());
         pending_images.set(Vec::new());
@@ -678,6 +688,10 @@ pub fn AIChat() -> Element {
                                                             .collect::<Vec<_>>();
                                                         conversations.set(merged);
                                                         active_conversation_id.set(Some(select_conversation_id.clone()));
+                                                        let pending = pending_mcp_approval.write().take();
+                                                        if let Some(approval) = pending {
+                                                            approval.resolve(false);
+                                                        }
                                                         messages.set(next_messages);
                                                         input.set(String::new());
                                                         pending_images.set(Vec::new());
@@ -772,6 +786,10 @@ pub fn AIChat() -> Element {
                                                                 );
                                                                 conversations.set(next_conversations);
                                                                 active_conversation_id.set(next_active_id);
+                                                                let pending = pending_mcp_approval.write().take();
+                                                                if let Some(approval) = pending {
+                                                                    approval.resolve(false);
+                                                                }
                                                                 messages.set(next_messages);
                                                                 input.set(String::new());
                                                                 pending_images.set(Vec::new());
@@ -812,6 +830,10 @@ pub fn AIChat() -> Element {
                                 next_conversations.push(new_conversation.clone());
                                 conversations.set(next_conversations);
                                 active_conversation_id.set(Some(new_conversation.id.clone()));
+                                let pending = pending_mcp_approval.write().take();
+                                if let Some(approval) = pending {
+                                    approval.resolve(false);
+                                }
                                 messages.set(Vec::new());
                                 input.set(String::new());
                                 pending_images.set(Vec::new());
@@ -1130,6 +1152,7 @@ pub fn AIChat() -> Element {
                                         conversations,
                                         active_conversation_id,
                                         persisted_messages_dirty,
+                                        pending_mcp_approval,
                                         provider_for_keydown.clone(),
                                         provider_state.read().clone(),
                                     );
@@ -1179,6 +1202,7 @@ pub fn AIChat() -> Element {
                                         conversations,
                                         active_conversation_id,
                                         persisted_messages_dirty,
+                                        pending_mcp_approval,
                                         provider_for_click.clone(),
                                         provider_state.read().clone(),
                                     )
@@ -1195,6 +1219,12 @@ pub fn AIChat() -> Element {
                     compose_notice.set(None);
                     pending_images.with_mut(|images| images.push(data.into()));
                 },
+            }
+            if let Some(approval) = pending_mcp_approval.read().clone() {
+                McpApprovalModal {
+                    approval,
+                    on_done: move |_| pending_mcp_approval.set(None),
+                }
             }
         }
     }
@@ -1262,49 +1292,92 @@ fn PpqSetupGate(
 
 #[component]
 fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
-    use crate::services::routstr::RoutstrLightningInvoice;
+    use crate::components::routstr_settings_panel::{
+        clear_pending_routstr_invoice, load_pending_routstr_invoice, save_pending_routstr_invoice,
+    };
     use crate::platform;
 
     let mut amount_input = use_signal(|| "1000".to_string());
-    let mut invoice = use_signal(|| None::<RoutstrLightningInvoice>);
+    let mut invoice = use_signal(|| {
+        let account_key = ai_chat_store::current_account_key();
+        load_pending_routstr_invoice("create", &account_key)
+    });
+    let mut poll_paused = use_signal(|| false);
+    let mut checking = use_signal(|| false);
     let mut creating = use_signal(|| false);
     let mut gate_error = use_signal(|| None::<String>);
 
-    // Auto-poll for payment
+    // Auto-poll for payment (checks immediately on restore so returning from wallet resumes seamlessly)
     {
         let on_key = on_key_received;
         use_future(move || {
             let on_key = on_key;
             async move {
                 let mut attempts = 0u32;
+                let mut last_invoice_id: Option<String> = None;
                 loop {
-                    crate::platform::timer::sleep_ms(5000).await;
                     let current = invoice.read().clone();
+                    let paused = *poll_paused.read();
                     let Some(inv) = current else {
                         attempts = 0;
+                        last_invoice_id = None;
+                        crate::platform::timer::sleep_ms(5000).await;
                         continue;
                     };
+                    if paused {
+                        crate::platform::timer::sleep_ms(2000).await;
+                        continue;
+                    }
+                    let is_fresh = last_invoice_id.as_deref() != Some(inv.invoice_id.as_str());
+                    if is_fresh {
+                        last_invoice_id = Some(inv.invoice_id.clone());
+                        attempts = 0;
+                    } else {
+                        crate::platform::timer::sleep_ms(5000).await;
+                    }
+                    if invoice.peek().as_ref().map(|cur| cur.invoice_id.as_str())
+                        != Some(inv.invoice_id.as_str())
+                        || *poll_paused.peek()
+                    {
+                        continue;
+                    }
                     attempts += 1;
                     if attempts > 60 {
-                        gate_error.set(Some("Payment polling timed out.".to_string()));
-                        invoice.set(None);
+                        gate_error.set(Some(
+                            "Automatic payment polling paused. Click \"Check Status\" if you already paid."
+                                .to_string(),
+                        ));
+                        poll_paused.set(true);
                         attempts = 0;
                         continue;
                     }
-                    if let Ok(status) = routstr::get_lightning_invoice_status(&inv.invoice_id).await {
-                            if status.status.as_deref() == Some("paid") {
+                    let account_key = ai_chat_store::current_account_key();
+                    if let Ok(status) = routstr::get_lightning_invoice_status(&inv.invoice_id).await
+                    {
+                        if status.status.as_deref() == Some("paid") {
+                            if let Some(api_key) = status.api_key {
+                                clear_pending_routstr_invoice("create", &account_key).await;
                                 invoice.set(None);
-                                if let Some(api_key) = status.api_key {
-                                    on_key.call(api_key);
-                                }
+                                poll_paused.set(false);
+                                gate_error.set(None);
+                                on_key.call(api_key);
                                 attempts = 0;
+                                last_invoice_id = None;
+                            } else {
+                                gate_error.set(Some(
+                                    "Payment confirmed, awaiting API key — click Check Status to retry."
+                                        .to_string(),
+                                ));
                             }
-                            if status.status.as_deref() == Some("expired") {
-                                gate_error.set(Some("Invoice expired.".to_string()));
-                                invoice.set(None);
-                                attempts = 0;
-                            }
+                        } else if status.status.as_deref() == Some("expired") {
+                            clear_pending_routstr_invoice("create", &account_key).await;
+                            gate_error.set(Some("Invoice expired.".to_string()));
+                            invoice.set(None);
+                            poll_paused.set(false);
+                            attempts = 0;
+                            last_invoice_id = None;
                         }
+                    }
                 }
             }
         });
@@ -1345,9 +1418,14 @@ fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
                                     };
                                     creating.set(true);
                                     gate_error.set(None);
+                                    let account_key = ai_chat_store::current_account_key();
                                     spawn(async move {
                                         match routstr::create_lightning_invoice(amount, "create", None).await {
-                                            Ok(inv) => { invoice.set(Some(inv)); }
+                                            Ok(inv) => {
+                                                save_pending_routstr_invoice("create", &account_key, &inv).await;
+                                                poll_paused.set(false);
+                                                invoice.set(Some(inv));
+                                            }
                                             Err(err) => { gate_error.set(Some(err)); }
                                         }
                                         creating.set(false);
@@ -1374,7 +1452,7 @@ fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
                                     class: "w-[220px] h-[220px]".to_string(),
                                 }
                             }
-                            div { class: "flex justify-center gap-2",
+                            div { class: "flex flex-wrap justify-center gap-2",
                                 button {
                                     class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
                                     onclick: move |_| {
@@ -1394,6 +1472,60 @@ fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
                                         });
                                     },
                                     "Open Wallet"
+                                }
+                                button {
+                                    class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60",
+                                    disabled: *checking.read(),
+                                    onclick: move |_| {
+                                        let Some(inv) = invoice.read().clone() else {
+                                            return;
+                                        };
+                                        let account_key = ai_chat_store::current_account_key();
+                                        checking.set(true);
+                                        gate_error.set(None);
+                                        spawn(async move {
+                                            match routstr::get_lightning_invoice_status(&inv.invoice_id).await {
+                                                Ok(status) => {
+                                                    if status.status.as_deref() == Some("paid") {
+                                                        if let Some(api_key) = status.api_key {
+                                                            clear_pending_routstr_invoice("create", &account_key).await;
+                                                            invoice.set(None);
+                                                            poll_paused.set(false);
+                                                            on_key_received.call(api_key);
+                                                        } else {
+                                                            gate_error.set(Some("Payment confirmed, awaiting API key — please retry.".to_string()));
+                                                        }
+                                                    } else if status.status.as_deref() == Some("expired") {
+                                                        clear_pending_routstr_invoice("create", &account_key).await;
+                                                        invoice.set(None);
+                                                        poll_paused.set(false);
+                                                        gate_error.set(Some("Invoice expired.".to_string()));
+                                                    } else {
+                                                        poll_paused.set(false);
+                                                        gate_error.set(Some("Invoice is still pending payment.".to_string()));
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    gate_error.set(Some(err));
+                                                }
+                                            }
+                                            checking.set(false);
+                                        });
+                                    },
+                                    if *checking.read() { "Checking..." } else { "Check Status" }
+                                }
+                                button {
+                                    class: "rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:bg-accent",
+                                    onclick: move |_| {
+                                        let account_key = ai_chat_store::current_account_key();
+                                        invoice.set(None);
+                                        poll_paused.set(false);
+                                        gate_error.set(None);
+                                        spawn(async move {
+                                            clear_pending_routstr_invoice("create", &account_key).await;
+                                        });
+                                    },
+                                    "Cancel"
                                 }
                             }
                             p { class: "text-xs text-muted-foreground", "Waiting for payment..." }
@@ -1457,13 +1589,85 @@ fn EmptyState(provider_name: String) -> Element {
     }
 }
 
+/// Allow only safe raster `data:image/*` or `blob:` URLs for non-HTTP inline
+/// images returned by multimodal models (never `data:image/svg+xml` or arbitrary schemes).
+fn is_safe_inline_image_src(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/webp;")
+        || lower.starts_with("data:image/gif;")
+        || lower.starts_with("blob:")
+}
+
+#[component]
+fn McpApprovalModal(
+    approval: PendingMcpApproval,
+    on_done: EventHandler<()>,
+) -> Element {
+    let open = use_signal(|| true);
+    let deny_on_close = approval.clone();
+    let deny_on_click = approval.clone();
+    let approve_on_click = approval.clone();
+    rsx! {
+        Modal {
+            open,
+            on_close: Some(EventHandler::new(move |_| {
+                deny_on_close.resolve(false);
+                on_done.call(());
+            })),
+            class: "relative w-full max-w-lg p-6 space-y-4".to_string(),
+            DialogTitle { class: "text-lg font-semibold",
+                "Approve External MCP Tool Call"
+            }
+            DialogDescription { class: "text-sm text-muted-foreground",
+                "The assistant requested to invoke custom MCP tool(s). Review the server, endpoint, and arguments carefully before allowing execution."
+            }
+            div { class: "max-h-72 overflow-y-auto space-y-3",
+                for call in approval.calls.iter() {
+                    div {
+                        key: "{call.call_id}",
+                        class: "rounded-lg border border-border bg-muted/40 p-3 space-y-1.5 text-xs",
+                        div { class: "flex items-center justify-between gap-2",
+                            span { class: "font-semibold text-foreground", "{call.server_name}" }
+                            code { class: "rounded bg-muted px-1.5 py-0.5 font-mono text-foreground", "{call.tool_name}" }
+                        }
+                        p { class: "font-mono text-muted-foreground break-all", "{call.endpoint}" }
+                        pre { class: "max-h-36 overflow-auto rounded bg-background p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words border border-border",
+                            "{call.arguments_pretty}"
+                        }
+                    }
+                }
+            }
+            div { class: "flex justify-end gap-2 pt-2",
+                button {
+                    class: "rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-accent transition",
+                    onclick: move |_| {
+                        deny_on_click.resolve(false);
+                        on_done.call(());
+                    },
+                    "Deny"
+                }
+                button {
+                    class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition",
+                    onclick: move |_| {
+                        approve_on_click.resolve(true);
+                        on_done.call(());
+                    },
+                    "Approve & Run"
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn MessageBubble(message: DisplayMessage) -> Element {
     let is_user = message.role == DisplayRole::User;
     let html_content = if is_user {
         None
     } else {
-        Some(render_markdown(&message.content))
+        Some(render_markdown_no_images(&message.content))
     };
 
     rsx! {
@@ -1498,10 +1702,9 @@ fn MessageBubble(message: DisplayMessage) -> Element {
                                         class: "max-h-96 w-full object-contain bg-background",
                                     }
                                 }
-                            } else {
-                                // Not linkable (a locally generated `data:`/`blob:`
-                                // image or a non-http(s) URL): keep the picture,
-                                // drop the anchor.
+                            } else if is_safe_inline_image_src(&image.url) {
+                                // Not linkable (a locally generated raster `data:`/`blob:`
+                                // image): keep the picture, drop the anchor.
                                 img {
                                     key: "{message.id}-image-{index}",
                                     src: "{image.url}",

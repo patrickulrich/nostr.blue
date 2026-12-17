@@ -72,6 +72,9 @@ pub(crate) mod account_reset_test_hooks {
 /// path shows a compact placeholder until (unless) the original resolves.
 pub(crate) fn spawn_profile_repost_hydration(events: &[NostrEvent]) {
     use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
     let candidates: Vec<NostrEvent> = {
         let store = REPOST_ORIGINALS.resolve();
         crate::feeds::repost_hydration::select_hydration_candidates(events)
@@ -84,7 +87,7 @@ pub(crate) fn spawn_profile_repost_hydration(events: &[NostrEvent]) {
     }
     let count = candidates.len();
     log::debug!("Profile repost hydration: resolving {} original(s)", count);
-    crate::platform::spawn::spawn_detached(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("profile_repost_hydration", async move {
         let pairs = crate::feeds::repost_hydration::hydrate_repost_pairs(candidates).await;
         if pairs.is_empty() {
             return;
@@ -670,12 +673,19 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                                         },
                                                     }
                                                 }
-                                                ProfileTab::Zaps(sub) => rsx! {
-                                                    ZapEntryCard {
-                                                        event: event.clone(),
-                                                        show_recipient: matches!(sub, ZapSubTab::Sent),
+                                                ProfileTab::Zaps(sub) => {
+                                                    if let Ok(profile_pk) = PublicKey::parse(&pubkey) {
+                                                        rsx! {
+                                                            ZapEntryCard {
+                                                                event: event.clone(),
+                                                                profile_pubkey: profile_pk,
+                                                                show_recipient: matches!(sub, ZapSubTab::Sent),
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
                                                     }
-                                                },
+                                                }
                                                 _ => {
                                                     if event.kind == Kind::Repost {
                                                         let original = extract_reposted_event(event)

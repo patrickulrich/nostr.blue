@@ -19,6 +19,10 @@ pub fn AttestationInlineCard(
     event: Event,
     #[props(default)] naddr: Option<String>,
 ) -> Element {
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let author_hex = event.pubkey.to_hex();
     let meta = profiles::get_profile_tracked(&author_hex);
     let author_name = meta

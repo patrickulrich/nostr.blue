@@ -31,7 +31,6 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
         ("profanity", "Hateful Speech"),
         ("illegal", "Illegal Content"),
         ("malware", "Malware / Virus"),
-        ("impersonation", "Impersonation"),
         ("other", "Other"),
     ];
     let handle_report = move |_| {

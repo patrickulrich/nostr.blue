@@ -15,6 +15,11 @@ pub struct ZapGoalCardProps {
 
 #[component]
 pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(props.progress.goal.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let profile = profiles::get_cached_profile_tracked(&props.progress.goal.author_pubkey);
     let display_name = profile
         .as_ref()

@@ -2,13 +2,12 @@ use super::timer::PollTimer;
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ShareIcon, ZapIcon};
 use crate::components::{ReplyComposer, ConfirmModal, ReactionButton, RichContent, SensitiveContent, ZapModal};
 use crate::utils::nip36;
-use crate::hooks::{use_reaction, use_relay_subscription};
+use crate::hooks::{use_reaction, use_relay_subscription, use_relay_subscription_to};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::bookmarks;
 use crate::stores::profiles;
 use crate::stores::nostr_client::{self, delete_repost, publish_repost, HAS_SIGNER};
-use crate::stores::relay;
 use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::{format_relative_time_or, format_sats_compact};
 use crate::utils::truncate_pubkey;
@@ -34,6 +33,7 @@ pub fn PollCard(
     #[props(default = None)] on_comment_created: Option<EventHandler<NostrEvent>>,
 ) -> Element {
     let author_pubkey = event.pubkey.to_string();
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let author_pubkey_for_metadata = author_pubkey.clone();
     let author_pubkey_for_display = author_pubkey.clone();
     let author_pubkey_for_link = author_pubkey.clone();
@@ -104,16 +104,52 @@ pub fn PollCard(
             }
         }
     });
+    let mut poll_relays_ready = use_signal(|| false);
+    let mut connected_poll_relays = use_signal(Vec::<String>::new);
+    let mut added_poll_relays = use_signal(Vec::<String>::new);
+
     use_effect(use_reactive(&poll_data, move |pd| {
         let Some(poll) = pd.read().clone() else {
             return;
         };
         let poll_id = event_id;
+        let bounded_relays: Vec<String> = poll
+            .relays
+            .iter()
+            .map(|r| crate::utils::relay::upgrade_to_secure_relay_url(r.as_str()))
+            .filter(|u| crate::stores::relay::coverage::is_connectable_relay_url(u))
+            .take(5)
+            .collect();
         spawn(async move {
             loading_votes.set(true);
+            // Register mounted poll relays via refcounted `room_relays` so
+            // overlapping poll cards share sockets safely and live vote
+            // subscriptions reach poll-specific relays.
+            if !bounded_relays.is_empty()
+                && let Some(client) = nostr_client::get_client()
+            {
+                let membership = crate::stores::relay::room_relays::ensure_room_relays(
+                    &client,
+                    &bounded_relays,
+                )
+                .await;
+                crate::stores::relay::room_relays::retain_view_relays(&membership.newly_added);
+                let mut tracked = added_poll_relays.peek().clone();
+                for url in membership.newly_added {
+                    if !tracked.contains(&url) {
+                        tracked.push(url);
+                    }
+                }
+                added_poll_relays.set(tracked);
+                connected_poll_relays.set(bounded_relays);
+            } else {
+                connected_poll_relays.set(Vec::new());
+            }
+            poll_relays_ready.set(true);
+
             let ends_at = poll.ends_at;
             let relays = poll.relays.clone();
-            match fetch_poll_votes(poll_id, ends_at, relays, false).await {
+            match fetch_poll_votes(poll_id, ends_at, relays).await {
                 Ok(vote_events) => {
                     votes.set(vote_events.clone());
                     if let Ok(user_pubkey) = nostr_client::get_cached_pubkey() {
@@ -133,19 +169,46 @@ pub fn PollCard(
         });
     }));
 
+    use_drop(move || {
+        let added = added_poll_relays
+            .try_write()
+            .ok()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        if !added.is_empty() {
+            crate::platform::spawn::spawn_cleanup_catch_unwind("poll_relays_cleanup", async move {
+                crate::stores::relay::room_relays::release_view_relays(&added);
+                if let Some(client) = crate::stores::nostr_client::get_client() {
+                    crate::stores::relay::room_relays::cleanup_room_relays(&client, &added).await;
+                }
+            });
+        }
+    });
+
     {
-        let vote_filter = poll_data.read().clone().map(|poll| {
-            let mut f = Filter::new()
-                .kind(Kind::PollResponse)
-                .event(event_id)
-                .since(Timestamp::now())
-                .limit(0);
-            if let Some(until) = poll.ends_at {
-                f = f.until(until);
-            }
-            f
-        });
-        use_relay_subscription(vote_filter, move |event: &nostr::event::Event| {
+        let vote_since = crate::hooks::use_pinned_since(event_id);
+        let ready = *poll_relays_ready.read();
+        let target_relays = connected_poll_relays.read().clone();
+        let base_vote_filter = ready
+            .then(|| poll_data.read().clone())
+            .flatten()
+            .map(|poll| {
+                let mut f = Filter::new()
+                    .kind(Kind::PollResponse)
+                    .event(event_id)
+                    .since(vote_since)
+                    .limit(0);
+                if let Some(until) = poll.ends_at {
+                    f = f.until(until);
+                }
+                f
+            });
+        let (targeted_filter, global_filter) = if !target_relays.is_empty() {
+            (base_vote_filter, None)
+        } else {
+            (None, base_vote_filter)
+        };
+        let mut handle_live_vote = move |event: &nostr::event::Event| {
             // NIP-88: enforce `ends_at` client-side in case a relay forwards
             // votes cast after the poll closed.
             if let Some(ends_at) = poll_data.peek().as_ref().and_then(|p| p.ends_at)
@@ -155,17 +218,28 @@ pub fn PollCard(
             }
             let already_exists = votes.read().iter().any(|e| e.id == event.id);
             if !already_exists {
-                if let Ok(current_user_pk) = nostr_client::get_cached_pubkey()
-                    && event.pubkey == current_user_pk {
-                        user_vote.set(Some(event.clone()));
-                        show_results.set(true);
-                    }
+                let mut winning_user_vote: Option<NostrEvent> = None;
+                let current_user_pk = nostr_client::get_cached_pubkey().ok();
                 votes.with_mut(|current| {
                     current.push(event.clone());
                     let deduped = deduplicate_votes(std::mem::take(current));
+                    if let Some(user_pk) = current_user_pk {
+                        winning_user_vote = deduped.iter().find(|v| v.pubkey == user_pk).cloned();
+                    }
                     *current = deduped;
                 });
+                if let Some(winner) = winning_user_vote {
+                    user_vote.set(Some(winner));
+                    show_results.set(true);
+                }
             }
+        };
+        let mut handle_live_vote_global = handle_live_vote;
+        use_relay_subscription_to(targeted_filter, None, target_relays, move |ev| {
+            handle_live_vote(ev);
+        });
+        use_relay_subscription(global_filter, move |ev| {
+            handle_live_vote_global(ev);
         });
     }
     let results = use_memo(move || {
@@ -205,7 +279,7 @@ pub fn PollCard(
             match nostr_client::publish_poll_vote(poll_id, response, relays.clone()).await {
                 Ok(_event_id) => {
                     log::info!("Vote published successfully");
-                    match fetch_poll_votes(poll_id, poll.ends_at, relays, false).await {
+                    match fetch_poll_votes(poll_id, poll.ends_at, relays).await {
                         Ok(vote_events) => {
                             votes.set(vote_events.clone());
                             if let Ok(user_pubkey) = nostr_client::get_cached_pubkey() {
@@ -271,6 +345,9 @@ pub fn PollCard(
     let event_id_for_nav = event.id.to_hex();
     let author_for_nav = event.pubkey.to_hex();
     let content_warning = nip36::get_content_warning(&event.tags);
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div {
             class: "p-4 hover:bg-accent/50 transition border-b border-border cursor-pointer",
@@ -706,34 +783,35 @@ pub fn PollCard(
         }
     }
 }
-/// Fetches poll votes from relays. When `keep_relays` is true, callers are responsible
-/// for managing relay connections; when false, this function handles connect/disconnect.
+/// Fetches poll votes from relays using refcounted guarded ephemeral connections
+/// bounded to 5 non-blocked poll relays.
 async fn fetch_poll_votes(
     poll_id: EventId,
     ends_at: Option<Timestamp>,
     poll_relays: Vec<nostr::types::url::RelayUrl>,
-    keep_relays: bool,
 ) -> Result<Vec<NostrEvent>, String> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filter = Filter::new().kind(Kind::PollResponse).event(poll_id);
     if let Some(until) = ends_at {
         filter = filter.until(until);
     }
-    let events = if !poll_relays.is_empty() {
-        let added_relays = relay::add_relays(&client, &poll_relays).await;
-        if !added_relays.is_empty() {
-            nostr_client::ensure_relays_ready(&client).await;
-        }
-        let relay_urls: Vec<nostr::types::url::Url> = poll_relays
+    let bounded_relays: Vec<String> = poll_relays
+        .iter()
+        .map(|r| crate::utils::relay::upgrade_to_secure_relay_url(r.as_str()))
+        .filter(|u| crate::stores::relay::coverage::is_connectable_relay_url(u))
+        .take(5)
+        .collect();
+    let events = if !bounded_relays.is_empty() {
+        let ephemeral =
+            crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &bounded_relays)
+                .await;
+        let targets: Vec<_> = ephemeral
+            .connected
             .iter()
-            .filter_map(|r| nostr::types::url::Url::parse(r.as_str()).ok())
+            .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+            .map(|u| (u, vec![filter.clone()]))
             .collect();
-        let result = if !relay_urls.is_empty() {
-            let targets: Vec<_> = relay_urls
-                .into_iter()
-                .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-                .map(|u| (u, vec![filter.clone()]))
-                .collect();
+        let result = if !targets.is_empty() {
             nostr_client::fetch_with_client(
                 &client,
                 nostr_client::FetchTarget::Targeted(targets),
@@ -750,9 +828,7 @@ async fn fetch_poll_votes(
             .await
             .map_err(|e| format!("Failed to fetch votes: {}", e))
         };
-        if !keep_relays {
-            relay::remove_relays(&client, &added_relays).await;
-        }
+        drop(ephemeral);
         result?
     } else {
         nostr_client::ensure_relays_ready(&client).await;
@@ -779,7 +855,9 @@ fn deduplicate_votes(events: Vec<NostrEvent>) -> Vec<NostrEvent> {
                 v.insert(event);
             }
             Entry::Occupied(mut o) => {
-                if event.created_at > o.get().created_at {
+                if event.created_at > o.get().created_at
+                    || (event.created_at == o.get().created_at && event.id < o.get().id)
+                {
                     o.insert(event);
                 }
             }
@@ -819,4 +897,35 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    #[test]
+    fn deduplicate_votes_tiebreaks_same_timestamp_by_lowest_event_id() {
+        let voter = Keys::generate();
+        let ts = Timestamp::from(1_700_000_000);
+        let v1 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["opt-a"]))
+            .finalize(&voter)
+            .unwrap();
+        let v2 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["opt-b"]))
+            .finalize(&voter)
+            .unwrap();
+        let expected_id = v1.id.min(v2.id);
+
+        let d1 = deduplicate_votes(vec![v1.clone(), v2.clone()]);
+        let d2 = deduplicate_votes(vec![v2, v1]);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d1[0].id, expected_id);
+        assert_eq!(d2[0].id, expected_id);
+    }
 }

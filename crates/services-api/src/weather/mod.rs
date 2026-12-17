@@ -2,6 +2,7 @@ pub mod openmeteo;
 pub mod openmeteo_aq;
 pub mod nws_alerts;
 pub mod rainviewer;
+pub mod radar;
 pub mod types;
 pub mod units;
 

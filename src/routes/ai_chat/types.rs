@@ -29,7 +29,42 @@ pub enum DisplayRole {
 pub struct ExecutedToolCall {
     pub id: String,
     pub name: String,
+    pub arguments: String,
     pub result: String,
+}
+
+/// A single custom MCP tool invocation awaiting explicit user confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingMcpToolCall {
+    pub call_id: String,
+    pub namespaced_name: String,
+    pub server_name: String,
+    pub endpoint: String,
+    pub tool_name: String,
+    pub arguments_pretty: String,
+}
+
+/// Component-local batch approval request for one or more custom MCP tool calls.
+/// Dropping the wrapped `oneshot::Sender` (e.g. on unmount or conversation switch)
+/// cancels the waiter and fails closed (denies execution).
+#[derive(Clone)]
+pub struct PendingMcpApproval {
+    pub calls: Vec<PendingMcpToolCall>,
+    pub responder: std::rc::Rc<std::cell::RefCell<Option<futures::channel::oneshot::Sender<bool>>>>,
+}
+
+impl PartialEq for PendingMcpApproval {
+    fn eq(&self, other: &Self) -> bool {
+        self.calls == other.calls && std::rc::Rc::ptr_eq(&self.responder, &other.responder)
+    }
+}
+
+impl PendingMcpApproval {
+    pub fn resolve(&self, approved: bool) {
+        if let Some(tx) = self.responder.borrow_mut().take() {
+            let _ = tx.send(approved);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

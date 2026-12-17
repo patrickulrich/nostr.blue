@@ -11,18 +11,83 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 static PORT: AtomicU16 = AtomicU16::new(0);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static MEDIA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static SESSION_TOKEN: OnceLock<String> = OnceLock::new();
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
+/// Bound concurrent worker threads (WebView `<audio>` opens multiple parallel
+/// range probes during seeks, so 32 gives ample headroom without unbounded spawns).
+const MAX_ACTIVE_CONNS: usize = 32;
+
+/// Per-process random 128-bit hex token required as the first URL path segment
+/// (`/{token}/{file}`) so other local processes on `127.0.0.1` cannot enumerate
+/// or read the user's downloaded media library.
+pub fn session_token() -> &'static str {
+    SESSION_TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::getrandom(&mut bytes);
+        hex::encode(bytes)
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn strip_session_token<'a>(url_path: &'a str, expected_token: &str) -> Option<&'a str> {
+    let trimmed = url_path.trim_start_matches('/');
+    let (candidate, rest) = trimmed.split_once('/')?;
+    if !expected_token.is_empty() && constant_time_eq(candidate.as_bytes(), expected_token.as_bytes()) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+struct ConnPermit;
+
+impl ConnPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_CONNS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_ACTIVE_CONNS {
+                return None;
+            }
+            match ACTIVE_CONNS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Ensure the server is running, returning its port. Returns `None` when the
 /// media root cannot be determined or binding fails.
@@ -57,6 +122,7 @@ pub fn ensure_started() -> Option<u16> {
         }
     };
     let port = listener.local_addr().ok()?.port();
+    let _ = session_token();
     let _ = MEDIA_ROOT.set(root);
     PORT.store(port, Ordering::SeqCst);
     std::thread::Builder::new()
@@ -64,14 +130,25 @@ pub fn ensure_started() -> Option<u16> {
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => {
-                        // Per-connection thread: each response streams the
-                        // entire file before returning, so inline handling
-                        // would head-of-line-block the parallel range probes
-                        // the WebView's <audio> element issues (a slow client
-                        // would stall every other player). handle_conn only
-                        // touches the read-only MEDIA_ROOT and its own stream.
-                        std::thread::spawn(move || handle_conn(stream));
+                    Ok(mut stream) => {
+                        let Some(permit) = ConnPermit::try_acquire() else {
+                            let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                            write_simple(&mut stream, 503, "Service Unavailable", b"");
+                            continue;
+                        };
+                        // Per-connection thread bounded by `MAX_ACTIVE_CONNS`:
+                        // each response streams its range without head-of-line
+                        // blocking parallel WebView `<audio>` range probes.
+                        if std::thread::Builder::new()
+                            .name("media-conn".to_string())
+                            .spawn(move || {
+                                let _permit = permit;
+                                handle_conn(stream);
+                            })
+                            .is_err()
+                        {
+                            log::warn!("Media server failed to spawn connection worker");
+                        }
                     }
                     Err(e) => {
                         log::warn!("Media server accept error: {}", e);
@@ -101,7 +178,11 @@ fn handle_conn(mut stream: TcpStream) {
         write_simple(&mut stream, 500, "Internal Server Error", b"");
         return;
     };
-    let Some(file_path) = resolve_path(root, &path) else {
+    let Some(relative_path) = strip_session_token(&path, session_token()) else {
+        write_simple(&mut stream, 403, "Forbidden", b"");
+        return;
+    };
+    let Some(file_path) = resolve_path(root, relative_path) else {
         write_simple(&mut stream, 404, "Not Found", b"");
         return;
     };
@@ -127,7 +208,6 @@ fn handle_conn(mut stream: TcpStream) {
         Some(range) => range,
         None => (200, 0, total.saturating_sub(1)),
     };
-    let length = end - start + 1;
 
     let mut header = Vec::with_capacity(256);
     let status_line = match status {
@@ -147,6 +227,10 @@ fn handle_conn(mut stream: TcpStream) {
         let _ = stream.write_all(b"\r\n\r\n");
         return;
     }
+    let Some(length) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+        write_simple(&mut stream, 416, "Range Not Satisfiable", b"");
+        return;
+    };
     if status == 206 {
         header.extend_from_slice(
             format!("\r\nContent-Range: bytes {start}-{end}/{total}").as_bytes(),
@@ -250,8 +334,11 @@ fn parse_range(header: &str, total: u64) -> Option<(u16, u64, u64)> {
     let spec = header.trim().strip_prefix("bytes=")?;
     let (start_str, end_str) = spec.split_once('-')?;
     let (start, end) = if start_str.is_empty() {
-        // Suffix range: last N bytes.
+        // Suffix range: last N bytes (`bytes=-0` is unsatisfiable per RFC 9110).
         let n: u64 = end_str.trim().parse().ok()?;
+        if n == 0 {
+            return Some((416, 0, 0));
+        }
         let start = total.saturating_sub(n);
         (start, total - 1)
     } else {
@@ -263,7 +350,7 @@ fn parse_range(header: &str, total: u64) -> Option<(u16, u64, u64)> {
         };
         (start, end)
     };
-    if start >= total {
+    if start >= total || start > end {
         return Some((416, 0, 0));
     }
     Some((206, start, end))
@@ -308,12 +395,23 @@ mod tests {
     fn test_parse_range_full() {
         assert_eq!(parse_range("", 1000), None);
         assert_eq!(parse_range("bytes=0-499", 1000), Some((206, 0, 499)));
+        assert_eq!(parse_range("bytes=0-0", 1000), Some((206, 0, 0)));
+        assert_eq!(parse_range("bytes=10-5", 1000), Some((416, 0, 0)));
+        assert_eq!(parse_range("bytes=-0", 1000), Some((416, 0, 0)));
         assert_eq!(parse_range("bytes=500-", 1000), Some((206, 500, 999)));
         assert_eq!(parse_range("bytes=-100", 1000), Some((206, 900, 999)));
         // Unsatisfiable.
         assert_eq!(parse_range("bytes=1000-", 1000), Some((416, 0, 0)));
         // End clamped to total-1.
         assert_eq!(parse_range("bytes=0-2000", 1000), Some((206, 0, 999)));
+    }
+
+    #[test]
+    fn test_strip_session_token_requires_exact_prefix() {
+        let tok = "0123456789abcdef0123456789abcdef";
+        assert_eq!(strip_session_token(&format!("/{tok}/a/b.mp3"), tok), Some("a/b.mp3"));
+        assert_eq!(strip_session_token("/wrongtoken/a/b.mp3", tok), None);
+        assert_eq!(strip_session_token("/a/b.mp3", tok), None);
     }
 
     #[test]

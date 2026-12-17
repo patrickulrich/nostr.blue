@@ -22,6 +22,7 @@ pub mod indexeddb;
 pub mod http;
 pub mod lightning;
 pub mod media_session;
+pub mod memory_pressure;
 pub mod os_notify;
 pub mod payto;
 pub mod secure_storage;
@@ -58,5 +59,6 @@ pub mod android_media;
 pub mod pip;
 
 pub mod geolocation;
+pub mod external_nav;
 pub mod map;
 pub mod mpris;

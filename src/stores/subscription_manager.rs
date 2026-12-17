@@ -25,6 +25,7 @@ use std::time::Duration;
 ///
 /// Helper to cleanly unsubscribe and log the result
 pub async fn unsubscribe(client: &Client, subscription_id: &SubscriptionId) {
+    crate::stores::subscription_coordinator::unregister_subscription_holder(subscription_id);
     let _ = client.unsubscribe(subscription_id).await;
     log::debug!("Unsubscribed from {:?}", subscription_id);
 }
@@ -127,7 +128,7 @@ impl Drop for SpawnedSubscription {
         let client = self.client.clone();
         let sub_id = self.sub_id.clone();
         let handle = self.handle.take();
-        crate::platform::spawn::spawn_forever_catch_unwind("sub_drop", async move {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("sub_drop", async move {
             if let Some(handle) = handle {
                 handle.unregister().await;
             }
@@ -172,64 +173,65 @@ pub async fn subscribe_target_with_id(
         SubTarget::AutoMulti(filters) => {
             subscribe_auto_with_id(client, filters, close_opts, id).await
         }
-        SubTarget::Targeted(targets) => {
+        SubTarget::Targeted(mut targets) => {
+            // Skip currently rate-limited targets when other targets in the
+            // same scoped call are healthy — never emptying the list or
+            // degrading privacy-scoped targets to public READ relays.
+            if targets.len() > 1 {
+                let candidate_urls: Vec<RelayUrl> =
+                    targets.iter().map(|(u, _)| u.clone()).collect();
+                let allowed: std::collections::HashSet<RelayUrl> =
+                    crate::stores::relay::refusal::filter_available_relays(candidate_urls)
+                        .into_iter()
+                        .collect();
+                if !allowed.is_empty() && allowed.len() < targets.len() {
+                    targets.retain(|(u, _)| allowed.contains(u));
+                }
+            }
             match targeted_subscribe(client, targets.clone(), close_opts, id.clone()).await {
                 Ok(output) => Ok(output),
                 Err(e) => {
                     // Targeted subscriptions hard-fail the ENTIRE call if any
                     // URL is not a pool member (`RelayNotFound`). Intersect
-                    // with pool membership and retry; degrade to the global
-                    // pool if nothing survives (same contract as
-                    // `use_relay_subscription_to`).
-                    let members: std::collections::HashSet<String> = client
+                    // using canonical `RelayUrl` equality (handling trailing
+                    // slashes identically to `pool.relays`) and retry.
+                    let members: std::collections::HashSet<RelayUrl> = client
                         .relays()
                         .all()
                         .await
-                        .keys()
-                        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
+                        .into_keys()
                         .collect();
-                    let member_urls: Vec<RelayUrl> = targets
+                    let dropped: Vec<String> = targets
                         .iter()
-                        .map(|(u, _)| u.clone())
-                        .filter(|u| {
-                            members.contains(&crate::utils::relay::normalize_known_relay_url(
-                                u.as_str(),
-                            ))
-                        })
+                        .filter(|(u, _)| !members.contains(u))
+                        .map(|(u, _)| u.as_str().to_string())
                         .collect();
-                    let dropped: Vec<&str> = targets
-                        .iter()
-                        .map(|(u, _)| u.as_str())
-                        .filter(|u| {
-                            !members.contains(&crate::utils::relay::normalize_known_relay_url(u))
-                        })
+                    let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
+                        .into_iter()
+                        .filter(|(u, _)| members.contains(u))
                         .collect();
                     if !dropped.is_empty() {
                         log::warn!(
                             "spawn_subscription: {} not in pool ({}), retrying with {}/{} member relays",
                             dropped.join(", "),
                             e,
-                            member_urls.len(),
-                            targets.len()
+                            retry.len(),
+                            retry.len() + dropped.len()
                         );
                     }
-                    if member_urls.is_empty() {
+                    if retry.is_empty() {
                         // Fail closed: never broadcast targeted/privacy-scoped
                         // filters (NIP-17 DMs, Mostro P2P, private groups, search)
                         // to all public READ relays when none of the target URLs
                         // are in the pool.
                         log::warn!(
                             "spawn_subscription: none of {} targeted URL(s) are in the pool; failing closed",
-                            targets.len()
+                            dropped.len()
                         );
                         Err(nostr_sdk::error::Error::other(
                             "none of the targeted relays are in the pool",
                         ))
                     } else {
-                        let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
-                            .into_iter()
-                            .filter(|(u, _)| members.contains(u.as_str()))
-                            .collect();
                         targeted_subscribe(client, retry, close_opts, id).await
                     }
                 }
@@ -550,9 +552,6 @@ pub enum WatchEnd {
 }
 
 /// The client's notification stream (`Client::notifications()`).
-type NotificationStream =
-    std::pin::Pin<Box<dyn futures::Stream<Item = nostr_sdk::client::ClientNotification> + Send>>;
-
 /// One REQ, open, with its listener already attached: what a
 /// request/response flow holds between "subscribe" and "wait for the reply".
 ///
@@ -570,7 +569,7 @@ type NotificationStream =
 /// one shape misses replies.
 pub struct ReqWatcher {
     guard: SpawnedSubscription,
-    notifications: NotificationStream,
+    frames: crate::stores::notification_dispatcher::SubFrameStream,
     sub_id: SubscriptionId,
     recent: crate::stores::notification_dispatcher::RecentEvents,
 }
@@ -583,18 +582,19 @@ impl ReqWatcher {
         close_opts: Option<SubscribeAutoCloseOptions>,
         context: &str,
     ) -> Result<Self, String> {
-        // Listen first: anything a relay sends before this stream exists is
-        // dropped by the SDK's broadcast channel, and a fast relay can
-        // answer within the same tick as the subscribe.
+        // Listen first: multiplex through `NotificationDispatcher` when
+        // `client` is the active global client, falling back to
+        // `client.notifications()` for standalone/test clients.
         let client: Arc<Client> = client.into();
-        let notifications = client.notifications();
         let sub_id = SubscriptionId::generate();
+        let frames =
+            crate::stores::notification_dispatcher::SubFrameStream::open(&client, sub_id.clone());
         subscribe_target_with_id(&client, target, close_opts, sub_id.clone())
             .await
             .map_err(|e| format!("{context}: subscribe failed: {e}"))?;
         Ok(Self {
             guard: SpawnedSubscription::track(client, sub_id.clone()),
-            notifications,
+            frames,
             sub_id,
             recent: crate::stores::notification_dispatcher::RecentEvents::new(),
         })
@@ -605,6 +605,7 @@ impl ReqWatcher {
     ///
     /// `on_event` returns `Some` for the event that ends the watch; anything
     /// else is dropped and the watch continues.
+    #[allow(dead_code)]
     pub async fn wait<T, F, Fut>(
         &mut self,
         deadline: Duration,
@@ -616,6 +617,52 @@ impl ReqWatcher {
     {
         self.wait_inner::<T, F, Fut, fn() -> bool>(deadline, None, on_event)
             .await
+    }
+
+    /// Like [`ReqWatcher::wait`], and exits early once `idle_timeout` elapses
+    /// with no new matching events (resetting the idle window after each
+    /// delivered event). Replaces SDK `.close_on(idle_timeout)` so `close()`
+    /// always sends a real `CLOSE` frame immediately.
+    pub async fn wait_with_idle<T, F, Fut>(
+        &mut self,
+        deadline: Duration,
+        idle_timeout: Duration,
+        mut on_event: F,
+    ) -> (Option<T>, WatchEnd)
+    where
+        F: FnMut(nostr::event::Event) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        use crate::stores::notification_dispatcher::SubFrame;
+
+        let deadline_fut = crate::platform::timer::sleep(deadline);
+        tokio::pin!(deadline_fut);
+        let idle_fut = crate::platform::timer::sleep(idle_timeout);
+        tokio::pin!(idle_fut);
+
+        loop {
+            tokio::select! {
+                _ = &mut deadline_fut => return (None, WatchEnd::TimedOut),
+                _ = &mut idle_fut => return (None, WatchEnd::TimedOut),
+                frame = self.frames.next_frame() => {
+                    match frame {
+                        None | Some(SubFrame::Shutdown) => {
+                            return (None, WatchEnd::StreamClosed);
+                        }
+                        Some(SubFrame::Event(event)) => {
+                            if !self.recent.insert((self.sub_id.clone(), event.id)) {
+                                continue;
+                            }
+                            idle_fut.as_mut().set(crate::platform::timer::sleep(idle_timeout));
+                            if let Some(answer) = on_event((*event).clone()).await {
+                                return (Some(answer), WatchEnd::Answered);
+                            }
+                        }
+                        Some(SubFrame::Eose(_)) | Some(SubFrame::Closed { .. }) => {}
+                    }
+                }
+            }
+        }
     }
 
     /// [`ReqWatcher::wait`], and `stop` is checked every `every` in between
@@ -650,8 +697,7 @@ impl ReqWatcher {
         Fut: std::future::Future<Output = Option<T>>,
         P: FnMut() -> bool,
     {
-        use futures::StreamExt;
-        use nostr_sdk::client::ClientNotification;
+        use crate::stores::notification_dispatcher::SubFrame;
 
         let deadline_fut = crate::platform::timer::sleep(deadline);
         tokio::pin!(deadline_fut);
@@ -662,8 +708,6 @@ impl ReqWatcher {
         tokio::pin!(tick);
 
         loop {
-            let next = self.notifications.next();
-            futures::pin_mut!(next);
             tokio::select! {
                 _ = &mut deadline_fut => return (None, WatchEnd::TimedOut),
                 _ = &mut tick, if poll.is_some() => {
@@ -675,47 +719,24 @@ impl ReqWatcher {
                     }
                     tick.as_mut().set(crate::platform::timer::sleep(*every));
                 }
-                notification = next => {
-                    if matches!(notification, None | Some(ClientNotification::Shutdown)) {
-                        return (None, WatchEnd::StreamClosed);
-                    }
-                    let Some(event) = self.event_of(notification) else {
-                        continue;
-                    };
-                    if let Some(answer) = on_event(event).await {
-                        return (Some(answer), WatchEnd::Answered);
+                frame = self.frames.next_frame() => {
+                    match frame {
+                        None | Some(SubFrame::Shutdown) => {
+                            return (None, WatchEnd::StreamClosed);
+                        }
+                        Some(SubFrame::Event(event)) => {
+                            if !self.recent.insert((self.sub_id.clone(), event.id)) {
+                                continue;
+                            }
+                            if let Some(answer) = on_event((*event).clone()).await {
+                                return (Some(answer), WatchEnd::Answered);
+                            }
+                        }
+                        Some(SubFrame::Eose(_)) | Some(SubFrame::Closed { .. }) => {}
                     }
                 }
             }
         }
-    }
-
-    /// The event a notification carries for this REQ, the first time it is
-    /// seen. Stream ends are handled by the caller.
-    fn event_of(
-        &mut self,
-        notification: Option<nostr_sdk::client::ClientNotification>,
-    ) -> Option<nostr::event::Event> {
-        use nostr::message::relay::RelayMessage;
-        use nostr_sdk::client::ClientNotification;
-        let event = match notification? {
-            ClientNotification::Event {
-                subscription_id,
-                event,
-                ..
-            } if subscription_id == self.sub_id => *event,
-            ClientNotification::Message { message, .. } => match message.as_ref() {
-                RelayMessage::Event {
-                    subscription_id,
-                    event,
-                } if **subscription_id == self.sub_id => (**event).clone(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        self.recent
-            .insert((self.sub_id.clone(), event.id))
-            .then_some(event)
     }
 
     /// Close the REQ and release its listener.

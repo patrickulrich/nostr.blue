@@ -1,6 +1,6 @@
 use crate::stores::nostr_client::{self, PublishResult};
 use crate::stores::profiles;
-use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap_to};
+use crate::services::aggregation::{prime_zap_recipient_pubkeys, verified_zap_to};
 use crate::utils::nips::nip57_verify::{VerifiedZap, ZapError};
 use ::url::Url;
 use chrono::{DateTime, Utc};
@@ -423,11 +423,11 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
     let goal_event_id = EventId::parse(&goal.event_id)
         .map_err(|e| format!("Invalid goal event id {}: {e}", goal.event_id))?;
     let receipts = fetch_zap_receipts_paginated(goal_event_id).await?;
-    // Receipts can only be verified once their recipients' LNURL provider
-    // keys are known: resolve them before counting.
-    prime_zap_recipient_keys(&receipts).await;
     let goal_author = PublicKey::parse(&goal.author_pubkey)
         .map_err(|e| format!("Invalid goal author {}: {e}", goal.author_pubkey))?;
+    // Receipts can only be verified once the goal author's LNURL provider
+    // key is known: resolve it before counting.
+    prime_zap_recipient_pubkeys(&[goal_author]).await;
 
     let mut total_sats = 0u64;
     let mut contributors: HashMap<String, ZapGoalContributor> = HashMap::new();

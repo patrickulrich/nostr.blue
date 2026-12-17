@@ -49,17 +49,23 @@ pub async fn init_multi_wallet(
         if !trimmed.is_empty() {
             let normalized = if let Some(rest) = trimmed.strip_prefix("onion://") {
                 format!("socks5h://{rest}")
+            } else if let Some(rest) = trimmed.strip_prefix("socks5://") {
+                format!("socks5h://{rest}")
             } else if trimmed.contains("://") {
                 trimmed.to_string()
             } else {
                 format!("socks5h://{trimmed}")
             };
-            if let Ok(parsed_proxy) = url::Url::parse(&normalized) {
-                log::info!("Configuring Cashu WalletRepository with native proxy");
-                builder = builder.proxy_url(parsed_proxy);
-            } else {
-                log::warn!("Ignoring invalid proxy URL for Cashu WalletRepository: {trimmed}");
+            let parsed_proxy = url::Url::parse(&normalized).map_err(|e| {
+                format!("Invalid proxy URL '{trimmed}' for Cashu WalletRepository (failing closed): {e}")
+            })?;
+            if parsed_proxy.host_str().is_none() || parsed_proxy.port().is_none() {
+                return Err(format!(
+                    "Invalid proxy URL '{trimmed}' for Cashu WalletRepository (must include host and port)"
+                ));
             }
+            log::info!("Configuring Cashu WalletRepository with native proxy");
+            builder = builder.proxy_url(parsed_proxy);
         }
     }
     let repo = builder

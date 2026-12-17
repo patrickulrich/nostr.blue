@@ -99,10 +99,22 @@ fn degree_to_cardinal(deg: f64) -> String {
 
 fn cardinal_to_degrees(cardinal: &str) -> Option<f64> {
     let cardinals: &[(&str, f64)] = &[
-        ("N", 0.0), ("NNE", 22.5), ("NE", 45.0), ("ENE", 67.5),
-        ("E", 90.0), ("ESE", 112.5), ("SE", 135.0), ("SSE", 157.5),
-        ("S", 180.0), ("SSW", 202.5), ("SW", 225.0), ("WSW", 247.5),
-        ("W", 270.0), ("WNW", 292.5), ("NW", 315.0), ("NNW", 337.5),
+        ("N", 0.0),
+        ("NNE", 22.5),
+        ("NE", 45.0),
+        ("ENE", 67.5),
+        ("E", 90.0),
+        ("ESE", 112.5),
+        ("SE", 135.0),
+        ("SSE", 157.5),
+        ("S", 180.0),
+        ("SSW", 202.5),
+        ("SW", 225.0),
+        ("WSW", 247.5),
+        ("W", 270.0),
+        ("WNW", 292.5),
+        ("NW", 315.0),
+        ("NNW", 337.5),
     ];
     let upper = cardinal.trim().to_uppercase();
     cardinals.iter().find(|(c, _)| *c == upper).map(|(_, d)| *d)
@@ -173,10 +185,7 @@ fn parse_directions(tags: &HashMap<String, String>) -> (Vec<f64>, Option<String>
         return (Vec::new(), None);
     };
 
-    let angles: Vec<f64> = s
-        .split(';')
-        .filter_map(parse_direction_value)
-        .collect();
+    let angles: Vec<f64> = s.split(';').filter_map(parse_direction_value).collect();
 
     let cardinal = angles.first().map(|d| degree_to_cardinal(*d));
     (angles, cardinal)
@@ -190,8 +199,14 @@ fn parse_element(elem: OverpassElement) -> AlprCamera {
         osm_id: elem.id,
         lat: elem.lat,
         lon: elem.lon,
-        operator: tags.get("operator").or_else(|| tags.get("surveillance:operator")).cloned(),
-        brand: tags.get("brand").or_else(|| tags.get("surveillance:brand")).cloned(),
+        operator: tags
+            .get("operator")
+            .or_else(|| tags.get("surveillance:operator"))
+            .cloned(),
+        brand: tags
+            .get("brand")
+            .or_else(|| tags.get("surveillance:brand"))
+            .cloned(),
         directions,
         direction_cardinal,
         surveillance_zone: tags.get("surveillance:zone").cloned(),
@@ -228,7 +243,10 @@ async fn query_endpoint<'a>(
         .json::<OverpassResponse>()
         .await
         .map_err(|e| format!("parse error: {e}"))?;
-    Ok((data.elements.into_iter().map(parse_element).collect(), endpoint))
+    Ok((
+        data.elements.into_iter().map(parse_element).collect(),
+        endpoint,
+    ))
 }
 
 pub async fn fetch_cameras_in_bbox(bbox: BoundingBox) -> Result<Vec<AlprCamera>, String> {
@@ -262,8 +280,10 @@ out body;"#,
                     "Deflock: fetched {} ALPR cameras from {} for bbox ({:.3},{:.3})-({:.3},{:.3})",
                     cameras.len(),
                     endpoint,
-                    bbox.south, bbox.west,
-                    bbox.north, bbox.east,
+                    bbox.south,
+                    bbox.west,
+                    bbox.north,
+                    bbox.east,
                 );
                 return Ok(cameras);
             }
@@ -275,6 +295,54 @@ out body;"#,
     Err(last_error)
 }
 
+pub async fn mirror_cameras(url: &str) -> Result<Vec<AlprCamera>, String> {
+    use crate::platform::http;
+    let url = http::validate_outbound_url(url, true)?;
+    let resp = http::send_with_timeout(
+        http_client().map_err(|_| "HTTP unavailable")?.get(url),
+        "Camera mirror",
+    )
+    .await
+    .map_err(|_| "Mirror unavailable")?;
+    if !resp.status().is_success() {
+        return Err("Camera mirror unavailable".into());
+    }
+    let data: serde_json::Value = http::read_response_json_bounded(resp, 64 << 20)
+        .await
+        .map_err(|_| "Invalid GeoJSON")?;
+    let features = data["features"]
+        .as_array()
+        .ok_or("Expected a GeoJSON feature collection")?;
+    Ok(features
+        .iter()
+        .filter_map(|f| {
+            if f["geometry"]["type"] != "Point" {
+                return None;
+            }
+            let coords = &f["geometry"]["coordinates"];
+            let point =
+                nostrblue_protocol::places::Point::new(coords[1].as_f64()?, coords[0].as_f64()?)?;
+            let props = f["properties"].as_object()?;
+            let id = props
+                .get("osm_id")
+                .or_else(|| props.get("id"))
+                .or_else(|| f.get("id"))?;
+            let id = id
+                .as_u64()
+                .or_else(|| id.as_str()?.rsplit([':', '/']).next()?.parse().ok())?;
+            let tags = props
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect();
+            Some(parse_element(OverpassElement {
+                id,
+                lat: point.lat,
+                lon: point.lon,
+                tags: Some(tags),
+            }))
+        })
+        .collect())
+}
 
 #[cfg(test)]
 mod tests {
@@ -332,10 +400,25 @@ mod tests {
 
     #[test]
     fn test_bbox_overlaps() {
-        let a = BoundingBox { south: 30.0, west: -90.0, north: 40.0, east: -80.0 };
-        let b = BoundingBox { south: 35.0, west: -85.0, north: 45.0, east: -75.0 };
+        let a = BoundingBox {
+            south: 30.0,
+            west: -90.0,
+            north: 40.0,
+            east: -80.0,
+        };
+        let b = BoundingBox {
+            south: 35.0,
+            west: -85.0,
+            north: 45.0,
+            east: -75.0,
+        };
         assert!(a.overlaps(&b));
-        let c = BoundingBox { south: 50.0, west: -90.0, north: 60.0, east: -80.0 };
+        let c = BoundingBox {
+            south: 50.0,
+            west: -90.0,
+            north: 60.0,
+            east: -80.0,
+        };
         assert!(!a.overlaps(&c));
     }
 

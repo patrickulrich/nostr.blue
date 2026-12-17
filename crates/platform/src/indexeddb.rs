@@ -92,6 +92,15 @@ mod web {
 
         /// The value under `key`, as it was put there.
         pub async fn get(&self, store: &str, key: &str) -> IdbResult<Option<String>> {
+            Ok(self
+                .get_js_value(store, key)
+                .await?
+                .and_then(|value| value.as_string()))
+        }
+
+        /// The raw structured-cloned JS value under `key` (e.g. a non-extractable
+        /// WebCrypto `CryptoKey`).
+        pub async fn get_js_value(&self, store: &str, key: &str) -> IdbResult<Option<JsValue>> {
             let what = format!("Failed to read `{key}` from `{store}`");
             let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
             let request = transaction
@@ -101,7 +110,7 @@ mod web {
                 .map_err(|e| format!("{what}: {e:?}"))?;
             let value: Option<JsValue> = request.await.map_err(|e| format!("{what}: {e:?}"))?;
             Self::finish(transaction, store).await?;
-            Ok(value.and_then(|value| value.as_string()))
+            Ok(value)
         }
 
         /// The values under `keys`, each where it was found — read in one
@@ -139,6 +148,14 @@ mod web {
         pub async fn put(&self, store: &str, key: &str, value: &str) -> IdbResult<()> {
             let mut writing = self.writing(&[store])?;
             writing.put(store, key, value)?;
+            writing.commit(store).await
+        }
+
+        /// Put a structured-cloned JS value under `key` (e.g. a non-extractable
+        /// WebCrypto `CryptoKey`).
+        pub async fn put_js_value(&self, store: &str, key: &str, value: &JsValue) -> IdbResult<()> {
+            let mut writing = self.writing(&[store])?;
+            writing.put_js_value(store, key, value)?;
             writing.commit(store).await
         }
 
@@ -272,10 +289,15 @@ mod web {
     impl Writing<'_> {
         /// Queue a put of `value` under `key`.
         pub fn put(&mut self, store: &str, key: &str, value: &str) -> IdbResult<()> {
+            self.put_js_value(store, key, &JsValue::from_str(value))
+        }
+
+        /// Queue a put of a structured-cloned JS value under `key`.
+        pub fn put_js_value(&mut self, store: &str, key: &str, value: &JsValue) -> IdbResult<()> {
             self.transaction
                 .object_store(store)
                 .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
-                .put_key_val(&JsValue::from_str(key), &JsValue::from_str(value))
+                .put_key_val(&JsValue::from_str(key), value)
                 .map_err(|e| format!("Failed to write `{key}` to `{store}`: {e:?}"))?;
             Ok(())
         }

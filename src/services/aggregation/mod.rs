@@ -191,24 +191,33 @@ pub fn merge_counts_monotonic(
     }
 }
 
-/// Cache entry with TTL tracking
+/// Cache entry with TTL and session-generation tracking so per-user interaction
+/// flags (`user_liked`, `user_reposted`, `user_zapped`) never leak across
+/// account switches or logouts.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedCounts {
     pub(crate) counts: InteractionCounts,
     pub(crate) cached_at: Instant,
+    pub(crate) session_gen: u64,
 }
 
 impl CachedCounts {
     pub(crate) fn new(counts: InteractionCounts) -> Self {
+        Self::new_for_session(counts, crate::stores::auth_store::session_generation())
+    }
+
+    pub(crate) fn new_for_session(counts: InteractionCounts, session_gen: u64) -> Self {
         Self {
             counts,
             cached_at: Instant::now(),
+            session_gen,
         }
     }
 
-    /// Check if cache entry is still valid (within TTL)
+    /// Check if cache entry is still valid (within TTL and matching current session)
     pub(crate) fn is_valid(&self, ttl: Duration) -> bool {
-        self.cached_at.elapsed() < ttl
+        self.session_gen == crate::stores::auth_store::session_generation()
+            && self.cached_at.elapsed() < ttl
     }
 }
 
@@ -242,7 +251,23 @@ impl CountsCache {
         None
     }
 
+    /// Cache counts for an event under `session_gen`, dropping stale writes if
+    /// the session switched while the fetch was in flight.
+    pub(crate) fn insert_for_session(
+        &mut self,
+        event_id: String,
+        counts: InteractionCounts,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
+        }
+        self.cache
+            .put(event_id, CachedCounts::new_for_session(counts, session_gen));
+    }
+
     /// Cache counts for an event
+    #[allow(dead_code)]
     pub(crate) fn insert(&mut self, event_id: String, counts: InteractionCounts) {
         self.cache.put(event_id, CachedCounts::new(counts));
     }
@@ -262,11 +287,26 @@ impl CountsCache {
         result
     }
 
-    /// Cache multiple counts at once
-    pub(crate) fn insert_batch(&mut self, counts_map: HashMap<String, InteractionCounts>) {
-        for (event_id, counts) in counts_map {
-            self.insert(event_id, counts);
+    /// Cache multiple counts at once, tagged with the session captured before
+    /// the fetch started so cross-account races are discarded.
+    pub(crate) fn insert_batch_for_session(
+        &mut self,
+        counts_map: HashMap<String, InteractionCounts>,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
         }
+        for (event_id, counts) in counts_map {
+            self.insert_for_session(event_id, counts, session_gen);
+        }
+    }
+
+    /// Cache multiple counts at once
+    #[allow(dead_code)]
+    pub(crate) fn insert_batch(&mut self, counts_map: HashMap<String, InteractionCounts>) {
+        let session_gen = crate::stores::auth_store::session_generation();
+        self.insert_batch_for_session(counts_map, session_gen);
     }
 
     /// Invalidate (remove) cached counts for an event
@@ -342,6 +382,17 @@ pub(crate) fn get_counts_cache() -> &'static Mutex<CountsCache> {
 
 pub(crate) fn is_reply_kind(kind: Kind) -> bool {
     matches!(kind, Kind::TextNote | Kind::Comment)
+}
+
+/// Clear all entries in the L2 interaction counts cache (called on logout /
+/// account switch so per-user `user_liked`/`user_reposted`/`user_zapped` flags
+/// never bleed across accounts).
+pub fn clear_interaction_counts_cache() {
+    let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
+        log::warn!("Counts cache mutex was poisoned, recovering");
+        poisoned.into_inner()
+    });
+    cache.cache.clear();
 }
 
 /// Invalidate cached counts for an event

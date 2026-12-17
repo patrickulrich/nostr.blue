@@ -109,8 +109,12 @@ pub fn ChessGameDetail(game_id: String) -> Element {
     let is_interactive = !matches!(*viewer_role.read(), ViewerRole::Spectator)
         && !game_state.read().is_game_over();
 
+    let move_since = crate::hooks::use_pinned_since(event_id);
     let sub_filter = event_id.map(|eid| {
-        crate::stores::chess::filter_builder::game_moves_subscription_filter(&eid)
+        crate::stores::chess::filter_builder::game_moves_subscription_filter_since(
+            &eid,
+            move_since,
+        )
     });
 
     let gs_for_sub = game_state;

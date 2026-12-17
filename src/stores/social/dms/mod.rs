@@ -372,13 +372,17 @@ pub(super) fn upsert_message_with_meta(
     let is_mine = !our_hex.is_empty() && msg.sender().to_hex().eq_ignore_ascii_case(&our_hex);
     let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(conversation_key.as_str());
     let msg_ts = msg.created_at().as_secs();
+    let now = crate::platform::timestamp::now_secs();
 
     let mut updated_read_snapshot = None;
     if is_mine || is_active {
+        // Clamp sender-asserted rumor timestamps so a future-dated rumor cannot
+        // poison `DM_LAST_READ` far into the future and hide subsequent real DMs.
+        let clamped_ts = msg_ts.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS));
         let mut map = DM_LAST_READ.write();
         let entry = map.entry(conversation_key.clone()).or_insert(0);
-        if msg_ts > *entry {
-            *entry = msg_ts;
+        if clamped_ts > *entry {
+            *entry = clamped_ts;
             updated_read_snapshot = Some(map.clone());
         }
     }
@@ -391,6 +395,33 @@ pub(super) fn upsert_message_with_meta(
         .get(&conversation_key)
         .copied()
         .unwrap_or(0);
+
+    // Short-circuit duplicate upserts via `.peek()` so re-delivered wraps never
+    // take `CONVERSATIONS.write()` and trigger unnecessary full-store re-renders.
+    let is_noop_duplicate = {
+        let store = CONVERSATIONS.resolve();
+        let data = store.data();
+        let map = data.peek();
+        map.get(&conversation_key).is_some_and(|convo| {
+            let already_has_msg = convo.messages.iter().any(|m| m.id() == msg.id());
+            let subject_would_change = subject.is_some()
+                && msg_ts >= convo.subject_updated_at
+                && convo.subject != subject;
+            let has_expired = convo.messages.iter().any(|m| m.is_expired());
+            let expected_unread = if is_active {
+                0
+            } else {
+                compute_unread_for_messages(&convo.messages, &our_hex, last_read)
+            };
+            already_has_msg
+                && !subject_would_change
+                && !has_expired
+                && convo.unread_count == expected_unread
+        })
+    };
+    if is_noop_duplicate {
+        return;
+    }
 
     let mut conversations = CONVERSATIONS.resolve().data();
     let mut store = conversations.write();

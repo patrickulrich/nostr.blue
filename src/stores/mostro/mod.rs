@@ -176,6 +176,7 @@ pub fn reset_mostro_memory() {
     *PENDING_CREATE_SUB.write() = None;
     *TRADE_UNREAD.write() = 0;
     *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
+    deeplink::clear_pending_daemon_switch_prompt();
     dispute_store::clear_all();
     ratings::clear_ratings();
     crate::stores::social::p2p_store::clear_caches();

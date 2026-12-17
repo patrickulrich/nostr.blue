@@ -221,10 +221,10 @@ impl DisplayEpisode {
                                 .clone()
                                 .unwrap_or_else(|| "node".to_string()),
                             address: d.address.clone().unwrap_or_default(),
-                            custom_key: None,
-                            custom_value: None,
+                            custom_key: d.custom_key.clone(),
+                            custom_value: d.custom_value.clone(),
                             split: d.split.unwrap_or(100),
-                            fee: None,
+                            fee: d.fee,
                         })
                         .collect(),
                 }

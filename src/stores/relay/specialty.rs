@@ -19,8 +19,10 @@ use std::time::Duration;
 pub mod urls {
     pub const VIDEO: &str = "wss://relay.divine.video";
     pub const GIF: &str = "wss://relay.gifbuddy.lol";
+    /// Dedicated internet radio catalog relay (kind 31237, WaveFunc lists 30078,
+    /// observer rankings/health 31238–31240). Strict kind/tag allowlist & 24-sub
+    /// limit: MUST stay GOSSIP-only so unrelated app REQs never trigger refusal bans.
     pub const RADIO: &str = "wss://relay.wavefunc.live";
-    pub const RADIO_FALLBACK: &str = "wss://nos.lol";
     /// Basspistol collective music aggregator — primary host of kind-36787
     /// (Nostr music track) events.
     pub const MUSIC_BASSPISTOL: &str = "wss://drops.basspistol.org";
@@ -177,43 +179,6 @@ async fn add_p2p_relay(
         .sleep_when_idle(SleepWhenIdle::Disabled)
         .await
 }
-/// Add relays temporarily, returning which ones were newly added.
-/// Uses `GOSSIP` capability so temporary poll/event relays never receive
-/// untargeted global READ/WRITE traffic.
-pub async fn add_relays(client: &Client, relay_urls: &[RelayUrl]) -> Vec<RelayUrl> {
-    let mut added = Vec::new();
-    for relay_url in relay_urls {
-        if is_blocked_by_e2e(relay_url.as_str()) {
-            log::debug!("E2E mode: skipping temporary external relay {}", relay_url);
-            continue;
-        }
-        match client
-            .add_relay(relay_url.clone())
-            .capabilities(RelayCapabilities::GOSSIP)
-            .await
-        {
-            Ok(true) => {
-                log::debug!("Added temporary relay: {}", relay_url);
-                added.push(relay_url.clone());
-            }
-            Ok(false) => {
-                log::debug!("Relay already existed: {}", relay_url);
-            }
-            Err(e) => {
-                log::debug!("Could not add relay {}: {}", relay_url, e);
-            }
-        }
-    }
-    added
-}
-/// Remove specified relays from the pool.
-pub async fn remove_relays(client: &Client, relays: &[RelayUrl]) {
-    for relay_url in relays {
-        if let Err(e) = client.remove_relay(relay_url.clone()).await {
-            log::debug!("Could not remove relay {}: {}", relay_url, e);
-        }
-    }
-}
 /// Ensure a specialty relay is connected (session-persistent).
 /// Adds the relay if not present and waits for connection.
 pub async fn ensure_connected(client: &Client, relay_url: &str) -> bool {
@@ -305,84 +270,159 @@ pub async fn ensure_video_relay_connected_bounded(client: &Client, timeout: Dura
 pub async fn ensure_gif_relay(client: &Client) -> bool {
     ensure_connected(client, urls::GIF).await
 }
-/// Ensure radio relay is connected (session-persistent).
-pub async fn ensure_radio_relay(client: &Client) -> bool {
-    let a = ensure_connected(client, urls::RADIO).await;
-    let b = ensure_connected(client, urls::RADIO_FALLBACK).await;
-    a || b
-}
-/// Ensure radio relays are connected, bounded by a status-polling loop.
+/// Add the dedicated internet radio relay using `RelayCapabilities::GOSSIP` so
+/// untargeted READ/WRITE broadcasts never hit its strict kind/tag policy.
 ///
-/// `ensure_radio_relay` waits up to 30s per relay sequentially, which stalls
-/// the /radio critical path and widens the client-rebuild race window (see
-/// `nostr_client::fetch_radio_events`): a login/logout rebuild swaps
-/// `NOSTR_CLIENT` and shuts the old pool down mid-wait, leaving every
-/// subsequent SDK call on the captured dead client failing. Racing
-/// `ensure_connected` against a sleep relied on dropping the inner
-/// `wait_for_connection` futures, whose cancellation proved unreliable on
-/// wasm (abandoned waits still ran to their 30s timeouts and logged).
-/// Instead: add + connect both relays (idempotent — `Relay::connect` no-ops
-/// unless the relay can connect) and poll `relay.status()` on our own
-/// deadline. REQs queue on still-Connecting relays (the pool's message
-/// channel buffers them until the socket is live), so giving up early just
-/// means this fetch runs on whatever is connected and later fetches pick
-/// the relays up.
-pub async fn ensure_radio_relays_connected_bounded(client: &Client, timeout: Duration) -> bool {
-    if crate::stores::relay::e2e_override::active_e2e_relay().is_some() {
-        log::debug!("E2E mode: skipping external radio specialty relays");
-        return true;
+/// Disables strict SDK subscription verification (`verify_subscriptions(false)`)
+/// because its NIP-50 Bleve search endpoint returns up to 100 hits regardless of
+/// `Filter::limit`. Signature verification, admission policy limits, and client-side
+/// filter matching still run unconditionally.
+async fn add_radio_relay(
+    client: &Client,
+    url: RelayUrl,
+) -> Result<bool, nostr_sdk::error::Error> {
+    if is_blocked_by_e2e(url.as_str()) {
+        log::debug!("E2E mode: skipping external radio relay {}", url);
+        return Ok(false);
     }
-    let radio_urls: Vec<RelayUrl> = [urls::RADIO, urls::RADIO_FALLBACK]
-        .iter()
-        .filter_map(|u| match RelayUrl::parse(u) {
-            Ok(url) => Some(url),
+    let max_latency = if crate::stores::nostr_client::is_native_proxy_configured() {
+        None
+    } else {
+        Some(Duration::from_secs(5))
+    };
+    client
+        .add_relay(url)
+        .capabilities(RelayCapabilities::GOSSIP)
+        .max_avg_latency(max_latency)
+        .verify_subscriptions(false)
+        .ban_relay_on_mismatch(false)
+        .adjust_retry_interval(true)
+        .reconnect(true)
+        .await
+}
+
+/// Ensure the dedicated internet radio relay (`wss://relay.wavefunc.live`) is in
+/// the pool with `GOSSIP`-only capability and connecting.
+///
+/// Honors active E2E override (routing to the local E2E relay) and the user's
+/// NIP-51 `BLOCKED_RELAYS` list (returning `None` if blocked). Bounded ~3s
+/// connection wait targets ONLY the radio relay (never short-circuiting on a
+/// general default relay), while still letting the SDK queue REQs if the socket
+/// is still handshaking.
+pub async fn ensure_radio_relay_connected(client: &Client) -> Option<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing radio relay traffic to {}", e2e_url);
+        return Some(e2e_url);
+    }
+    if super::is_relay_blocked(urls::RADIO) {
+        log::debug!("Radio relay {} is blocked by user; skipping", urls::RADIO);
+        return None;
+    }
+    let Ok(url) = RelayUrl::parse(urls::RADIO) else {
+        log::warn!("Invalid radio relay URL: {}", urls::RADIO);
+        return None;
+    };
+    crate::services::admission_policy::record_relay_purpose(
+        urls::RADIO,
+        crate::services::admission_policy::AuthRelayPurpose::Radio,
+    );
+    let already_in_pool = client.relays().all().await.contains_key(&url);
+    if !already_in_pool {
+        match add_radio_relay(client, url.clone()).await {
+            Ok(true) => log::info!("Added GOSSIP-only radio relay: {}", urls::RADIO),
+            Ok(false) => {}
             Err(e) => {
-                log::warn!("Invalid radio relay URL {}: {}", u, e);
-                None
+                log::warn!("Failed to add radio relay {}: {}", urls::RADIO, e);
+                return None;
             }
-        })
-        .collect();
-
-    for url in &radio_urls {
-        let in_pool = client.relays().all().await.contains_key(url);
-        if !in_pool {
-            match add_specialty_relay(client, url.clone(), None).await {
-                Ok(true) => log::info!("Added specialty relay: {}", url),
-                Ok(false) => {}
-                Err(e) => {
-                    log::debug!("Could not add radio relay {}: {}", url, e);
-                    continue;
-                }
-            }
-        }
-        // Idempotent: no-ops for Connecting/Connected relays. Fire-and-forget
-        // for fresh adds — the pool owns the connection task.
-        if let Err(e) = client.connect_relay(url.clone()).await {
-            log::debug!("Radio relay connect initiated (may be in-flight): {}", e);
         }
     }
-
+    if let Err(e) = client.connect_relay(url.clone()).await {
+        log::debug!("Radio relay connect initiated (may be in-flight): {}", e);
+    }
     let start = instant::Instant::now();
+    let timeout = Duration::from_secs(3);
     loop {
-        let relays = client.relays().all().await;
-        let connected = radio_urls.iter().any(|url| {
-            relays
-                .get(url)
-                .map(|relay| relay.status().is_connected())
-                .unwrap_or(false)
-        });
-        if connected {
-            return true;
+        if client
+            .relays()
+            .all()
+            .await
+            .get(&url)
+            .is_some_and(|r| r.status().is_connected())
+        {
+            break;
         }
         if start.elapsed() >= timeout {
-            log::debug!(
-                "Radio relay connection wait exceeded {:?}; proceeding without them",
-                timeout
-            );
-            return false;
+            log::debug!("Radio relay connection wait exceeded 3s; proceeding with queued REQ");
+            break;
         }
         crate::platform::timer::sleep_ms(100).await;
     }
+    Some(urls::RADIO.to_string())
+}
+
+/// Pure target builder for [`radio_publish_target_relays`] (testable without
+/// a Dioxus runtime).
+fn build_radio_publish_target_relays(
+    e2e_relay: Option<String>,
+    user_write_relays: Vec<String>,
+    radio_blocked: bool,
+) -> Vec<String> {
+    if let Some(e2e_url) = e2e_relay {
+        return vec![e2e_url];
+    }
+    let mut relays = if user_write_relays.is_empty() {
+        super::DEFAULT_RELAYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        user_write_relays
+    };
+    let mut seen: std::collections::HashSet<String> = relays
+        .iter()
+        .map(|u| crate::services::admission_policy::relay_key(u))
+        .collect();
+    if !radio_blocked {
+        let radio_key = crate::services::admission_policy::relay_key(urls::RADIO);
+        if seen.insert(radio_key) {
+            relays.push(urls::RADIO.to_string());
+        }
+    }
+    relays
+}
+
+/// Build the dual-destination target relay list for radio writes (stations,
+/// deletions, favorites lists): user's write relays (or `DEFAULT_RELAYS`) plus
+/// `wss://relay.wavefunc.live` (unless blocked or E2E override is active).
+pub fn radio_publish_target_relays() -> Vec<String> {
+    build_radio_publish_target_relays(
+        crate::stores::relay::e2e_override::active_e2e_relay(),
+        super::get_write_relays(),
+        super::is_relay_blocked(urls::RADIO),
+    )
+}
+
+/// Query total radio station count (NIP-45 `COUNT`) on the dedicated radio relay.
+pub async fn count_radio_stations(
+    client: &Client,
+    timeout: Duration,
+) -> Result<usize, String> {
+    let Some(radio_url) = ensure_radio_relay_connected(client).await else {
+        return Err("Radio relay unavailable".to_string());
+    };
+    let parsed = RelayUrl::parse(&radio_url)
+        .map_err(|e| format!("Invalid radio relay URL {radio_url}: {e}"))?;
+    let relay = client
+        .relay(&parsed)
+        .await
+        .map_err(|e| format!("Radio relay lookup failed: {e}"))?
+        .ok_or_else(|| "Radio relay not in pool".to_string())?;
+    let filter = Filter::new().kind(Kind::Custom(31237));
+    relay
+        .count_events(filter, timeout)
+        .await
+        .map_err(|e| format!("NIP-45 COUNT failed on {radio_url}: {e}"))
 }
 /// Ensure music relays are connected (session-persistent). These host the bulk
 /// of kind-36787 (Nostr music track) events that general-purpose relays lack.
@@ -460,12 +500,22 @@ pub async fn ensure_livestream_relays_connected(client: &Client) {
 ///
 /// Returns the list of relay URLs that successfully connected.
 pub async fn ensure_dm_relays_connected(client: &Client) -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing DM relay traffic to {}", e2e_url);
+        return vec![e2e_url];
+    }
     // Tier 1: Try kind 10050 DM relays
     let dm_relays_10050 = super::nip65::get_dm_relays_10050_only();
     let user_configured_dm_relays = !dm_relays_10050.is_empty();
 
     if user_configured_dm_relays {
         log::info!("Trying {} kind 10050 DM relays...", dm_relays_10050.len());
+        for url in &dm_relays_10050 {
+            crate::services::admission_policy::record_relay_purpose(
+                url,
+                crate::services::admission_policy::AuthRelayPurpose::DmInbox,
+            );
+        }
         let connected =
             try_connect_relay_list_with_caps(client, &dm_relays_10050, Some(RelayCapabilities::GOSSIP))
                 .await;
@@ -509,6 +559,12 @@ pub async fn ensure_dm_relays_connected(client: &Client) -> Vec<String> {
 
     // Tier 3: Fall back to hardcoded defaults
     let defaults = super::nip65::default_dm_relays();
+    for url in &defaults {
+        crate::services::admission_policy::record_relay_purpose(
+            url,
+            crate::services::admission_policy::AuthRelayPurpose::DmInbox,
+        );
+    }
     log::info!("Trying {} default DM relays...", defaults.len());
     let connected =
         try_connect_relay_list_with_caps(client, &defaults, Some(RelayCapabilities::GOSSIP)).await;
@@ -777,6 +833,10 @@ pub async fn ensure_attestation_relay_connected(client: &Client) -> Option<Strin
         log::warn!("Invalid attestation relay URL: {}", urls::ATTESTATION);
         return None;
     };
+    crate::services::admission_policy::record_relay_purpose(
+        urls::ATTESTATION,
+        crate::services::admission_policy::AuthRelayPurpose::Attestation,
+    );
     let already_in_pool = client.relays().all().await.contains_key(&url);
     if !already_in_pool {
         match add_specialty_relay(client, url.clone(), Some(RelayCapabilities::GOSSIP)).await {
@@ -829,6 +889,10 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
             log::warn!("Invalid P2P relay URL: {}", relay_url);
             continue;
         };
+        crate::services::admission_policy::record_relay_purpose(
+            relay_url,
+            crate::services::admission_policy::AuthRelayPurpose::P2p,
+        );
         let relays = client.relays().all().await;
         let already_in_pool = relays.iter().any(|(u, _)| u.as_str() == relay_url.as_str());
         if already_in_pool {
@@ -876,4 +940,51 @@ pub fn resolve_p2p_relay_urls() -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_radio_publish_target_relays_includes_radio_deduped() {
+        let radio_key = crate::services::admission_policy::relay_key(urls::RADIO);
+
+        // Fallback to DEFAULT_RELAYS + urls::RADIO when user has no write relays.
+        let defaults = build_radio_publish_target_relays(None, Vec::new(), false);
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|u| crate::services::admission_policy::relay_key(u) == radio_key)
+                .count(),
+            1
+        );
+
+        // Deduplicates when user already lists the radio relay (with trailing slash).
+        let deduped = build_radio_publish_target_relays(
+            None,
+            vec![
+                "wss://relay.damus.io".to_string(),
+                format!("{}/", urls::RADIO),
+            ],
+            false,
+        );
+        assert_eq!(deduped.len(), 2);
+
+        // Honors BLOCKED_RELAYS.
+        let blocked = build_radio_publish_target_relays(
+            None,
+            vec!["wss://relay.damus.io".to_string()],
+            true,
+        );
+        assert_eq!(blocked, vec!["wss://relay.damus.io".to_string()]);
+
+        // Honors active E2E override exclusively.
+        let e2e = build_radio_publish_target_relays(
+            Some("ws://127.0.0.1:8080".to_string()),
+            vec!["wss://relay.damus.io".to_string()],
+            false,
+        );
+        assert_eq!(e2e, vec!["ws://127.0.0.1:8080".to_string()]);
+    }
 }

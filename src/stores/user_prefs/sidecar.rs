@@ -143,6 +143,12 @@ async fn debounce_and_publish<B: PrefsBlob>() {
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
+        // Acquire per-queue drain lock ONLY after debounce sleep and signer wait
+        // so logout flush never stalls waiting behind a sleeping debounce task.
+        let _drain = B::queue().lock_drain().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         if let Some((blob, _in_flight)) = save::take::<B>() {
             if let Err(e) = save::publish(&blob).await {
                 log::warn!("user_prefs sidecar: {name} publish failed: {e}");
@@ -372,7 +378,7 @@ async fn stop_slot_subscription<B: PrefsBlob>() {
 mod tests {
     use super::*;
     #[cfg(feature = "mostro")]
-    use crate::stores::user_prefs::save::PendingSave;
+    use crate::stores::user_prefs::save::SaveQueue;
 
     #[test]
     fn watcher_skips_version_zero_even_when_loaded() {
@@ -436,9 +442,9 @@ mod tests {
 
             // Each blob has its own save queue, and asking twice yields the same
             // one (the queues are module-level statics).
-            let main_queue = UserPrefsBlob::queue() as *const Mutex<PendingSave<UserPrefsBlob>>;
+            let main_queue = UserPrefsBlob::queue() as *const SaveQueue<UserPrefsBlob>;
             let mostro_queue =
-                MostroPrefsBlob::queue() as *const Mutex<PendingSave<MostroPrefsBlob>>;
+                MostroPrefsBlob::queue() as *const SaveQueue<MostroPrefsBlob>;
             assert_ne!(
                 main_queue as *const u8,
                 mostro_queue as *const u8,

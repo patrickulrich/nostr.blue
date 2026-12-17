@@ -1,8 +1,6 @@
 //! [`MostroPrefsBlob`] — unified Mostro preferences encrypted to self via
 //! the Mostro identity key (sync NIP-44).
 
-use std::sync::Mutex;
-
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +10,7 @@ use crate::stores::mostro::trade_store::Trade;
 use crate::stores::ui::p2p_settings::MostroSettings;
 use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
-use crate::stores::user_prefs::save::{PendingSave, Queue};
+use crate::stores::user_prefs::save::{Queue, SaveQueue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAX_RECENT_TRADES, MOSTRO_SLOT};
 
 /// Unified Mostro preference blob.
@@ -127,7 +125,7 @@ impl MostroPrefsBlob {
 }
 
 /// This blob's save queue (see [`super::save`]).
-static QUEUE: Mutex<PendingSave<MostroPrefsBlob>> = Mutex::new(PendingSave::new());
+static QUEUE: SaveQueue<MostroPrefsBlob> = SaveQueue::new();
 
 impl PrefsBlob for MostroPrefsBlob {
     const SLOT: BlobSlot = MOSTRO_SLOT;

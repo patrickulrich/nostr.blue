@@ -106,6 +106,10 @@ pub trait EntityStoreExt<K, V> {
     where
         F: FnMut(&K, &V) -> bool;
 
+    /// Evict least-recently-used entries until at most `keep_cap` remain,
+    /// explicitly dirtying each evicted key's hashed child selector.
+    fn trim_lru(&self, keep_cap: usize) -> usize;
+
     /// Clear all entries and mark the root selector dirty recursively so every
     /// live subscriber re-renders.
     fn clear_entries(&self);
@@ -200,6 +204,25 @@ where
                 lru.pop(k);
             }
             to_remove
+        };
+        for k in &removed_keys {
+            (*self.selector()).hash_child_unmapped(k).mark_dirty();
+        }
+        removed_keys.len()
+    }
+
+    fn trim_lru(&self, keep_cap: usize) -> usize {
+        let removed_keys: Vec<K> = {
+            let map = self.selector().write_untracked();
+            let mut lru = map.entries.borrow_mut();
+            let mut evicted = Vec::new();
+            while lru.len() > keep_cap {
+                let Some((k, _)) = lru.pop_lru() else {
+                    break;
+                };
+                evicted.push(k);
+            }
+            evicted
         };
         for k in &removed_keys {
             (*self.selector()).hash_child_unmapped(k).mark_dirty();

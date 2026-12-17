@@ -203,11 +203,13 @@ pub fn NipDetail(nip_id: String) -> Element {
     });
 
     {
-        let comment_filter_e = custom_event.read().as_ref().map(|event| {
+        let custom_event_id = custom_event.read().as_ref().map(|e| e.id);
+        let comment_since = crate::hooks::use_pinned_since(custom_event_id);
+        let comment_filter_e = custom_event_id.map(|id| {
             Filter::new()
                 .kind(Kind::Comment)
-                .event(event.id)
-                .since(Timestamp::now())
+                .event(id)
+                .since(comment_since)
                 .limit(0)
         });
         let comment_filter_upper_a = custom_event.read().as_ref().and_then(|event| {
@@ -218,7 +220,7 @@ pub fn NipDetail(nip_id: String) -> Element {
                         SingleLetterTag::UPPERCASE_A,
                         format!("{}:{}:{}", event.kind.as_u16(), event.pubkey.to_hex(), d),
                     )
-                    .since(Timestamp::now())
+                    .since(comment_since)
                     .limit(0)
             })
         });

@@ -560,18 +560,24 @@ pub async fn send_nutzap(
     let recipient_relay_urls: Vec<String> = recipient_info
         .relays
         .to_vec();
-    let target_relays = if recipient_relay_urls.is_empty() {
-        None
-    } else {
-        Some(recipient_relay_urls)
-    };
     let event_id = signed_event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        target_relays,
-        std::collections::HashMap::new(),
-    ).await;
+    if !recipient_relay_urls.is_empty() {
+        crate::stores::publish_queue::enqueue_targeted(
+            signed_event,
+            crate::stores::publish_queue::types::QueueEventType::Cashu,
+            recipient_relay_urls,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+    } else {
+        crate::stores::publish_queue::enqueue(
+            signed_event,
+            crate::stores::publish_queue::types::QueueEventType::Cashu,
+            None,
+            std::collections::HashMap::new(),
+        )
+        .await;
+    }
     log::info!("Queued nutzap event: {}", event_id);
     if let Err(e) =
         super::events::create_history_event("out", amount, vec![], event_ids_to_delete.clone())

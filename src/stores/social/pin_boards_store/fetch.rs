@@ -1,5 +1,8 @@
 use super::*;
-use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap};
+use crate::services::aggregation::{
+    prime_zap_recipient_pubkeys, resolve_coordinate_zap_recipients,
+    verified_zap_for_coordinate_recipients,
+};
 
 /// Determine the accurate content type for a pin by fetching the referenced event.
 /// This is needed because Kind 30023 can be either an article or a recipe (identified by `nostrcooking` tag).
@@ -297,9 +300,12 @@ pub async fn fetch_pins_for_board_filtered(
             .iter()
             .filter_map(|a| PublicKey::parse(a).ok())
             .collect();
-        if !pks.is_empty() {
-            filter = filter.authors(pks);
+        if pks.is_empty() {
+            // Fail closed: an explicit author allowlist with zero valid pubkeys
+            // must return empty rather than omitting `.authors()` and widening to all authors.
+            return Ok(Vec::new());
         }
+        filter = filter.authors(pks);
     }
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
     let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
@@ -429,14 +435,15 @@ pub async fn fetch_pinboard_zaps(a_tag: &str) -> std::result::Result<Vec<BoardZa
     )
     .await
     .map_err(|e| format!("Failed to fetch zaps: {}", e))?;
-    // Zap receipts are remote input: only receipts that verify (invoice
-    // matches the zap request, signed by the recipient's LNURL provider) are
-    // shown, which needs the recipients' provider keys first.
-    prime_zap_recipient_keys(&events).await;
+    // Resolve allowed recipients (`{ board_author } ∪ zap splits`) and bind
+    // BOTH the board coordinate (`a` tag) and allowed recipients.
+    let allowed = resolve_coordinate_zap_recipients(Some(&client), a_tag).await;
+    prime_zap_recipient_pubkeys(&allowed).await;
     let zaps: Vec<BoardZap> = events
         .iter()
         .filter_map(|event| {
-            let verified = verified_zap(event, None)?;
+            let (verified, _) =
+                verified_zap_for_coordinate_recipients(event, Some(a_tag), Some(&allowed))?;
             let amount_msats = verified.amount_msats;
             if amount_msats == 0 {
                 return None;

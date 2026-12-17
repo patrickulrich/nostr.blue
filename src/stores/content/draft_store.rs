@@ -302,13 +302,13 @@ pub async fn save_generic_draft(
         .map_err(|e| format!("Failed to sign draft event: {}", e))?;
     let event_id = event.id.to_hex();
     let relay_strs: Vec<String> = private_relays.iter().map(|u| u.to_string()).collect();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("draft".to_string()),
-        Some(relay_strs),
+        relay_strs,
         std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     log::info!("Draft (kind {}) saved and queued: {}", target_kind, event_id);
     Ok(event_id)
 }
@@ -332,15 +332,16 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     let private_relays = get_private_relays()
         .await
         .unwrap_or_else(|_| default_private_relays());
-    let mut target_urls = Vec::new();
-    for relay_url in &private_relays {
-        if let Ok(parsed) = nostr::types::RelayUrl::parse(relay_url) {
-            if let Err(e) = client.add_relay(parsed.clone()).await {
-                log::debug!("Could not add private relay {}: {}", relay_url, e);
-            }
-            target_urls.push(parsed);
-        }
-    }
+    let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+        &client,
+        &private_relays,
+    )
+    .await;
+    let target_urls: Vec<nostr::types::RelayUrl> = eph
+        .connected
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
     let filter = Filter::new()
         .author(pubkey)
         .kind(Kind::from(KIND_DRAFT))
@@ -365,6 +366,7 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     )
     .await
     .map_err(|e| format!("Failed to fetch drafts: {}", e))?;
+    eph.cleanup().await;
     let mut drafts = Vec::new();
     for (identifier, event) in fold_latest_drafts(events) {
         match signer.nip44_decrypt(&event.pubkey, &event.content).await {
@@ -409,12 +411,13 @@ pub async fn delete_draft(identifier: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("Failed to sign delete event: {}", e))?;
     let relay_strs: Vec<String> = private_relays.iter().map(|u| u.to_string()).collect();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("draft".to_string()),
-        Some(relay_strs),
+        relay_strs,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await?;
     log::info!("Draft deleted: {}", identifier);
     Ok(())
 }

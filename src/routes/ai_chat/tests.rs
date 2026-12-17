@@ -57,6 +57,7 @@ fn history_snapshot_key_changes_when_message_content_changes() {
         tool_calls: vec![PersistedToolCall {
             id: "tool-1".to_string(),
             name: "set_theme".to_string(),
+            arguments: r#"{"theme":"dark"}"#.to_string(),
             result: "{\"success\":true}".to_string(),
         }],
     }];
@@ -84,6 +85,7 @@ fn history_snapshot_key_changes_when_tool_calls_change() {
     with_tool_call[0].tool_calls.push(PersistedToolCall {
         id: "tool-1".to_string(),
         name: "set_theme".to_string(),
+        arguments: "{}".to_string(),
         result: "{\"success\":true}".to_string(),
     });
     let messages_state = state_with_messages(messages);
@@ -105,6 +107,7 @@ fn history_snapshot_key_changes_when_account_key_changes() {
         tool_calls: vec![PersistedToolCall {
             id: "tool-1".to_string(),
             name: "set_theme".to_string(),
+            arguments: r#"{"theme":"dark"}"#.to_string(),
             result: "{\"success\":true}".to_string(),
         }],
     }];
@@ -393,4 +396,36 @@ fn multi_round_tool_loop_bounds_tool_attachment_at_max_rounds() {
     }
     assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS));
     assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS + 1));
+}
+
+#[test]
+fn build_api_messages_preserves_tool_call_type_and_arguments() {
+    use super::types::ExecutedToolCall;
+    let api_messages = build_api_messages(&[DisplayMessage {
+        id: "1".to_string(),
+        role: DisplayRole::Assistant,
+        content: String::new(),
+        images: vec![],
+        tool_calls: vec![
+            ExecutedToolCall {
+                id: "call_1".to_string(),
+                name: "get_profile".to_string(),
+                arguments: r#"{"pubkey":"abc"}"#.to_string(),
+                result: "{}".to_string(),
+            },
+            ExecutedToolCall {
+                id: "call_2".to_string(),
+                name: "ping".to_string(),
+                arguments: String::new(),
+                result: "pong".to_string(),
+            },
+        ],
+    }]);
+
+    let calls = api_messages[1].tool_calls.as_ref().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].call_type, "function");
+    assert_eq!(calls[0].function.arguments, r#"{"pubkey":"abc"}"#);
+    assert_eq!(calls[1].call_type, "function");
+    assert_eq!(calls[1].function.arguments, "{}");
 }

@@ -23,7 +23,10 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
     let mut last_invalidate_token = use_signal(|| 0u32);
     use_effect(move || {
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
-        let current_pubkey = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let auth_state = crate::stores::auth_store::AUTH_STATE.read().clone();
+        let current_pubkey = auth_state.pubkey.clone();
         let current_token = *crate::stores::nostr_client::MUTE_BLOCK_INVALIDATE.read();
         if current_token != *last_invalidate_token.peek() {
             log::debug!("Mute/block invalidation detected, clearing caches");
@@ -51,7 +54,12 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
                 last_fetch_error_at.set(None);
             }
         last_pubkey.set(current_pubkey.clone());
-        if !client_initialized {
+        if !crate::stores::nostr_client::mute_list_hydration_ready(
+            &auth_state,
+            client_initialized,
+            has_signer,
+            user_relays_applied,
+        ) {
             return;
         }
         if cached_muted_posts.peek().is_some()

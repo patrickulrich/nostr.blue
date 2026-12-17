@@ -23,6 +23,8 @@ use crate::platform::timestamp::now_secs;
 
 /// How long a failed resolution stays memoized before re-probing.
 const MISS_TTL_SECS: u64 = 30;
+/// Maximum entries kept in `BLOSSOM_URL_CACHE` / `BLOSSOM_MISS_CACHE`.
+const MAX_BLOSSOM_URI_CACHE_ENTRIES: usize = 1_000;
 
 /// Verified working URL per blob hash: `sha256 -> (url, resolved_at)`.
 /// Content-addressed (not URL-keyed) so entries survive server flips.
@@ -91,10 +93,13 @@ pub fn cached_url(sha256_hex: &str) -> Option<String> {
 /// Record a verified working URL for the blob hash.
 pub fn record_hit(sha256_hex: &str, url: &str) {
     let now = now_secs();
-    BLOSSOM_URL_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(sha256_hex.to_string(), (url.to_string(), now));
+    {
+        let mut cache = BLOSSOM_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_BLOSSOM_URI_CACHE_ENTRIES && !cache.contains_key(sha256_hex) {
+            evict_oldest_url_entries(&mut cache, MAX_BLOSSOM_URI_CACHE_ENTRIES - 1);
+        }
+        cache.insert(sha256_hex.to_string(), (url.to_string(), now));
+    }
     BLOSSOM_MISS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -104,10 +109,62 @@ pub fn record_hit(sha256_hex: &str, url: &str) {
 /// Record that no server currently serves the blob (short-lived).
 pub fn record_miss(sha256_hex: &str) {
     let now = now_secs();
+    let mut cache = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, failed_at| now.saturating_sub(*failed_at) < MISS_TTL_SECS);
+    if cache.len() >= MAX_BLOSSOM_URI_CACHE_ENTRIES && !cache.contains_key(sha256_hex) {
+        let excess = cache.len() + 1 - MAX_BLOSSOM_URI_CACHE_ENTRIES;
+        let mut by_age: Vec<(String, u64)> =
+            cache.iter().map(|(k, &ts)| (k.clone(), ts)).collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        for (k, _) in by_age.into_iter().take(excess) {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(sha256_hex.to_string(), now);
+}
+
+fn evict_oldest_url_entries(cache: &mut HashMap<String, (String, u64)>, target_len: usize) {
+    if cache.len() <= target_len {
+        return;
+    }
+    if target_len == 0 {
+        cache.clear();
+        return;
+    }
+    let excess = cache.len() - target_len;
+    let mut by_age: Vec<(String, u64)> =
+        cache.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+    by_age.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in by_age.into_iter().take(excess) {
+        cache.remove(&k);
+    }
+}
+
+/// Trim Blossom URI caches under memory pressure.
+pub fn trim_caches(max_url_entries: usize) {
+    let now = now_secs();
+    {
+        let mut urls = BLOSSOM_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        evict_oldest_url_entries(&mut urls, max_url_entries);
+    }
+    let mut misses = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if max_url_entries == 0 {
+        misses.clear();
+    } else {
+        misses.retain(|_, failed_at| now.saturating_sub(*failed_at) < MISS_TTL_SECS);
+    }
+}
+
+/// Clear all Blossom URI resolution caches (used on logout and critical memory trim).
+pub fn clear_caches() {
+    BLOSSOM_URL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     BLOSSOM_MISS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(sha256_hex.to_string(), now);
+        .clear();
 }
 
 fn parse_server_url(s: &str) -> Option<Url> {

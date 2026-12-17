@@ -7,7 +7,7 @@ use nostrblue_ui::use_stale_guard;
 use nostrblue_ui::sheet::{Sheet, SheetContent, SheetSide, SheetTitle};
 
 #[component]
-pub fn WeatherHome() -> Element {
+pub fn WeatherHome(radar:weather_radar::RadarSettings) -> Element {
     let fetch_gen = use_stale_guard();
     let mut refetch_trigger = use_signal(|| 0u32);
     let mut show_picker = use_signal(|| false);
@@ -95,12 +95,12 @@ pub fn WeatherHome() -> Element {
                                 }
                             }
                             if let Some(data) = stale_data {
-                                { weather_content(data, expanded_alert, refetch_trigger) }
+                                { weather_content(data, expanded_alert, refetch_trigger,radar.clone()) }
                             }
                         }
                     }
                 } else if let Some(data) = weather_store::get_current_weather() {
-                    { weather_content(data, expanded_alert, refetch_trigger) }
+                    { weather_content(data, expanded_alert, refetch_trigger,radar.clone()) }
                 } else {
                     { loading_skeleton() }
                 }
@@ -136,7 +136,7 @@ pub fn WeatherHome() -> Element {
 fn weather_content(
     data: nostrblue_services_api::weather::WeatherData,
     mut expanded_alert: Signal<Option<usize>>,
-    _refetch_trigger: Signal<u32>,
+    _refetch_trigger: Signal<u32>,radar:weather_radar::RadarSettings,
 ) -> Element {
     let today = data.daily.first().cloned();
     let current_hourly: Vec<nostrblue_services_api::weather::HourlyForecast> = {
@@ -177,7 +177,7 @@ fn weather_content(
         }
 
         if let Some(loc) = location_store::get_selected() {
-            WeatherRadar { lat: loc.lat, lon: loc.lon }
+            WeatherRadar {key:"{loc.id}-{radar.dark}",lat: loc.lat, lon: loc.lon,settings:radar }
         }
 
         DailyTrendCard { daily: data.daily.clone() }

@@ -3,23 +3,9 @@
 <head>
     <base href="/">
     <meta charset="UTF-8">
-    <script>
-        // Disable console.createTask before the wasm module loads.
-        //
-        // js-sys >= 0.3.96 routes every debug-build future poll through
-        // console.createTask (linked async stack traces). In our workload the
-        // native re-entry traps with "RuntimeError: null function" soon after
-        // boot (first relay traffic), killing the whole runtime. Removing the
-        // API is a supported configuration — js-sys falls back to plain
-        // poll() — costing only DevTools async-stack linking.
-        // Verified: 4/4 clean headless boots with this line, 3/3 crashes
-        // without it. Release builds are unaffected either way (the
-        // integration is #[cfg(debug_assertions)]-gated upstream).
-        try { delete Console.prototype.createTask; } catch (e) {}
-        try { console.createTask = undefined; } catch (e) {}
-    </script>
+    <script src="/disable-create-task.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://accounts.google.com https://unpkg.com https://vjs.zencdn.net; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
     <meta name="referrer" content="no-referrer">
     <meta name="description" content="Decentralized social network on the Nostr protocol">
     <title>{app_title}</title>

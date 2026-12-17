@@ -532,7 +532,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -544,7 +549,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -565,7 +575,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -591,7 +606,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -610,7 +630,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -622,7 +647,12 @@ fn EventMentionLoader(
                         }
                     } else {
                         rsx! {
-                            {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }
@@ -657,9 +687,82 @@ fn EventMentionLoader(
                         }
                     }
                 }
+                9802 => {
+                    if let Some(hl) = crate::utils::nip84::parse_highlight(&event) {
+                        let color = hl.color.unwrap_or_default();
+                        let border_cls = if hl.color.is_some() || hl.scripture_ref.is_some() {
+                            color.border_class()
+                        } else {
+                            "border-primary"
+                        };
+                        let viewer_addr = crate::utils::nips::nip19_urls::note_route_id_with_kind(
+                            &event.id.to_hex(),
+                            Some(&event.pubkey.to_hex()),
+                            Some(event.kind),
+                        );
+                        let author_label = metadata_clone
+                            .as_ref()
+                            .and_then(crate::stores::profiles::display_name_or_name)
+                            .unwrap_or_else(|| crate::utils::truncate_pubkey(&hl.pubkey));
+                        let quote_preview = if hl.content.chars().count() > 280 {
+                            let cut: String = hl.content.chars().take(280).collect();
+                            format!("{}…", cut.trim_end())
+                        } else {
+                            hl.content.clone()
+                        };
+                        rsx! {
+                            div {
+                                class: "my-2 rounded-xl border border-border bg-card hover:border-primary/40 transition p-3.5 cursor-pointer",
+                                "data-embedded-note": "true",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    navigator().push(Route::AddressViewer {
+                                        address: viewer_addr.clone(),
+                                    });
+                                },
+                                div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                                    span { class: "font-medium text-foreground truncate",
+                                        "✨ Highlight by {author_label}"
+                                    }
+                                    if let Some(ref ctx) = hl.context {
+                                        span { class: "truncate shrink-0 max-w-[55%] text-primary font-medium",
+                                            "{ctx}"
+                                        }
+                                    }
+                                }
+                                div { class: "border-l-4 {border_cls} pl-3 py-0.5",
+                                    p { class: "font-serif text-sm sm:text-base leading-relaxed text-foreground",
+                                        "“{quote_preview}”"
+                                    }
+                                }
+                                if let Some(ref comment) = hl.comment {
+                                    if !comment.trim().is_empty() {
+                                        p { class: "mt-2 text-xs text-muted-foreground line-clamp-3",
+                                            "{comment}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
                 _ => {
                     rsx! {
-                        {render_embedded_note(&event, metadata_clone.as_ref(), quote_depth, &ancestor_event_ids)}
+                        EmbeddedNoteCard {
+                            event: event.clone(),
+                            metadata: metadata_clone.clone(),
+                            quote_depth,
+                            ancestor_event_ids: ancestor_event_ids.clone(),
+                        }
                     }
                 }
             }
@@ -708,26 +811,66 @@ fn EventMentionLoader(
     }
 }
 
-pub(super) fn render_embedded_note(
-    event: &Event,
-    metadata: Option<&Metadata>,
+#[component]
+pub(super) fn EmbeddedNoteCard(
+    event: Event,
+    metadata: Option<Metadata>,
     quote_depth: u8,
-    ancestor_event_ids: &[String],
+    ancestor_event_ids: Vec<String>,
 ) -> Element {
     let event_id = event.id.to_hex();
-    let mut next_ancestors = ancestor_event_ids.to_vec();
+    let mut next_ancestors = ancestor_event_ids;
     next_ancestors.push(event_id.clone());
     let next_depth = quote_depth.saturating_add(1);
     let content = event.content.clone();
-    let tags = event.tags.iter().cloned().collect();
+    let tags: Vec<nostr::event::Tag> = event.tags.iter().cloned().collect();
     let pubkey = event.pubkey;
     let pubkey_str = pubkey.to_hex();
+    let hashtags: Vec<String> = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "t")
+        .filter_map(|tag| tag.content().map(str::to_string))
+        .collect();
+    let content_filter = crate::hooks::use_content_filter(
+        event_id.clone(),
+        pubkey_str.clone(),
+        content.clone(),
+        hashtags,
+        None,
+        None,
+        None,
+    );
+    if content_filter.hidden() {
+        let label = content_filter
+            .hidden_reason()
+            .map(|r| r.label())
+            .unwrap_or("Hidden quoted note");
+        let cf = content_filter.clone();
+        return rsx! {
+            div {
+                class: "my-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground",
+                "data-embedded-note": "true",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                span { "{label}" }
+                button {
+                    r#type: "button",
+                    class: "shrink-0 font-medium text-foreground hover:underline",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        cf.show_anyway();
+                    },
+                    "Show anyway"
+                }
+            }
+        };
+    }
     let event_id_nav = event_id.clone();
     let event_id_click = event_id.clone();
     let pubkey_str_click = pubkey_str.clone();
     let kind_nav = event.kind;
     let kind_click = event.kind;
-    let display_name = if let Some(meta) = metadata {
+    let display_name = if let Some(ref meta) = metadata {
         meta.display_name
             .clone()
             .or_else(|| meta.name.clone())
@@ -744,6 +887,18 @@ pub(super) fn render_embedded_note(
             &pubkey_str[..8],
             &pubkey_str[pubkey_str.len() - 4..]
         )
+    };
+    let content_warning = crate::utils::nip36::get_content_warning(&event.tags);
+    let inner_content = rsx! {
+        RichContent {
+            content,
+            tags,
+            collapsible: true,
+            interactive_media: true,
+            author_pubkey: Some(pubkey_str.clone()),
+            quote_depth: next_depth,
+            ancestor_event_ids: next_ancestors,
+        }
     };
     rsx! {
         div {
@@ -787,7 +942,7 @@ pub(super) fn render_embedded_note(
             },
             div { class: "flex items-center gap-2 mb-2",
                 crate::components::UserAvatar {
-                    picture: metadata.and_then(|m| m.picture.clone()),
+                    picture: metadata.as_ref().and_then(|m| m.picture.clone()),
                     name: display_name.clone(),
                     class: "w-8 h-8 rounded-full".to_string(),
                     disc_class: "bg-accent text-foreground text-xs font-bold".to_string(),
@@ -796,14 +951,13 @@ pub(super) fn render_embedded_note(
                 }
                 span { class: "font-semibold text-sm", "{display_name}" }
             }
-            RichContent {
-                content,
-                tags,
-                collapsible: true,
-                interactive_media: true,
-                author_pubkey: Some(pubkey_str.clone()),
-                quote_depth: next_depth,
-                ancestor_event_ids: next_ancestors,
+            if let Some(reason) = content_warning {
+                crate::components::SensitiveContent {
+                    reason,
+                    {inner_content}
+                }
+            } else {
+                {inner_content}
             }
         }
     }

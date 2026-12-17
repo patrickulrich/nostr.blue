@@ -18,18 +18,36 @@ use std::time::Duration;
 
 const MAX_DECRYPT_CACHE_SIZE: usize = 500;
 const MAX_GIFT_WRAP_CACHE_SIZE: usize = 1000;
+const MAX_AUTO_DECRYPT_RETRIES: u8 = 3;
+
+fn retry_backoff_secs(attempts: u8) -> u64 {
+    match attempts {
+        0 | 1 => 10,
+        2 => 60,
+        3 => 300,
+        _ => 1_800,
+    }
+}
 
 /// Cached decryption result for NIP-04 messages
 pub(super) enum DecryptResult {
     Success(String),
-    RetryableFailure(Instant),
+    PermanentFailure(String),
+    RetryableFailure {
+        attempts: u8,
+        next_retry_at: Instant,
+    },
 }
 
 /// Cached unwrap result for NIP-59 kind-1059 gift wraps (shared between
 /// NIP-17 DMs and Marmot kind-444 Welcomes so signers never re-decrypt).
 pub(super) enum GiftWrapCacheEntry {
     Unwrapped(nostr::nips::nip59::UnwrappedGift),
-    RetryableFailure(Instant),
+    PermanentFailure(String),
+    RetryableFailure {
+        attempts: u8,
+        next_retry_at: Instant,
+    },
 }
 
 static DECRYPT_CACHE: OnceLock<Mutex<LruCache<(String, EventId), DecryptResult>>> = OnceLock::new();
@@ -53,40 +71,84 @@ pub(super) fn get_gift_wrap_cache() -> &'static Mutex<LruCache<(String, EventId)
 }
 
 pub(super) fn active_cache_owner() -> String {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return String::new();
+    }
     auth_store::get_pubkey()
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
 
-const RETRY_COOLDOWN_SECS: u64 = 10;
+/// Clear a transient retry backoff entry so an explicit user "Retry decrypt"
+/// action can immediately re-attempt unwrapping `wrap_id`.
+#[allow(dead_code)]
+pub fn clear_gift_wrap_retry_cooldown(wrap_id: &EventId) {
+    let cache_key = (active_cache_owner(), *wrap_id);
+    let mut cache = get_gift_wrap_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(cache.peek(&cache_key), Some(GiftWrapCacheEntry::RetryableFailure { .. })) {
+        cache.pop(&cache_key);
+    }
+}
 
 /// Unwrap a NIP-59 kind-1059 gift wrap using the shared per-account bounded LRU cache.
 ///
 /// Prevents NIP-07, NIP-46, and NIP-55 signers from being prompted repeatedly
-/// for the same gift wrap across DM init, self-sent recovery, live streams,
-/// and Marmot Welcome sync.
+/// for the same gift wrap across DM init, live streams, and Marmot Welcome sync.
+/// Structural/cryptographic errors (and local deterministic `Keys` decrypt
+/// errors) are cached permanently; external-signer transient failures back off
+/// exponentially (`10s -> 60s -> 5m -> 30m`, capped at 3 automatic retries).
 pub async fn unwrap_gift_wrap_cached(
     signer: &dyn crate::stores::signer::BlueSigner,
     wrap: &Event,
 ) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
-    let cache_key = (active_cache_owner(), wrap.id);
-    {
+    unwrap_gift_wrap_cached_with_mode(
+        signer,
+        wrap,
+        active_cache_owner(),
+        crate::stores::signer::is_active_signer_local(),
+    )
+    .await
+}
+
+async fn unwrap_gift_wrap_cached_with_mode(
+    signer: &dyn crate::stores::signer::BlueSigner,
+    wrap: &Event,
+    owner: String,
+    is_local_deterministic: bool,
+) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    let cache_key = (owner, wrap.id);
+    let prev_attempts = {
         let mut cache = get_gift_wrap_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&cache_key) {
             match cached {
                 GiftWrapCacheEntry::Unwrapped(unwrapped) => return Ok(unwrapped.clone()),
-                GiftWrapCacheEntry::RetryableFailure(failed_at) => {
-                    if failed_at.elapsed().as_secs() < RETRY_COOLDOWN_SECS {
+                GiftWrapCacheEntry::PermanentFailure(reason) => return Err(reason.clone()),
+                GiftWrapCacheEntry::RetryableFailure {
+                    attempts,
+                    next_retry_at,
+                } => {
+                    if *attempts >= MAX_AUTO_DECRYPT_RETRIES {
+                        return Err(
+                            "Gift wrap unwrap paused after repeated transient signer errors"
+                                .to_string(),
+                        );
+                    }
+                    if Instant::now() < *next_retry_at {
                         return Err("Gift wrap unwrap failed, retrying soon".to_string());
                     }
+                    *attempts
                 }
             }
+        } else {
+            0
         }
-    }
+    };
 
-    match crate::stores::signer::unwrap_gift_wrap(signer, wrap).await {
+    match crate::stores::signer::unwrap_gift_wrap_typed(signer, wrap, is_local_deterministic).await {
         Ok(unwrapped) => {
             let mut cache = get_gift_wrap_cache()
                 .lock()
@@ -94,12 +156,27 @@ pub async fn unwrap_gift_wrap_cached(
             cache.put(cache_key, GiftWrapCacheEntry::Unwrapped(unwrapped.clone()));
             Ok(unwrapped)
         }
-        Err(e) => {
+        Err(crate::stores::signer::UnwrapError::Permanent(reason)) => {
             let mut cache = get_gift_wrap_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(cache_key, GiftWrapCacheEntry::RetryableFailure(Instant::now()));
-            Err(e)
+            cache.put(cache_key, GiftWrapCacheEntry::PermanentFailure(reason.clone()));
+            Err(reason)
+        }
+        Err(crate::stores::signer::UnwrapError::Transient(reason)) => {
+            let attempts = prev_attempts.saturating_add(1);
+            let next_retry_at = Instant::now() + Duration::from_secs(retry_backoff_secs(attempts));
+            let mut cache = get_gift_wrap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put(
+                cache_key,
+                GiftWrapCacheEntry::RetryableFailure {
+                    attempts,
+                    next_retry_at,
+                },
+            );
+            Err(reason)
         }
     }
 }
@@ -136,24 +213,37 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
     }
     // Check decrypt cache first (scoped per signed-in account pubkey)
     let cache_key = (active_cache_owner(), event.id);
-    {
+    let prev_attempts = {
         let mut cache = get_decrypt_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&cache_key) {
             match cached {
                 DecryptResult::Success(content) => return Ok(content.clone()),
-                DecryptResult::RetryableFailure(failed_at) => {
-                    if failed_at.elapsed().as_secs() < RETRY_COOLDOWN_SECS {
+                DecryptResult::PermanentFailure(reason) => {
+                    return Err(NostrBlueError::Other(reason.clone()));
+                }
+                DecryptResult::RetryableFailure {
+                    attempts,
+                    next_retry_at,
+                } => {
+                    if *attempts >= MAX_AUTO_DECRYPT_RETRIES {
+                        return Err(NostrBlueError::Other(
+                            "Decryption paused after repeated transient signer errors".to_string(),
+                        ));
+                    }
+                    if Instant::now() < *next_retry_at {
                         return Err(NostrBlueError::Other(
                             "Decryption failed, retrying soon".to_string(),
                         ));
                     }
-                    // Cooldown expired, fall through to retry
+                    *attempts
                 }
             }
+        } else {
+            0
         }
-    }
+    };
     let my_pubkey = auth_store::get_pubkey().ok_or(NostrBlueError::NotAuthenticated)?;
     let other_pubkey = if event.pubkey.to_string() == my_pubkey {
         event
@@ -169,6 +259,7 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
         event.pubkey.to_string()
     };
     let other_pk = PublicKey::parse(&other_pubkey)?;
+    let is_local = crate::stores::signer::is_active_signer_local();
     let signer = match crate::stores::signer::get_signer() {
         Some(s) => s.as_nostr_signer(),
         None => return Err(NostrBlueError::SignerNotAvailable),
@@ -184,14 +275,69 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
         }
         Err(e) => {
             log::error!("Failed to decrypt NIP-04 message: {}", e);
+            let err_msg = format!("Failed to decrypt NIP-04 message: {}", e);
             let mut cache = get_decrypt_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(cache_key, DecryptResult::RetryableFailure(Instant::now()));
-            Err(NostrBlueError::Other(format!(
-                "Failed to decrypt NIP-04 message: {}",
-                e
-            )))
+            if is_local {
+                cache.put(cache_key, DecryptResult::PermanentFailure(err_msg.clone()));
+            } else {
+                let attempts = prev_attempts.saturating_add(1);
+                let next_retry_at =
+                    Instant::now() + Duration::from_secs(retry_backoff_secs(attempts));
+                cache.put(
+                    cache_key,
+                    DecryptResult::RetryableFailure {
+                        attempts,
+                        next_retry_at,
+                    },
+                );
+            }
+            Err(NostrBlueError::Other(err_msg))
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "web")))]
+mod cache_tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+
+    #[tokio::test]
+    async fn local_keys_decrypt_error_caches_as_permanent_and_external_backs_off() {
+        let keys = Keys::generate();
+        let other = Keys::generate();
+        let bad_wrap = EventBuilder::new(Kind::GiftWrap, "not-valid-nip44-ciphertext")
+            .finalize(&other)
+            .unwrap();
+
+        let owner_local = format!("test_local_{}", keys.public_key().to_hex());
+        let _ = unwrap_gift_wrap_cached_with_mode(&keys, &bad_wrap, owner_local.clone(), true).await;
+        {
+            let mut cache = get_gift_wrap_cache().lock().unwrap();
+            assert!(
+                matches!(
+                    cache.get(&(owner_local.clone(), bad_wrap.id)),
+                    Some(GiftWrapCacheEntry::PermanentFailure(_))
+                ),
+                "local Keys decrypt failure must cache permanently"
+            );
+            cache.pop(&(owner_local, bad_wrap.id));
+        }
+
+        let owner_ext = format!("test_ext_{}", keys.public_key().to_hex());
+        let _ = unwrap_gift_wrap_cached_with_mode(&keys, &bad_wrap, owner_ext.clone(), false).await;
+        {
+            let mut cache = get_gift_wrap_cache().lock().unwrap();
+            assert!(
+                matches!(
+                    cache.get(&(owner_ext.clone(), bad_wrap.id)),
+                    Some(GiftWrapCacheEntry::RetryableFailure { attempts: 1, .. })
+                ),
+                "external signer decrypt failure must use exponential backoff"
+            );
+            cache.pop(&(owner_ext, bad_wrap.id));
         }
     }
 }

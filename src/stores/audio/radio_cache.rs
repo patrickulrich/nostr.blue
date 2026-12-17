@@ -12,7 +12,7 @@
 //! effect (write → effect → refetch → write …). `peek` opts out of
 //! subscription, the pattern the Dioxus docs prescribe for exactly this.
 
-use crate::utils::radio::RadioStation;
+use crate::utils::radio::{FeaturedStationList, RadioStation, ResolvedStationChart};
 use std::collections::{HashMap, HashSet};
 
 /// Millisecond clock. Gated on target arch (not the `web` feature) so host
@@ -35,6 +35,10 @@ fn now_millis() -> u64 {
 
 /// How long a cached list is served without any network refresh.
 const FRESH_TTL_MS: u64 = 2 * 60 * 1000;
+/// How long featured collections and total count stay fresh (10 min).
+const DISCOVERY_FRESH_TTL_MS: u64 = 10 * 60 * 1000;
+/// How long observer ranking charts stay fresh (5 min).
+const CHARTS_FRESH_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// A completed /radio list page.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,13 +142,84 @@ pub fn append_page(key: &str, more: &[RadioStation]) {
     }
 }
 
+/// Session cache for Phase 3 radio discovery (featured lists, signal charts,
+/// and NIP-45 station count). Cleared by [`clear_all`] on logout/account switch.
+#[derive(Clone, Debug, Default)]
+struct RadioDiscoveryCache {
+    featured_lists: Option<(u64, Vec<FeaturedStationList>)>,
+    ranking_charts: Option<(u64, Vec<ResolvedStationChart>)>,
+    total_station_count: Option<(u64, usize)>,
+}
+
+static RADIO_DISCOVERY_CACHE: std::sync::LazyLock<std::sync::Mutex<RadioDiscoveryCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RadioDiscoveryCache::default()));
+
+/// Peek cached curated featured lists: `(lists, is_fresh)`.
+pub fn peek_featured_lists() -> Option<(Vec<FeaturedStationList>, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .featured_lists
+        .as_ref()
+        .map(|(ts, lists)| (lists.clone(), now.saturating_sub(*ts) < DISCOVERY_FRESH_TTL_MS))
+}
+
+/// Store curated featured lists in session cache.
+pub fn store_featured_lists(lists: Vec<FeaturedStationList>) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .featured_lists = Some((now_millis(), lists));
+}
+
+/// Peek cached observer ranking charts: `(charts, is_fresh)`.
+pub fn peek_ranking_charts() -> Option<(Vec<ResolvedStationChart>, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranking_charts
+        .as_ref()
+        .map(|(ts, charts)| (charts.clone(), now.saturating_sub(*ts) < CHARTS_FRESH_TTL_MS))
+}
+
+/// Store observer ranking charts in session cache.
+pub fn store_ranking_charts(charts: Vec<ResolvedStationChart>) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranking_charts = Some((now_millis(), charts));
+}
+
+/// Peek cached NIP-45 total station count: `(count, is_fresh)`.
+pub fn peek_total_station_count() -> Option<(usize, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total_station_count
+        .map(|(ts, count)| (count, now.saturating_sub(ts) < DISCOVERY_FRESH_TTL_MS))
+}
+
+/// Store NIP-45 total station count in session cache.
+pub fn store_total_station_count(count: usize) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total_station_count = Some((now_millis(), count));
+}
+
 /// Clear everything (logout/user switch — called from
-/// `radio_favorites::reset`).
+/// `radio_favorites::reset`, and after station publish/delete).
 pub fn clear_all() {
     RADIO_LIST_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    *RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = RadioDiscoveryCache::default();
 }
 
 #[cfg(test)]

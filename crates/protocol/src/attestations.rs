@@ -618,20 +618,59 @@ pub fn parse_trusted_attestors(event: &Event) -> Option<ParsedTrustedAttestors> 
     None
 }
 
-/// Whether `event` is a NIP-03 kind-`1040` OpenTimestamps anchor referencing
-/// `target_event_id_hex`.
+/// Standard OpenTimestamps v1 magic header (31 bytes).
+const OTS_HEADER_MAGIC: &[u8; 31] = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94";
+
+/// Whether `event` is a structurally valid NIP-03 kind-`1040` OpenTimestamps
+/// proof referencing `target_event_id_hex`.
+///
+/// Validates:
+/// 1. Kind `1040` with matching `e` tag for `target_event_id_hex`
+/// 2. Valid base64 OTS v1 payload (`>= 66` bytes)
+/// 3. 31-byte OTS header magic, version byte `0x01`, SHA-256 hash op `0x08`
+/// 4. 32-byte committed digest equal to the raw `target_event_id_hex` bytes
+///
+/// Note: this verifies structural commitment to the event ID only; it does not
+/// verify Bitcoin block headers.
 pub fn is_ots_anchor_for(event: &Event, target_event_id_hex: &str) -> bool {
-    if event.kind.as_u16() != KIND_OTS_ATTESTATION || event.content.trim().is_empty() {
+    use base64::Engine as _;
+
+    if event.kind.as_u16() != KIND_OTS_ATTESTATION {
         return false;
     }
-    let needle = target_event_id_hex.to_ascii_lowercase();
-    event.tags.iter().any(|t| {
+    let needle = target_event_id_hex.trim().to_ascii_lowercase();
+    let Ok(target_bytes) = hex::decode(&needle) else {
+        return false;
+    };
+    if target_bytes.len() != 32 {
+        return false;
+    }
+    let has_e_tag = event.tags.iter().any(|t| {
         let s = t.as_slice();
         s.first().map(String::as_str) == Some("e")
             && s.get(1)
                 .map(|v| v.trim().eq_ignore_ascii_case(&needle))
                 .unwrap_or(false)
-    })
+    });
+    if !has_e_tag {
+        return false;
+    }
+    let trimmed = event.content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(proof) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
+        return false;
+    };
+    // 31-byte magic + 1-byte version (0x01) + 1-byte hash op (0x08 SHA-256)
+    // + 32-byte digest + >= 1 proof byte.
+    if proof.len() < 66 {
+        return false;
+    }
+    &proof[0..31] == OTS_HEADER_MAGIC
+        && proof[31] == 0x01
+        && proof[32] == 0x08
+        && proof[33..65] == target_bytes[..]
 }
 
 // ─── Dual-Read & Replaceable Conflict Resolution ─────────────────────────────
@@ -1226,7 +1265,7 @@ mod tests {
         assert_eq!(pl.kinds, vec![1, 30402]);
 
         let att1 = Keys::generate().public_key().to_hex();
-        let list_ev = build_trusted_attestors_builder(30402, &[att1.clone()])
+        let list_ev = build_trusted_attestors_builder(30402, std::slice::from_ref(&att1))
             .finalize(&keys)
             .unwrap();
         let parsed_list = parse_trusted_attestors(&list_ev).unwrap();
@@ -1248,5 +1287,57 @@ mod tests {
         let summary = describe_assertion_event(&ev);
         assert_eq!(summary.title, "nostr.blue");
         assert!(summary.fields.iter().any(|(k, v)| k == "version" && v == "0.8.24"));
+    }
+
+    #[test]
+    fn is_ots_anchor_for_validates_ots_v1_header_and_digest() {
+        use base64::Engine as _;
+        let keys = Keys::generate();
+        let target_hex = "ab".repeat(32);
+        let target_bytes = hex::decode(&target_hex).unwrap();
+
+        let mut valid_ots = Vec::new();
+        valid_ots.extend_from_slice(OTS_HEADER_MAGIC);
+        valid_ots.push(0x01); // version 1
+        valid_ots.push(0x08); // SHA-256
+        valid_ots.extend_from_slice(&target_bytes);
+        valid_ots.push(0x00); // proof op byte
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_ots);
+
+        let make_ots = |content: &str| {
+            EventBuilder::new(Kind::Custom(KIND_OTS_ATTESTATION), content)
+                .tag(Tag::custom("e", vec![target_hex.clone()]))
+                .finalize(&keys)
+                .unwrap()
+        };
+
+        assert!(is_ots_anchor_for(&make_ots(&valid_b64), &target_hex));
+        // Arbitrary non-OTS strings must be rejected.
+        assert!(!is_ots_anchor_for(&make_ots("x"), &target_hex));
+        assert!(!is_ots_anchor_for(&make_ots("!!!not-base64!!!"), &target_hex));
+
+        // Wrong magic rejected.
+        let mut bad_magic = valid_ots.clone();
+        bad_magic[1] = b'X';
+        assert!(!is_ots_anchor_for(
+            &make_ots(&base64::engine::general_purpose::STANDARD.encode(&bad_magic)),
+            &target_hex
+        ));
+
+        // Wrong hash op rejected.
+        let mut bad_op = valid_ots.clone();
+        bad_op[32] = 0x02;
+        assert!(!is_ots_anchor_for(
+            &make_ots(&base64::engine::general_purpose::STANDARD.encode(&bad_op)),
+            &target_hex
+        ));
+
+        // Mismatched event ID digest rejected.
+        let mut wrong_digest = valid_ots;
+        wrong_digest[33] ^= 0xff;
+        assert!(!is_ots_anchor_for(
+            &make_ots(&base64::engine::general_purpose::STANDARD.encode(&wrong_digest)),
+            &target_hex
+        ));
     }
 }

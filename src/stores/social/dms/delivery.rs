@@ -183,6 +183,7 @@ pub(super) async fn deliver_nip17_rumor(
             unique_relays.push(u.clone());
         }
     }
+    let expected_recipient_wraps = delivery.recipient_targets.len();
     if let Some(rid) = rumor_id {
         use crate::stores::entity_store::EntityStoreExt;
         DM_DELIVERY_STATUS.resolve().insert_entry(
@@ -196,31 +197,61 @@ pub(super) async fn deliver_nip17_rumor(
                 subject: subject.clone(),
                 expiration_secs,
                 rumor: Some(rumor.clone()),
+                expected_recipient_wraps,
+                expected_wrap_ids: std::collections::HashSet::new(),
+                expected_self_wrap_id: None,
+                recipient_wrap_outcomes: HashMap::new(),
+                self_wrap_succeeded: None,
+                accepted_relays: Vec::new(),
             },
         );
     }
 
-    let total_wraps = delivery.recipient_targets.len() + 1;
-    let mut ok_wraps = 0usize;
+    let total_wraps = expected_recipient_wraps + 1;
+    let mut enqueued_wraps = 0usize;
+    let mut enqueued_recipient_wraps = 0usize;
+    let mut enqueued_self_wrap = false;
+    let mut local_failed_recipients: Vec<String> = Vec::new();
     let mut last_err: Option<String> = None;
     let mut first_event_id = String::new();
 
-    for (r_pk, urls) in delivery.recipient_targets {
+    for (idx, (r_pk, urls)) in delivery.recipient_targets.into_iter().enumerate() {
         match crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone()).await {
             Ok(wrap) => {
+                let wrap_hex = wrap.id.to_hex();
                 if first_event_id.is_empty() {
-                    first_event_id = wrap.id.to_hex();
+                    first_event_id = wrap_hex.clone();
+                }
+                // Register wrap ID BEFORE enqueueing so even an immediate
+                // relay callback recognizes this wrap as belonging to the
+                // current send/retry attempt.
+                if let Some(rid) = rumor_id {
+                    use crate::stores::entity_store::EntityStoreExt;
+                    let store = DM_DELIVERY_STATUS.resolve();
+                    if let Some(mut rec) = store.peek_entry(&rid) {
+                        rec.expected_wrap_ids.insert(wrap_hex.clone());
+                        store.insert_entry(rid, rec);
+                    }
+                }
+                let mut meta = std::collections::HashMap::new();
+                if let Some(rid) = rumor_id {
+                    meta.insert("dm_rumor_id".to_string(), rid.to_hex());
+                    meta.insert("dm_wrap_role".to_string(), "recipient".to_string());
                 }
                 match crate::stores::publish_queue::enqueue_targeted(
                     wrap,
                     crate::stores::publish_queue::types::QueueEventType::DirectMessage,
                     urls,
-                    std::collections::HashMap::new(),
+                    meta,
                 )
                 .await
                 {
-                    Ok(_) => ok_wraps += 1,
+                    Ok(_) => {
+                        enqueued_wraps += 1;
+                        enqueued_recipient_wraps += 1;
+                    }
                     Err(e) => {
+                        local_failed_recipients.push(wrap_hex);
                         last_err = Some(format!(
                             "Could not queue the message for recipient {}: {e}",
                             r_pk.to_hex()
@@ -229,6 +260,7 @@ pub(super) async fn deliver_nip17_rumor(
                 }
             }
             Err(e) => {
+                local_failed_recipients.push(format!("local-rcpt-wrap-{idx}"));
                 last_err = Some(format!("Failed to create receiver gift wrap: {e}"));
             }
         }
@@ -252,42 +284,63 @@ pub(super) async fn deliver_nip17_rumor(
         )
     });
     if let Some(wrap) = sender_gift_wrap {
+        let self_wrap_hex = wrap.id.to_hex();
+        if first_event_id.is_empty() {
+            first_event_id = self_wrap_hex.clone();
+        }
+        if let Some(rid) = rumor_id {
+            use crate::stores::entity_store::EntityStoreExt;
+            let store = DM_DELIVERY_STATUS.resolve();
+            if let Some(mut rec) = store.peek_entry(&rid) {
+                rec.expected_self_wrap_id = Some(self_wrap_hex);
+                store.insert_entry(rid, rec);
+            }
+        }
+        let mut meta = std::collections::HashMap::new();
+        if let Some(rid) = rumor_id {
+            meta.insert("dm_rumor_id".to_string(), rid.to_hex());
+            meta.insert("dm_wrap_role".to_string(), "self".to_string());
+        }
         match crate::stores::publish_queue::enqueue_targeted(
             wrap,
             crate::stores::publish_queue::types::QueueEventType::DirectMessage,
             delivery.own_urls,
-            std::collections::HashMap::new(),
+            meta,
         )
         .await
         {
-            Ok(_) => ok_wraps += 1,
+            Ok(_) => {
+                enqueued_wraps += 1;
+                enqueued_self_wrap = true;
+            }
             Err(e) => {
                 last_err = Some(format!("Could not queue your copy of the message: {e}"));
             }
         }
     }
 
-    let final_status = if ok_wraps == total_wraps {
-        DmDeliveryStatus::Sent {
-            relay_count: unique_relays.len(),
-        }
-    } else if ok_wraps > 0 {
-        DmDeliveryStatus::Partial {
-            ok: ok_wraps,
-            total: total_wraps,
-        }
-    } else {
-        DmDeliveryStatus::Failed(
-            last_err
-                .clone()
-                .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
-        )
-    };
+    // Keep status as `Sending` while queued wraps are in flight on relays (`A6`).
+    // Only record immediate local wrap/enqueue failures here; real relay `OK`
+    // transitions happen via `record_wrap_delivery_outcome` in `publish_queue`.
     if let Some(rid) = rumor_id {
         use crate::stores::entity_store::EntityStoreExt;
         let store = DM_DELIVERY_STATUS.resolve();
         if let Some(mut rec) = store.peek_entry(&rid) {
-            rec.status = final_status.clone();
+            for key in local_failed_recipients {
+                rec.recipient_wrap_outcomes.insert(key, false);
+            }
+            let all_required_failed_locally = if expected_recipient_wraps == 0 {
+                !enqueued_self_wrap
+            } else {
+                enqueued_recipient_wraps == 0
+            };
+            if all_required_failed_locally {
+                rec.status = DmDeliveryStatus::Failed(
+                    last_err
+                        .clone()
+                        .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
+                );
+            }
             store.insert_entry(rid, rec);
         }
     }
@@ -302,7 +355,7 @@ pub(super) async fn deliver_nip17_rumor(
             upsert_message_with_meta(message.clone(), key.clone(), participants, subject);
             upsert_decrypted(key, message, display_content);
         }
-        None if ok_wraps > 0 => {
+        None if enqueued_wraps > 0 => {
             if let Err(e) = init_dms().await {
                 log::error!(
                     "Failed to refresh DM conversations after sending message: {}",
@@ -313,11 +366,11 @@ pub(super) async fn deliver_nip17_rumor(
         None => {}
     }
 
-    if ok_wraps == 0 {
+    if enqueued_wraps == 0 {
         return Err(last_err.unwrap_or_else(|| "Failed to send DM".to_string()));
     }
     log::info!(
-        "NIP-17 DM enqueued ({ok_wraps}/{total_wraps} wraps): {}",
+        "NIP-17 DM enqueued ({enqueued_wraps}/{total_wraps} wraps): {}",
         first_event_id
     );
     Ok(PublishResult {
@@ -536,12 +589,14 @@ pub async fn send_dm_reaction(
         .ok_or("Failed to get signer: no signer available")?;
     let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
-    let recipient_pks: Vec<PublicKey> = conversation_key
+    let mut recipient_pks: Vec<PublicKey> = conversation_key
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .filter_map(|s| PublicKey::parse(s).ok())
         .collect();
+    recipient_pks.sort();
+    recipient_pks.dedup();
     if recipient_pks.is_empty() {
         return Err("No valid recipients for DM reaction".to_string());
     }
@@ -554,6 +609,10 @@ pub async fn send_dm_reaction(
 
     let signer_arc = signer_type.as_nostr_signer();
     for &r_pk in &recipient_pks {
+        if r_pk == sender_pk {
+            // Self-DM copy is wrapped once below via `own_inbox_relay_urls`.
+            continue;
+        }
         let urls = relay_urls(&recipient_inbox_relays(&client, r_pk).await);
         if urls.is_empty() {
             continue;

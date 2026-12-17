@@ -142,6 +142,42 @@ pub fn Search(q: String) -> Element {
                     last_redirected.set(q.clone());
                     navigator.push(crate::routes::Route::Nip19Handler { identifier: q });
                 }
+                query_parser::SearchType::HexLookup { event_id, pubkey } => {
+                    last_redirected.set(q.clone());
+                    let id_hex = event_id.to_hex();
+                    let nav = navigator;
+                    spawn(async move {
+                        let event_found = matches!(
+                            nostr_client::fetch_event_by_id(
+                                &id_hex,
+                                nostr_client::FetchProfile::Fast,
+                            )
+                            .await,
+                            Ok(Some(_))
+                        );
+                        if event_found {
+                            nav.push(crate::routes::Route::Note {
+                                note_id: crate::utils::nips::nip19_urls::note_route_id(
+                                    &id_hex, None,
+                                ),
+                                from_voice: None,
+                            });
+                        } else if let Some(pk) = pubkey {
+                            nav.push(crate::routes::Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(
+                                    &pk.to_hex(),
+                                ),
+                            });
+                        } else {
+                            nav.push(crate::routes::Route::Note {
+                                note_id: crate::utils::nips::nip19_urls::note_route_id(
+                                    &id_hex, None,
+                                ),
+                                from_voice: None,
+                            });
+                        }
+                    });
+                }
                 _ => {}
             }
         });

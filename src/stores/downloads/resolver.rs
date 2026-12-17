@@ -49,8 +49,9 @@ pub fn resolve_playable_url(track: &MusicTrack) -> Option<String> {
         let rel = path.strip_prefix(&root).ok()?;
         let rel_posix = rel.to_string_lossy().replace('\\', "/");
         let port = super::server::ensure_started()?;
+        let token = super::server::session_token();
         Some(format!(
-            "http://127.0.0.1:{port}/{}",
+            "http://127.0.0.1:{port}/{token}/{}",
             urlencoding::encode(&rel_posix)
         ))
     }

@@ -36,6 +36,7 @@ pub fn RelayAuthBanner() -> Element {
     let relay_key_never = first.relay_key.clone();
     let relay_key_dismiss = first.relay_key.clone();
     let display_url = first.relay_url.clone();
+    let purpose_label = first.purpose.label();
     let challenge_count = first.challenge_count;
     let timed_out = first.timed_out;
 
@@ -48,6 +49,9 @@ pub fn RelayAuthBanner() -> Element {
                 div { class: "min-w-0 flex-1",
                     p { class: "font-medium text-foreground truncate",
                         "Relay requests authentication (NIP-42)"
+                        span { class: "ml-2 inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground",
+                            "Connected for: {purpose_label}"
+                        }
                         if remaining > 0 {
                             span { class: "ml-2 inline-flex items-center rounded-full bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-300",
                                 "+{remaining} more"

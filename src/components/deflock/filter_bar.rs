@@ -26,7 +26,7 @@ pub fn DeflockFilterBar() -> Element {
     });
 
     rsx! {
-        div { class: "fixed bottom-20 left-4 right-4 z-[60] bg-black/70 backdrop-blur-md rounded-xl p-3 max-w-md mx-auto pointer-events-auto",
+        div { class: "bg-neutral-900 rounded-xl p-3 max-w-xs",
             input {
                 class: "w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white placeholder:text-white/40 mb-2",
                 r#type: "text",

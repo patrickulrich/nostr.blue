@@ -6,7 +6,7 @@ use crate::stores::nostr_client::{self, fetch_events_aggregated, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
     cache_channel, cache_channel_metadata, channel_creation_by_id_filter, channel_messages_filter,
-    channel_messages_realtime_filter, channel_metadata_filter, decode_channel_id,
+    channel_messages_realtime_filter_since, channel_metadata_filter, decode_channel_id,
     get_cached_channel, get_channel_display_info, get_channel_relay_url, parse_channel_creation,
     parse_channel_metadata, send_channel_message, Channel,
 };
@@ -133,7 +133,24 @@ pub fn ChannelChat(channel_id: String) -> Element {
             .await
             {
                 Ok(events) => {
-                    let mut sorted = events;
+                    let viewer_pk = crate::stores::auth_store::get_pubkey();
+                    let mut sorted: Vec<Event> = events
+                        .into_iter()
+                        .filter(|ev| {
+                            let pk = ev.pubkey.to_hex();
+                            let trusted = viewer_pk
+                                .as_deref()
+                                .is_some_and(|me| me.eq_ignore_ascii_case(&pk))
+                                || nostr_client::is_following_cached(&pk)
+                                || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                            matches!(
+                                crate::stores::social::content_policy::check_broadcast_spam(
+                                    ev, trusted
+                                ),
+                                nostrblue_protocol::anti_spam::SpamVerdict::Clean
+                            )
+                        })
+                        .collect();
                     sorted.sort_by_key(|a| a.created_at);
                     messages.set(sorted);
                     log::info!("Loaded {} channel messages", messages.read().len());
@@ -146,10 +163,23 @@ pub fn ChannelChat(channel_id: String) -> Element {
     }));
 
     {
-        let realtime_filter = decode_channel_id(&channel_id)
-            .ok()
-            .map(|(event_id, _)| channel_messages_realtime_filter(event_id));
+        let decoded_channel_id = decode_channel_id(&channel_id).ok().map(|(event_id, _)| event_id);
+        let since = crate::hooks::use_pinned_since(decoded_channel_id);
+        let realtime_filter = decoded_channel_id
+            .map(|event_id| channel_messages_realtime_filter_since(event_id, since));
         use_relay_subscription(realtime_filter, move |event: &nostr::event::Event| {
+            let pk = event.pubkey.to_hex();
+            let trusted = crate::stores::auth_store::get_pubkey()
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(&pk))
+                || nostr_client::is_following_cached(&pk)
+                || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+            if !matches!(
+                crate::stores::social::content_policy::check_broadcast_spam(event, trusted),
+                nostrblue_protocol::anti_spam::SpamVerdict::Clean
+            ) {
+                return;
+            }
             let already_exists = messages.read().iter().any(|e| e.id == event.id);
             if !already_exists {
                 log::info!("New channel message: {}", event.id.to_hex());

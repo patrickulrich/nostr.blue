@@ -82,8 +82,17 @@ impl nostr_connect::prelude::AuthUrlHandler for BlueAuthUrlHandler {
 pub async fn retry_bunker_reconnect() -> Result<(), String> {
     let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
         .map_err(|_| "No saved bunker URI found".to_string())?;
-    let app_keys_str = crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_APP_KEYS)
-        .ok_or_else(|| "No saved bunker app keys found".to_string())?;
+    let app_keys_str = match crate::platform::secure_storage::lookup_or_migrate(STORAGE_KEY_APP_KEYS) {
+        crate::platform::secure_storage::SecretLookup::Found(v) => v,
+        crate::platform::secure_storage::SecretLookup::NotFound => {
+            return Err("No saved bunker app keys found".to_string());
+        }
+        crate::platform::secure_storage::SecretLookup::Error(err) => {
+            let msg = format!("Secure storage temporarily unavailable: {err}");
+            set_bunker_reconnect_error(Some(msg.clone()));
+            return Err(msg);
+        }
+    };
     set_bunker_reconnect_error(None);
     match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
         Ok((nostr_connect, public_key)) => {
@@ -210,7 +219,8 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
         .secret_key()
         .to_bech32()
         .map_err(|e| format!("Failed to convert app keys: {e}"))?;
-    crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys_bech32)
+    crate::platform::secure_storage::set_secret_async(STORAGE_KEY_APP_KEYS, &app_keys_bech32)
+        .await
         .map_err(|e| format!("Failed to store app keys in secure storage: {e}"))?;
     let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
     crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer")

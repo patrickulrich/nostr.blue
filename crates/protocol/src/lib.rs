@@ -116,3 +116,4 @@ mod slugify_tests {
         assert_eq!(slugify(""), "");
     }
 }
+pub mod places;

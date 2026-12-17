@@ -134,6 +134,37 @@ static MUTE_LIST_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static MUTE_LIST_LAST_ERROR_SECS: AtomicU64 = AtomicU64::new(0);
 const MUTE_LIST_ERROR_COOLDOWN_SECS: u64 = 30;
 
+/// Whether mute-list hydration is ready to run for `auth_state`.
+///
+/// - Logged-out (`pubkey.is_none()`): not ready (caller clears caches).
+/// - Read-Only (`npub`, `requires_signer == false`): hydrates public mute/block/word
+///   tags as soon as `client_initialized` is true (`HAS_SIGNER` and
+///   `USER_RELAYS_APPLIED` remain `false` for Read-Only sessions).
+/// - Signer logins (`requires_signer == true`): waits for `has_signer` AND
+///   `user_relays_applied` so private NIP-51 `content` can be decrypted and
+///   fetched from the user's NIP-65 relays without caching a partial/empty list.
+pub(crate) fn mute_list_hydration_ready(
+    auth_state: &crate::stores::auth_store::AuthState,
+    client_initialized: bool,
+    has_signer: bool,
+    user_relays_applied: bool,
+) -> bool {
+    if !client_initialized || auth_state.pubkey.is_none() {
+        return false;
+    }
+    let requires_signer = auth_state
+        .login_method
+        .as_ref()
+        .is_some_and(crate::stores::auth_store::LoginMethod::requires_signer);
+    if requires_signer && !has_signer {
+        return false;
+    }
+    if has_signer && !user_relays_applied {
+        return false;
+    }
+    true
+}
+
 /// Coalesced single-flight hydrator for [`MUTE_LIST_CACHE`].
 /// Safe to call from any mounted card or hook: guarantees at most ONE relay/DB
 /// fetch is in flight for the current `(pubkey, MUTE_BLOCK_INVALIDATE)` tuple.
@@ -141,15 +172,24 @@ pub fn ensure_mute_list_hydrated() {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
     }
-    if !*CLIENT_INITIALIZED.peek() {
-        return;
-    }
-    let Some(pubkey) = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone() else {
+    let client_initialized = *CLIENT_INITIALIZED.peek();
+    let has_signer = *HAS_SIGNER.peek();
+    let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
+    let auth_state = crate::stores::auth_store::AUTH_STATE.peek().clone();
+    let Some(pubkey) = auth_state.pubkey.clone() else {
         if MUTE_LIST_CACHE.peek().is_some() {
             *MUTE_LIST_CACHE.write() = None;
         }
         return;
     };
+    if !mute_list_hydration_ready(
+        &auth_state,
+        client_initialized,
+        has_signer,
+        user_relays_applied,
+    ) {
+        return;
+    }
     let token = *MUTE_BLOCK_INVALIDATE.peek();
     let already_fresh = MUTE_LIST_CACHE
         .peek()
@@ -254,5 +294,32 @@ mod tests {
     fn set_nostr_client_updates_the_mirror_off_runtime() {
         set_nostr_client(None);
         assert!(get_client().is_none());
+    }
+
+    #[test]
+    fn mute_list_hydration_gate_respects_signer_and_read_only() {
+        use crate::stores::auth_store::{AuthState, LoginMethod};
+        let pk = Some("aa".repeat(32));
+        // Signer login waits for both HAS_SIGNER and USER_RELAYS_APPLIED.
+        let signer_auth = AuthState {
+            pubkey: pk.clone(),
+            is_authenticated: true,
+            login_method: Some(LoginMethod::PrivateKey),
+        };
+        assert!(!mute_list_hydration_ready(&signer_auth, true, false, false));
+        assert!(!mute_list_hydration_ready(&signer_auth, true, true, false));
+        assert!(mute_list_hydration_ready(&signer_auth, true, true, true));
+
+        // Read-Only login hydrates immediately once client is initialized.
+        let readonly_auth = AuthState {
+            pubkey: pk,
+            is_authenticated: false,
+            login_method: Some(LoginMethod::ReadOnly),
+        };
+        assert!(!mute_list_hydration_ready(&readonly_auth, false, false, false));
+        assert!(mute_list_hydration_ready(&readonly_auth, true, false, false));
+
+        // Logged-out never hydrates.
+        assert!(!mute_list_hydration_ready(&AuthState::default(), true, true, true));
     }
 }

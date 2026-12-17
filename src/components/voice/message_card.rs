@@ -28,7 +28,10 @@ pub fn VoiceMessageCard(
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
 ) -> Element {
     let author_pubkey = event.pubkey.to_string();
-    let audio_url = event.content.clone();
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
+    let raw_audio_url = event.content.trim().to_string();
+    let safe_audio_url = nostrblue_protocol::validation::is_public_media_url(&raw_audio_url)
+        .then_some(raw_audio_url);
     let created_at = event.created_at;
     let event_id = event.id;
     let event_id_str = event_id.to_string();
@@ -82,12 +85,15 @@ pub fn VoiceMessageCard(
         }
     }));
     let has_precomputed = precomputed_counts.is_some();
+    let allowed_zap_recipients_for_counts =
+        crate::services::aggregation::allowed_zap_recipients(&event);
     use_effect(use_reactive(
         &(event_id_str.clone(), has_precomputed),
         move |(event_id_for_counts, has_precomputed)| {
             if has_precomputed {
                 return;
             }
+            let allowed_recipients = allowed_zap_recipients_for_counts.clone();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -143,14 +149,16 @@ pub fn VoiceMessageCard(
                         .filter(|e| e.kind == Kind::ZapReceipt)
                         .cloned()
                         .collect();
-                    crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
+                    crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                        .await;
                     let mut user_has_zapped = false;
                     let total_sats: u64 = zaps
                         .iter()
                         .filter_map(|zap_event| {
-                            crate::services::aggregation::verified_zap(
+                            crate::services::aggregation::verified_zap_for_recipients(
                                 zap_event,
                                 Some(&event_id_parsed),
+                                &allowed_recipients,
                             )
                         })
                         .map(|zap| {
@@ -340,16 +348,21 @@ pub fn VoiceMessageCard(
         }
     };
     let content_warning = nip36::get_content_warning(&event.tags);
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let audio_player = rsx! {
         div { class: "mb-3",
-            audio {
-                id: "{audio_id}",
-                src: "{audio_url}",
-                preload: "metadata",
-                style: "display: none;",
-                ontimeupdate: _handle_timeupdate,
-                onloadedmetadata: _handle_loadedmetadata,
-                onended: _handle_ended,
+            if let Some(ref valid_audio_url) = safe_audio_url {
+                audio {
+                    id: "{audio_id}",
+                    src: "{valid_audio_url}",
+                    preload: "metadata",
+                    style: "display: none;",
+                    ontimeupdate: _handle_timeupdate,
+                    onloadedmetadata: _handle_loadedmetadata,
+                    onended: _handle_ended,
+                }
             }
             div { class: "flex items-center gap-4 bg-muted/30 rounded-lg p-3",
                 button {

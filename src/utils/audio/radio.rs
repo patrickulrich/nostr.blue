@@ -5,8 +5,10 @@
 //!
 //! Radio stations contain stream URLs, metadata, and genre tags
 //! for live internet radio playback.
-use crate::utils::event::{tag_value, build_naddr};
-use crate::stores::nostr_client::fetch_radio_events;
+use crate::stores::nostr_client::{
+    fetch_radio_events, fetch_radio_events_targeted_only, fetch_radio_search_events, FetchProfile,
+};
+use crate::utils::event::{build_naddr, tag_value};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -14,6 +16,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 /// Radio station definition event kind (addressable)
 pub const KIND_RADIO_STATION: u16 = 31237;
+/// Station observer health snapshot event kind (addressable, NIP-40 expiry)
+pub const KIND_STATION_HEALTH: u16 = 31238;
+/// Station observer live now-playing track event kind (addressable, NIP-40 expiry)
+pub const KIND_STATION_NOW_PLAYING: u16 = 31239;
+/// Station observer ranking chart snapshot event kind (addressable)
+pub const KIND_STATION_RANKING: u16 = 31240;
+/// Admin label for curated featured station list collections (`kind 30078`)
+pub const FEATURED_LISTS_LABEL: &str = "wavefunc:featured:lists";
+/// Curator pubkey publishing featured station collections on `wss://relay.wavefunc.live`
+pub const RADIO_CURATOR_PUBKEY: &str =
+    "210f31b6019f5ae13c995c8d83faa41a129f1296842e4c3313ab8a4abb09d1a2";
+/// Observer pubkey publishing health (`31238`), now-playing (`31239`), and rankings (`31240`)
+pub const RADIO_OBSERVER_PUBKEY: &str =
+    "bb0707242a17a4be881919b3dcfea63f42aacedc3ff898a66be30af195ff32b2";
 /// Stream format/codec for radio streams
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum StreamFormat {
@@ -30,13 +46,26 @@ pub enum StreamFormat {
     Unknown,
 }
 impl StreamFormat {
-    /// Parse format from MIME type string
+    /// Parse format from MIME type or short codec name
     pub fn from_mime(mime: &str) -> Self {
-        match mime.to_lowercase().as_str() {
-            "application/vnd.apple.mpegurl" | "application/x-mpegurl" => Self::Hls,
-            "audio/mpeg" | "audio/mp3" => Self::Mp3,
-            "audio/aac" | "audio/aacp" | "audio/x-aac" => Self::Aac,
-            "audio/ogg" | "application/ogg" | "audio/vorbis" => Self::Ogg,
+        let normalized = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_lowercase();
+        match normalized.as_str() {
+            "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "hls"
+            | "m3u8" => Self::Hls,
+            "audio/mpeg" | "audio/mp3" | "mp3" => Self::Mp3,
+            "audio/aac" | "audio/aacp" | "audio/x-aac" | "audio/mp4" | "aac" | "aacp"
+            | "aac+" => Self::Aac,
+            "audio/ogg" | "application/ogg" | "audio/vorbis" | "audio/opus" | "ogg"
+            | "vorbis" | "opus" => Self::Ogg,
             _ => Self::Unknown,
         }
     }
@@ -78,32 +107,53 @@ impl StreamFormat {
         }
     }
 }
+/// Normalize raw stream bitrate values into kbps.
+///
+/// Historical migrated station events store bitrates in bps (`128000`) while
+/// newer submissions store kbps (`128`). Values `>= 1000` are treated as bps
+/// and rounded to the nearest kbps.
+pub fn normalize_bitrate_kbps(raw: u32) -> u32 {
+    if raw >= 1000 {
+        (raw + 500) / 1000
+    } else {
+        raw
+    }
+}
 /// Stream quality metadata (wavefunc-compatible JSON format)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct StreamQuality {
-    /// Bitrate in kbps
+    /// Bitrate in kbps (normalized on parse)
+    #[serde(default)]
     pub bitrate: u32,
     /// Codec name (e.g., "mp3", "aac", "opus")
+    #[serde(default)]
     pub codec: String,
     /// Sample rate in Hz (e.g., 44100, 48000)
-    #[serde(rename = "sampleRate")]
+    #[serde(default, rename = "sampleRate")]
     pub sample_rate: u32,
 }
 /// Stream definition in event content JSON (wavefunc format)
 #[derive(Clone, Debug, Deserialize)]
 struct ContentStream {
     url: String,
+    #[serde(default)]
     format: String,
+    #[serde(default)]
     quality: StreamQuality,
     #[serde(default)]
     primary: bool,
 }
 /// Event content JSON format (wavefunc format)
-/// Used as fallback when stream tags are not present
-#[derive(Clone, Debug, Deserialize)]
+/// Holds description and fallback streams array.
+#[derive(Clone, Debug, Deserialize, Default)]
 struct StationContent {
     #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
     streams: Vec<ContentStream>,
+    #[serde(default, rename = "streamingServerUrl")]
+    #[allow(dead_code)]
+    streaming_server_url: Option<String>,
 }
 /// Individual stream URL with format and quality info
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,7 +162,7 @@ pub struct RadioStream {
     pub url: String,
     /// Detected or specified format
     pub format: StreamFormat,
-    /// Quality metadata (wavefunc-compatible)
+    /// Quality metadata (wavefunc-compatible, bitrate normalized to kbps)
     pub quality: StreamQuality,
     /// Whether this is the primary/preferred stream
     pub is_primary: bool,
@@ -126,12 +176,22 @@ impl RadioStream {
     pub fn new(
         url: String,
         format_str: Option<&str>,
-        quality: StreamQuality,
+        mut quality: StreamQuality,
         is_primary: bool,
     ) -> Self {
         let normalized_url = Self::normalize_url(&url);
+        quality.bitrate = normalize_bitrate_kbps(quality.bitrate);
         let format = format_str
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(StreamFormat::from_mime)
+            .filter(|f| *f != StreamFormat::Unknown)
+            .or_else(|| {
+                let codec = quality.codec.trim();
+                (!codec.is_empty())
+                    .then(|| StreamFormat::from_mime(codec))
+                    .filter(|f| *f != StreamFormat::Unknown)
+            })
             .unwrap_or_else(|| StreamFormat::from_url(&normalized_url));
         Self {
             url: normalized_url,
@@ -252,6 +312,11 @@ impl RadioStation {
             tag_value(event, "name").ok_or("Missing required 'name' tag (station name)")?;
         let coordinate = format!("{}:{}:{}", KIND_RADIO_STATION, pubkey, d_tag);
         let naddr = build_station_naddr(&pubkey, &d_tag);
+        let parsed_content: Option<StationContent> = if event.content.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<StationContent>(&event.content).ok()
+        };
         let mut streams: Vec<RadioStream> = event
             .tags
             .iter()
@@ -269,34 +334,51 @@ impl RadioStation {
             })
             .collect();
         if streams.is_empty()
-            && let Ok(content) = serde_json::from_str::<StationContent>(&event.content) {
-                streams = content
-                    .streams
-                    .into_iter()
-                    .map(|s| RadioStream::new(s.url, Some(s.format.as_str()), s.quality, s.primary))
-                    .collect();
-                log::debug!(
-                    "Parsed {} streams from event content for station {}",
-                    streams.len(),
-                    name
-                );
-            }
+            && let Some(content) = parsed_content.as_ref()
+            && !content.streams.is_empty()
+        {
+            streams = content
+                .streams
+                .iter()
+                .map(|s| {
+                    RadioStream::new(
+                        s.url.clone(),
+                        Some(s.format.as_str()),
+                        s.quality.clone(),
+                        s.primary,
+                    )
+                })
+                .collect();
+            log::debug!(
+                "Parsed {} streams from event content for station {}",
+                streams.len(),
+                name
+            );
+        }
         // SPEC.md: the streams array requires "at least one". A kind-31237
         // event with no playable stream is not a station (Discogs entries,
         // test events) — reject instead of rendering a dead card.
         if !streams.iter().any(|s| !s.url.trim().is_empty()) {
             return Err(format!("Station '{name}' has no stream in tags or content"));
         }
-        // Genres: WaveFunc publishes `c` tags with a "genre" marker
-        // (`["c", <genre>, "genre"]`); `t` tags are the legacy fallback.
-        // Merge, trim, lowercase, dedupe (order-preserving).
         let genres = parse_genre_tags(&event.tags);
-        let languages: Vec<String> = event
-            .tags
-            .iter()
-            .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("l"))
-            .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-            .collect();
+        let languages = parse_language_tags(&event.tags);
+        let description = tag_value(event, "description")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parsed_content
+                    .as_ref()
+                    .and_then(|c| c.description.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let country_code = tag_value(event, "country")
+            .or_else(|| tag_value(event, "countryCode"))
+            .or_else(|| parse_iso3166_country_tag(&event.tags))
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
         Ok(RadioStation {
             event_id: event.id.to_hex(),
             pubkey,
@@ -304,11 +386,11 @@ impl RadioStation {
             coordinate,
             naddr,
             name,
-            description: tag_value(event, "description"),
+            description,
             thumbnail: tag_value(event, "thumbnail"),
             website: tag_value(event, "website"),
             location: tag_value(event, "location"),
-            country_code: tag_value(event, "country"),
+            country_code,
             genres,
             languages,
             streams,
@@ -534,12 +616,42 @@ pub async fn fetch_radio_stations_from_db(
     limit: usize,
 ) -> Option<Vec<RadioStation>> {
     let client = crate::stores::nostr_client::get_client()?;
-    let mut filter = Filter::new()
+    let genre_lower = genre
+        .map(|g| g.trim().to_lowercase())
+        .filter(|g| !g.is_empty());
+    if let Some(g) = genre_lower.as_deref() {
+        let mut by_coord: HashMap<String, RadioStation> = HashMap::new();
+        for tag_char in ['c', 't'] {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_RADIO_STATION))
+                .custom_tag(SingleLetterTag::from_char(tag_char).unwrap(), g.to_string())
+                .limit(limit);
+            if let Ok(events) = client.database().query(filter).await {
+                let raw: Vec<Event> = events.into_iter().collect();
+                for station in parse_station_events(&raw)
+                    .into_iter()
+                    .filter(|s| s.genres.iter().any(|sg| sg == g))
+                {
+                    by_coord
+                        .entry(station.coordinate.clone())
+                        .and_modify(|existing| {
+                            if station.created_at > existing.created_at {
+                                *existing = station.clone();
+                            }
+                        })
+                        .or_insert(station);
+                }
+            }
+        }
+        let mut stations: Vec<RadioStation> = by_coord.into_values().collect();
+        stations.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        stations.truncate(limit);
+        return (!stations.is_empty()).then_some(stations);
+    }
+
+    let filter = Filter::new()
         .kind(Kind::Custom(KIND_RADIO_STATION))
         .limit(limit);
-    if let Some(g) = genre {
-        filter = filter.custom_tag(SingleLetterTag::from_char('c').unwrap(), g.to_string());
-    }
     let events: Vec<Event> = client
         .database()
         .query(filter)
@@ -605,165 +717,198 @@ pub async fn fetch_stations_by_coordinates(
     }
     Ok(newest_by_coord.into_values().collect())
 }
-/// Fetch a single station by naddr
-pub async fn fetch_station_by_naddr(naddr: &str) -> Result<RadioStation, String> {
-    let (pubkey, d_tag) = parse_station_naddr(naddr)?;
-    let pk = PublicKey::from_hex(&pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_RADIO_STATION))
-        .author(pk)
-        .identifier(&d_tag)
-        .limit(1);
-
-    // Phase 1: Try radio relay + connected relays (up to 3 attempts)
-    let mut events = Vec::new();
-    for attempt in 0..3 {
-        events = fetch_radio_events(filter.clone(), Duration::from_secs(10)).await?;
-        if !events.is_empty() {
-            break;
-        }
-        if attempt < 2 {
-            log::info!(
-                "Station fetch returned 0 events (attempt {}), retrying in 4s...",
-                attempt + 1
-            );
-            crate::platform::timer::sleep_ms(4000).await;
-        }
-    }
-
-    // Phase 2: Full relay discovery (DB, connected relays, author NIP-65, gossip)
-    if events.is_empty() {
-        log::info!("Station not on radio relay, trying full relay discovery...");
-        if let Some(event) =
-            crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
-                KIND_RADIO_STATION,
-                pubkey.clone(),
-                d_tag.clone(),
-                Vec::new(),
-            )
-            .await
-            .map_err(|e| format!("Relay discovery failed: {}", e))?
-        {
-            events = vec![event];
-        }
-    }
-
-    events
-        .into_iter()
-        .filter_map(|e| {
-            match RadioStation::from_event(&e) {
-                Ok(station) => Some(station),
-                Err(err) => {
-                    log::debug!("Skipping non-station event {}: {}", e.id.to_hex(), err);
-                    None
-                }
-            }
-        })
-        .max_by_key(|s| s.created_at)
-        .ok_or_else(|| "Station not found".to_string())
-}
-/// Search radio stations using NIP-50 full-text search
+/// Fetch a single station by naddr (preserving NIP-19 relay hints).
 ///
-/// Searches station names, descriptions, and tags across relays that support NIP-50.
-/// Falls back to client-side filtering if needed.
+/// Uses the multi-phase coordinate resolver: instant DB lookup → dedicated
+/// radio relay (`wss://relay.wavefunc.live`) → connected READ pool → `naddr`
+/// relay hints → author NIP-65 write relays → gossip fallback.
+pub async fn fetch_station_by_naddr(naddr: &str) -> Result<RadioStation, String> {
+    let (pubkey, d_tag, relay_hints) = parse_station_naddr_with_hints(naddr)?;
+
+    let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
+        KIND_RADIO_STATION,
+        pubkey,
+        d_tag,
+        relay_hints,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch station: {}", e))?
+    .ok_or_else(|| "Station not found".to_string())?;
+
+    RadioStation::from_event(&event)
+}
+
+/// Tokenized client-side station search matcher (pure; testable without relays).
+///
+/// Every whitespace-separated query token must match (case-insensitive substring)
+/// across the station's name, description, genres, location, country code, or
+/// languages.
+pub fn matches_station_search(station: &RadioStation, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let name = station.name.to_lowercase();
+    let desc = station
+        .description
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    let location = station
+        .location
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    let country = station
+        .country_code
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    tokens.iter().all(|tok| {
+        name.contains(tok)
+            || desc.contains(tok)
+            || location.contains(tok)
+            || country.contains(tok)
+            || station.genres.iter().any(|g| g.to_lowercase().contains(tok))
+            || station
+                .languages
+                .iter()
+                .any(|l| l.to_lowercase().contains(tok))
+    })
+}
+
+/// Rank matched search stations: exact/prefix name matches first, then name
+/// substring matches, then newest `created_at`.
+fn sort_search_results(stations: &mut [RadioStation], query: &str) {
+    let query_lower = query.trim().to_lowercase();
+    stations.sort_by(|a, b| {
+        let a_name = a.name.to_lowercase();
+        let b_name = b.name.to_lowercase();
+        let rank = |name: &str| -> u8 {
+            if name == query_lower {
+                0
+            } else if name.starts_with(&query_lower) {
+                1
+            } else if name.contains(&query_lower) {
+                2
+            } else {
+                3
+            }
+        };
+        rank(&a_name)
+            .cmp(&rank(&b_name))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+}
+
+/// Deduplicate stations by coordinate, keeping the newest event per coordinate.
+fn dedup_stations_newest(stations: Vec<RadioStation>) -> Vec<RadioStation> {
+    let mut newest: HashMap<String, RadioStation> = HashMap::new();
+    for station in stations {
+        newest
+            .entry(station.coordinate.clone())
+            .and_modify(|existing| {
+                if station.created_at > existing.created_at {
+                    *existing = station.clone();
+                }
+            })
+            .or_insert(station);
+    }
+    newest.into_values().collect()
+}
+
+/// Sanitize a query for NIP-50 search on the dedicated radio relay (`2..=80`
+/// chars). Returns `None` when the trimmed query is shorter than 2 chars
+/// (caller must filter locally instead of sending a 1-char NIP-50 REQ).
+pub(crate) fn sanitize_nip50_radio_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 {
+        return None;
+    }
+    let clamped: String = trimmed.chars().take(80).collect();
+    Some(clamped)
+}
+
+/// Search radio stations using NIP-50 full-text search on the dedicated radio
+/// relay, with local DB + unfiltered fallback.
+///
+/// - Queries shorter than 2 characters never send a NIP-50 REQ (avoiding
+///   strict relay rejections) and filter local DB stations instead.
+/// - Queries `>= 2` characters target ONLY the dedicated radio relay (never
+///   broadcasting `search` to non-NIP-50 `READ` relays) with `limit(100)`.
+/// - Falls back to local DB + unfiltered browse scan on BOTH network error
+///   AND empty network results (since `nostr-sdk` swallows per-relay `CLOSED`
+///   into `Ok(empty)`).
 pub async fn search_radio_stations(
     query: &str,
     limit: usize,
-    until: Option<Timestamp>,
+    _until: Option<Timestamp>,
 ) -> Result<Vec<RadioStation>, String> {
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    log::debug!("Searching radio stations for: {}", query);
-    let mut filter = Filter::new()
-        .kind(Kind::Custom(KIND_RADIO_STATION))
-        .search(query)
-        .limit(limit);
-    if let Some(ts) = until {
-        filter = filter.until(ts);
-    }
-    match fetch_radio_events(filter, Duration::from_secs(5)).await {
-        Ok(events) => {
-            log::debug!("NIP-50 search found {} station events", events.len());
-            let mut stations: Vec<RadioStation> = events
-                .iter()
-                .filter_map(|e| {
-                    match RadioStation::from_event(e) {
-                        Ok(station) => Some(station),
-                        Err(err) => {
-                            log::debug!(
-                                "Skipping non-station event {}: {}",
-                                e.id.to_hex(),
-                                err
-                            );
-                            None
-                        }
-                    }
-                })
-                .collect();
-            let query_lower = query.to_lowercase();
-            stations.sort_by(|a, b| {
-                let a_name_match = a.name.to_lowercase().contains(&query_lower);
-                let b_name_match = b.name.to_lowercase().contains(&query_lower);
-                match (a_name_match, b_name_match) {
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    _ => b.created_at.cmp(&a.created_at),
+    log::debug!("Searching radio stations for: {}", trimmed);
+
+    // Try NIP-50 only when the query satisfies the relay's 2..=80 char rule.
+    if let Some(nip50_query) = sanitize_nip50_radio_query(trimmed) {
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_RADIO_STATION))
+            .search(nip50_query);
+        match fetch_radio_search_events(filter).await {
+            Ok(events) if !events.is_empty() => {
+                log::debug!("NIP-50 search returned {} raw station events", events.len());
+                let parsed = parse_station_events(&events);
+                let mut verified: Vec<RadioStation> = dedup_stations_newest(
+                    parsed
+                        .into_iter()
+                        .filter(|s| matches_station_search(s, trimmed))
+                        .collect(),
+                );
+                if !verified.is_empty() {
+                    sort_search_results(&mut verified, trimmed);
+                    verified.truncate(limit.max(100));
+                    return Ok(verified);
                 }
-            });
-            log::debug!(
-                "Search for '{}' returned {} stations",
-                query,
-                stations.len()
-            );
-            Ok(stations)
-        }
-        Err(e) => {
-            log::warn!("NIP-50 search failed: {}, trying fallback", e);
-            let mut filter = Filter::new()
-                .kind(Kind::Custom(KIND_RADIO_STATION))
-                .limit(200);
-            if let Some(ts) = until {
-                filter = filter.until(ts);
             }
-            let events =
-                fetch_radio_events(filter, Duration::from_secs(10)).await?;
-            let query_lower = query.to_lowercase();
-            let mut stations: Vec<RadioStation> = events
-                .iter()
-                .filter_map(|e| {
-                    match RadioStation::from_event(e) {
-                        Ok(station) => Some(station),
-                        Err(err) => {
-                            log::debug!(
-                                "Skipping non-station event {}: {}",
-                                e.id.to_hex(),
-                                err
-                            );
-                            None
-                        }
-                    }
-                })
-                .filter(|s| {
-                    s.name.to_lowercase().contains(&query_lower)
-                        || s.description
-                            .as_ref()
-                            .map(|d| d.to_lowercase().contains(&query_lower))
-                            .unwrap_or(false)
-                        || s.genres
-                            .iter()
-                            .any(|g| g.to_lowercase().contains(&query_lower))
-                        || s.location
-                            .as_ref()
-                            .map(|l| l.to_lowercase().contains(&query_lower))
-                            .unwrap_or(false)
-                })
-                .collect();
-            stations.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            stations.truncate(limit);
-            Ok(stations)
+            Ok(_) => {
+                log::debug!("NIP-50 search returned 0 events for '{}'; trying fallback", trimmed);
+            }
+            Err(e) => {
+                log::warn!("NIP-50 search failed for '{}': {}; trying fallback", trimmed, e);
+            }
         }
     }
+
+    // Fallback: scan local DB first, and if still sparse scan a fresh 200-station page.
+    let mut combined: Vec<RadioStation> = Vec::new();
+    if let Some(db_stations) = fetch_radio_stations_from_db(None, 500).await {
+        combined.extend(
+            db_stations
+                .into_iter()
+                .filter(|s| matches_station_search(s, trimmed)),
+        );
+    }
+    if combined.is_empty() {
+        let fallback_filter = Filter::new()
+            .kind(Kind::Custom(KIND_RADIO_STATION))
+            .limit(200);
+        if let Ok(events) = fetch_radio_events(fallback_filter, Duration::from_secs(10)).await {
+            combined.extend(
+                parse_station_events(&events)
+                    .into_iter()
+                    .filter(|s| matches_station_search(s, trimmed)),
+            );
+        }
+    }
+    let mut deduped = dedup_stations_newest(combined);
+    sort_search_results(&mut deduped, trimmed);
+    deduped.truncate(limit);
+    Ok(deduped)
 }
 /// Extract genres from station tags.
 ///
@@ -789,8 +934,54 @@ fn parse_genre_tags(tags: &Tags) -> Vec<String> {
     }
     genres
 }
-/// Build a NIP-19 naddr for a radio station
+/// Extract language tags from `l` and legacy `language` tags (order-preserving,
+/// trimmed, lowercased, deduped).
+fn parse_language_tags(tags: &Tags) -> Vec<String> {
+    let mut languages: Vec<String> = Vec::new();
+    for tag in tags.iter() {
+        let slice = tag.as_slice();
+        let is_lang_tag = matches!(
+            slice.first().map(String::as_str),
+            Some("l") | Some("language")
+        );
+        if is_lang_tag
+            && let Some(lang) = slice.get(1)
+        {
+            let lang = lang.trim().to_lowercase();
+            if !lang.is_empty() && !languages.contains(&lang) {
+                languages.push(lang);
+            }
+        }
+    }
+    languages
+}
+
+/// Extract an ISO 3166-1 country code from `["c", CC, "ISO 3166-1"]` tags.
+fn parse_iso3166_country_tag(tags: &Tags) -> Option<String> {
+    for tag in tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("c")
+            && slice
+                .get(2)
+                .is_some_and(|m| m.eq_ignore_ascii_case("ISO 3166-1"))
+            && let Some(code) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            return Some(code.to_string());
+        }
+    }
+    None
+}
+
+/// Build a NIP-19 naddr for a radio station, embedding `wss://relay.wavefunc.live`
+/// as a relay hint so shared links resolve reliably across Nostr clients.
 pub fn build_station_naddr(pubkey: &str, d_tag: &str) -> Option<String> {
+    let pk = PublicKey::from_hex(pubkey).ok()?;
+    let coord = Coordinate::new(Kind::Custom(KIND_RADIO_STATION), pk).identifier(d_tag);
+    if let Ok(radio_relay) = RelayUrl::parse(crate::stores::relay::specialty_urls::RADIO)
+        && let Ok(encoded) = Nip19Coordinate::new(coord, [radio_relay]).to_bech32()
+    {
+        return Some(encoded);
+    }
     build_naddr(KIND_RADIO_STATION, pubkey, d_tag)
 }
 
@@ -813,9 +1004,12 @@ pub fn station_share_naddr(station: &RadioStation, raw_fallback: &str) -> String
         })
         .unwrap_or_else(|| raw_fallback.to_string())
 }
-/// Parse a station naddr back to (pubkey, d_tag)
-pub fn parse_station_naddr(naddr: &str) -> Result<(String, String), String> {
-    let nip19 = Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
+/// Parse a station naddr back to `(pubkey, d_tag, relay_hints)`.
+pub fn parse_station_naddr_with_hints(
+    naddr: &str,
+) -> Result<(String, String, Vec<String>), String> {
+    let nip19 =
+        Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
     if nip19.coordinate.kind.as_u16() != KIND_RADIO_STATION {
         return Err(format!(
             "Expected kind {}, got {}",
@@ -825,31 +1019,39 @@ pub fn parse_station_naddr(naddr: &str) -> Result<(String, String), String> {
     }
     let pubkey = nip19.coordinate.public_key.to_hex();
     let d_tag = nip19.coordinate.identifier.clone();
+    let relays = nip19.relays.into_iter().map(|r| r.to_string()).collect();
+    Ok((pubkey, d_tag, relays))
+}
+/// Parse a station naddr back to `(pubkey, d_tag)`.
+#[cfg(test)]
+pub fn parse_station_naddr(naddr: &str) -> Result<(String, String), String> {
+    let (pubkey, d_tag, _) = parse_station_naddr_with_hints(naddr)?;
     Ok((pubkey, d_tag))
 }
-/// Select the best stream from a list
-/// Preference: primary stream > highest bitrate non-HLS > first stream
+/// Select the best stream from a list using the unified [`rank_streams`] score.
 pub fn select_best_stream(streams: &[RadioStream]) -> Option<&RadioStream> {
-    if let Some(primary) = streams.iter().find(|s| s.is_primary) {
-        return Some(primary);
-    }
-    let non_hls: Vec<_> = streams.iter().filter(|s| !s.format.is_hls()).collect();
-    if !non_hls.is_empty() {
-        return non_hls.iter().max_by_key(|s| s.quality.bitrate).copied();
-    }
-    streams.first()
+    rank_streams(streams)
+        .first()
+        .and_then(|&idx| streams.get(idx))
 }
 const SCORE_PRIMARY: u32 = 1000;
+const SCORE_HTTPS: u32 = 500;
 const SCORE_HLS: u32 = 100;
 const SCORE_AAC: u32 = 90;
 const SCORE_MP3: u32 = 80;
 const SCORE_OGG: u32 = 70;
 const SCORE_UNKNOWN: u32 = 50;
-/// Calculate stream priority score for ranking
+/// Calculate unified stream priority score for ranking.
+///
+/// Priority: `primary` (+1000) > `https://` (+500) > format (`HLS` > `AAC` >
+/// `MP3` > `OGG` > `Unknown`) > normalized bitrate (up to +53).
 pub fn stream_score(stream: &RadioStream) -> u32 {
     let mut score = 0;
     if stream.is_primary {
         score += SCORE_PRIMARY;
+    }
+    if stream.url.trim().to_lowercase().starts_with("https://") {
+        score += SCORE_HTTPS;
     }
     score += match stream.format {
         StreamFormat::Hls => SCORE_HLS,
@@ -858,7 +1060,7 @@ pub fn stream_score(stream: &RadioStream) -> u32 {
         StreamFormat::Ogg => SCORE_OGG,
         StreamFormat::Unknown => SCORE_UNKNOWN,
     };
-    score += stream.quality.bitrate.min(320) / 6;
+    score += normalize_bitrate_kbps(stream.quality.bitrate).min(320) / 6;
     score
 }
 /// Rank streams by priority score (returns indices in descending score order)
@@ -871,42 +1073,642 @@ pub fn rank_streams(streams: &[RadioStream]) -> Vec<usize> {
     indexed.sort_by_key(|b| std::cmp::Reverse(b.1));
     indexed.into_iter().map(|(i, _)| i).collect()
 }
-/// Get all stream URLs in ranked order for fallback logic
-pub fn get_ranked_stream_urls(streams: &[RadioStream]) -> Vec<String> {
-    rank_streams(streams)
-        .iter()
-        .filter_map(|&i| streams.get(i))
-        .map(|s| s.url.clone())
-        .collect()
+
+/// One resolved playback stream candidate carried into `MUSIC_PLAYER`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackStreamCandidate {
+    pub url: String,
+    pub is_hls: bool,
+    pub was_http_upgraded: bool,
 }
 
-/// Delete a radio station by publishing a NIP-09 deletion request.
-/// Uses coordinate-based deletion (a-tag) so relays remove all versions.
-pub async fn delete_radio_station(coordinate: &str) -> Result<String, String> {
-    let _client =
+/// Whether the current platform blocks cleartext `http://` media streams.
+///
+/// - Web (`wasm32`): true when served over `https:` (browser mixed-content).
+/// - Android (`mobile_platform`): true (`network_security_config.xml` sets
+///   `cleartextTrafficPermitted="false"` for non-localhost hosts).
+/// - Desktop (`dioxus://`) & host tests: false.
+pub fn is_cleartext_stream_blocked() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.location().protocol().ok())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https:"))
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "mobile_platform"))]
+    {
+        true
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "mobile_platform")))]
+    {
+        false
+    }
+}
+
+fn is_localhost_http_url(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Build an ordered list of playback candidates for a station.
+///
+/// - Starts with `preferred_idx` (when valid), followed by remaining streams in
+///   unified [`rank_streams`] order.
+/// - When `cleartext_blocked` is true, non-localhost `http://` streams are
+///   optimistically upgraded to `https://` (`was_http_upgraded = true`).
+/// - Returns `(candidates, all_streams_http_only)` so the player can surface a
+///   clear cleartext-blocked error if every stream is unencrypted and fails.
+pub fn build_playback_candidates(
+    streams: &[RadioStream],
+    preferred_idx: Option<usize>,
+    cleartext_blocked: bool,
+) -> (Vec<PlaybackStreamCandidate>, bool) {
+    let mut order = rank_streams(streams);
+    if let Some(pref) = preferred_idx
+        && pref < streams.len()
+    {
+        order.retain(|&i| i != pref);
+        order.insert(0, pref);
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<PlaybackStreamCandidate> = Vec::new();
+    let mut saw_any_valid = false;
+    let mut all_http_only = true;
+
+    for idx in order {
+        let Some(stream) = streams.get(idx) else {
+            continue;
+        };
+        let url = stream.url.trim();
+        if !crate::utils::validation::is_valid_http_url(url) {
+            continue;
+        }
+        saw_any_valid = true;
+        let is_hls = stream.format.is_hls() || StreamFormat::from_url(url).is_hls();
+        let lower = url.to_lowercase();
+        if lower.starts_with("https://") || is_localhost_http_url(url) {
+            all_http_only = false;
+            if seen.insert(url.to_string()) {
+                candidates.push(PlaybackStreamCandidate {
+                    url: url.to_string(),
+                    is_hls,
+                    was_http_upgraded: false,
+                });
+            }
+        } else if lower.starts_with("http://") {
+            if cleartext_blocked {
+                let upgraded = format!("https://{}", &url[7..]);
+                if seen.insert(upgraded.clone()) {
+                    candidates.push(PlaybackStreamCandidate {
+                        url: upgraded,
+                        is_hls,
+                        was_http_upgraded: true,
+                    });
+                }
+            } else if seen.insert(url.to_string()) {
+                candidates.push(PlaybackStreamCandidate {
+                    url: url.to_string(),
+                    is_hls,
+                    was_http_upgraded: false,
+                });
+            }
+        }
+    }
+
+    (candidates, saw_any_valid && all_http_only)
+}
+
+/// Delete a radio station by publishing a NIP-09 deletion request, optionally
+/// attaching the latest known `event_id` alongside the coordinate (`a`, `k`,
+/// `p` tags) and delivering to both user write relays and the dedicated radio
+/// relay.
+pub async fn delete_radio_station_with_event_id(
+    coordinate: &str,
+    event_id_hex: Option<&str>,
+) -> Result<String, String> {
+    let client =
         crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
     use nostr::nips::nip01::Coordinate;
     use nostr::nips::nip09::EventDeletionRequest;
     let coord = Coordinate::parse(coordinate)
         .map_err(|e| format!("Invalid coordinate '{}': {}", coordinate, e))?;
     // Defense-in-depth ownership check: only the coordinate's owner may
-    // delete it. Relays should reject deletion requests signed by a
-    // different pubkey than the event author, but some may not enforce it.
+    // delete it.
     let owner_hex = coord.public_key.to_hex();
     let user_pk = crate::stores::auth_store::get_pubkey();
     if user_pk.as_deref() != Some(owner_hex.as_str()) {
         return Err("You can only delete your own radio stations".to_string());
     }
-    let deletion_request = EventDeletionRequest::new().coordinate(coord);
-    let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
+    let mut deletion_request = EventDeletionRequest::new()
+        .coordinate(coord.clone())
+        .reason("Deleted radio station");
+    if let Some(eid_str) = event_id_hex
+        && let Ok(eid) = EventId::from_hex(eid_str)
+    {
+        deletion_request = deletion_request.id(eid);
+    }
+    let builder = deletion_request
+        .into_event_builder()
+        .tag(Tag::custom("k", vec![KIND_RADIO_STATION.to_string()]))
+        .tag(Tag::public_key(coord.public_key));
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
     let event_id = event.id.to_hex();
+    crate::stores::relay::ensure_radio_relay_connected(&client).await;
+    let targets = crate::stores::relay::radio_publish_target_relays();
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
+        Some(targets),
+        metadata,
+    )
+    .await?;
+    crate::stores::audio::radio_cache::clear_all();
     Ok(event_id)
+}
+
+// ─── Phase 3: Curated Lists, Observer Rankings, Health & NIP-45 COUNT ────────
+
+/// A curated staff/featured station list resolved from `kind 30078`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeaturedStationList {
+    pub coordinate: String,
+    pub d_tag: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub stations: Vec<RadioStation>,
+}
+
+/// One entry in an observer `kind 31240` ranking snapshot.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StationRankingEntry {
+    #[serde(rename = "stationAddress")]
+    pub station_address: String,
+    #[serde(default)]
+    pub value: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default, rename = "observedAt")]
+    pub observed_at: Option<u64>,
+}
+
+/// Parsed observer `kind 31240` ranking snapshot.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StationRankingSnapshot {
+    pub metric: String,
+    pub window: String,
+    #[serde(default, rename = "generatedAt")]
+    pub generated_at: u64,
+    #[serde(default)]
+    pub entries: Vec<StationRankingEntry>,
+}
+
+/// Resolved ranking chart combining snapshot entries with full station objects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedStationChart {
+    pub metric: String,
+    pub window: String,
+    pub title: String,
+    pub stations: Vec<(RadioStation, StationRankingEntry)>,
+}
+
+/// Advisory observer health summary (`kind 31238`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StationHealthSummary {
+    #[serde(rename = "stationAddress")]
+    pub station_address: String,
+    pub status: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default, rename = "checkedAt")]
+    pub checked_at: u64,
+    #[serde(default, rename = "latencyMs")]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+/// Advisory observer live track (`kind 31239`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StationObservedTrack {
+    #[serde(rename = "stationAddress")]
+    pub station_address: String,
+    #[serde(default, rename = "observedAt")]
+    pub observed_at: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub song: Option<String>,
+}
+
+impl StationObservedTrack {
+    pub fn display_string(&self) -> Option<String> {
+        match (
+            self.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(a), Some(t)) => Some(format!("{a} - {t}")),
+            (None, Some(t)) => Some(t.to_string()),
+            (Some(a), None) => Some(a.to_string()),
+            (None, None) => self
+                .song
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+fn event_is_expired(event: &Event, now_secs: u64) -> bool {
+    tag_value(event, "expiration")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|exp| exp <= now_secs)
+}
+
+/// Parse an observer `kind 31240` ranking snapshot event (pure; testable).
+pub fn parse_station_ranking_event(event: &Event, now_secs: u64) -> Option<StationRankingSnapshot> {
+    if event.kind.as_u16() != KIND_STATION_RANKING || event_is_expired(event, now_secs) {
+        return None;
+    }
+    let identifier = tag_value(event, "d")?;
+    let snapshot: StationRankingSnapshot = serde_json::from_str(&event.content).ok()?;
+    if format!("{}:{}", snapshot.metric, snapshot.window) != identifier {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Parse an observer `kind 31238` health summary event (pure; testable).
+pub fn parse_station_health_event(event: &Event, now_secs: u64) -> Option<StationHealthSummary> {
+    if event.kind.as_u16() != KIND_STATION_HEALTH || event_is_expired(event, now_secs) {
+        return None;
+    }
+    let target = tag_value(event, "a")?;
+    let identifier = tag_value(event, "d")?;
+    if identifier != target {
+        return None;
+    }
+    let summary: StationHealthSummary = serde_json::from_str(&event.content).ok()?;
+    if summary.station_address != target {
+        return None;
+    }
+    Some(summary)
+}
+
+/// Parse an observer `kind 31239` now-playing event (pure; testable).
+pub fn parse_station_observed_track_event(
+    event: &Event,
+    now_secs: u64,
+) -> Option<StationObservedTrack> {
+    if event.kind.as_u16() != KIND_STATION_NOW_PLAYING || event_is_expired(event, now_secs) {
+        return None;
+    }
+    let target = tag_value(event, "a")?;
+    let identifier = tag_value(event, "d")?;
+    if identifier != target {
+        return None;
+    }
+    let track: StationObservedTrack = serde_json::from_str(&event.content).ok()?;
+    if track.station_address != target {
+        return None;
+    }
+    Some(track)
+}
+
+/// Parse a `31237:pubkey:d` or `30078:pubkey:d` coordinate string.
+fn parse_address_parts(addr: &str, expected_kind: u16) -> Option<(String, String)> {
+    let mut parts = addr.splitn(3, ':');
+    let kind: u16 = parts.next()?.parse().ok()?;
+    if kind != expected_kind {
+        return None;
+    }
+    let pk = parts.next()?.trim();
+    let d = parts.next()?.trim();
+    if pk.is_empty() || d.is_empty() {
+        return None;
+    }
+    Some((pk.to_string(), d.to_string()))
+}
+
+/// Fetch curated featured collections (`kind 30078` `#l: wavefunc:featured:lists`
+/// by [`RADIO_CURATOR_PUBKEY`]) and resolve their stations in 2 targeted trips.
+pub async fn fetch_featured_station_lists() -> Result<Vec<FeaturedStationList>, String> {
+    let curator = PublicKey::from_hex(RADIO_CURATOR_PUBKEY)
+        .map_err(|e| format!("Invalid curator pubkey: {e}"))?;
+    let index_filter = Filter::new()
+        .kind(Kind::Custom(30078))
+        .author(curator)
+        .custom_tag(SingleLetterTag::from_char('l').unwrap(), FEATURED_LISTS_LABEL)
+        .limit(10);
+    let index_events =
+        fetch_radio_events_targeted_only(vec![index_filter], FetchProfile::Ui).await?;
+    let Some(newest_index) = index_events.into_iter().max_by_key(|e| e.created_at) else {
+        return Ok(Vec::new());
+    };
+
+    let mut list_refs: Vec<(String, String)> = Vec::new();
+    let mut list_order: Vec<String> = Vec::new();
+    for tag in newest_index.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("a")
+            && let Some(coord) = slice.get(1)
+            && let Some((pk, d)) = parse_address_parts(coord, 30078)
+        {
+            list_order.push(coord.clone());
+            list_refs.push((pk, d));
+        }
+    }
+    if list_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut list_filters: Vec<Filter> = Vec::new();
+    for (pk_hex, d_tag) in &list_refs {
+        if let Ok(pk) = PublicKey::from_hex(pk_hex) {
+            list_filters.push(
+                Filter::new()
+                    .kind(Kind::Custom(30078))
+                    .author(pk)
+                    .identifier(d_tag.as_str())
+                    .custom_tag(
+                        SingleLetterTag::from_char('l').unwrap(),
+                        crate::stores::audio::radio_favorites::FAVORITES_LIST_LABEL,
+                    )
+                    .limit(2),
+            );
+        }
+    }
+    if list_filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list_events =
+        fetch_radio_events_targeted_only(list_filters, FetchProfile::Ui).await?;
+
+    let mut newest_lists: HashMap<String, Event> = HashMap::new();
+    for ev in list_events {
+        if let Some(d) = ev.tags.identifier() {
+            let coord = format!("30078:{}:{}", ev.pubkey.to_hex(), d);
+            newest_lists
+                .entry(coord)
+                .and_modify(|existing| {
+                    if ev.created_at > existing.created_at {
+                        *existing = ev.clone();
+                    }
+                })
+                .or_insert(ev);
+        }
+    }
+
+    struct RawFeaturedList {
+        coordinate: String,
+        d_tag: String,
+        name: String,
+        description: Option<String>,
+        station_addrs: Vec<String>,
+    }
+
+    let mut all_station_coords: Vec<(String, String)> = Vec::new();
+    let mut seen_station_coords: HashSet<String> = HashSet::new();
+    let mut parsed_lists_raw: Vec<RawFeaturedList> = Vec::new();
+    for coord in list_order {
+        let Some(ev) = newest_lists.get(&coord) else {
+            continue;
+        };
+        let d_tag = ev.tags.identifier().unwrap_or_default().to_string();
+        let content_json: Option<serde_json::Value> = serde_json::from_str(&ev.content).ok();
+        let name = tag_value(ev, "name")
+            .or_else(|| {
+                content_json
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| d_tag.clone());
+        let description = tag_value(ev, "description").or_else(|| {
+            content_json
+                .as_ref()
+                .and_then(|v| v.get("description"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+        let mut station_addrs = Vec::new();
+        for tag in ev.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.first().map(String::as_str) == Some("a")
+                && let Some(st_coord) = slice.get(1)
+                && let Some((pk, d)) = parse_address_parts(st_coord, KIND_RADIO_STATION)
+            {
+                station_addrs.push(st_coord.clone());
+                if seen_station_coords.insert(st_coord.clone()) {
+                    all_station_coords.push((pk, d));
+                }
+            }
+        }
+        if !station_addrs.is_empty() {
+            parsed_lists_raw.push(RawFeaturedList {
+                coordinate: coord,
+                d_tag,
+                name,
+                description,
+                station_addrs,
+            });
+        }
+    }
+
+    let resolved_stations = if all_station_coords.is_empty() {
+        Vec::new()
+    } else {
+        fetch_stations_by_coordinates(&all_station_coords, Duration::from_secs(8))
+            .await
+            .unwrap_or_default()
+    };
+    let station_map: HashMap<String, RadioStation> = resolved_stations
+        .into_iter()
+        .map(|s| (s.coordinate.clone(), s))
+        .collect();
+
+    let mut out = Vec::new();
+    for raw in parsed_lists_raw {
+        let stations: Vec<RadioStation> = raw
+            .station_addrs
+            .into_iter()
+            .filter_map(|addr| station_map.get(&addr).cloned())
+            .collect();
+        if !stations.is_empty() {
+            out.push(FeaturedStationList {
+                coordinate: raw.coordinate,
+                d_tag: raw.d_tag,
+                name: raw.name,
+                description: raw.description,
+                stations,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch observer `kind 31240` ranking charts (`best-signal:latest`,
+/// `most-listened:24h`, `most-liked:7d`, `has-now-playing:24h`) and batch-resolve
+/// their referenced stations.
+pub async fn fetch_station_ranking_charts() -> Result<Vec<ResolvedStationChart>, String> {
+    let observer = PublicKey::from_hex(RADIO_OBSERVER_PUBKEY)
+        .map_err(|e| format!("Invalid observer pubkey: {e}"))?;
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_STATION_RANKING))
+        .author(observer)
+        .limit(20);
+    let events = fetch_radio_events_targeted_only(vec![filter], FetchProfile::Ui).await?;
+    let now_secs = Timestamp::now().as_secs();
+
+    let mut newest_by_d: HashMap<String, (u64, StationRankingSnapshot)> = HashMap::new();
+    for ev in &events {
+        if let Some(snap) = parse_station_ranking_event(ev, now_secs) {
+            if snap.entries.is_empty() {
+                continue;
+            }
+            let key = format!("{}:{}", snap.metric, snap.window);
+            let ts = ev.created_at.as_secs();
+            newest_by_d
+                .entry(key)
+                .and_modify(|existing| {
+                    if ts > existing.0 {
+                        *existing = (ts, snap.clone());
+                    }
+                })
+                .or_insert((ts, snap));
+        }
+    }
+
+    let ordered_keys: &[(&str, &str)] = &[
+        ("best-signal:latest", "Best Signal"),
+        ("most-listened:24h", "Most Listened (24h)"),
+        ("has-now-playing:24h", "Live Track Info"),
+        ("most-liked:7d", "Most Liked (7d)"),
+        ("most-zapped:7d", "Most Zapped (7d)"),
+    ];
+    let mut selected: Vec<(&str, StationRankingSnapshot)> = Vec::new();
+    let mut coords: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for &(key, title) in ordered_keys {
+        if let Some((_, snap)) = newest_by_d.remove(key) {
+            for entry in &snap.entries {
+                if let Some((pk, d)) =
+                    parse_address_parts(&entry.station_address, KIND_RADIO_STATION)
+                    && seen.insert(entry.station_address.clone())
+                {
+                    coords.push((pk, d));
+                }
+            }
+            selected.push((title, snap));
+        }
+    }
+    if coords.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let resolved = fetch_stations_by_coordinates(&coords, Duration::from_secs(8))
+        .await
+        .unwrap_or_default();
+    let by_coord: HashMap<String, RadioStation> = resolved
+        .into_iter()
+        .map(|s| (s.coordinate.clone(), s))
+        .collect();
+
+    let mut charts = Vec::new();
+    for (title, snap) in selected {
+        let stations: Vec<(RadioStation, StationRankingEntry)> = snap
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                by_coord
+                    .get(&entry.station_address)
+                    .cloned()
+                    .map(|station| (station, entry))
+            })
+            .collect();
+        if !stations.is_empty() {
+            charts.push(ResolvedStationChart {
+                metric: snap.metric,
+                window: snap.window,
+                title: title.to_string(),
+                stations,
+            });
+        }
+    }
+    Ok(charts)
+}
+
+/// Fetch advisory observer health (`kind 31238`) and now-playing (`kind 31239`)
+/// events for a single station coordinate.
+pub async fn fetch_station_observation(
+    station_coordinate: &str,
+) -> (Option<StationHealthSummary>, Option<StationObservedTrack>) {
+    let Ok(observer) = PublicKey::from_hex(RADIO_OBSERVER_PUBKEY) else {
+        return (None, None);
+    };
+    let filter = Filter::new()
+        .kinds([
+            Kind::Custom(KIND_STATION_HEALTH),
+            Kind::Custom(KIND_STATION_NOW_PLAYING),
+        ])
+        .author(observer)
+        .custom_tag(
+            SingleLetterTag::from_char('a').unwrap(),
+            station_coordinate.to_string(),
+        )
+        .limit(4);
+    let Ok(events) = fetch_radio_events_targeted_only(vec![filter], FetchProfile::Fast).await
+    else {
+        return (None, None);
+    };
+    let now_secs = Timestamp::now().as_secs();
+    let mut best_health: Option<(u64, StationHealthSummary)> = None;
+    let mut best_track: Option<(u64, StationObservedTrack)> = None;
+    for ev in &events {
+        let ts = ev.created_at.as_secs();
+        if let Some(h) = parse_station_health_event(ev, now_secs)
+            && best_health.as_ref().is_none_or(|(prev, _)| ts > *prev)
+        {
+            best_health = Some((ts, h));
+        }
+        if let Some(t) = parse_station_observed_track_event(ev, now_secs)
+            && best_track.as_ref().is_none_or(|(prev, _)| ts > *prev)
+        {
+            best_track = Some((ts, t));
+        }
+    }
+    (best_health.map(|(_, h)| h), best_track.map(|(_, t)| t))
+}
+
+/// Fetch total radio station count via NIP-45 `COUNT` on the dedicated radio relay.
+pub async fn fetch_radio_station_count() -> Result<usize, String> {
+    let client =
+        crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    crate::stores::relay::count_radio_stations(&client, Duration::from_secs(4)).await
 }
 
 
@@ -1297,5 +2099,266 @@ mod tests {
         let (pubkey, d_tag) = parse_station_naddr(&rebuilt).unwrap();
         assert_eq!(pubkey, keys.public_key().to_hex());
         assert_eq!(d_tag, "st-1");
+    }
+
+    #[test]
+    fn test_from_event_content_description_country_code_and_legacy_language() {
+        let keys = nostr::key::Keys::generate();
+        let content = serde_json::json!({
+            "description": "Late night ambient broadcasts",
+            "streams": [
+                {
+                    "url": "https://stream.example/ambient.mp3",
+                    "format": "audio/mpeg",
+                    "quality": { "bitrate": 128000, "codec": "mp3", "sampleRate": 44100 },
+                    "primary": true
+                }
+            ]
+        })
+        .to_string();
+        let tags = station_tags(vec![
+            Tag::custom("countryCode", vec!["us".to_string()]),
+            Tag::custom("language", vec!["EN".to_string()]),
+            Tag::custom("l", vec!["de".to_string()]),
+            Tag::custom("l", vec!["en".to_string()]),
+        ]);
+        let event = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), content)
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        let station = RadioStation::from_event(&event).unwrap();
+        assert_eq!(
+            station.description.as_deref(),
+            Some("Late night ambient broadcasts")
+        );
+        assert_eq!(station.country_code.as_deref(), Some("US"));
+        assert_eq!(station.languages, vec!["en", "de"]);
+        assert_eq!(station.streams.len(), 1);
+        assert_eq!(station.streams[0].bitrate(), Some(128));
+        assert_eq!(station.streams[0].format, StreamFormat::Mp3);
+    }
+
+    #[test]
+    fn test_from_event_iso3166_country_and_empty_mime_codec_fallback() {
+        let keys = nostr::key::Keys::generate();
+        let tags = station_tags(vec![
+            Tag::custom("c", vec!["de".to_string(), "ISO 3166-1".to_string()]),
+            Tag::custom(
+                "stream",
+                vec![
+                    "https://stream.example/live".to_string(),
+                    "".to_string(),
+                    r#"{"bitrate":192000,"codec":"audio/aac","sampleRate":48000}"#.to_string(),
+                    "primary".to_string(),
+                ],
+            ),
+        ]);
+        let event = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        let station = RadioStation::from_event(&event).unwrap();
+        assert_eq!(station.country_code.as_deref(), Some("DE"));
+        assert_eq!(station.streams[0].format, StreamFormat::Aac);
+        assert_eq!(station.streams[0].bitrate(), Some(192));
+    }
+
+    #[test]
+    fn test_unified_stream_ranking_prefers_https_and_matches_select_best() {
+        let streams = vec![
+            RadioStream::with_bitrate(
+                "http://example.com/high.mp3".to_string(),
+                Some("audio/mpeg"),
+                Some(320),
+                false,
+            ),
+            RadioStream::with_bitrate(
+                "https://example.com/hls.m3u8".to_string(),
+                Some("application/vnd.apple.mpegurl"),
+                Some(128),
+                false,
+            ),
+            RadioStream::with_bitrate(
+                "https://example.com/med.mp3".to_string(),
+                Some("audio/mpeg"),
+                Some(128),
+                false,
+            ),
+        ];
+        let ranked = rank_streams(&streams);
+        assert_eq!(ranked[0], 1, "HTTPS HLS should outrank HTTPS MP3 and HTTP MP3");
+        assert_eq!(ranked[1], 2, "HTTPS MP3 should outrank HTTP MP3");
+        assert_eq!(ranked[2], 0, "HTTP MP3 ranks last");
+        assert_eq!(select_best_stream(&streams), Some(&streams[ranked[0]]));
+    }
+
+    #[test]
+    fn test_build_playback_candidates_cleartext_upgrade_and_preferred_rotation() {
+        let streams = vec![
+            RadioStream::new(
+                "http://radio.example/stream.mp3".to_string(),
+                Some("audio/mpeg"),
+                StreamQuality {
+                    bitrate: 128,
+                    codec: "mp3".to_string(),
+                    sample_rate: 44100,
+                },
+                true,
+            ),
+            RadioStream::new(
+                "http://radio.example/live".to_string(),
+                Some("application/vnd.apple.mpegurl"),
+                StreamQuality {
+                    bitrate: 96,
+                    codec: "aac".to_string(),
+                    sample_rate: 44100,
+                },
+                false,
+            ),
+            RadioStream::new(
+                "javascript:alert(1)".to_string(),
+                Some("audio/mpeg"),
+                StreamQuality::default(),
+                false,
+            ),
+        ];
+
+        // On HTTPS Web / Android (`cleartext_blocked = true`), HTTP upgrades to HTTPS
+        // and MIME-declared HLS preserves `is_hls = true` even without `.m3u8` in URL.
+        let (upgraded, all_http_only) = build_playback_candidates(&streams, Some(1), true);
+        assert!(all_http_only);
+        assert_eq!(upgraded.len(), 2);
+        assert_eq!(upgraded[0].url, "https://radio.example/live");
+        assert!(upgraded[0].is_hls);
+        assert!(upgraded[0].was_http_upgraded);
+        assert_eq!(upgraded[1].url, "https://radio.example/stream.mp3");
+        assert!(!upgraded[1].is_hls);
+        assert!(upgraded[1].was_http_upgraded);
+
+        // On Desktop (`cleartext_blocked = false`), raw HTTP is preserved untouched.
+        let (desktop, desktop_all_http) = build_playback_candidates(&streams, None, false);
+        assert!(desktop_all_http);
+        assert_eq!(desktop[0].url, "http://radio.example/stream.mp3");
+        assert!(!desktop[0].was_http_upgraded);
+    }
+
+    #[test]
+    fn test_build_station_naddr_includes_radio_relay_hint() {
+        let pubkey = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let naddr = build_station_naddr(pubkey, "my-station").unwrap();
+        let (parsed_pk, parsed_d, hints) = parse_station_naddr_with_hints(&naddr).unwrap();
+        assert_eq!(parsed_pk, pubkey);
+        assert_eq!(parsed_d, "my-station");
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.trim_end_matches('/') == crate::stores::relay::specialty_urls::RADIO),
+            "expected radio relay hint in {hints:?}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_nip50_query_and_tokenized_search_matcher() {
+        assert_eq!(sanitize_nip50_radio_query(""), None);
+        assert_eq!(sanitize_nip50_radio_query("a"), None);
+        assert_eq!(sanitize_nip50_radio_query(" a "), None);
+        assert_eq!(sanitize_nip50_radio_query("fm"), Some("fm".to_string()));
+        let long = "x".repeat(120);
+        assert_eq!(sanitize_nip50_radio_query(&long).unwrap().len(), 80);
+
+        let station = RadioStation {
+            event_id: "ev".to_string(),
+            pubkey: "aa".repeat(32),
+            d_tag: "flux".to_string(),
+            coordinate: format!("31237:{}:flux", "aa".repeat(32)),
+            naddr: None,
+            name: "FLUX FM-KlubRadio".to_string(),
+            description: Some("Berlin indie and electronic".to_string()),
+            thumbnail: None,
+            website: None,
+            location: Some("Berlin".to_string()),
+            country_code: Some("DE".to_string()),
+            genres: vec!["electronic".to_string(), "indie".to_string()],
+            languages: vec!["de".to_string()],
+            streams: Vec::new(),
+            created_at: 100,
+        };
+        assert!(matches_station_search(&station, "flux fm"));
+        assert!(matches_station_search(&station, "berlin indie"));
+        assert!(matches_station_search(&station, "de electronic"));
+        assert!(!matches_station_search(&station, "flux jazz"));
+    }
+
+    #[test]
+    fn test_parse_observer_ranking_health_and_track_events() {
+        let keys = nostr::key::Keys::generate();
+        let now = 2_000_000_000u64;
+        let coord = format!("31237:{}:soma", keys.public_key().to_hex());
+
+        let ranking_ev = EventBuilder::new(
+            Kind::Custom(KIND_STATION_RANKING),
+            serde_json::json!({
+                "metric": "best-signal",
+                "window": "latest",
+                "generatedAt": now,
+                "entries": [{ "stationAddress": coord, "value": 98.5 }]
+            })
+            .to_string(),
+        )
+        .tags([
+            Tag::custom("d", vec!["best-signal:latest"]),
+            Tag::custom("expiration", vec![(now + 3600).to_string()]),
+        ])
+        .finalize(&keys)
+        .unwrap();
+        let parsed = parse_station_ranking_event(&ranking_ev, now).unwrap();
+        assert_eq!(parsed.metric, "best-signal");
+        assert_eq!(parsed.entries.len(), 1);
+        // Expired snapshot must be dropped.
+        assert!(parse_station_ranking_event(&ranking_ev, now + 4000).is_none());
+
+        let health_ev = EventBuilder::new(
+            Kind::Custom(KIND_STATION_HEALTH),
+            serde_json::json!({
+                "stationAddress": coord,
+                "status": "up",
+                "score": 96,
+                "checkedAt": now,
+                "latencyMs": 140,
+                "insecure": false
+            })
+            .to_string(),
+        )
+        .tags([
+            Tag::custom("d", vec![coord.clone()]),
+            Tag::custom("a", vec![coord.clone()]),
+        ])
+        .finalize(&keys)
+        .unwrap();
+        let health = parse_station_health_event(&health_ev, now).unwrap();
+        assert_eq!(health.status, "up");
+        assert_eq!(health.latency_ms, Some(140));
+
+        let track_ev = EventBuilder::new(
+            Kind::Custom(KIND_STATION_NOW_PLAYING),
+            serde_json::json!({
+                "stationAddress": coord,
+                "observedAt": now,
+                "artist": "Boards of Canada",
+                "title": "Roygbiv"
+            })
+            .to_string(),
+        )
+        .tags([
+            Tag::custom("d", vec![coord.clone()]),
+            Tag::custom("a", vec![coord]),
+        ])
+        .finalize(&keys)
+        .unwrap();
+        let track = parse_station_observed_track_event(&track_ev, now).unwrap();
+        assert_eq!(
+            track.display_string().as_deref(),
+            Some("Boards of Canada - Roygbiv")
+        );
     }
 }

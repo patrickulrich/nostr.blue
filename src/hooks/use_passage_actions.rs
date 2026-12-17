@@ -108,11 +108,13 @@ impl PassageActions {
 
     /// Highlight `text` under `reference`: the dialog that asks for a
     /// comment opens.
+    #[allow(dead_code)]
     pub fn highlight(mut self, text: String, reference: String) {
         self.highlight_request.set(Some((text, reference)));
     }
 
     /// Take the passage to highlight, as its dialog was confirmed.
+    #[allow(dead_code)]
     pub fn take_highlight(mut self) -> Option<(String, String)> {
         self.highlight_request.take()
     }
@@ -123,6 +125,7 @@ impl PassageActions {
 
     /// Say how a highlight went: the note stays two seconds for one that
     /// was saved, four for one that was not.
+    #[allow(dead_code)]
     pub fn highlight_outcome(mut self, outcome: Result<(), String>) {
         let (saved, message, shown_for_ms) = match outcome {
             Ok(()) => (true, "Highlight saved".to_string(), 2000),

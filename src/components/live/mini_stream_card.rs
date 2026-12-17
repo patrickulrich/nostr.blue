@@ -44,6 +44,7 @@ fn parse_live_stream_event(event: &NostrEvent) -> Option<LiveStreamMeta> {
 }
 #[component]
 pub fn MiniLiveStreamCard(event: NostrEvent) -> Element {
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let stream_meta = match parse_live_stream_event(&event) {
         Some(meta) => meta,
         None => {
@@ -77,6 +78,9 @@ pub fn MiniLiveStreamCard(event: NostrEvent) -> Element {
         .as_ref()
         .and_then(crate::stores::profiles::display_name_or_name)
         .unwrap_or_else(|| truncate_pubkey(&author_pubkey));
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "group cursor-pointer",
             Link {

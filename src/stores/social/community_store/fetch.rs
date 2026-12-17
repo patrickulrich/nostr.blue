@@ -78,10 +78,15 @@ pub async fn fetch_community_posts(
 ) -> std::result::Result<Vec<CommunityPost>, String> {
     *LOADING_POSTS.write() = true;
     let posts_filter = posts_filter_by_community(&community.a_tag, limit, until);
-    let approvals_filter = approvals_filter_by_community(&community.a_tag, 500);
-    let removals_filter = removals_filter_by_community(&community.a_tag);
-    let (posts_result, approvals_result, removals_result) = futures::join!(
+    let legacy_posts_filter = legacy_posts_filter_by_community(&community.a_tag, limit, until);
+    let approvals_filter = approvals_filter_by_community(community, 500);
+    let removals_filter = removals_filter_by_community(community);
+    let (posts_result, legacy_posts_result, approvals_result, removals_result) = futures::join!(
         crate::stores::nostr_client::fetch_events_aggregated(posts_filter, Duration::from_secs(15)),
+        crate::stores::nostr_client::fetch_events_aggregated(
+            legacy_posts_filter,
+            Duration::from_secs(15)
+        ),
         crate::stores::nostr_client::fetch_events_aggregated(
             approvals_filter,
             Duration::from_secs(10)
@@ -96,7 +101,7 @@ pub async fn fetch_community_posts(
         let mut approvals_cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &approval_events {
             if let Some((post_id, approval)) = parse_approval_event(event) {
-                approvals_cache.entry(post_id).or_default().push(approval);
+                cache_validated_approval(&mut approvals_cache, community, post_id, approval);
             }
         }
     }
@@ -104,11 +109,25 @@ pub async fn fetch_community_posts(
         let mut removals_cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &removal_events {
             if let Some((post_id, removal)) = parse_removal_event(event) {
-                removals_cache.insert(post_id, removal);
+                cache_validated_removal(&mut removals_cache, community, post_id, removal);
             }
         }
     }
-    let posts_events = posts_result?;
+    let posts_events = match (posts_result, legacy_posts_result) {
+        (Ok(primary), Ok(legacy)) => {
+            let mut seen = HashSet::new();
+            let mut merged = Vec::with_capacity(primary.len() + legacy.len());
+            for ev in primary.into_iter().chain(legacy) {
+                if seen.insert(ev.id) {
+                    merged.push(ev);
+                }
+            }
+            merged
+        }
+        (Ok(primary), Err(_)) => primary,
+        (Err(_), Ok(legacy)) => legacy,
+        (Err(e), Err(_)) => return Err(e),
+    };
     let mut posts: Vec<CommunityPost> = posts_events
         .iter()
         .filter_map(|e| parse_community_post(e, &community.a_tag))

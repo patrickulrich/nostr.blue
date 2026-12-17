@@ -20,21 +20,91 @@ object BrowseCache {
     private const val KEY_SEARCH_PREFIX = "search:"
     private const val KEY_ITEM_PREFIX = "item:"
     private const val KEY_POSITION_PREFIX = "position:"
+    private const val MAX_ITEM_KEYS = 400
+    private const val MAX_POSITION_KEYS = 400
+    private const val MAX_SEARCH_KEYS = 30
 
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private fun prunePrefix(
+        sp: android.content.SharedPreferences,
+        editor: android.content.SharedPreferences.Editor,
+        prefix: String,
+        maxKeys: Int,
+        keepKey: String? = null,
+    ) {
+        val matching = sp.all.keys.filter { it.startsWith(prefix) && it != keepKey }
+        val excess = matching.size - (maxKeys - 1).coerceAtLeast(0)
+        if (excess > 0) {
+            for (k in matching.take(excess)) {
+                editor.remove(k)
+            }
+        }
+    }
+
     fun save(ctx: Context, key: String, json: String) {
-        prefs(ctx).edit().putString(key, json).apply()
+        val sp = prefs(ctx)
+        val editor = sp.edit().putString(key, json)
+        if (isTrackListKey(key)) {
+            try {
+                val arr = JSONArray(json)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val mediaId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    editor.putString(KEY_ITEM_PREFIX + mediaId, obj.toString())
+                }
+                prunePrefix(sp, editor, KEY_ITEM_PREFIX, MAX_ITEM_KEYS)
+            } catch (_: Exception) {}
+        }
+        editor.apply()
+    }
+
+    fun saveItemJson(ctx: Context, mediaId: String, json: String) {
+        if (mediaId.isBlank()) return
+        val sp = prefs(ctx)
+        val fullKey = KEY_ITEM_PREFIX + mediaId
+        val editor = sp.edit().putString(fullKey, json)
+        prunePrefix(sp, editor, KEY_ITEM_PREFIX, MAX_ITEM_KEYS, keepKey = fullKey)
+        editor.apply()
     }
 
     fun savePosition(ctx: Context, mediaId: String, positionMs: Long) {
-        prefs(ctx).edit().putLong(KEY_POSITION_PREFIX + mediaId, positionMs).apply()
+        if (mediaId.isBlank()) return
+        val sp = prefs(ctx)
+        val fullKey = KEY_POSITION_PREFIX + mediaId
+        val editor = sp.edit().putLong(fullKey, positionMs)
+        prunePrefix(sp, editor, KEY_POSITION_PREFIX, MAX_POSITION_KEYS, keepKey = fullKey)
+        editor.apply()
     }
 
     fun getItem(ctx: Context, mediaId: String): MediaItem? {
         val json = prefs(ctx).getString(KEY_ITEM_PREFIX + mediaId, null) ?: return null
         return parseMusicTrackItem(json)
+    }
+
+    fun resolvePlayableItem(ctx: Context, mediaId: String): MediaItem? {
+        if (mediaId.isBlank()) return null
+        getItem(ctx, mediaId)?.let { return it }
+        for (list in listOf(
+            getDownloadsList(ctx),
+            getQueueItems(ctx),
+            getContinueListeningItems(ctx),
+            getTrendingMusicList(ctx),
+        )) {
+            list.firstOrNull { it.mediaId == mediaId }?.let { return it }
+        }
+        return null
+    }
+
+    private fun isTrackListKey(key: String): Boolean {
+        return key == "downloads" ||
+            key == KEY_QUEUE ||
+            key == KEY_CONTINUE_LISTENING ||
+            key == KEY_TRENDING_MUSIC ||
+            key.startsWith(KEY_EPISODES_PREFIX) ||
+            key.startsWith(KEY_PLAYLIST_PREFIX) ||
+            key.startsWith(KEY_SEARCH_PREFIX)
     }
 
     fun getLastPosition(ctx: Context, mediaId: String): Long {
@@ -94,12 +164,18 @@ object BrowseCache {
     }
 
     fun saveSearchResults(ctx: Context, query: String, items: List<MediaItem>) {
+        val sp = prefs(ctx)
         val arr = JSONArray()
         for (item in items) {
-            val json = prefs(ctx).getString(KEY_ITEM_PREFIX + item.mediaId, null)
-            if (json != null) arr.put(JSONObject(json))
+            val json = sp.getString(KEY_ITEM_PREFIX + item.mediaId, null) ?: continue
+            try {
+                arr.put(JSONObject(json))
+            } catch (_: Exception) {}
         }
-        prefs(ctx).edit().putString(KEY_SEARCH_PREFIX + query.lowercase(), arr.toString()).apply()
+        val fullKey = KEY_SEARCH_PREFIX + query.lowercase()
+        val editor = sp.edit().putString(fullKey, arr.toString())
+        prunePrefix(sp, editor, KEY_SEARCH_PREFIX, MAX_SEARCH_KEYS, keepKey = fullKey)
+        editor.apply()
     }
 
     fun getSearchResults(ctx: Context, query: String): List<MediaItem> {
@@ -108,17 +184,28 @@ object BrowseCache {
 
     private fun readTrackList(ctx: Context, key: String): List<MediaItem> {
         val json = prefs(ctx).getString(key, "[]") ?: "[]"
-        val arr = JSONArray(json)
-        return (0 until arr.length()).mapNotNull { i ->
-            parseMusicTrackItem(arr.getJSONObject(i).toString())
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                parseMusicTrackItem(obj.toString())
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
     private fun readJsonArray(ctx: Context, key: String): List<JSONObject> {
         val json = prefs(ctx).getString(key, "[]") ?: "[]"
-        val arr = JSONArray(json)
-        return (0 until arr.length()).mapNotNull { i ->
-            try { arr.getJSONObject(i) } catch (_: Exception) { null }
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

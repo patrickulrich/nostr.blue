@@ -1,5 +1,6 @@
 use crate::http_json::{self, number_field, pretty_json, string_field};
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -14,7 +15,7 @@ pub struct RoutstrBalance {
     pub raw_json: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutstrLightningInvoice {
     pub invoice_id: String,
     pub bolt11: Option<String>,
@@ -39,7 +40,7 @@ pub struct RoutstrTopupResult {
     pub raw_json: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutstrRefundResult {
     pub token: Option<String>,
     pub sats: Option<u64>,

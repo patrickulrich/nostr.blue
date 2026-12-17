@@ -13,12 +13,13 @@ pub use crate::services::quran_api::{
 use crate::services::scripture_offline::QuranOffline;
 
 pub use crate::utils::nip84::Highlight as QuranHighlight;
-use crate::utils::nip84::{self, HighlightSource};
+use crate::utils::nip84::{
+    self, HighlightColor, HighlightSource, RichHighlightParams, ScriptureHighlightRef,
+};
 use dioxus::prelude::*;
 use lru::LruCache;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::collections::BTreeMap;
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -60,7 +61,65 @@ pub static FAVORITE_EDITIONS: GlobalSignal<Vec<String>> = Signal::global(|| {
 });
 pub static DOWNLOADED_EDITIONS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 pub static DOWNLOAD_IN_PROGRESS: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuranReadingPosition {
+    pub surah: u32,
+    pub edition: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+const MAX_RECENT_POSITIONS: usize = 4;
+const LAST_POSITION_STORAGE_KEY: &str = "nostr_blue_quran_last_position";
+const RECENT_POSITIONS_STORAGE_KEY: &str = "nostr_blue_quran_recent_positions_v1";
+
 pub static LAST_POSITION: GlobalSignal<Option<(u32, String)>> = GlobalSignal::new(|| None);
+pub static RECENT_POSITIONS: GlobalSignal<Vec<QuranReadingPosition>> = GlobalSignal::new(Vec::new);
+
+fn upsert_recent_position(list: &mut Vec<QuranReadingPosition>, entry: QuranReadingPosition) {
+    list.retain(|item| item.surah != entry.surah);
+    list.insert(0, entry);
+    list.truncate(MAX_RECENT_POSITIONS);
+}
+
+fn persist_reading_positions(list: &[QuranReadingPosition]) {
+    let _ = crate::platform::storage::set(RECENT_POSITIONS_STORAGE_KEY, list);
+    let head = list.first().map(|p| (p.surah, p.edition.clone()));
+    if let Some(ref pos) = head {
+        let _ = crate::platform::storage::set(LAST_POSITION_STORAGE_KEY, pos);
+    } else {
+        let _ = crate::platform::storage::delete(LAST_POSITION_STORAGE_KEY);
+    }
+    *LAST_POSITION.write() = head;
+}
+
+/// Record that the user actively read a Quran surah (called ONLY by the surah
+/// reader route — never by Daily Ayah background previews).
+pub fn record_reading_position(surah: u32, edition: &str) {
+    let entry = QuranReadingPosition {
+        surah,
+        edition: edition.to_string(),
+        updated_at: crate::platform::timestamp::now_secs(),
+    };
+    let mut list = RECENT_POSITIONS.peek().clone();
+    if list.is_empty()
+        && let Ok(saved) =
+            crate::platform::storage::get::<Vec<QuranReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+    {
+        list = saved;
+    }
+    upsert_recent_position(&mut list, entry);
+    persist_reading_positions(&list);
+    *RECENT_POSITIONS.write() = list;
+}
+
+/// Dismiss a single surah from "Continue Reading".
+pub fn remove_reading_position(surah: u32) {
+    let mut list = RECENT_POSITIONS.peek().clone();
+    list.retain(|item| item.surah != surah);
+    persist_reading_positions(&list);
+    *RECENT_POSITIONS.write() = list;
+}
 static LATEST_REQUESTED_SURAH: GlobalSignal<String> = GlobalSignal::new(String::new);
 /// Latest surah whose highlights were asked for (race guard: a slow fetch for
 /// the previous surah must not land on this one).
@@ -97,6 +156,16 @@ pub fn clear_surah_cache() {
 }
 
 pub async fn initialize() -> StdResult<(), String> {
+    if RECENT_POSITIONS.peek().is_empty()
+        && let Ok(saved) =
+            crate::platform::storage::get::<Vec<QuranReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && !saved.is_empty()
+    {
+        if let Some(first) = saved.first() {
+            *LAST_POSITION.write() = Some((first.surah, first.edition.clone()));
+        }
+        *RECENT_POSITIONS.write() = saved;
+    }
     if *QURAN_STORE_INITIALIZED.read() {
         return Ok(());
     }
@@ -144,7 +213,6 @@ pub async fn load_surah(
     translation: &str,
 ) -> StdResult<CachedSurah, String> {
     if let Some(cached) = get_cached_surah(surah, translation) {
-        *LAST_POSITION.write() = Some((surah, translation.to_string()));
         return Ok(cached);
     }
     if is_offline_available(translation) || is_offline_available(DEFAULT_ARABIC_EDITION) {
@@ -175,7 +243,6 @@ pub async fn load_surah(
                     fetched_at: crate::platform::timestamp::now_secs(),
                 };
                 cache_surah(surah, translation, cached.clone());
-                *LAST_POSITION.write() = Some((surah, translation.to_string()));
                 return Ok(cached);
             }
         }
@@ -198,7 +265,7 @@ pub async fn load_surah(
         Ok(CachedSurah {
             arabic,
             translation: translation_data,
-            fetched_at: nostr::types::time::Timestamp::now().as_secs(),
+            fetched_at: crate::platform::timestamp::now_secs(),
         })
     }
     .await;
@@ -207,7 +274,6 @@ pub async fn load_surah(
             cache_surah(surah, translation, cached.clone());
             if *LATEST_REQUESTED_SURAH.read() == surah_key {
                 *LOADING_SURAH.write() = false;
-                *LAST_POSITION.write() = Some((surah, translation.to_string()));
             }
             Ok(cached)
         }
@@ -220,6 +286,63 @@ pub async fn load_surah(
     }
 }
 
+/// Canonical `/faith/quran/{surah}` URL with optional `?ayah=N` deep link.
+pub fn get_nostr_blue_quran_faith_url(surah: u32, ayah: Option<u32>) -> String {
+    match ayah {
+        Some(a) => format!("https://nostr.blue/faith/quran/{surah}?ayah={a}"),
+        None => format!("https://nostr.blue/faith/quran/{surah}"),
+    }
+}
+
+/// Create a rich public NIP-84 Quran highlight event with NIP-73 `i`/`k` tags,
+/// NIP-32 ribbon color, mood/topic hashtags, and optional Home feed quote note.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_rich_highlight(
+    ayah_text: &str,
+    reference: &str,
+    surah: u32,
+    ayahs: &[u32],
+    comment: Option<&str>,
+    color: HighlightColor,
+    extra_tags: Vec<String>,
+    also_post_note: bool,
+) -> StdResult<nostr::event::Event, String> {
+    let first_ayah = ayahs.iter().copied().min();
+    let source_url = get_nostr_blue_quran_faith_url(surah, first_ayah);
+    let i_tags = nip84::build_quran_i_tags(surah, ayahs);
+    let mut hashtags = vec!["faith".to_string(), "quran".to_string()];
+    for t in extra_tags {
+        let norm = t.trim().trim_start_matches('#').to_ascii_lowercase();
+        if !norm.is_empty() && !hashtags.contains(&norm) {
+            hashtags.push(norm);
+        }
+    }
+    let alt = format!("Quran highlight: {reference}");
+    let event = nip84::create_rich_highlight(RichHighlightParams {
+        content: ayah_text,
+        source: HighlightSource::Url(source_url),
+        context: Some(reference),
+        comment,
+        hashtags: hashtags.clone(),
+        external_ids: i_tags,
+        external_kind: Some("quran"),
+        color: Some(color),
+        alt: Some(&alt),
+    })
+    .await?;
+    log::info!("Quran highlight published: {}", event.id.to_hex());
+    if also_post_note
+        && let Err(e) = nip84::publish_highlight_quote_note(&event, comment, &hashtags).await
+    {
+        log::warn!("Failed to publish quote note for Quran highlight: {e}");
+    }
+    if let Some(parsed) = nip84::parse_highlight(&event) {
+        USER_HIGHLIGHTS.write().insert(0, parsed.clone());
+        CURRENT_SURAH_HIGHLIGHTS.write().insert(0, parsed);
+    }
+    Ok(event)
+}
+
 pub async fn create_highlight(
     ayah_text: &str,
     reference: &str,
@@ -227,20 +350,18 @@ pub async fn create_highlight(
     ayah: u32,
     comment: Option<&str>,
 ) -> StdResult<nostr_sdk::prelude::EventId, String> {
-    let source_url = get_nostr_blue_quran_url(surah, ayah);
-    let event_id = nip84::create_highlight(
+    let ev = create_rich_highlight(
         ayah_text,
-        HighlightSource::Url(source_url),
-        Some(reference),
+        reference,
+        surah,
+        &[ayah],
         comment,
-        vec!["quran"],
+        HighlightColor::Emerald,
+        Vec::new(),
+        false,
     )
     .await?;
-    log::info!("Quran highlight published: {}", event_id.to_hex());
-    if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
-        let _ = fetch_user_highlights(&pubkey).await;
-    }
-    Ok(event_id)
+    Ok(ev.id)
 }
 
 pub async fn fetch_user_highlights(
@@ -264,10 +385,18 @@ pub async fn fetch_user_highlights(
 pub async fn fetch_surah_highlights(
     surah: u32,
 ) -> StdResult<Vec<QuranHighlight>, String> {
-    let quran_url = format!("https://nostr.blue/quran/{}/", surah);
+    let surah_i = nip84::quran_surah_i_tag(surah);
+    let faith_url = get_nostr_blue_quran_faith_url(surah, None);
+    let legacy_surah_url = format!("https://nostr.blue/quran/{surah}");
     *LATEST_REQUESTED_HIGHLIGHT_SURAH.write() = surah;
     CURRENT_SURAH_HIGHLIGHTS.write().clear();
-    match nip84::fetch_highlights_by_url(&quran_url).await {
+    match nip84::fetch_highlights_by_external_ids_and_urls(
+        &[surah_i],
+        &[faith_url, legacy_surah_url],
+        150,
+    )
+    .await
+    {
         Ok(highlights) => {
             if *LATEST_REQUESTED_HIGHLIGHT_SURAH.read() == surah {
                 *CURRENT_SURAH_HIGHLIGHTS.write() = highlights.clone();
@@ -279,7 +408,17 @@ pub async fn fetch_surah_highlights(
 }
 
 fn extract_ayah_from_reference(reference: &str) -> Option<u32> {
-    let parts: Vec<&str> = reference.split(' ').collect();
+    if let Some((_, after_colon)) = reference.split_once(':') {
+        let first = after_colon
+            .split(['-', ',', ' ', '('])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if let Ok(v) = first.parse() {
+            return Some(v);
+        }
+    }
+    let parts: Vec<&str> = reference.split_whitespace().collect();
     if parts.len() >= 2 {
         parts[1].parse().ok()
     } else {
@@ -287,25 +426,60 @@ fn extract_ayah_from_reference(reference: &str) -> Option<u32> {
     }
 }
 
-pub fn is_ayah_highlighted(surah: u32, ayah: u32) -> bool {
-    let quran_url = get_nostr_blue_quran_url(surah, ayah);
-    let user_highlights = USER_HIGHLIGHTS.read();
-    user_highlights.iter().any(|h| {
-        h.source.as_url().map(|u| u == quran_url).unwrap_or(false)
-    })
+fn highlight_covers_ayah(highlight: &QuranHighlight, surah: u32, ayah_in_surah: u32) -> bool {
+    if let Some(ScriptureHighlightRef::Quran {
+        surah: hs,
+        ref ayahs,
+        ..
+    }) = highlight.scripture_ref
+    {
+        return hs == surah && ayahs.contains(&ayah_in_surah);
+    }
+    highlight
+        .context
+        .as_deref()
+        .and_then(extract_ayah_from_reference)
+        .map(|a| a == ayah_in_surah)
+        .unwrap_or(false)
 }
 
-pub fn get_ayah_highlight_count(ayah: u32) -> usize {
+/// Check if an ayah is highlighted by the current user (public NIP-84 or private
+/// encrypted highlight) and return its ribbon color + whether it's private.
+pub fn get_user_ayah_highlight_style(
+    surah: u32,
+    ayah_in_surah: u32,
+    global_ayah: u32,
+) -> Option<(HighlightColor, bool)> {
+    let chapter_key = nip84::quran_surah_i_tag(surah);
+    if let Some(priv_h) =
+        crate::stores::faith_store::private_highlight_for_verse(&chapter_key, ayah_in_surah)
+    {
+        return Some((priv_h.color, true));
+    }
+    let legacy_url = get_nostr_blue_quran_url(surah, global_ayah);
+    let legacy_in_surah = get_nostr_blue_quran_url(surah, ayah_in_surah);
+    let user_highlights = USER_HIGHLIGHTS.read();
+    user_highlights
+        .iter()
+        .find(|h| {
+            highlight_covers_ayah(h, surah, ayah_in_surah)
+                || h.source
+                    .as_url()
+                    .map(|u| u == legacy_url || u == legacy_in_surah)
+                    .unwrap_or(false)
+        })
+        .map(|h| (h.color.unwrap_or(HighlightColor::Emerald), false))
+}
+
+pub fn is_ayah_highlighted(surah: u32, ayah: u32) -> bool {
+    get_user_ayah_highlight_style(surah, ayah, ayah).is_some()
+}
+
+pub fn get_ayah_highlight_count(surah: u32, ayah_in_surah: u32) -> usize {
     let highlights = CURRENT_SURAH_HIGHLIGHTS.read();
     highlights
         .iter()
-        .filter(|h| {
-            h.context
-                .as_deref()
-                .and_then(extract_ayah_from_reference)
-                .map(|a| a == ayah)
-                .unwrap_or(false)
-        })
+        .filter(|h| highlight_covers_ayah(h, surah, ayah_in_surah))
         .count()
 }
 
@@ -314,21 +488,18 @@ pub fn get_user_highlight_for_ayah(surah: u32, ayah: u32) -> Option<QuranHighlig
     let user_highlights = USER_HIGHLIGHTS.read();
     user_highlights
         .iter()
-        .find(|h| h.source.as_url().map(|u| u == quran_url).unwrap_or(false))
+        .find(|h| {
+            highlight_covers_ayah(h, surah, ayah)
+                || h.source.as_url().map(|u| u == quran_url).unwrap_or(false)
+        })
         .cloned()
 }
 
-pub fn get_highlights_for_ayah(ayah: u32) -> Vec<QuranHighlight> {
+pub fn get_highlights_for_ayah(surah: u32, ayah_in_surah: u32) -> Vec<QuranHighlight> {
     let highlights = CURRENT_SURAH_HIGHLIGHTS.read();
     highlights
         .iter()
-        .filter(|h| {
-            h.context
-                .as_deref()
-                .and_then(extract_ayah_from_reference)
-                .map(|a| a == ayah)
-                .unwrap_or(false)
-        })
+        .filter(|h| highlight_covers_ayah(h, surah, ayah_in_surah))
         .cloned()
         .collect()
 }
@@ -372,6 +543,49 @@ pub fn search_cached_ayahs(query: &str, limit: usize) -> Vec<QuranSearchResult> 
             }
         }
     }
+    results
+}
+
+/// Search across offline-downloaded Quran editions FIRST, then cached surahs.
+pub async fn search_all_ayahs(
+    query: &str,
+    preferred_edition: Option<&str>,
+    limit: usize,
+) -> Vec<QuranSearchResult> {
+    let mut results = Vec::new();
+    let mut seen: HashSet<(u32, u32, String)> = HashSet::new();
+
+    if let Ok(store) = QuranOffline::open().await {
+        for hit in store
+            .search_downloaded(query, preferred_edition, limit)
+            .await
+        {
+            let key = (hit.surah, hit.ayah_in_surah, hit.edition.clone());
+            if seen.insert(key) {
+                results.push(QuranSearchResult {
+                    surah: hit.surah,
+                    surah_name: hit.surah_name,
+                    ayah: hit.ayah,
+                    ayah_in_surah: hit.ayah_in_surah,
+                    text: hit.text,
+                    edition: hit.edition,
+                });
+            }
+        }
+    }
+
+    if results.len() < limit {
+        for hit in search_cached_ayahs(query, limit) {
+            let key = (hit.surah, hit.ayah_in_surah, hit.edition.clone());
+            if seen.insert(key) {
+                results.push(hit);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
     results
 }
 
@@ -478,6 +692,7 @@ pub fn clear_store() {
     *USER_HIGHLIGHTS.write() = Vec::new();
     *CURRENT_SURAH_HIGHLIGHTS.write() = Vec::new();
     *LAST_POSITION.write() = None;
+    *RECENT_POSITIONS.write() = Vec::new();
     *SURAH_LIST.write() = Vec::new();
     *ALL_EDITIONS.write() = Vec::new();
     *TRANSLATION_EDITIONS.write() = Vec::new();

@@ -493,6 +493,9 @@ pub fn Notifications() -> Element {
         use_infinite_scroll_with_generation(load_more, has_more, loading, feed_reset_generation);
     let auth = auth_store::AUTH_STATE.read();
     let grouped_notifications = use_memo(move || {
+        let _lnurl_ver = *crate::services::payments::lnurl::LNURL_PUBKEY_VERSION.read();
+        let my_pk = auth_store::get_pubkey()
+            .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok());
         let filter = *active_filter.read();
         let filtered: Vec<NotificationType> = notifications
             .read()
@@ -500,10 +503,13 @@ pub fn Notifications() -> Element {
             .filter(|n| filter.matches(n))
             .cloned()
             .collect();
-        group_notifications(&filtered)
+        group_notifications(&filtered, my_pk.as_ref())
     });
     let previous_checked_at = notif_store::get_previous_checked_at();
     let summary_memo = use_memo(move || {
+        let _lnurl_ver = *crate::services::payments::lnurl::LNURL_PUBKEY_VERSION.read();
+        let my_pk = auth_store::get_pubkey()
+            .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok());
         let all = notifications.read();
         let now_secs = crate::platform::timestamp::now_secs();
         let today_start = now_secs - (now_secs % 86400);
@@ -535,7 +541,7 @@ pub fn Notifications() -> Element {
         let zap_sats: u64 = today
             .iter()
             .filter_map(|n| match n {
-                NotificationType::Zap(e) => extract_zap_amount(e),
+                NotificationType::Zap(e) => extract_zap_amount(e, my_pk.as_ref()),
                 _ => None,
             })
             .sum();

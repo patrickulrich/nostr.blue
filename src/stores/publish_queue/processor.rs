@@ -1,6 +1,6 @@
 use super::persistence;
 use super::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent,
+    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent, RelayPublishOutcome,
 };
 use super::PUBLISH_QUEUE;
 use dioxus::prelude::*;
@@ -165,6 +165,29 @@ const STUCK_PUBLISHING_THRESHOLD_SECS: i64 = 60;
 ///
 /// Returns `Err(String)` on failure or timeout (message is the rendered
 /// error, used by the corruption classifier).
+/// Events that MUST NEVER fall back to untargeted public WRITE broadcast:
+/// - NIP-59 gift wraps (`1059`)
+/// - NIP-04 legacy DMs (`4`)
+/// - Marmot MLS group messages (`445`)
+/// - NIP-37 encrypted drafts (`31234`)
+/// - NIP-29 relay-scoped group events carrying an `"h"` tag
+///
+/// Intentionally excludes NIP-78 (`30078`) because `user_prefs` publishes
+/// encrypted app preferences to the user's NIP-65 WRITE relays (`target_relays: None`).
+pub(crate) fn is_never_broadcast_publicly(event: &nostr::event::Event) -> bool {
+    matches!(
+        event.kind,
+        nostr::event::Kind::GiftWrap
+            | nostr::event::Kind::EncryptedDirectMessage
+            | nostr::event::Kind::Custom(445)
+            | nostr::event::Kind::Custom(31234)
+    ) || event.tags.iter().any(|t| t.kind() == "h")
+}
+
+/// Metadata key allowing a non-private targeted event (e.g. poll vote, GIF, DVM)
+/// to fall back to the author's WRITE relays if all hint relays are unreachable.
+pub const ALLOW_WRITE_FALLBACK: &str = "allow_write_fallback";
+
 async fn send_routed(
     client: &nostr_sdk::client::Client,
     event: &QueuedEvent,
@@ -172,11 +195,28 @@ async fn send_routed(
     skip_local_save: bool,
     send_timeout: std::time::Duration,
 ) -> std::result::Result<nostr_sdk::client::SendEventOutput, String> {
-    // Strict-target: exactly the queued relays, connecting any that are not
-    // in the pool yet. No WRITE fallback, no broadcast. A strict event with
-    // no parsable target is refused before anything is sent.
+    let never_public = is_never_broadcast_publicly(event_obj);
+    let explicitly_strict =
+        event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1");
+    let allows_fallback =
+        !never_public && event.metadata.get(ALLOW_WRITE_FALLBACK).map(String::as_str) == Some("1");
+
+    let failed_retry_urls: Vec<nostr::types::url::RelayUrl> = event
+        .relay_outcomes
+        .iter()
+        .filter_map(|(url, outcome)| {
+            matches!(outcome, RelayPublishOutcome::Failed(_))
+                .then(|| nostr::types::url::RelayUrl::parse(url).ok())
+                .flatten()
+        })
+        .collect();
+
+    // Strict-target: explicit `STRICT_TARGET`, any privacy-sensitive/group event,
+    // or any `Some(target_relays)` without `ALLOW_WRITE_FALLBACK`.
+    // No WRITE fallback, no broadcast.
     let strict_targets: Option<Vec<nostr::types::url::RelayUrl>> =
-        if event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1") {
+        if explicitly_strict || never_public || (event.target_relays.is_some() && !allows_fallback)
+        {
             let targets: Vec<nostr::types::url::RelayUrl> = event
                 .target_relays
                 .as_deref()
@@ -187,7 +227,16 @@ async fn send_routed(
             if targets.is_empty() {
                 return Err("Strict-target event has no valid target relay".to_string());
             }
-            Some(targets)
+            if !failed_retry_urls.is_empty() {
+                let narrowed: Vec<nostr::types::url::RelayUrl> = targets
+                    .iter()
+                    .filter(|t| failed_retry_urls.contains(t))
+                    .cloned()
+                    .collect();
+                Some(if narrowed.is_empty() { targets } else { narrowed })
+            } else {
+                Some(targets)
+            }
         } else {
             None
         };
@@ -203,7 +252,7 @@ async fn send_routed(
         let mut ephemeral_guard: Option<crate::stores::relay::coverage::EphemeralGuard> = None;
         if let Some(targets) = &strict_targets {
             let target_strs: Vec<String> = targets.iter().map(|t| t.as_str().to_string()).collect();
-            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
                 client,
                 &target_strs,
             )
@@ -228,6 +277,49 @@ async fn send_routed(
             );
             sender = sender.to(connected_urls);
             ephemeral_guard = Some(eph);
+        } else if !failed_retry_urls.is_empty() {
+            // Selective retry (`A6`): target ONLY relays that previously failed
+            // without mutating `event.target_relays` (preserving gossip intent).
+            let missing_strs: Vec<String> = failed_retry_urls
+                .iter()
+                .filter(|u| !current_write.contains(u))
+                .map(|u| u.as_str().to_string())
+                .collect();
+            let mut send_urls: Vec<nostr::types::url::RelayUrl> = failed_retry_urls
+                .iter()
+                .filter(|u| current_write.contains(u))
+                .cloned()
+                .collect();
+            if !missing_strs.is_empty() {
+                let eph =
+                    crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                        client,
+                        &missing_strs,
+                    )
+                    .await;
+                for u in &eph.connected {
+                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u)
+                        && !send_urls.contains(&parsed)
+                    {
+                        send_urls.push(parsed);
+                    }
+                }
+                ephemeral_guard = Some(eph);
+            }
+            if send_urls.is_empty() {
+                if current_write.is_empty() {
+                    sender = sender.broadcast();
+                } else {
+                    sender = sender.to(current_write);
+                }
+            } else {
+                log::info!(
+                    "[PQ] Retrying {} on {} previously failed relay(s)",
+                    event.event_id,
+                    send_urls.len()
+                );
+                sender = sender.to(send_urls);
+            }
         } else if let Some(ref urls) = event.target_relays {
             let parsed_targets: Vec<nostr::types::url::RelayUrl> = urls
                 .iter()
@@ -243,16 +335,18 @@ async fn send_routed(
                 .filter(|u| current_write.contains(u))
                 .collect();
             if !missing_strs.is_empty() {
-                let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
-                    client,
-                    &missing_strs,
-                )
-                .await;
+                let eph =
+                    crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                        client,
+                        &missing_strs,
+                    )
+                    .await;
                 for u in &eph.connected {
                     if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u)
-                        && !send_urls.contains(&parsed) {
-                            send_urls.push(parsed);
-                        }
+                        && !send_urls.contains(&parsed)
+                    {
+                        send_urls.push(parsed);
+                    }
                 }
                 ephemeral_guard = Some(eph);
             }
@@ -454,7 +548,11 @@ pub async fn process_once_guarded() -> Result<(), String> {
 }
 
 pub async fn process_once() -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     recover_stuck_publishing().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
     // Skip network dispatch while offline so retries aren't burned while
     // disconnected; `online_status` calls `notify_queue()` upon reconnect.
@@ -495,15 +593,24 @@ pub async fn process_once() -> Result<(), String> {
             "publish_queue::process_once",
         )
         .await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
     }
     log::info!("Processing {} pending publish queue events", pending.len());
     let client = crate::stores::nostr_client::get_client()
         .ok_or("Client not initialized for publish queue")?;
     crate::stores::relay::connection::ensure_relays_ready(&client).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
     let send_timeout = std::time::Duration::from_secs(SEND_TIMEOUT_SECS);
 
     for event in pending {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
         log::debug!("[PQ] setting event {} to Publishing", event.event_id);
         set_status(&event.id, QueueEventStatus::Publishing).await;
         set_metadata(
@@ -512,6 +619,9 @@ pub async fn process_once() -> Result<(), String> {
             &chrono::Utc::now().timestamp().to_string(),
         )
         .await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
 
         let event_obj: nostr::event::Event = match serde_json::from_str(&event.event_json) {
             Ok(e) => e,
@@ -520,22 +630,26 @@ pub async fn process_once() -> Result<(), String> {
                 log::error!("{}", msg);
                 set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() })
                     .await;
+                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg), session_gen);
                 continue;
             }
         };
 
-        // A gift wrap names its recipient in its `p` tag. One queued without
-        // explicit target relays would be broadcast to every write relay,
-        // telling each of them who is talking to whom. It is never sent:
-        // callers resolve the recipient's inbox relays and target them
-        // (`enqueue_targeted`).
-        if event_obj.kind == nostr::event::Kind::GiftWrap && event.target_relays.is_none() {
-            let msg = "Gift wrap queued without target relays; not broadcast (recipient                        inbox relays could not be resolved)"
-                .to_string();
+        // Private/group events (NIP-59 gift wraps, NIP-04 DMs, Marmot MLS
+        // kind 445, NIP-37 drafts, NIP-29 `h`-tagged events) must never be
+        // broadcast to general WRITE relays when queued without explicit targets.
+        if is_never_broadcast_publicly(&event_obj)
+            && event.target_relays.as_ref().is_none_or(|r| r.is_empty())
+        {
+            let msg = format!(
+                "Private/scoped event (kind {}) queued without target relays; refusing public broadcast",
+                event_obj.kind.as_u16()
+            );
             log::error!("[PQ] {} ({})", msg, event.event_id);
             set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
+            notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
             super::push_notice(super::PublishNotice::Failed {
-                label: "Private message".to_string(),
+                label: "Private event".to_string(),
                 error: msg,
             });
             continue;
@@ -566,21 +680,39 @@ pub async fn process_once() -> Result<(), String> {
                     }
             }
 
+        if !crate::stores::auth_store::session_current(session_gen) {
+            log::debug!(
+                "[PQ] Session changed while publishing {}; skipping post-send queue updates",
+                event.event_id
+            );
+            return Ok(());
+        }
+
         match result {
             Ok(output) => {
-                let success_count = output.success.len();
-                let fail_count = output.failed.len();
-                // No relay accepted the event — including the case where no
-                // relay was attempted at all (0/0), which must never be
-                // recorded as a successful publish.
-                if success_count == 0 {
-                    let mut any_duplicate = false;
-                    let mut any_transient = false;
-                    for (relay, err) in &output.failed {
-                        let kind = classify_publish_error(err);
-                        if kind == PublishFailureKind::Duplicate {
-                            any_duplicate = true;
-                        }
+                let mut merged_outcomes = event.relay_outcomes.clone();
+                let mut any_transient = false;
+                let mut attempt_accepted = 0usize;
+
+                for relay in output.success.keys() {
+                    merged_outcomes.insert(relay.to_string(), RelayPublishOutcome::Accepted);
+                    attempt_accepted += 1;
+                }
+                for (relay, err) in &output.failed {
+                    let kind = classify_publish_error(err);
+                    if kind == PublishFailureKind::Duplicate {
+                        merged_outcomes.insert(relay.to_string(), RelayPublishOutcome::Accepted);
+                        attempt_accepted += 1;
+                        log::info!(
+                            "Event {} already stored on {} (duplicate OK)",
+                            event.event_id,
+                            relay
+                        );
+                    } else {
+                        merged_outcomes.insert(
+                            relay.to_string(),
+                            RelayPublishOutcome::Failed(err.clone()),
+                        );
                         if kind == PublishFailureKind::RateLimited {
                             crate::stores::relay::refusal::record_rate_limit(
                                 relay,
@@ -597,16 +729,24 @@ pub async fn process_once() -> Result<(), String> {
                             err
                         );
                     }
-                    if any_duplicate {
-                        log::info!(
-                            "Event {} already stored on at least one relay (duplicate OK)",
-                            event.event_id
-                        );
-                        crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
-                        set_status(&event.id, QueueEventStatus::Success).await;
-                        schedule_auto_remove(&event.id, 30);
-                        continue;
-                    }
+                }
+                set_relay_outcomes(&event.id, merged_outcomes.clone()).await;
+
+                let accepted_relays: Vec<String> = merged_outcomes
+                    .iter()
+                    .filter(|(_, outcome)| matches!(outcome, RelayPublishOutcome::Accepted))
+                    .map(|(url, _)| url.clone())
+                    .collect();
+                let failed_relays_count = merged_outcomes
+                    .values()
+                    .filter(|o| matches!(o, RelayPublishOutcome::Failed(_)))
+                    .count();
+
+                // No relay accepted the event — including the case where no
+                // relay was attempted at all (0/0), which must never be
+                // recorded as a successful publish.
+                if accepted_relays.is_empty() || (attempt_accepted == 0 && output.failed.is_empty())
+                {
                     let first_err = output
                         .failed
                         .values()
@@ -618,33 +758,39 @@ pub async fn process_once() -> Result<(), String> {
                     } else {
                         PublishFailureKind::Transient
                     };
-                    handle_failure(&event, &first_err, failure_kind).await;
+                    handle_failure(&event, &first_err, failure_kind, session_gen).await;
                 } else {
-                    if fail_count > 0 {
+                    let is_partial = failed_relays_count > 0;
+                    if is_partial {
                         log::warn!(
-                            "Event {} partial: {}/{} relays",
+                            "Event {} partial: {}/{} relays accepted",
                             event.event_id,
-                            success_count,
-                            success_count + fail_count
+                            accepted_relays.len(),
+                            accepted_relays.len() + failed_relays_count
                         );
                     } else {
                         log::info!(
                             "Event {} published to {} relays",
                             event.event_id,
-                            success_count
+                            accepted_relays.len()
                         );
                     }
 
-                    let succeeded_write_relays: std::collections::HashSet<String> = output
-                        .success
-                        .keys()
-                        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
+                    let succeeded_write_relays: std::collections::HashSet<String> = accepted_relays
+                        .iter()
+                        .map(|u| crate::utils::relay::normalize_known_relay_url(u))
                         .collect();
                     let needs_gossip =
                         event.target_relays.is_none() && should_gossip_propagate(&event_obj);
 
-                    set_status(&event.id, QueueEventStatus::Success).await;
+                    let final_status = if is_partial {
+                        QueueEventStatus::PartialFailure
+                    } else {
+                        QueueEventStatus::Success
+                    };
+                    set_status(&event.id, final_status).await;
                     crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
+                    notify_dm_wrap_outcome(&event, true, accepted_relays, None, session_gen);
 
                     if needs_gossip {
                         log::info!(
@@ -659,17 +805,24 @@ pub async fn process_once() -> Result<(), String> {
                             &auto_remove_ts.to_string(),
                         )
                         .await;
-                        spawn_gossip_task(event_obj, event.id.clone(), succeeded_write_relays);
+                        spawn_gossip_task(
+                            event_obj,
+                            event.id.clone(),
+                            succeeded_write_relays,
+                            session_gen,
+                        );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
-                        schedule_auto_remove(&event.id, 30);
+                        // Give partial failures a 10-minute TTL so users can
+                        // inspect or retry failed relays without leaking entries.
+                        schedule_auto_remove(&event.id, if is_partial { 600 } else { 30 });
                     }
                 }
             }
             Err(msg) => {
                 log::error!("Event {} send_event failed: {}", event.event_id, msg);
                 let kind = classify_publish_error(&msg);
-                handle_failure(&event, &msg, kind).await;
+                handle_failure(&event, &msg, kind, session_gen).await;
             }
         }
     }
@@ -737,11 +890,12 @@ fn spawn_gossip_task(
     event_obj: nostr::event::Event,
     queue_id: String,
     already_succeeded: std::collections::HashSet<String>,
+    session_gen: u64,
 ) {
     crate::platform::spawn::spawn_forever_catch_unwind(
         "publish queue gossip propagation",
         async move {
-            propagate_via_gossip(&event_obj, &queue_id, &already_succeeded).await;
+            propagate_via_gossip(&event_obj, &queue_id, &already_succeeded, session_gen).await;
         },
     );
 }
@@ -750,7 +904,11 @@ async fn propagate_via_gossip(
     event_obj: &nostr::event::Event,
     queue_id: &str,
     already_succeeded: &std::collections::HashSet<String>,
+    session_gen: u64,
 ) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let client = match crate::stores::nostr_client::get_client() {
         Some(c) => c,
         None => {
@@ -760,7 +918,7 @@ async fn propagate_via_gossip(
             );
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_error", "client unavailable").await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
     };
@@ -781,18 +939,25 @@ async fn propagate_via_gossip(
                 !already_succeeded.contains(&norm)
             })
             .collect();
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     if planned_urls.is_empty() {
         log::debug!(
             "[PQ] Gossip propagation for {}: all planned relays already succeeded",
             event_obj.id.to_hex()
         );
         set_metadata(queue_id, "gossip_propagation", "done").await;
-        schedule_auto_remove(queue_id, 30);
+        schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
         return;
     }
     let ephemeral =
         crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &planned_urls)
             .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        ephemeral.cleanup().await;
+        return;
+    }
     let propagated = crate::platform::future::with_timeout_ms(
         async {
             let all_relays = client.relays().all().await;
@@ -825,11 +990,14 @@ async fn propagate_via_gossip(
     )
     .await;
     ephemeral.cleanup().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let output = match propagated {
         Ok(Ok(Some(output))) => output,
         Ok(Ok(None)) => {
             set_metadata(queue_id, "gossip_propagation", "done").await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
         Ok(Err(e)) => {
@@ -841,7 +1009,7 @@ async fn propagate_via_gossip(
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_fail_count", "all").await;
             set_metadata(queue_id, "gossip_error", &e.to_string()).await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
         Err(_) => {
@@ -853,7 +1021,7 @@ async fn propagate_via_gossip(
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_fail_count", "all").await;
             set_metadata(queue_id, "gossip_error", "timed out").await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
     };
@@ -873,18 +1041,27 @@ async fn propagate_via_gossip(
     set_metadata(queue_id, "gossip_success_relays", &success_urls.join(",")).await;
     set_metadata(queue_id, "gossip_fail_count", &fail_count.to_string()).await;
 
-    schedule_auto_remove(queue_id, 30);
+    schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
 }
 
 pub fn resume_gossip_propagation() {
+    let session_gen = crate::stores::auth_store::session_generation();
     crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_resume_gossip", async move {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         let events: Vec<QueuedEvent> = {
             let queue = PUBLISH_QUEUE.resolve();
             queue
                 .events()
                 .read()
                 .iter()
-                .filter(|e| matches!(e.status, QueueEventStatus::Success))
+                .filter(|e| {
+                    matches!(
+                        e.status,
+                        QueueEventStatus::Success | QueueEventStatus::PartialFailure
+                    )
+                })
                 .cloned()
                 .collect()
         };
@@ -892,6 +1069,9 @@ pub fn resume_gossip_propagation() {
         let now_ts = chrono::Utc::now().timestamp();
 
         for event in events {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             let gossip_state = event
                 .metadata
                 .get("gossip_propagation")
@@ -922,20 +1102,26 @@ pub fn resume_gossip_propagation() {
                             event_obj,
                             event.id.clone(),
                             std::collections::HashSet::new(),
+                            session_gen,
                         );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
-                        schedule_auto_remove(&event.id, 30);
+                        schedule_auto_remove(&event.id, auto_remove_delay_for(&event.id));
                     }
                 }
                 "done" | "skipped" => {
-                    if let Some(ts_str) = event.metadata.get("auto_remove_after")
+                    let remaining_delay = if let Some(ts_str) = event.metadata.get("auto_remove_after")
                         && let Ok(ts) = ts_str.parse::<i64>()
-                            && now_ts >= ts {
-                                deque(&event.id).await;
-                                continue;
-                            }
-                    schedule_auto_remove(&event.id, 30);
+                    {
+                        if now_ts >= ts {
+                            deque(&event.id).await;
+                            continue;
+                        }
+                        (ts - now_ts) as u64
+                    } else {
+                        auto_remove_delay_for(&event.id)
+                    };
+                    schedule_auto_remove(&event.id, remaining_delay);
                 }
                 _ => {
                     deque(&event.id).await;
@@ -945,13 +1131,33 @@ pub fn resume_gossip_propagation() {
     });
 }
 
-async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKind) {
+async fn handle_failure(
+    event: &QueuedEvent,
+    error: &str,
+    kind: PublishFailureKind,
+    session_gen: u64,
+) {
+    let has_prior_accepted = event
+        .relay_outcomes
+        .values()
+        .any(|o| matches!(o, RelayPublishOutcome::Accepted));
     if kind == PublishFailureKind::Duplicate {
         set_status(&event.id, QueueEventStatus::Success).await;
+        notify_dm_wrap_outcome(event, true, Vec::new(), None, session_gen);
         schedule_auto_remove(&event.id, 30);
         return;
     }
     if kind == PublishFailureKind::Permanent {
+        if has_prior_accepted {
+            log::warn!(
+                "Event {} retry permanently rejected on remaining relay(s) ({}); preserving PartialFailure",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::PartialFailure).await;
+            schedule_auto_remove(&event.id, 600);
+            return;
+        }
         log::error!(
             "Event {} permanently rejected by relay(s): {}",
             event.event_id,
@@ -964,6 +1170,7 @@ async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKi
             },
         )
         .await;
+        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
         if is_user_facing(&event.event_type) {
             super::push_notice(super::PublishNotice::Failed {
                 label: event_type_label(&event.event_type),
@@ -974,6 +1181,16 @@ async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKi
     }
     let new_retry = event.retry_count + 1;
     if new_retry >= event.max_retries {
+        if has_prior_accepted {
+            log::warn!(
+                "Event {} retry exhausted on remaining relay(s) ({}); preserving PartialFailure",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::PartialFailure).await;
+            schedule_auto_remove(&event.id, 600);
+            return;
+        }
         log::error!(
             "Event {} exceeded max retries ({})",
             event.event_id,
@@ -986,6 +1203,7 @@ async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKi
             },
         )
         .await;
+        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
         // Enqueue-time success hides relay-side failures from the UI, so a
         // terminal failure of a user-facing action is surfaced as a toast.
         if is_user_facing(&event.event_type) {
@@ -1054,6 +1272,50 @@ async fn set_status(id: &str, status: QueueEventStatus) {
     }
 }
 
+async fn set_relay_outcomes(
+    id: &str,
+    outcomes: std::collections::HashMap<String, RelayPublishOutcome>,
+) {
+    let queue = PUBLISH_QUEUE.resolve();
+    let mut events = queue.events();
+    let mut events_guard = events.write();
+    if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
+        event.relay_outcomes = outcomes;
+        let updated = event.clone();
+        drop(events_guard);
+        let _ = persistence::update_queued_event(&updated).await;
+    }
+}
+
+fn notify_dm_wrap_outcome(
+    event: &QueuedEvent,
+    succeeded: bool,
+    accepted_relays: Vec<String>,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    let Some(rumor_hex) = event.metadata.get("dm_rumor_id") else {
+        return;
+    };
+    let Ok(rumor_id) = nostr::event::EventId::from_hex(rumor_hex) else {
+        return;
+    };
+    let is_recipient_wrap = event
+        .metadata
+        .get("dm_wrap_role")
+        .map(String::as_str)
+        == Some("recipient");
+    crate::stores::dms::record_wrap_delivery_outcome(
+        rumor_id,
+        event.event_id.clone(),
+        is_recipient_wrap,
+        succeeded,
+        accepted_relays,
+        error,
+        session_gen,
+    );
+}
+
 async fn set_metadata(id: &str, key: &str, value: &str) {
     let queue = PUBLISH_QUEUE.resolve();
     let mut events = queue.events();
@@ -1066,10 +1328,23 @@ async fn set_metadata(id: &str, key: &str, value: &str) {
     }
 }
 
+/// Preserve the 10-minute inspection/retry window for `PartialFailure` entries
+/// when background gossip propagation finishes.
+fn auto_remove_delay_for(id: &str) -> u64 {
+    let queue = PUBLISH_QUEUE.resolve();
+    let is_partial = queue
+        .events()
+        .read()
+        .iter()
+        .find(|e| e.id == id)
+        .is_some_and(|e| matches!(e.status, QueueEventStatus::PartialFailure));
+    if is_partial { 600 } else { 30 }
+}
+
 fn schedule_auto_remove(id: &str, delay_secs: u64) {
     let id = id.to_string();
+    let session_gen = crate::stores::auth_store::session_generation();
     let auto_remove_ts = chrono::Utc::now().timestamp() + delay_secs as i64;
-    let _ = auto_remove_ts;
 
     {
         let queue = PUBLISH_QUEUE.resolve();
@@ -1085,6 +1360,9 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
             crate::platform::spawn::spawn_forever_catch_unwind(
                 "publish_queue_auto_remove_persist",
                 async move {
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
                     let _ = persistence::update_queued_event(&updated).await;
                 },
             );
@@ -1093,7 +1371,34 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
 
     crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_auto_remove", async move {
         crate::platform::timer::sleep_ms((delay_secs * 1000) as u32).await;
-        deque(&id).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        // Re-check before removing: a retried entry that moved back to
+        // `Pending`/`Publishing`/`Failed` or had its TTL extended must NEVER
+        // be deleted by a stale auto-remove timer.
+        let now_ts = chrono::Utc::now().timestamp();
+        let still_removable = {
+            let queue = PUBLISH_QUEUE.resolve();
+            queue.events().read().iter().find(|e| e.id == id).is_some_and(|e| {
+                let removable_status = matches!(
+                    e.status,
+                    QueueEventStatus::Success
+                        | QueueEventStatus::PartialFailure
+                        | QueueEventStatus::Aborted
+                );
+                let deadline_passed = e
+                    .metadata
+                    .get("auto_remove_after")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|ts| now_ts >= ts)
+                    .unwrap_or(true);
+                removable_status && deadline_passed
+            })
+        };
+        if still_removable {
+            deque(&id).await;
+        }
     });
 }
 

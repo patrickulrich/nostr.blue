@@ -397,9 +397,10 @@ pub async fn fetch_events_from_author_coverage_relays_with_client(
         relay::coverage::top_relays_by_author_coverage(authors, COUNT_BACKFILL_RANK_POOL);
     // Intersect with connected pool members by URL string — the same
     // matching the following-feed sync target resolution uses.
-    use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
+    use nostr_sdk::relay::{RelayCapabilities, RelayStatus as PoolRelayStatus};
     let connected: std::collections::HashSet<String> = client
         .relays()
+        .with_capabilities(RelayCapabilities::READ)
         .await
         .iter()
         .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)

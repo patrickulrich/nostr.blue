@@ -382,6 +382,20 @@ pub fn Layout() -> Element {
             crate::components::PanelErrorBoundary { label: "blossom payment",
                 crate::components::BlossomPaymentModal {}
             }
+            if cfg!(feature = "mostro") {
+                {
+                    #[cfg(feature = "mostro")]
+                    {
+                        rsx! {
+                            crate::components::mostro_deeplink_handler::MostroDeepLinkHandler {}
+                        }
+                    }
+                    #[cfg(not(feature = "mostro"))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
             if *sidebar_customizer_open.read() {
                 crate::components::PanelErrorBoundary { label: "sidebar customizer",
                     crate::components::SidebarCustomizerModal { on_close: move |_| *sidebar_customizer_open.write() = false }

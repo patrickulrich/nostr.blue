@@ -155,27 +155,89 @@ pub fn get_cached_issue(event_id: &str) -> Option<Issue> {
 pub fn cache_issue(issue: Issue) {
     CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(issue.event_id.clone(), issue);
 }
-/// Parse and cache issues from events
+/// Tracks `(created_at, event_id)` of the newest authorized NIP-34 status
+/// event applied to each issue/PR event ID so out-of-order status events never
+/// overwrite newer statuses (and re-caching the root event never discards them).
+static CODE_STATUS_TIMESTAMPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u64, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Verify NIP-34 status authorization: only the issue/PR author, repository
+/// owner, or a listed repository maintainer may mutate status.
+fn is_authorized_status_author(
+    status_pubkey_hex: &str,
+    item_author_hex: &str,
+    repo_naddr: &str,
+) -> bool {
+    if status_pubkey_hex.eq_ignore_ascii_case(item_author_hex) {
+        return true;
+    }
+    if let Ok(parsed) = crate::utils::nips::nip19::parse_naddr(repo_naddr) {
+        if status_pubkey_hex.eq_ignore_ascii_case(&parsed.pubkey) {
+            return true;
+        }
+        let coord_str = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
+        if let Some(repo) = get_cached_repo(&coord_str)
+            && (status_pubkey_hex.eq_ignore_ascii_case(&repo.pubkey)
+                || repo
+                    .maintainers
+                    .iter()
+                    .any(|m| status_pubkey_hex.eq_ignore_ascii_case(m)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse and cache issues from events (preserving any newer cached status).
 pub fn cache_issue_events(events: &[NostrEvent]) {
     let mut cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
-        if let Some(issue) = Issue::from_event(event) {
+        if let Some(mut issue) = Issue::from_event(event) {
+            if let Some(existing) = cache.peek(&issue.event_id) {
+                issue.status = existing.status;
+            }
             cache.put(issue.event_id.clone(), issue);
         }
     }
 }
-/// Update issue status from status events (Kind 1630-1633)
+/// Update issue status from authorized status events (Kind 1630-1633) using
+/// newest-wins `(created_at, Reverse(id))` tracking instead of root `created_at`.
 pub fn update_issue_statuses(status_events: &[NostrEvent]) {
     let mut cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut status_ts = CODE_STATUS_TIMESTAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for event in status_events {
         if let Some(status) = IssueStatus::from_kind(event.kind) {
+            let author_hex = event.pubkey.to_hex();
+            let ev_ts = event.created_at.as_secs();
+            let ev_id = event.id.to_hex();
             for tag in event.tags.iter() {
                 if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
                     let target_id = id.to_hex();
-                    if let Some(issue) = cache.get_mut(&target_id)
-                        && event.created_at.as_secs() > issue.created_at {
-                            issue.status = status;
+                    if let Some(issue) = cache.get_mut(&target_id) {
+                        if ev_ts < issue.created_at
+                            || !is_authorized_status_author(
+                                &author_hex,
+                                &issue.pubkey,
+                                &issue.repository_naddr,
+                            )
+                        {
+                            continue;
                         }
+                        let is_newer = match status_ts.get(&target_id) {
+                            None => true,
+                            Some((prev_ts, prev_id)) => {
+                                ev_ts > *prev_ts || (ev_ts == *prev_ts && ev_id < *prev_id)
+                            }
+                        };
+                        if is_newer {
+                            issue.status = status;
+                            status_ts.insert(target_id, (ev_ts, ev_id.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -203,27 +265,54 @@ pub fn get_cached_pr(event_id: &str) -> Option<PullRequest> {
 pub fn cache_pr(pr: PullRequest) {
     CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(pr.event_id.clone(), pr);
 }
-/// Parse and cache PRs from events
+/// Parse and cache PRs from events (preserving any newer cached status).
 pub fn cache_pr_events(events: &[NostrEvent]) {
     let mut cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for event in events {
-        if let Some(pr) = PullRequest::from_event(event) {
+        if let Some(mut pr) = PullRequest::from_event(event) {
+            if let Some(existing) = cache.peek(&pr.event_id) {
+                pr.status = existing.status;
+            }
             cache.put(pr.event_id.clone(), pr);
         }
     }
 }
-/// Update PR status from status events
+/// Update PR status from authorized status events (Kind 1630-1633) using
+/// newest-wins `(created_at, Reverse(id))` tracking.
 pub fn update_pr_statuses(status_events: &[NostrEvent]) {
     let mut cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut status_ts = CODE_STATUS_TIMESTAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for event in status_events {
         if let Some(status) = IssueStatus::from_kind(event.kind) {
+            let author_hex = event.pubkey.to_hex();
+            let ev_ts = event.created_at.as_secs();
+            let ev_id = event.id.to_hex();
             for tag in event.tags.iter() {
                 if let Ok(Nip10Tag::Event { id, .. }) = Nip10Tag::try_from(tag) {
                     let target_id = id.to_hex();
-                    if let Some(pr) = cache.get_mut(&target_id)
-                        && event.created_at.as_secs() > pr.created_at {
-                            pr.status = status;
+                    if let Some(pr) = cache.get_mut(&target_id) {
+                        if ev_ts < pr.created_at
+                            || !is_authorized_status_author(
+                                &author_hex,
+                                &pr.pubkey,
+                                &pr.repository_naddr,
+                            )
+                        {
+                            continue;
                         }
+                        let is_newer = match status_ts.get(&target_id) {
+                            None => true,
+                            Some((prev_ts, prev_id)) => {
+                                ev_ts > *prev_ts || (ev_ts == *prev_ts && ev_id < *prev_id)
+                            }
+                        };
+                        if is_newer {
+                            pr.status = status;
+                            status_ts.insert(target_id, (ev_ts, ev_id.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -574,6 +663,10 @@ pub fn clear_caches() {
     CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_STATUS_TIMESTAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CODE_DISCUSSIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CODE_RELEASES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();

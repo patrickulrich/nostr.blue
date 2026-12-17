@@ -7,6 +7,7 @@ use super::vanish_modal::DangerZoneSection;
 use crate::components::ReactionDefaultsModal;
 use crate::routes::Route;
 use crate::stores::blossom_store::BlossomServersStoreStoreExt;
+use crate::stores::settings_store::AppSettingsStoreExt;
 use crate::stores::ui::i18n::{self, tr, tr_with_args, Locale};
 use crate::stores::{
     auth_store, blossom_store, nostr_client, reactions_store, relay, settings_store, theme_store,
@@ -193,6 +194,7 @@ pub fn Settings() -> Element {
                 }
             }
             {cloud_backup_section()}
+            crate::components::web_vault_modal::WebVaultSettingsCard {}
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                 div { class: "flex items-center justify-between mb-4",
                     h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
@@ -316,6 +318,158 @@ pub fn Settings() -> Element {
                     }
                 }
                 #[cfg(not(feature = "ai_chat"))]
+                {
+                    rsx! {}
+                }
+            }
+            crate::components::map::MapPreferences {}
+            {
+                #[cfg(feature = "scripture")]
+                {
+                    let faith = settings_store::SETTINGS.resolve().faith().read().clone();
+                    let faith_enabled = faith.is_active();
+                    let sidebar_preview_label = if faith.is_bible_only() {
+                        "Bible"
+                    } else if faith.is_quran_only() {
+                        "Quran"
+                    } else {
+                        "Faith"
+                    };
+                    let faith_for_toggle = faith.clone();
+                    rsx! {
+                        div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 space-y-4",
+                            div { class: "flex items-center justify-between gap-3",
+                                div {
+                                    h3 { class: "text-xl font-semibold text-gray-900 dark:text-white flex items-center gap-2",
+                                        "📖 Faith & Scripture"
+                                    }
+                                    p { class: "text-sm text-gray-600 dark:text-gray-400 mt-1",
+                                        "Enable the unified scripture reader, study tools, Verse of the Day, and public/private NIP-84 highlights. Tailors the sidebar and feel to your selection."
+                                    }
+                                }
+                                label { class: "relative inline-flex items-center cursor-pointer shrink-0",
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "sr-only peer",
+                                        aria_label: "Enable Faith section",
+                                        checked: faith_enabled,
+                                        onchange: move |evt| {
+                                            let mut next = faith_for_toggle.clone();
+                                            next.enabled = evt.checked();
+                                            if next.enabled && next.traditions.is_empty() {
+                                                next.traditions.push(settings_store::FaithTradition::Bible);
+                                            }
+                                            spawn(async move {
+                                                settings_store::update_faith_settings(next).await;
+                                            });
+                                        },
+                                    }
+                                    div { class: "w-11 h-6 bg-gray-300 dark:bg-gray-700 peer-focus:outline-hidden peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-blue-600" }
+                                }
+                            }
+                            if faith_enabled {
+                                div { class: "space-y-3 pt-3 border-t border-gray-200 dark:border-gray-700",
+                                    div {
+                                        p { class: "text-sm font-medium text-gray-900 dark:text-white mb-2",
+                                            "Select Your Scripture(s)"
+                                        }
+                                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2.5",
+                                            for trad in settings_store::FaithTradition::ALL.iter().copied() {
+                                                {
+                                                    let selected = faith.has(trad);
+                                                    let faith_clone = faith.clone();
+                                                    let can_disable = !selected || faith.traditions.len() > 1;
+                                                    rsx! {
+                                                        button {
+                                                            key: "{trad.id()}",
+                                                            r#type: "button",
+                                                            disabled: !can_disable,
+                                                            class: if selected {
+                                                                "p-3.5 rounded-xl border-2 border-primary bg-primary/10 text-left transition"
+                                                            } else {
+                                                                "p-3.5 rounded-xl border border-border hover:border-primary/50 text-left transition"
+                                                            },
+                                                            onclick: move |_| {
+                                                                let mut next = faith_clone.clone();
+                                                                if let Some(pos) = next.traditions.iter().position(|t| *t == trad) {
+                                                                    if next.traditions.len() > 1 {
+                                                                        next.traditions.remove(pos);
+                                                                    }
+                                                                } else {
+                                                                    next.traditions.push(trad);
+                                                                }
+                                                                next.enabled = true;
+                                                                spawn(async move {
+                                                                    settings_store::update_faith_settings(next).await;
+                                                                });
+                                                            },
+                                                            div { class: "flex items-center justify-between gap-2",
+                                                                span { class: "font-semibold text-sm text-foreground", "{trad.display_name()}" }
+                                                                if selected {
+                                                                    span { class: "text-xs font-medium text-primary", "✓ Enabled" }
+                                                                } else {
+                                                                    span { class: "text-xs text-muted-foreground", "Add" }
+                                                                }
+                                                            }
+                                                            p { class: "text-xs text-muted-foreground mt-1", "{trad.subtitle()}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if faith.has_both() {
+                                        div { class: "flex items-center justify-between gap-3 flex-wrap pt-2",
+                                            span { class: "text-xs font-medium text-gray-600 dark:text-gray-400",
+                                                "Default landing tab:"
+                                            }
+                                            div { class: "flex gap-2",
+                                                for trad in settings_store::FaithTradition::ALL.iter().copied() {
+                                                    {
+                                                        let is_primary = faith.effective_primary() == trad;
+                                                        let faith_clone = faith.clone();
+                                                        rsx! {
+                                                            button {
+                                                                key: "primary-{trad.id()}",
+                                                                r#type: "button",
+                                                                class: if is_primary {
+                                                                    "px-3 py-1 rounded-lg bg-primary text-primary-foreground text-xs font-semibold"
+                                                                } else {
+                                                                    "px-3 py-1 rounded-lg border border-border text-xs text-muted-foreground hover:text-foreground"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    let mut next = faith_clone.clone();
+                                                                    next.primary_tradition = Some(trad);
+                                                                    spawn(async move {
+                                                                        settings_store::update_faith_settings(next).await;
+                                                                    });
+                                                                },
+                                                                "{trad.display_name()}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex items-center justify-between gap-2 pt-2 text-xs text-gray-500 dark:text-gray-400 flex-wrap",
+                                        span {
+                                            "Sidebar shows as "
+                                            strong { class: "text-foreground", "{sidebar_preview_label}" }
+                                            if auth.is_authenticated { " · Synced encrypted via NIP-78" } else { " · Saved on this device" }
+                                        }
+                                        Link {
+                                            to: Route::FaithHome { tab: None },
+                                            class: "text-primary hover:underline font-medium",
+                                            "Open {sidebar_preview_label} →"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "scripture"))]
                 {
                     rsx! {}
                 }
@@ -958,6 +1112,27 @@ pub fn Settings() -> Element {
                         div { class: "p-2 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded text-sm",
                             "❌ {err}"
                         }
+                    }
+                }
+                div { class: "flex items-center justify-between gap-4 pt-4 mt-4 border-t border-gray-200 dark:border-gray-700",
+                    div {
+                        p { class: "text-sm font-medium text-gray-900 dark:text-white",
+                            "Auto-mirror uploads to backup servers"
+                        }
+                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                            "Automatically mirror public media to up to 2 backup servers in your list (BUD-04, local signers only; encrypted DM attachments are never mirrored)."
+                        }
+                    }
+                    input {
+                        r#type: "checkbox",
+                        class: "h-5 w-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0",
+                        checked: *settings_store::SETTINGS.resolve().blossom_auto_mirror().read(),
+                        onchange: move |evt| {
+                            let enabled = evt.checked();
+                            spawn(async move {
+                                settings_store::update_blossom_auto_mirror(enabled).await;
+                            });
+                        },
                     }
                 }
                 if auth.is_authenticated {

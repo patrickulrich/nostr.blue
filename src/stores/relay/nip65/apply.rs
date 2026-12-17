@@ -213,6 +213,46 @@ pub async fn reapply_cached_relays_to_client(client: Arc<Client>) {
     }
 }
 
+/// Merge a freshly fetched `RelayListMetadata` with previously seeded/applied
+/// metadata field-by-field so a partial network fetch (e.g. kind 10002 found
+/// while kind 10050 timed out, or stale relay response older than disk mirror)
+/// never wipes out valid disk-seeded general or DM relays.
+fn merge_relay_list_metadata(
+    fetched: RelayListMetadata,
+    existing: Option<&RelayListMetadata>,
+) -> RelayListMetadata {
+    let Some(prev) = existing else {
+        return fetched;
+    };
+    let (relays, updated_at) =
+        if fetched.updated_at > 0 && fetched.updated_at >= prev.updated_at {
+            (fetched.relays, fetched.updated_at)
+        } else if prev.updated_at > 0 {
+            (prev.relays.clone(), prev.updated_at)
+        } else if !fetched.relays.is_empty() {
+            (fetched.relays, fetched.updated_at)
+        } else {
+            (prev.relays.clone(), prev.updated_at)
+        };
+    let (dm_relays, dm_relays_updated_at) = if fetched.dm_relays_updated_at > 0
+        && fetched.dm_relays_updated_at >= prev.dm_relays_updated_at
+    {
+        (fetched.dm_relays, fetched.dm_relays_updated_at)
+    } else if prev.dm_relays_updated_at > 0 {
+        (prev.dm_relays.clone(), prev.dm_relays_updated_at)
+    } else if !fetched.dm_relays.is_empty() {
+        (fetched.dm_relays, fetched.dm_relays_updated_at)
+    } else {
+        (prev.dm_relays.clone(), prev.dm_relays_updated_at)
+    };
+    RelayListMetadata {
+        relays,
+        dm_relays,
+        updated_at,
+        dm_relays_updated_at,
+    }
+}
+
 pub(super) async fn init_relay_lists_for_pubkey(
     user_pubkey: PublicKey,
     client: Arc<Client>,
@@ -221,8 +261,10 @@ pub(super) async fn init_relay_lists_for_pubkey(
         "Loading relay lists for Settings UI for {}",
         user_pubkey.to_hex()
     );
+    let existing = USER_RELAY_METADATA.peek().clone();
     match fetch_relay_list(user_pubkey, client.clone()).await {
-        Ok(metadata) => {
+        Ok(fetched) => {
+            let metadata = merge_relay_list_metadata(fetched, existing.as_ref());
             log::info!(
                 "Loaded {} general relays and {} DM relays",
                 metadata.relays.len(),
@@ -242,6 +284,17 @@ pub(super) async fn init_relay_lists_for_pubkey(
             Ok(())
         }
         Err(e) => {
+            let has_real_existing = existing
+                .as_ref()
+                .is_some_and(|m| m.updated_at > 0 || m.dm_relays_updated_at > 0);
+            if has_real_existing {
+                log::warn!(
+                    "Relay list network refresh failed ({e}); preserving seeded USER_RELAY_METADATA"
+                );
+                crate::services::admission_policy::refresh_relay_mirrors();
+                return Err(e);
+            }
+
             log::warn!("No relay lists found: {}, using defaults", e);
 
             let blocked = BLOCKED_RELAYS.peek().clone();
@@ -276,12 +329,13 @@ pub(super) async fn init_relay_lists_for_pubkey(
                 let _span = crate::platform::perf::begin("sigwrite:USER_RELAY_METADATA_default");
                 *USER_RELAY_METADATA.write() = Some(default);
             }
+            crate::services::admission_policy::refresh_relay_mirrors();
             crate::services::search_relays::invalidate_search_relay_cache().await;
             log::debug!("Invalidated search relay cache after NIP-65 fallback");
             log::info!(
                 "Using default relays. User can configure and publish their relay lists."
             );
-            Ok(())
+            Err(e)
         }
     }
 }
@@ -559,9 +613,9 @@ static RELAY_LIST_SUBSCRIPTION: std::sync::LazyLock<
 /// Used when pruning unused `DEFAULT_RELAYS` after applying a user's NIP-65 list.
 pub(super) fn is_non_default_persistent_relay(url: &RelayUrl) -> bool {
     use crate::stores::relay::specialty::p2p_urls::MOSTRO_DEFAULT_RELAYS;
-    use crate::stores::relay::specialty::urls::{GIF, LIVELIER, RADIO, RADIO_FALLBACK, VIDEO};
+    use crate::stores::relay::specialty::urls::{GIF, LIVELIER, VIDEO};
 
-    let specialty = [VIDEO, GIF, RADIO, RADIO_FALLBACK, LIVELIER];
+    let specialty = [VIDEO, GIF, LIVELIER];
     MOSTRO_DEFAULT_RELAYS
         .iter()
         .copied()

@@ -68,6 +68,7 @@ pub fn MobileSearchSlideout(show: bool, on_close: EventHandler<()>) -> Element {
                     query_parser::SearchType::ProfileLookup { .. }
                         | query_parser::SearchType::NoteLookup { .. }
                         | query_parser::SearchType::AddressLookup { .. }
+                        | query_parser::SearchType::HexLookup { .. }
                 ) {
                     1
                 } else {
@@ -102,10 +103,19 @@ pub fn MobileSearchSlideout(show: bool, on_close: EventHandler<()>) -> Element {
                                 query_parser::SearchType::ProfileLookup { .. }
                                     | query_parser::SearchType::NoteLookup { .. }
                                     | query_parser::SearchType::AddressLookup { .. }
+                                    | query_parser::SearchType::HexLookup { .. }
                             );
                         if is_bech32_lookup && idx == 1 {
-                            // "Go to" row: navigate directly to the viewer.
-                            navigator.push(Route::Nip19Handler { identifier: q });
+                            // "Go to" row: navigate directly to the viewer, or
+                            // via Search for ambiguous raw 64-hex identifiers.
+                            if matches!(
+                                query_parser::detect_search_type(&q),
+                                query_parser::SearchType::HexLookup { .. }
+                            ) {
+                                navigator.push(Route::Search { q });
+                            } else {
+                                navigator.push(Route::Nip19Handler { identifier: q });
+                            }
                             on_close.call(());
                         } else if idx < extra_items {
                             if !is_empty_query {
@@ -321,6 +331,7 @@ fn render_mobile_results(
                     query_parser::SearchType::ProfileLookup { .. }
                         | query_parser::SearchType::NoteLookup { .. }
                         | query_parser::SearchType::AddressLookup { .. }
+                        | query_parser::SearchType::HexLookup { .. }
                 )
             {
                 {
@@ -331,9 +342,20 @@ fn render_mobile_results(
                             class: if is_selected { "w-full px-4 py-3 flex items-center gap-3 bg-accent cursor-pointer transition text-left" } else { "w-full px-4 py-3 flex items-center gap-3 hover:bg-muted cursor-pointer transition text-left" },
                             onclick: move |_| {
                                 // NIP-19 strings navigate directly to their
-                                // viewer instead of full-text-searching the
-                                // bech32 string.
-                                navigator.push(Route::Nip19Handler { identifier: q_for_click.clone() });
+                                // viewer; raw 64-hex routes through Search to
+                                // disambiguate note vs profile.
+                                if matches!(
+                                    query_parser::detect_search_type(&q_for_click),
+                                    query_parser::SearchType::HexLookup { .. }
+                                ) {
+                                    navigator.push(Route::Search {
+                                        q: q_for_click.clone(),
+                                    });
+                                } else {
+                                    navigator.push(Route::Nip19Handler {
+                                        identifier: q_for_click.clone(),
+                                    });
+                                }
                                 query.set(String::new());
                                 on_close.call(());
                             },

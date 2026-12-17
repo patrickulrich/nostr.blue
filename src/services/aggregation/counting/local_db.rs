@@ -1,5 +1,6 @@
 use super::super::*;
 use super::attribution::{apply_count_for_reference, attribute_referenced_events};
+use super::fetch::resolve_anchor_recipients;
 use super::ALL_COUNT_KINDS;
 use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
@@ -85,14 +86,22 @@ pub async fn fetch_local_db_counts(
             event_ids.iter().map(|id| id.to_hex()),
         )
         .limit(LOCAL_COUNT_QUERY_LIMIT);
-    let (interactions, quotes) = tokio::join!(db.query(interaction_filter), db.query(quote_filter));
+    let (interactions, quotes, anchor_recipients) = tokio::join!(
+        db.query(interaction_filter),
+        db.query(quote_filter),
+        resolve_anchor_recipients(&client, event_ids),
+    );
     let events: Vec<Event> = interactions
         .map(|e| e.into_iter().collect())
         .unwrap_or_default();
     let quote_events: Vec<Event> = quotes
         .map(|e| e.into_iter().collect())
         .unwrap_or_default();
-    prime_zap_recipient_keys(&events).await;
+    let allowed_recipients_union: HashSet<nostr::key::PublicKey> = anchor_recipients
+        .values()
+        .flat_map(|pks| pks.iter().copied())
+        .collect();
+    prime_zap_recipient_keys_filtered(&events, Some(&allowed_recipients_union)).await;
 
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
@@ -103,6 +112,7 @@ pub async fn fetch_local_db_counts(
         &requested_ids,
         &mut result,
         current_user_pk,
+        &anchor_recipients,
     );
     result
 }
@@ -119,6 +129,7 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
     requested_ids: &HashSet<String>,
     result: &mut HashMap<String, InteractionCounts>,
     current_user_pk: Option<nostr::key::PublicKey>,
+    anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
     let mut reactions_seen: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
     let mut attributed: HashSet<EventId> = HashSet::new();
@@ -136,6 +147,7 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
             result,
             &mut reactions_seen,
             current_user_pk,
+            anchor_recipients,
         );
     }
 }
@@ -151,9 +163,14 @@ pub(super) fn fold_interaction_event(
     result: &mut HashMap<String, InteractionCounts>,
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     current_user_pk: Option<nostr::key::PublicKey>,
+    anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
     for referenced in attribute_referenced_events(event, requested_ids) {
         let event_key = referenced.id.to_hex();
+        let allowed = anchor_recipients
+            .get(&event_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let counts = result.entry(event_key.clone()).or_default();
         apply_count_for_reference(
             event,
@@ -162,6 +179,7 @@ pub(super) fn fold_interaction_event(
             reactions_seen,
             &event_key,
             current_user_pk,
+            allowed,
         );
     }
 }

@@ -32,10 +32,30 @@ impl CameraFilters {
         }
         if !self.search_query.is_empty() {
             let q = self.search_query.to_lowercase();
-            let matches = cam.operator.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                || cam.brand.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                || cam.surveillance_zone.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                || cam.ref_id.as_deref().unwrap_or("").to_lowercase().contains(&q);
+            let matches = cam
+                .operator
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&q)
+                || cam
+                    .brand
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q)
+                || cam
+                    .surveillance_zone
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q)
+                || cam
+                    .ref_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q);
             if !matches {
                 return false;
             }
@@ -45,7 +65,8 @@ impl CameraFilters {
 }
 
 pub static CAMERAS: GlobalSignal<HashMap<u64, AlprCamera>> = Signal::global(HashMap::new);
-pub static VIEWPORT: GlobalSignal<Option<(f64, f64, f64, f64)>> = Signal::global(|| None);
+pub static VIEWPORT: GlobalSignal<Option<nostrblue_protocol::places::Point>> =
+    Signal::global(|| None);
 pub static FILTERS: GlobalSignal<CameraFilters> = Signal::global(CameraFilters::default);
 pub static CAMERAS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static LAST_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
@@ -68,6 +89,9 @@ pub fn is_viewport_covered(viewport: &BoundingBox) -> bool {
     FETCHED_BBOXES.read().iter().any(|f| contains(f, viewport))
 }
 
+const MAX_CACHED_CAMERAS: usize = 5_000;
+const MAX_FETCHED_BBOXES: usize = 200;
+
 /// Record a fetched bbox with containment-merge: skip insertion when an
 /// existing bbox already covers it, and drop stored bboxes fully contained
 /// by the new one (their coverage adds nothing). Without this the vec grew
@@ -80,13 +104,69 @@ pub fn record_bbox(bbox: BoundingBox) {
     }
     bboxes.retain(|f| !contains(&bbox, f));
     bboxes.push(bbox);
+    if bboxes.len() > MAX_FETCHED_BBOXES {
+        let excess = bboxes.len() - MAX_FETCHED_BBOXES;
+        bboxes.drain(0..excess);
+    }
 }
 
-
 pub fn merge_cameras(new_cameras: Vec<AlprCamera>) {
+    let viewport = *VIEWPORT.peek();
     let mut cameras = CAMERAS.write();
     for cam in new_cameras {
         cameras.insert(cam.osm_id, cam);
+    }
+    if cameras.len() > MAX_CACHED_CAMERAS {
+        FETCHED_BBOXES.write().clear();
+    }
+    trim_cameras_map(&mut cameras, MAX_CACHED_CAMERAS, viewport);
+}
+
+fn trim_cameras_map(
+    cameras: &mut HashMap<u64, AlprCamera>,
+    max_cameras: usize,
+    viewport: Option<nostrblue_protocol::places::Point>,
+) {
+    if cameras.len() <= max_cameras {
+        return;
+    }
+    if max_cameras == 0 {
+        cameras.clear();
+        return;
+    }
+    let excess = cameras.len() - max_cameras;
+    let keys_to_remove: Vec<u64> = if let Some(center) = viewport {
+        let mut ranked: Vec<(u64, f64)> = cameras
+            .iter()
+            .map(|(&id, cam)| {
+                let dlat = cam.lat - center.lat;
+                let dlon = ((cam.lon - center.lon + 180.).rem_euclid(360.) - 180.)
+                    * center.lat.to_radians().cos();
+                (id, dlat * dlat + dlon * dlon)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.into_iter().take(excess).map(|(id, _)| id).collect()
+    } else {
+        cameras.keys().copied().take(excess).collect()
+    };
+    for id in keys_to_remove {
+        cameras.remove(&id);
+    }
+}
+
+/// Trim cached cameras and fetched bboxes under memory pressure.
+pub fn trim_deflock_caches(max_cameras: usize) {
+    let viewport = *VIEWPORT.peek();
+    {
+        let mut cameras = CAMERAS.write();
+        if cameras.len() > max_cameras {
+            FETCHED_BBOXES.write().clear();
+        }
+        trim_cameras_map(&mut cameras, max_cameras, viewport);
+    }
+    if max_cameras == 0 {
+        FETCHED_BBOXES.write().clear();
     }
 }
 
@@ -103,19 +183,26 @@ pub fn get_unique_operators() -> Vec<String> {
     result
 }
 
-
 pub fn get_filtered_cameras() -> Vec<AlprCamera> {
     let cameras = CAMERAS.read();
     let filters = FILTERS.read();
-    cameras.values().filter(|c| filters.matches(c)).cloned().collect()
+    cameras
+        .values()
+        .filter(|c| filters.matches(c))
+        .cloned()
+        .collect()
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_camera(id: u64, operator: Option<&str>, brand: Option<&str>, zone: Option<&str>) -> AlprCamera {
+    fn make_camera(
+        id: u64,
+        operator: Option<&str>,
+        brand: Option<&str>,
+        zone: Option<&str>,
+    ) -> AlprCamera {
         AlprCamera {
             osm_id: id,
             lat: 40.0,
@@ -130,6 +217,20 @@ mod tests {
             start_date: None,
             wikimedia_commons: None,
         }
+    }
+
+    #[test]
+    fn eviction_uses_real_center_across_date_line() {
+        let mut near = make_camera(1, None, None, None);
+        near.lon = -179.99;
+        let far = make_camera(2, None, None, None);
+        let mut cameras = HashMap::from([(1, near), (2, far)]);
+        trim_cameras_map(
+            &mut cameras,
+            1,
+            nostrblue_protocol::places::Point::new(40., 179.99),
+        );
+        assert!(cameras.contains_key(&1));
     }
 
     #[test]
@@ -167,7 +268,12 @@ mod bbox_merge_tests {
     use super::*;
 
     fn bbox(s: f64, w: f64, n: f64, e: f64) -> BoundingBox {
-        BoundingBox { south: s, west: w, north: n, east: e }
+        BoundingBox {
+            south: s,
+            west: w,
+            north: n,
+            east: e,
+        }
     }
 
     /// record_bbox must containment-merge: a contained new bbox is skipped,

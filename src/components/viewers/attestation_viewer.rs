@@ -240,8 +240,8 @@ pub fn AttestationViewer(naddr: String) -> Element {
                             if !anchors.is_empty() {
                                 span {
                                     class: "px-2 py-0.5 text-xs rounded-full border bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 font-medium",
-                                    title: "Anchored on Bitcoin via NIP-03 OpenTimestamps (kind 1040)",
-                                    "⛓ OTS Anchored ({anchors.len()})"
+                                    title: "OpenTimestamps proof attached (not yet verified against Bitcoin block headers)",
+                                    "⛓ OTS Proof ({anchors.len()})"
                                 }
                             }
                         }

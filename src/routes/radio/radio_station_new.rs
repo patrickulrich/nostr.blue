@@ -3,9 +3,11 @@ use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client;
-use crate::utils::radio::fetch_station_by_naddr;
+use crate::utils::radio::{build_station_naddr, fetch_station_by_naddr, KIND_RADIO_STATION};
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Coordinate, EventBuilder, Kind, Tag, ToBech32};
+use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use std::collections::HashMap;
 /// A stream entry in the form
 #[derive(Clone, Default)]
 struct StreamEntry {
@@ -43,8 +45,10 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
     let mut languages = use_signal(String::new);
     let mut streams = use_signal(|| vec![StreamEntry::default()]);
     let mut is_submitting = use_signal(|| false);
+    let mut is_loading_edit = use_signal(|| edit_naddr.is_some());
     let mut error = use_signal(|| None::<String>);
     let mut edit_d_tag = use_signal(|| None::<String>);
+    let mut edit_unauthorized = use_signal(|| false);
     let content_hash = use_memo(move || {
         let streams_repr = streams
             .read()
@@ -71,51 +75,77 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
     });
     let unsaved = use_unsaved_changes(content_hash);
     let is_edit = edit_naddr.is_some();
-    use_effect(use_reactive((&edit_naddr,), move |(edit_naddr,)| {
-        if let Some(naddr) = edit_naddr {
-            let naddr = naddr.clone();
-            spawn(async move {
-                match fetch_station_by_naddr(&naddr).await {
-                    Ok(station) => {
-                        name.set(station.name.clone());
-                        description.set(station.description.clone().unwrap_or_default());
-                        thumbnail_url.set(station.thumbnail.clone().unwrap_or_default());
-                        website.set(station.website.clone().unwrap_or_default());
-                        location.set(station.location.clone().unwrap_or_default());
-                        country_code.set(station.country_code.clone().unwrap_or_default());
-                        genres.set(station.genres.join(", "));
-                        languages.set(station.languages.join(", "));
-                        edit_d_tag.set(Some(station.d_tag.clone()));
-                        let entries: Vec<StreamEntry> = station.streams.iter().map(|s| {
+    let edit_naddr_for_effect = edit_naddr.clone();
+    use_effect(move || {
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let Some(naddr) = edit_naddr_for_effect.clone() else {
+            is_loading_edit.set(false);
+            return;
+        };
+        if !client_initialized {
+            return;
+        }
+        is_loading_edit.set(true);
+        edit_unauthorized.set(false);
+        error.set(None);
+        spawn(async move {
+            match fetch_station_by_naddr(&naddr).await {
+                Ok(station) => {
+                    let current_pk = auth_store::get_pubkey();
+                    if current_pk.as_deref() != Some(station.pubkey.as_str()) {
+                        edit_unauthorized.set(true);
+                        error.set(Some(
+                            "You can only edit radio stations published by your account"
+                                .to_string(),
+                        ));
+                        is_loading_edit.set(false);
+                        return;
+                    }
+                    name.set(station.name.clone());
+                    description.set(station.description.clone().unwrap_or_default());
+                    thumbnail_url.set(station.thumbnail.clone().unwrap_or_default());
+                    website.set(station.website.clone().unwrap_or_default());
+                    location.set(station.location.clone().unwrap_or_default());
+                    country_code.set(station.country_code.clone().unwrap_or_default());
+                    genres.set(station.genres.join(", "));
+                    languages.set(station.languages.join(", "));
+                    edit_d_tag.set(Some(station.d_tag.clone()));
+                    let entries: Vec<StreamEntry> = station
+                        .streams
+                        .iter()
+                        .map(|s| {
                             let mime = match &s.format {
-                                crate::utils::radio::StreamFormat::Hls => "application/vnd.apple.mpegurl",
+                                crate::utils::radio::StreamFormat::Hls => {
+                                    "application/vnd.apple.mpegurl"
+                                }
                                 crate::utils::radio::StreamFormat::Mp3 => "audio/mpeg",
                                 crate::utils::radio::StreamFormat::Aac => "audio/aac",
                                 crate::utils::radio::StreamFormat::Ogg => "audio/ogg",
                                 crate::utils::radio::StreamFormat::Unknown => "",
-            };
-            StreamEntry {
-                url: s.url.clone(),
-                format: mime.to_string(),
-                bitrate: s.quality.bitrate.to_string(),
-                codec: s.quality.codec.clone(),
-                sample_rate: s.quality.sample_rate.to_string(),
-                is_primary: s.is_primary,
-            }
-        }).collect();
-                        if !entries.is_empty() {
-                            streams.set(entries);
-                        }
-                        unsaved.mark_saved(*content_hash.read());
+                            };
+                            StreamEntry {
+                                url: s.url.clone(),
+                                format: mime.to_string(),
+                                bitrate: s.quality.bitrate.to_string(),
+                                codec: s.quality.codec.clone(),
+                                sample_rate: s.quality.sample_rate.to_string(),
+                                is_primary: s.is_primary,
+                            }
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        streams.set(entries);
                     }
-                    Err(e) => {
-                        log::error!("Failed to load station for edit: {}", e);
-                        error.set(Some(format!("Failed to load station: {}", e)));
-                    }
+                    unsaved.mark_saved(*content_hash.read());
                 }
-            });
-        }
-    }));
+                Err(e) => {
+                    log::error!("Failed to load station for edit: {}", e);
+                    error.set(Some(format!("Failed to load station: {}", e)));
+                }
+            }
+            is_loading_edit.set(false);
+        });
+    });
     if !is_logged_in {
         return rsx! {
             div { class: "min-h-screen flex items-center justify-center",
@@ -135,7 +165,11 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
         };
     }
     let mut handle_submit = move |_| {
-        if *is_submitting.read() {
+        if *is_submitting.read()
+            || *is_loading_edit.read()
+            || *edit_unauthorized.read()
+            || (is_edit && edit_d_tag.read().is_none())
+        {
             return;
         }
         let name_val = name.read().clone();
@@ -151,12 +185,33 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             error.set(Some("Station name is required".to_string()));
             return;
         }
+        if !thumbnail_val.trim().is_empty() && !is_valid_http_url(thumbnail_val.trim()) {
+            error.set(Some(
+                "Thumbnail URL must start with http:// or https://".to_string(),
+            ));
+            return;
+        }
+        if !website_val.trim().is_empty() && !is_valid_http_url(website_val.trim()) {
+            error.set(Some(
+                "Website URL must start with http:// or https://".to_string(),
+            ));
+            return;
+        }
         let valid_streams: Vec<_> = streams_val
             .iter()
             .filter(|s| !s.url.trim().is_empty())
             .collect();
         if valid_streams.is_empty() {
             error.set(Some("At least one stream URL is required".to_string()));
+            return;
+        }
+        if valid_streams
+            .iter()
+            .any(|s| !is_valid_http_url(s.url.trim()))
+        {
+            error.set(Some(
+                "All stream URLs must start with http:// or https://".to_string(),
+            ));
             return;
         }
         is_submitting.set(true);
@@ -431,9 +486,16 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                     button {
                         r#type: "submit",
                         class: "w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: *is_submitting.read(),
-                        if *is_submitting.read() {
+                        disabled: *is_submitting.read()
+                            || *is_loading_edit.read()
+                            || *edit_unauthorized.read()
+                            || (is_edit && edit_d_tag.read().is_none()),
+                        if *is_loading_edit.read() {
+                            "Loading station..."
+                        } else if *is_submitting.read() {
                             "Publishing..."
+                        } else if is_edit {
+                            "Save Station"
                         } else {
                             "Publish Station"
                         }
@@ -443,12 +505,22 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
         }
     }
 }
-/// Publish a radio station event (Kind 31237)
-/// Uses wavefunc-compatible tag format for interoperability
-async fn publish_station(
+
+/// Build the Kind 31237 `EventBuilder` + resolved `d` tag from form input.
+///
+/// Emits canonical WaveFunc interop shape:
+/// - `content`: JSON `{"description": ..., "streams": [...]}` (indexed by
+///   WaveFunc's Bleve NIP-50 search and validated by its content schema).
+/// - `tags`: `d`, `name`, `description`, `thumbnail`, `website`, `location`,
+///   `country` + `countryCode`, `c` (`genre`), `l` (languages), and `stream`
+///   tags with `serde_json`-encoded quality metadata (bitrate in kbps, matching
+///   live WaveFunc clients).
+///
+/// Pure helper — unit-testable without a signer or relay.
+fn build_station_event_builder(
     form: StationFormData,
     existing_d_tag: Option<String>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(EventBuilder, String), String> {
     let StationFormData {
         name,
         description,
@@ -460,8 +532,28 @@ async fn publish_station(
         languages,
         streams,
     } = form;
-    let d_tag = if let Some(ref existing) = existing_d_tag {
-        existing.clone()
+
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Station name is required".to_string());
+    }
+    let description = description.trim().to_string();
+    let thumbnail = thumbnail.trim().to_string();
+    let website = website.trim().to_string();
+    let location = location.trim().to_string();
+    let country_upper = country_code.trim().to_uppercase();
+
+    if !thumbnail.is_empty() && !is_valid_http_url(&thumbnail) {
+        return Err("Thumbnail URL must start with http:// or https://".to_string());
+    }
+    if !website.is_empty() && !is_valid_http_url(&website) {
+        return Err("Website URL must start with http:// or https://".to_string());
+    }
+
+    let d_tag = if let Some(ref existing) = existing_d_tag
+        && !existing.trim().is_empty()
+    {
+        existing.trim().to_string()
     } else {
         let base = name
             .to_lowercase()
@@ -478,35 +570,31 @@ async fn publish_station(
             .to_string();
         format!("{}-{}-{}", base, timestamp_ms, random_component)
     };
+
     let mut tags: Vec<Tag> = vec![
         Tag::custom("d", vec![d_tag.clone()]),
         Tag::custom("name", vec![name.clone()]),
     ];
-    if !description.trim().is_empty() {
-        tags.push(Tag::custom("description",
-            vec![description],
-        ));
+    if !description.is_empty() {
+        tags.push(Tag::custom("description", vec![description.clone()]));
     }
-    if !thumbnail.trim().is_empty() {
+    if !thumbnail.is_empty() {
         tags.push(Tag::custom("thumbnail", vec![thumbnail]));
     }
-    if !website.trim().is_empty() {
+    if !website.is_empty() {
         tags.push(Tag::custom("website", vec![website]));
     }
-    if !location.trim().is_empty() {
+    if !location.is_empty() {
         tags.push(Tag::custom("location", vec![location]));
     }
-    if !country_code.trim().is_empty() {
-        tags.push(Tag::custom("country",
-            vec![country_code.to_uppercase()],
-        ));
+    if !country_upper.is_empty() {
+        tags.push(Tag::custom("country", vec![country_upper.clone()]));
+        tags.push(Tag::custom("countryCode", vec![country_upper]));
     }
     for genre in genres.split(',') {
         let genre = genre.trim().to_lowercase();
         if !genre.is_empty() {
-            tags.push(Tag::custom("c",
-                vec![genre, "genre".to_string()],
-            ));
+            tags.push(Tag::custom("c", vec![genre, "genre".to_string()]));
         }
     }
     for lang in languages.split(',') {
@@ -515,15 +603,28 @@ async fn publish_station(
             tags.push(Tag::custom("l", vec![lang]));
         }
     }
+
+    let mut content_streams: Vec<serde_json::Value> = Vec::new();
     for stream in streams.iter() {
-        if stream.url.trim().is_empty() {
+        let url = stream.url.trim();
+        if url.is_empty() {
             continue;
         }
-        let bitrate: u32 = stream.bitrate.parse().unwrap_or(128);
-        let codec = if !stream.codec.is_empty() {
-            stream.codec.clone()
+        if !is_valid_http_url(url) {
+            return Err(format!("Invalid stream URL '{url}': must start with http:// or https://"));
+        }
+        let bitrate: u32 = crate::utils::radio::normalize_bitrate_kbps(
+            stream.bitrate.trim().parse().unwrap_or(128),
+        );
+        let format_mime = if !stream.format.trim().is_empty() {
+            stream.format.trim().to_string()
         } else {
-            match stream.format.as_str() {
+            "audio/mpeg".to_string()
+        };
+        let codec = if !stream.codec.trim().is_empty() {
+            stream.codec.trim().to_string()
+        } else {
+            match format_mime.as_str() {
                 "audio/mpeg" => "mp3".to_string(),
                 "audio/aac" => "aac".to_string(),
                 "audio/ogg" => "vorbis".to_string(),
@@ -531,26 +632,59 @@ async fn publish_station(
                 _ => "mp3".to_string(),
             }
         };
-        let sample_rate: u32 = stream.sample_rate.parse().unwrap_or(44100);
-        let quality_json = format!(
-            r#"{{"bitrate":{},"codec":"{}","sampleRate":{}}}"#,
-            bitrate, codec, sample_rate,
-        );
-        let mut stream_values = vec![
-            stream.url.trim().to_string(),
-            if !stream.format.is_empty() {
-                stream.format.clone()
-            } else {
-                "audio/mpeg".to_string()
-            },
-            quality_json,
-        ];
+        let sample_rate: u32 = stream
+            .sample_rate
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&sr| sr > 0)
+            .unwrap_or(44100);
+        let quality_obj = serde_json::json!({
+            "bitrate": bitrate,
+            "codec": codec,
+            "sampleRate": sample_rate,
+        });
+        let quality_json = quality_obj.to_string();
+        let mut stream_values = vec![url.to_string(), format_mime.clone(), quality_json];
         if stream.is_primary {
             stream_values.push("primary".to_string());
         }
         tags.push(Tag::custom("stream", stream_values));
+
+        let mut stream_entry = serde_json::json!({
+            "url": url,
+            "format": format_mime,
+            "quality": quality_obj,
+        });
+        if stream.is_primary
+            && let Some(obj) = stream_entry.as_object_mut()
+        {
+            obj.insert("primary".to_string(), serde_json::Value::Bool(true));
+        }
+        content_streams.push(stream_entry);
     }
-    let event_builder = EventBuilder::new(Kind::from(31237), "").tags(tags);
+
+    if content_streams.is_empty() {
+        return Err("At least one stream URL is required".to_string());
+    }
+
+    let content_json = serde_json::json!({
+        "description": description,
+        "streams": content_streams,
+    })
+    .to_string();
+
+    let builder = EventBuilder::new(Kind::from(KIND_RADIO_STATION), content_json).tags(tags);
+    Ok((builder, d_tag))
+}
+
+/// Publish a radio station event (Kind 31237) to both the user's write relays
+/// and the dedicated radio relay (`wss://relay.wavefunc.live`).
+async fn publish_station(
+    form: StationFormData,
+    existing_d_tag: Option<String>,
+) -> std::result::Result<String, String> {
+    let (event_builder, d_tag) = build_station_event_builder(form, existing_d_tag)?;
     let event = crate::stores::publish_queue::signing::sign_event_builder(event_builder)
         .await
         .map_err(|e| format!("Failed to sign: {}", e))?;
@@ -558,18 +692,85 @@ async fn publish_station(
     if let Some(client) = nostr_client::get_client() {
         crate::stores::relay::ensure_radio_relay_connected(&client).await;
     }
+    let targets = crate::stores::relay::radio_publish_target_relays();
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
     crate::stores::publish_queue::enqueue_and_await(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-        None,
-        std::collections::HashMap::new(),
+        Some(targets),
+        metadata,
     )
     .await?;
+    crate::stores::audio::radio_cache::clear_all();
     let pubkey = nostr_client::get_cached_pubkey()?;
-    let coordinate = Coordinate::new(Kind::from(31237), pubkey).identifier(d_tag);
-    let naddr = coordinate
-        .to_bech32()
-        .map_err(|e| format!("Failed to encode naddr: {}", e))?;
+    let naddr = build_station_naddr(&pubkey.to_hex(), &d_tag)
+        .ok_or_else(|| "Failed to encode naddr".to_string())?;
     log::info!("Published radio station: {} ({})", event_id, naddr);
     Ok(naddr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{FinalizeEvent, Keys};
+
+    #[test]
+    fn test_build_station_event_builder_wavefunc_parity_and_validation() {
+        let form = StationFormData {
+            name: "Nostr Jazz FM".to_string(),
+            description: "24/7 smooth jazz".to_string(),
+            thumbnail: "https://example.com/logo.png".to_string(),
+            website: "https://example.com".to_string(),
+            location: "Austin, TX".to_string(),
+            country_code: "us".to_string(),
+            genres: "Jazz, Ambient".to_string(),
+            languages: "EN, ES".to_string(),
+            streams: vec![StreamEntry {
+                url: "https://stream.example.com/live.mp3".to_string(),
+                format: "audio/mpeg".to_string(),
+                bitrate: "192".to_string(),
+                codec: r#"mp3"quoted"#.to_string(),
+                sample_rate: "48000".to_string(),
+                is_primary: true,
+            }],
+        };
+
+        let (builder, d_tag) =
+            build_station_event_builder(form, Some("custom-d-tag".to_string())).unwrap();
+        assert_eq!(d_tag, "custom-d-tag");
+        let keys = Keys::generate();
+        let event = builder.finalize(&keys).unwrap();
+
+        // Content JSON carries both description and streams for WaveFunc Bleve + Zod parity.
+        let content: serde_json::Value = serde_json::from_str(&event.content).unwrap();
+        assert_eq!(content["description"], "24/7 smooth jazz");
+        assert_eq!(content["streams"][0]["url"], "https://stream.example.com/live.mp3");
+        assert_eq!(content["streams"][0]["quality"]["bitrate"], 192);
+        assert_eq!(content["streams"][0]["quality"]["codec"], r#"mp3"quoted"#);
+        assert_eq!(content["streams"][0]["primary"], true);
+
+        // Round-trip through RadioStation::from_event succeeds cleanly.
+        let parsed = crate::utils::radio::RadioStation::from_event(&event).unwrap();
+        assert_eq!(parsed.name, "Nostr Jazz FM");
+        assert_eq!(parsed.description.as_deref(), Some("24/7 smooth jazz"));
+        assert_eq!(parsed.country_code.as_deref(), Some("US"));
+        assert_eq!(parsed.genres, vec!["jazz", "ambient"]);
+        assert_eq!(parsed.languages, vec!["en", "es"]);
+        assert_eq!(parsed.streams[0].bitrate(), Some(192));
+
+        // Reject javascript: stream URLs.
+        let bad_form = StationFormData {
+            name: "Bad Station".to_string(),
+            streams: vec![StreamEntry {
+                url: "javascript:alert(1)".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(build_station_event_builder(bad_form, None).is_err());
+    }
 }

@@ -44,11 +44,12 @@ async fn fetch_and_apply_pr_statuses(event_ids: &[EventId]) {
 }
 /// Fetch a pull request by its event ID (note1 or nevent1)
 pub async fn fetch_pull_request(event_ref: &str) -> Result<PullRequest, String> {
-    if let Some(pr) = get_cached_pr(event_ref) {
-        return Ok(pr);
-    }
     let event_id =
         decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+    let event_hex = event_id.to_hex();
+    if let Some(pr) = get_cached_pr(&event_hex) {
+        return Ok(pr);
+    }
     let filter = Filter::new().id(event_id).kind(Kind::GitPatch);
     let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
         .await
@@ -91,7 +92,10 @@ pub async fn fetch_repository_prs(
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
     fetch_and_apply_pr_statuses(&event_ids).await;
-    Ok(events.iter().filter_map(PullRequest::from_event).collect())
+    Ok(events
+        .iter()
+        .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
+        .collect())
 }
 /// Fetch PRs assigned to a user (tagged with #p)
 pub async fn fetch_prs_assigned_to(
@@ -108,7 +112,10 @@ pub async fn fetch_prs_assigned_to(
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
     fetch_and_apply_pr_statuses(&event_ids).await;
-    Ok(events.iter().filter_map(PullRequest::from_event).collect())
+    Ok(events
+        .iter()
+        .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
+        .collect())
 }
 /// Fetches PRs mentioning the given pubkey.
 ///
@@ -135,7 +142,10 @@ pub async fn search_prs(query: Option<&str>, limit: usize) -> Result<Vec<PullReq
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
     fetch_and_apply_pr_statuses(&event_ids).await;
-    Ok(events.iter().filter_map(PullRequest::from_event).collect())
+    Ok(events
+        .iter()
+        .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
+        .collect())
 }
 /// Fetch pull requests by author
 pub async fn fetch_user_prs(pubkey: &PublicKey, limit: usize) -> Result<Vec<PullRequest>, String> {
@@ -305,8 +315,11 @@ pub async fn publish_pr_comment(
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
+    let root_target = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
     let comment_to = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to).into_event_builder();
+    let mut builder = CommentBuilder::new(content, comment_to)
+        .root(root_target)
+        .into_event_builder();
     if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));
     }
@@ -314,10 +327,26 @@ pub async fn publish_pr_comment(
 }
 /// Fetch comments for a PR
 pub async fn fetch_pr_comments(pr_id: EventId) -> Result<Vec<GitComment>, String> {
-    let filter = Filter::new().kind(Kind::Comment).event(pr_id);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
-        .await
-        .map_err(|e| format!("Failed to fetch comments: {}", e))?;
+    let filter_upper = Filter::new()
+        .kind(Kind::Comment)
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr_id.to_hex());
+    let filter_lower = Filter::new().kind(Kind::Comment).event(pr_id);
+    let (res_upper, res_lower) = futures::join!(
+        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
+        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
+    );
+    let events = match (res_upper, res_lower) {
+        (Ok(u), Ok(l)) => {
+            let mut seen = std::collections::HashSet::new();
+            u.into_iter()
+                .chain(l)
+                .filter(|ev| seen.insert(ev.id))
+                .collect::<Vec<_>>()
+        }
+        (Ok(u), Err(_)) => u,
+        (Err(_), Ok(l)) => l,
+        (Err(e), Err(_)) => return Err(format!("Failed to fetch comments: {}", e)),
+    };
     Ok(events.iter().filter_map(GitComment::from_event).collect())
 }
 /// Publish patch/PR by naddr string
@@ -412,8 +441,10 @@ pub async fn publish_line_comment(
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
+    let root_target = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
     let comment_to = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
     let builder = CommentBuilder::new(content, comment_to)
+        .root(root_target)
         .into_event_builder()
         .tag(Tag::custom(
             "file",
@@ -431,10 +462,26 @@ pub async fn publish_line_comment(
 /// Fetches all Kind 1111 comments for the PR and filters for those
 /// that have both "file" and "line" tags, parsing them into LineComment structs.
 pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, String> {
-    let filter = Filter::new().kind(Kind::Comment).event(pr_id);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
-        .await
-        .map_err(|e| format!("Failed to fetch line comments: {}", e))?;
+    let filter_upper = Filter::new()
+        .kind(Kind::Comment)
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr_id.to_hex());
+    let filter_lower = Filter::new().kind(Kind::Comment).event(pr_id);
+    let (res_upper, res_lower) = futures::join!(
+        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
+        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
+    );
+    let events = match (res_upper, res_lower) {
+        (Ok(u), Ok(l)) => {
+            let mut seen = std::collections::HashSet::new();
+            u.into_iter()
+                .chain(l)
+                .filter(|ev| seen.insert(ev.id))
+                .collect::<Vec<_>>()
+        }
+        (Ok(u), Err(_)) => u,
+        (Err(_), Ok(l)) => l,
+        (Err(e), Err(_)) => return Err(format!("Failed to fetch line comments: {}", e)),
+    };
     let mut comments = Vec::new();
     for event in &events {
         let mut file_path = None;

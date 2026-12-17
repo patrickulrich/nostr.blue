@@ -384,17 +384,30 @@ pub async fn publish_gif_event(
     let event_id = event.id.to_string();
     log::info!("Created GIF event: {}", event_id);
     crate::stores::nostr_client::ensure_relays_ready(&client).await;
-    if let Err(e) = client.add_relay(GIFBUDDY_RELAY).await {
+    if let Err(e) = client
+        .add_relay(GIFBUDDY_RELAY)
+        .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+        .await
+    {
         log::warn!("Could not add gifbuddy relay: {}", e);
     }
     if let Err(e) = client.connect_relay(GIFBUDDY_RELAY).await {
         log::warn!("Could not connect to gifbuddy relay: {}", e);
     }
+    let mut target_relays: Vec<String> = crate::stores::relay::get_write_relays();
+    if !target_relays.iter().any(|r| r.trim_end_matches('/') == GIFBUDDY_RELAY.trim_end_matches('/')) {
+        target_relays.push(GIFBUDDY_RELAY.to_string());
+    }
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
+        Some(target_relays),
+        metadata,
     ).await;
     Ok(event_id)
 }

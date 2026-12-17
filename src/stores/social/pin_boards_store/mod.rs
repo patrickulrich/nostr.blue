@@ -471,12 +471,9 @@ pub fn remove_pin_from_cache(event_id: &str) {
 pub fn get_cached_board(a_tag: &str) -> Option<Pinboard> {
     get_cached_pinboard(a_tag)
 }
-/// Check if URL is an image
+/// Check if URL is an image (delegates to shared protocol extension check).
 fn is_image_url(url: &str) -> bool {
-    let extensions = [
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico",
-    ];
-    extensions.iter().any(|ext| url.ends_with(ext)) || url.contains("image") || url.contains("/i/")
+    nostrblue_protocol::parsing::content_parser::is_image_url(url)
 }
 /// Check if URL is a video
 fn is_video_url(url: &str) -> bool {

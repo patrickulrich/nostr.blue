@@ -55,6 +55,7 @@ impl Keep {
 
 impl Live {
     /// Whether any subscription work exists.
+    #[allow(dead_code)]
     pub(super) fn is_live(&self) -> bool {
         !self.ids.peek().is_empty() || !self.guards.peek().is_empty()
     }

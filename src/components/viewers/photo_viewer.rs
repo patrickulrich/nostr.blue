@@ -96,11 +96,13 @@ pub fn PhotoViewer(photo_id: String) -> Element {
     });
 
     {
-        let comment_filter = photo_event.read().as_ref().map(|event| {
+        let photo_id = photo_event.read().as_ref().map(|e| e.id);
+        let comment_since = crate::hooks::use_pinned_since(photo_id);
+        let comment_filter = photo_id.map(|id| {
             Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::Comment])
-                .event(event.id)
-                .since(Timestamp::now())
+                .event(id)
+                .since(comment_since)
                 .limit(0)
         });
         use_relay_subscription(comment_filter, move |event: &nostr::event::Event| {

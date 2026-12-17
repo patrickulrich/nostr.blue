@@ -369,64 +369,140 @@ pub async fn stream_profile_search(
     let (wot_targets, generic_targets) =
         build_profile_relay_targets(query, limit.min(50), &search_urls, observer_hex.as_deref());
 
-    let (targets, is_wot_stream) = if user_configured {
-        let mut combined = Vec::with_capacity(wot_targets.len() + generic_targets.len());
-        let any_wot = !wot_targets.is_empty();
-        combined.extend(wot_targets);
-        combined.extend(generic_targets);
-        (combined, any_wot)
+    // Keep WoT-ranked relays and generic NIP-50 relays on separate ReqWatcher
+    // streams so generic relays NEVER inherit `wot_rank_score` when both are
+    // configured simultaneously.
+    let (active_wot, active_generic) = if user_configured {
+        (wot_targets, generic_targets)
     } else if brainstorm_enabled && !wot_targets.is_empty() {
-        (wot_targets, true)
+        (wot_targets, Vec::new())
     } else {
-        (generic_targets, false)
+        (Vec::new(), generic_targets)
     };
 
-    if targets.is_empty() {
+    if active_wot.is_empty() && active_generic.is_empty() {
         return Ok(0);
     }
 
-    let opts = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitForEvents(limit.min(u16::MAX as usize) as u16))
-        .idle_timeout(Some(Duration::from_millis(1200)))
-        .timeout(Some(Duration::from_secs(3)));
-
-    let mut search_watch = ReqWatcher::open(
-        client,
-        SubTarget::Targeted(targets),
-        Some(opts),
-        "profile search",
-    )
-    .await?;
-    let mut received = 0usize;
-    let mut seen_pubkeys: HashSet<PublicKey> = HashSet::new();
     let max_events = limit.min(50);
-    let (_, _) = search_watch
-        .wait(Duration::from_millis(3500), move |event: nostr::event::Event| {
-            if event.kind == Kind::Metadata
-                && received < max_events
-                && seen_pubkeys.insert(event.pubkey)
-                && let Some(mut result) = ingest_metadata_event(&event, &contact_set)
-            {
-                let rank_idx = received;
-                received += 1;
-                let local = score_profile(
-                    &query_lower,
-                    result.name.as_deref(),
-                    result.display_name.as_deref(),
-                    result.nip05.as_deref(),
-                    &event.pubkey.to_hex(),
-                );
-                result.relevance = if is_wot_stream {
-                    wot_rank_score(rank_idx, result.is_contact, local)
-                } else {
-                    generic_relay_rank_score(rank_idx, result.is_contact, local)
-                };
-                on_event(result);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(bool, nostr::event::Event)>();
+
+    let wot_watch = if !active_wot.is_empty() {
+        Some(
+            ReqWatcher::open(
+                client.clone(),
+                SubTarget::Targeted(active_wot),
+                None,
+                "profile search (wot)",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let generic_watch = if !active_generic.is_empty() {
+        Some(
+            ReqWatcher::open(
+                client,
+                SubTarget::Targeted(active_generic),
+                None,
+                "profile search (generic)",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let wot_fut = {
+        let tx = tx.clone();
+        async move {
+            if let Some(mut watch) = wot_watch {
+                let mut count = 0usize;
+                let (_, _) = watch
+                    .wait_with_idle(
+                        Duration::from_secs(3),
+                        Duration::from_millis(1200),
+                        move |event: nostr::event::Event| {
+                            let done = if event.kind == Kind::Metadata {
+                                count += 1;
+                                tx.send((true, event)).is_err() || count >= max_events
+                            } else {
+                                false
+                            };
+                            async move { if done { Some(()) } else { None } }
+                        },
+                    )
+                    .await;
+                watch.close().await;
             }
-            async { None::<()> }
-        })
-        .await;
-    search_watch.close().await;
+        }
+    };
+
+    let generic_fut = {
+        let tx = tx.clone();
+        async move {
+            if let Some(mut watch) = generic_watch {
+                let mut count = 0usize;
+                let (_, _) = watch
+                    .wait_with_idle(
+                        Duration::from_secs(3),
+                        Duration::from_millis(1200),
+                        move |event: nostr::event::Event| {
+                            let done = if event.kind == Kind::Metadata {
+                                count += 1;
+                                tx.send((false, event)).is_err() || count >= max_events
+                            } else {
+                                false
+                            };
+                            async move { if done { Some(()) } else { None } }
+                        },
+                    )
+                    .await;
+                watch.close().await;
+            }
+        }
+    };
+    drop(tx);
+
+    let mut received = 0usize;
+    let mut wot_rank_idx = 0usize;
+    let mut generic_rank_idx = 0usize;
+    let mut seen_pubkeys: HashSet<PublicKey> = HashSet::new();
+
+    let consume_fut = async {
+        while let Some((is_wot_origin, event)) = rx.recv().await {
+            if received >= max_events {
+                break;
+            }
+            if !seen_pubkeys.insert(event.pubkey) {
+                continue;
+            }
+            let Some(mut result) = ingest_metadata_event(&event, &contact_set) else {
+                continue;
+            };
+            received += 1;
+            let local = score_profile(
+                &query_lower,
+                result.name.as_deref(),
+                result.display_name.as_deref(),
+                result.nip05.as_deref(),
+                &event.pubkey.to_hex(),
+            );
+            result.relevance = if is_wot_origin {
+                let idx = wot_rank_idx;
+                wot_rank_idx += 1;
+                wot_rank_score(idx, result.is_contact, local)
+            } else {
+                let idx = generic_rank_idx;
+                generic_rank_idx += 1;
+                generic_relay_rank_score(idx, result.is_contact, local)
+            };
+            on_event(result);
+        }
+    };
+
+    let _ = tokio::join!(wot_fut, generic_fut, consume_fut);
     Ok(received)
 }
 

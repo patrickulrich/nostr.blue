@@ -69,6 +69,7 @@ pub async fn publish_date_event(
     content: Option<&str>,
     image: Option<&str>,
     locations: &[String],
+    point: Option<nostrblue_protocol::places::Point>,
     hashtags: &[String],
     participants: &[(String, String)],
     existing_d_tag: Option<&str>,
@@ -124,6 +125,7 @@ pub async fn publish_date_event(
             vec![img.to_string()],
         ));
     }
+    if let Some(point)=point{builder=builder.tags(point.geo_tags());}
     for loc in locations {
         builder = builder.tag(Tag::custom("location",
             vec![loc.to_string()],
@@ -170,6 +172,7 @@ pub async fn publish_time_event(
     content: Option<&str>,
     image: Option<&str>,
     locations: &[String],
+    point: Option<nostrblue_protocol::places::Point>,
     hashtags: &[String],
     participants: &[(String, String)],
     timezone: Option<&str>,
@@ -219,6 +222,7 @@ pub async fn publish_time_event(
             vec![tz.to_string()],
         ));
     }
+    if let Some(point)=point{builder=builder.tags(point.geo_tags());}
     for loc in locations {
         builder = builder.tag(Tag::custom("location",
             vec![loc.to_string()],
@@ -267,11 +271,10 @@ pub async fn publish_rsvp(
     use nostr::nips::nip01::Coordinate;
     Coordinate::parse(event_coordinate)
         .map_err(|_| format!("Invalid event coordinate: {}", event_coordinate))?;
-    let d_tag = format!(
-        "rsvp-{}-{}",
-        crate::platform::timestamp::now_millis(),
-        rand::random::<f64>()
-    );
+    let d_tag = get_my_rsvp(event_coordinate)
+        .map(|existing| existing.d_tag)
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| format!("rsvp-{event_coordinate}"));
     let free_busy = FreeBusy::from_rsvp_status(status);
     let event = EventBuilder::new(Kind::Custom(KIND_CALENDAR_RSVP), note)
         .tag(Tag::identifier(&d_tag))
@@ -292,6 +295,21 @@ pub async fn publish_rsvp(
     let event_id = enqueue_event_builder(event)
         .await
         .map_err(|e| format!("Failed to publish RSVP: {}", e))?;
+    if let Some(my_pubkey) = crate::stores::auth_store::get_pubkey() {
+        let created_at = crate::platform::timestamp::now_secs();
+        cache_my_rsvp(CalendarRsvp {
+            d_tag: d_tag.clone(),
+            event_id: event_id.clone(),
+            pubkey: my_pubkey.clone(),
+            coordinate: format!("{}:{}:{}", KIND_CALENDAR_RSVP, my_pubkey, d_tag),
+            created_at,
+            status,
+            free_busy,
+            event_coordinate: event_coordinate.to_string(),
+            event_author: Some(event_author.to_string()),
+            note: note.to_string(),
+        });
+    }
     Ok(event_id)
 }
 

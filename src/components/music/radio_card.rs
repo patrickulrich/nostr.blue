@@ -1,7 +1,7 @@
 use crate::components::icons;
 use crate::routes::Route;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack, MUSIC_PLAYER};
-use crate::utils::radio::{get_ranked_stream_urls, RadioStation};
+use crate::utils::radio::{select_best_stream, RadioStation};
 use dioxus::prelude::*;
 #[derive(Props, Clone, PartialEq)]
 pub struct RadioCardProps {
@@ -10,20 +10,15 @@ pub struct RadioCardProps {
     #[props(default = false)]
     pub compact: bool,
 }
-/// Heart toggle button (WaveFunc favorites, kind 30078). Primes the
-/// favorites load once per mount — `load()` is idempotent (Loaded fast-path
-/// + lock coalescing), so a grid of cards collapses to a single fetch and
-/// a login-time failure gets retried by whichever card mounts first. The
-/// primary load runs detached from `run_post_login_init`.
+/// Heart toggle button (WaveFunc favorites, kind 30078).
+///
+/// Favorites loading is triggered once at the page level (`RadioHome` /
+/// `RadioViewer`) gated on `HAS_SIGNER`, avoiding a per-card spawn storm
+/// across grids of 50+ cards.
 #[component]
 fn FavoriteHeart(station: RadioStation) -> Element {
     let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let is_fav = crate::stores::audio::radio_favorites::is_favorite(&station.coordinate);
-    use_effect(move || {
-        spawn(async move {
-            let _ = crate::stores::audio::radio_favorites::load().await;
-        });
-    });
     rsx! {
         button {
             class: if is_fav {
@@ -78,14 +73,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                     return;
                 }
             drop(player_state);
-            let ranked_streams = get_ranked_stream_urls(&station.streams);
-            if ranked_streams.is_empty() {
-                log::warn!("Station has no available streams: {}", station.name);
-                return;
-            }
-            music_player::set_available_streams(ranked_streams);
-            let music_track: MusicTrack = station.clone().into();
-            music_player::play_track(music_track, None, None);
+            music_player::play_radio_station(&station, None);
         }
     };
     let thumbnail_url = station
@@ -93,7 +81,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
         .clone()
         .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url("radio"));
     let primary_genre = station.genres.first().cloned();
-    let stream_info = station.streams.first().map(|s| {
+    let stream_info = select_best_stream(&station.streams).map(|s| {
         let format = s.format.display_name();
         if let Some(bitrate) = s.bitrate() {
             format!("{} {}kbps", format, bitrate)

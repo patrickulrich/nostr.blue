@@ -201,12 +201,17 @@ pub fn channel_metadata_filter(channel_id: EventId) -> Filter {
         .limit(1)
 }
 
-pub fn channel_messages_realtime_filter(channel_id: EventId) -> Filter {
+pub fn channel_messages_realtime_filter_since(channel_id: EventId, since: Timestamp) -> Filter {
     Filter::new()
         .kind(Kind::ChannelMessage)
         .event(channel_id)
-        .since(Timestamp::now())
+        .since(since)
         .limit(0)
+}
+
+#[allow(dead_code)]
+pub fn channel_messages_realtime_filter(channel_id: EventId) -> Filter {
+    channel_messages_realtime_filter_since(channel_id, Timestamp::now())
 }
 
 pub fn channel_creation_by_id_filter(event_id: EventId) -> Filter {

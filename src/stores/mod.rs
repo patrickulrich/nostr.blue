@@ -1,3 +1,4 @@
+pub mod map_store;
 pub mod content;
 pub use content::citation_store;
 #[cfg(feature = "code_hosting")]
@@ -68,6 +69,8 @@ pub mod auth_store;
 #[cfg(feature = "scripture")]
 pub mod bible_store;
 #[cfg(feature = "scripture")]
+pub mod faith_store;
+#[cfg(feature = "scripture")]
 pub mod quran_store;
 pub mod bookmarks;
 pub mod calendar_store;
@@ -110,7 +113,9 @@ pub mod publish_queue;
 pub mod replaceable_publish;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod subscription_manager;
+pub mod sub_assembler;
 pub mod subscription_coordinator;
+pub mod memory_trim;
 #[cfg(feature = "cashu")]
 pub mod wallet_database;
 #[cfg(feature = "weather")]

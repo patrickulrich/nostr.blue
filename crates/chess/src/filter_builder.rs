@@ -45,12 +45,16 @@ pub fn game_events_filter(game_id: &EventId) -> Vec<Filter> {
     ]
 }
 
-pub fn game_moves_subscription_filter(game_id: &EventId) -> Filter {
+pub fn game_moves_subscription_filter_since(game_id: &EventId, since: Timestamp) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_JESTER))
         .custom_tag(SingleLetterTag::from_char('e').unwrap(), game_id.to_hex())
         .limit(0)
-        .since(Timestamp::now())
+        .since(since)
+}
+
+pub fn game_moves_subscription_filter(game_id: &EventId) -> Filter {
+    game_moves_subscription_filter_since(game_id, Timestamp::now())
 }
 
 pub fn active_game_filters(game_ids: &[EventId]) -> Vec<Filter> {

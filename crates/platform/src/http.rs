@@ -37,30 +37,43 @@ fn default_http_client() -> Result<&'static reqwest::Client, &'static reqwest::E
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static PROXY_CLIENT: std::sync::LazyLock<std::sync::RwLock<Option<reqwest::Client>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+enum ProxyClientState {
+    Direct,
+    Proxied(reqwest::Client),
+    FailedClosed(String),
+}
 
 #[cfg(not(target_arch = "wasm32"))]
-static PROXY_DOWNLOAD_CLIENT: std::sync::LazyLock<std::sync::RwLock<Option<reqwest::Client>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+static PROXY_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientState>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
+
+#[cfg(not(target_arch = "wasm32"))]
+static PROXY_DOWNLOAD_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientState>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
 
 #[cfg(not(target_arch = "wasm32"))]
 static FULL_PROXY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Safe redirect policy for media downloads: max 5 redirects, rejecting
-/// private/local hosts (SSRF), embedded credentials, and clearnet HTTP
-/// downgrades.
+/// Safe redirect policy for media and RSS downloads: max 5 redirects, rejecting
+/// private/local hosts (SSRF), embedded credentials, and `https://` -> `http://`
+/// scheme downgrades while permitting public `http://` -> `https://` and
+/// `http://` -> `http://` podcast/enclosure redirects.
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_download_redirect_policy(allow_onion_http: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("Too many redirects");
         }
+        let had_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+        if had_https && attempt.url().scheme() == "http" {
+            return attempt.error("Blocked insecure HTTPS-to-HTTP redirect downgrade");
+        }
         let target = attempt.url().as_str();
-        if let Err(reason) =
-            nostrblue_protocol::validation::validate_public_outbound_url(target, allow_onion_http)
-        {
+        if let Err(reason) = nostrblue_protocol::validation::validate_public_media_download_url(
+            target,
+            allow_onion_http,
+        ) {
             return attempt.error(format!("Blocked unsafe redirect target: {reason}"));
         }
         attempt.follow()
@@ -86,14 +99,28 @@ fn sync_android_okhttp_proxy(proxy_url: Option<&str>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
-    let (onion_only, normalized) = if let Some(rest) = spec.strip_prefix("onion://") {
+fn normalize_proxy_spec_for_reqwest(spec: &str) -> (bool, String) {
+    if let Some(rest) = spec.strip_prefix("onion://") {
         (true, format!("socks5h://{rest}"))
+    } else if let Some(rest) = spec.strip_prefix("socks5://") {
+        // Always upgrade socks5:// -> socks5h:// so DNS resolution occurs on
+        // the proxy rather than leaking clearnet queries from the host.
+        (false, format!("socks5h://{rest}"))
     } else if spec.contains("://") {
         (false, spec.to_string())
     } else {
         (false, format!("socks5h://{spec}"))
-    };
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
+    let (onion_only, normalized) = normalize_proxy_spec_for_reqwest(spec);
+    let parsed = reqwest::Url::parse(&normalized)
+        .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))?;
+    if parsed.host_str().is_none() || parsed.port().is_none() {
+        return Err(format!("Proxy URL '{spec}' must include both host and port"));
+    }
     if onion_only {
         let proxy_target = normalized;
         Ok(reqwest::Proxy::custom(move |url| {
@@ -112,9 +139,11 @@ fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
 /// Configure (or clear) the native SOCKS5/HTTP proxy used by [`http_client`],
 /// [`http_client_cloned`], [`download_http_client`], and [`get_with_timeout`].
 ///
-/// Supports `socks5h://host:port`, `socks5://host:port`, `http://host:port`,
-/// bare `host:port` (treated as `socks5h://host:port`), and `onion://host:port`
-/// (routes `.onion` HTTP requests through SOCKS5h while leaving clearnet direct).
+/// Supports `socks5h://host:port`, `socks5://host:port` (upgraded to `socks5h://`),
+/// `http://host:port`, bare `host:port` (treated as `socks5h://host:port`), and
+/// `onion://host:port` (routes `.onion` HTTP requests through SOCKS5h while
+/// leaving clearnet direct). Fails **closed** when given an invalid non-empty
+/// proxy specification so traffic never silently falls back to direct clearnet.
 /// No-op on WASM (browsers own their network proxy).
 pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
@@ -125,49 +154,87 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-        let (next_client, next_dl_client, full_proxy) = match raw {
-            None => (None, None, false),
+        match raw {
+            None => {
+                *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
+                *PROXY_DOWNLOAD_CLIENT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
+                FULL_PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(feature = "mobile_platform")]
+                sync_android_okhttp_proxy(None);
+                Ok(())
+            }
             Some(spec) => {
                 let is_onion_only = spec.starts_with("onion://");
-                let proxy = build_proxy_for_spec(spec)?;
-                let built = reqwest::Client::builder()
-                    .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
-                    .timeout(REQUEST_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .proxy(proxy)
-                    .build()
-                    .map_err(|e| format!("Failed to build proxied HTTP client: {e}"))?;
-                let dl_proxy = build_proxy_for_spec(spec)?;
-                let built_dl = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(30))
-                    .read_timeout(std::time::Duration::from_secs(30))
-                    .redirect(safe_download_redirect_policy(true))
-                    .proxy(dl_proxy)
-                    .build()
-                    .map_err(|e| format!("Failed to build proxied download HTTP client: {e}"))?;
-                (Some(built), Some(built_dl), !is_onion_only)
+                let build_res = (|| -> Result<(reqwest::Client, reqwest::Client), String> {
+                    let proxy = build_proxy_for_spec(spec)?;
+                    let built = reqwest::Client::builder()
+                        .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+                        .timeout(REQUEST_TIMEOUT)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .proxy(proxy)
+                        .build()
+                        .map_err(|e| format!("Failed to build proxied HTTP client: {e}"))?;
+                    let dl_proxy = build_proxy_for_spec(spec)?;
+                    let built_dl = reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(30))
+                        .read_timeout(std::time::Duration::from_secs(30))
+                        .redirect(safe_download_redirect_policy(true))
+                        .proxy(dl_proxy)
+                        .build()
+                        .map_err(|e| {
+                            format!("Failed to build proxied download HTTP client: {e}")
+                        })?;
+                    Ok((built, built_dl))
+                })();
+                match build_res {
+                    Ok((built, built_dl)) => {
+                        *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::Proxied(built);
+                        *PROXY_DOWNLOAD_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::Proxied(built_dl);
+                        FULL_PROXY_ACTIVE
+                            .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(feature = "mobile_platform")]
+                        sync_android_okhttp_proxy(Some(spec));
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Fail CLOSED on any non-empty invalid proxy spec so
+                        // subsequent requests never leak over direct clearnet.
+                        *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::FailedClosed(err.clone());
+                        *PROXY_DOWNLOAD_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::FailedClosed(err.clone());
+                        FULL_PROXY_ACTIVE
+                            .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(feature = "mobile_platform")]
+                        sync_android_okhttp_proxy(Some(spec));
+                        Err(err)
+                    }
+                }
             }
-        };
-        *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = next_client;
-        *PROXY_DOWNLOAD_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = next_dl_client;
-        FULL_PROXY_ACTIVE.store(full_proxy, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(feature = "mobile_platform")]
-        sync_android_okhttp_proxy(raw);
-        Ok(())
+        }
     }
 }
 
 /// Return a cloned [`reqwest::Client`] honoring the active native proxy (when
-/// configured), falling back to the shared default client.
+/// configured), failing closed if a configured proxy is invalid, or falling
+/// back to the shared default client when no proxy is configured.
 pub fn http_client_cloned() -> Result<reqwest::Client, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(proxied) = PROXY_CLIENT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            return Ok(proxied.clone());
+        match &*PROXY_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::FailedClosed(reason) => {
+                return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+            }
+            ProxyClientState::Direct => {}
         }
     }
     default_http_client()
@@ -176,15 +243,19 @@ pub fn http_client_cloned() -> Result<reqwest::Client, String> {
 }
 
 /// Return a streaming media download [`reqwest::Client`] (30s connect/read stall
-/// timeouts, no hard total deadline) that honors the active native proxy.
+/// timeouts, no hard total deadline) that honors the active native proxy and
+/// fails closed when the proxy is misconfigured.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download_http_client() -> Result<reqwest::Client, String> {
-    if let Some(proxied) = PROXY_DOWNLOAD_CLIENT
+    match &*PROXY_DOWNLOAD_CLIENT
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
     {
-        return Ok(proxied.clone());
+        ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+        ProxyClientState::FailedClosed(reason) => {
+            return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+        }
+        ProxyClientState::Direct => {}
     }
     static DEFAULT_DL: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
         std::sync::OnceLock::new();
@@ -227,7 +298,9 @@ pub async fn send_with_timeout(
         if e.is_timeout() {
             "Request timeout".to_string()
         } else {
-            format!("Failed to {error_context}: {e}")
+            // Strip the URL so sensitive query-string bearer tokens (e.g. Cashu
+            // tokens on GET endpoints) never leak into error banners or logs.
+            format!("Failed to {error_context}: {}", e.without_url())
         }
     })
 }
@@ -259,7 +332,7 @@ pub async fn read_response_bytes_bounded(
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("Failed to read response body: {e}"))?
+            .map_err(|e| format!("Failed to read response body: {}", e.without_url()))?
         {
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(format!(
@@ -275,7 +348,7 @@ pub async fn read_response_bytes_bounded(
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("Failed to read response body: {e}"))?;
+            .map_err(|e| format!("Failed to read response body: {}", e.without_url()))?;
         if bytes.len() > max_bytes {
             return Err(format!(
                 "Response exceeded maximum allowed size ({} > {max_bytes} bytes)",
@@ -286,7 +359,8 @@ pub async fn read_response_bytes_bounded(
     }
 }
 
-/// Whether a native SOCKS5/HTTP proxy is currently configured (including `.onion`-only).
+/// Whether a native SOCKS5/HTTP proxy is currently configured (including `.onion`-only
+/// and fail-closed invalid configurations).
 pub fn is_proxy_active() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -294,10 +368,10 @@ pub fn is_proxy_active() -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        PROXY_CLIENT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        !matches!(
+            *PROXY_CLIENT.read().unwrap_or_else(|e| e.into_inner()),
+            ProxyClientState::Direct
+        )
     }
 }
 
@@ -325,6 +399,33 @@ pub fn validate_outbound_url(raw: &str, allow_onion_http: bool) -> Result<reqwes
         raw,
         allow_onion_http && is_proxy_active(),
     )
+}
+
+/// Validate a remote media/feed download URL (podcast RSS, chapters, transcripts,
+/// enclosures) against SSRF and embedded credentials while permitting public
+/// clearnet `http://` URLs.
+pub fn validate_media_download_url(
+    raw: &str,
+    allow_onion_http: bool,
+) -> Result<reqwest::Url, String> {
+    nostrblue_protocol::validation::validate_public_media_download_url(
+        raw,
+        allow_onion_http && is_proxy_active(),
+    )
+}
+
+/// Return an HTTP client that safely follows up to 5 public-host redirects
+/// (forbidding SSRF targets and HTTPS-to-HTTP downgrades) and honors the active
+/// native proxy. On WASM, returns the standard fetch-backed client.
+pub fn redirect_following_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        download_http_client()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        http_client_cloned()
+    }
 }
 
 /// Read an HTTP response body as UTF-8 text while enforcing a hard byte ceiling.

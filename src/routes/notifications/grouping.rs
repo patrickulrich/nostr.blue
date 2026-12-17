@@ -130,7 +130,10 @@ fn extract_zap_actor_and_private(event: &NostrEvent) -> (String, bool) {
 
 /// Group raw notifications into display items (`Single`, `MultiSet`, or `ProfileZapSet`),
 /// chunked at [`MAX_GROUP_ACTORS`] and sorted newest-first.
-pub fn group_notifications(items: &[NotificationType]) -> Vec<NotificationDisplayItem> {
+pub fn group_notifications(
+    items: &[NotificationType],
+    my_pubkey: Option<&nostr::key::PublicKey>,
+) -> Vec<NotificationDisplayItem> {
     let mut output: Vec<NotificationDisplayItem> = Vec::with_capacity(items.len());
     // `(kind, target_event_id, epoch_day)` -> raw events (newest-first preserved)
     let mut multi_buckets: BTreeMap<(MultiSetKind, String, u64), Vec<NotificationType>> =
@@ -231,7 +234,7 @@ pub fn group_notifications(items: &[NotificationType]) -> Vec<NotificationDispla
                         }
                     }
                     NotificationType::Zap(ev) => {
-                        let sats = extract_zap_amount(ev).unwrap_or(0);
+                        let sats = extract_zap_amount(ev, my_pubkey).unwrap_or(0);
                         total_zap_sats = total_zap_sats.saturating_add(sats);
                         let (sender, _) = extract_zap_actor_and_private(ev);
                         // Keep anonymous zaps as distinct entries; deduplicate named senders.
@@ -278,7 +281,7 @@ pub fn group_notifications(items: &[NotificationType]) -> Vec<NotificationDispla
             let mut actors = Vec::with_capacity(chunk.len());
             for entry in chunk {
                 if let NotificationType::Zap(ev) = entry {
-                    let sats = extract_zap_amount(ev).unwrap_or(0);
+                    let sats = extract_zap_amount(ev, my_pubkey).unwrap_or(0);
                     total_zap_sats = total_zap_sats.saturating_add(sats);
                     let (sender, _) = extract_zap_actor_and_private(ev);
                     actors.push(ActorSummary {
@@ -347,7 +350,7 @@ mod tests {
             notifs.push(NotificationType::Reaction(ev));
         }
 
-        let grouped = group_notifications(&notifs);
+        let grouped = group_notifications(&notifs, None);
         assert_eq!(grouped.len(), 3);
         // Sorted newest-first: day2 (2 actors), day1 chunk 0 (30 actors), day1 chunk 1 (5 actors)
         match &grouped[0] {
@@ -375,12 +378,15 @@ mod tests {
         let pzap1 = signed_event(Kind::ZapReceipt, "", vec![], ts + 1);
         let pzap2 = signed_event(Kind::ZapReceipt, "", vec![], ts + 2);
 
-        let grouped = group_notifications(&[
-            NotificationType::Reply(reply),
-            NotificationType::Mention(mention),
-            NotificationType::Zap(pzap1),
-            NotificationType::Zap(pzap2),
-        ]);
+        let grouped = group_notifications(
+            &[
+                NotificationType::Reply(reply),
+                NotificationType::Mention(mention),
+                NotificationType::Zap(pzap1),
+                NotificationType::Zap(pzap2),
+            ],
+            None,
+        );
         assert_eq!(grouped.len(), 3);
         assert!(matches!(
             grouped[0],

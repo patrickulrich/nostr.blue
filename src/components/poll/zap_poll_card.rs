@@ -52,6 +52,7 @@ pub fn ZapPollCard(
     #[props(default = None)] replies_count: Option<usize>,
 ) -> Element {
     let nav = use_navigator();
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let author_pubkey = event.pubkey.to_hex();
     let author_metadata = use_author_metadata(author_pubkey.clone());
     let author_name = author_metadata
@@ -238,6 +239,9 @@ pub fn ZapPollCard(
     let author_name_for_modal = author_name.clone();
     let poll_min = parsed_poll.as_ref().and_then(|p| p.value_minimum);
     let poll_max = parsed_poll.as_ref().and_then(|p| p.value_maximum);
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
 
     rsx! {
         div {

@@ -4,17 +4,29 @@
 class VoiceRecorderManager {
     constructor() {
         this.recorders = new Map();
+        this.cancelledIds = new Set();
+        this.generations = new Map();
     }
 
     async startRecording(recorderId) {
+        let stream = null;
         try {
-            // Clean up any existing recorder with this ID
+            // Clean up any existing recorder with this ID first
             if (this.recorders.has(recorderId)) {
-                this.stopRecording(recorderId);
+                this.cleanup(recorderId);
             }
+            this.cancelledIds.delete(recorderId);
+            const gen = (this.generations.get(recorderId) || 0) + 1;
+            this.generations.set(recorderId, gen);
 
             // Request microphone access
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+            // If cleanup() or a newer startRecording() ran while getUserMedia was pending, release tracks immediately.
+            if (this.cancelledIds.has(recorderId) || this.generations.get(recorderId) !== gen) {
+                stream.getTracks().forEach(track => track.stop());
+                return { success: false, error: 'Recording cancelled' };
+            }
 
             // Try MIME types in order of preference
             const mimeTypes = [
@@ -37,15 +49,27 @@ class VoiceRecorderManager {
             const recorder = new MediaRecorder(stream, { mimeType: selectedMime });
             const chunks = [];
             const startTime = Date.now();
+            const entry = { recorder, stream, chunks, startTime, gen, cancelled: false };
 
             recorder.ondataavailable = (e) => {
-                if (e.data && e.data.size > 0) {
+                if (!entry.cancelled && e.data && e.data.size > 0) {
                     chunks.push(e.data);
                     console.log('[VoiceRecorder] Chunk recorded:', e.data.size, 'bytes, total chunks:', chunks.length);
                 }
             };
 
             recorder.onstop = async () => {
+                // Always stop microphone tracks first.
+                stream.getTracks().forEach(track => track.stop());
+
+                if (
+                    entry.cancelled
+                    || this.cancelledIds.has(recorderId)
+                    || this.generations.get(recorderId) !== gen
+                ) {
+                    return;
+                }
+
                 console.log('[VoiceRecorder] Recording stopped, total chunks:', chunks.length);
 
                 const duration = (Date.now() - startTime) / 1000;
@@ -58,6 +82,14 @@ class VoiceRecorderManager {
                 // Extract waveform
                 const waveform = await this.extractWaveform(blob);
 
+                if (
+                    entry.cancelled
+                    || this.cancelledIds.has(recorderId)
+                    || this.generations.get(recorderId) !== gen
+                ) {
+                    return;
+                }
+
                 // Store result
                 const result = {
                     bytes: bytes,
@@ -67,32 +99,41 @@ class VoiceRecorderManager {
                     success: true
                 };
 
-                this.recorders.set(recorderId, { result, stream, recorder: null });
-
-                // Stop all tracks
-                stream.getTracks().forEach(track => track.stop());
+                this.recorders.set(recorderId, { result, stream, recorder: null, gen, cancelled: false });
 
                 console.log('[VoiceRecorder] Recording ready:', duration.toFixed(2) + 's', 'size:', bytes.length, 'bytes');
             };
 
             recorder.onerror = (e) => {
                 console.error('[VoiceRecorder] Error:', e);
-                this.recorders.set(recorderId, {
-                    result: { success: false, error: e.message || 'Recording error' },
-                    stream,
-                    recorder: null
-                });
+                stream.getTracks().forEach(track => track.stop());
+                if (
+                    !entry.cancelled
+                    && !this.cancelledIds.has(recorderId)
+                    && this.generations.get(recorderId) === gen
+                ) {
+                    this.recorders.set(recorderId, {
+                        result: { success: false, error: e.message || 'Recording error' },
+                        stream,
+                        recorder: null,
+                        gen,
+                        cancelled: false
+                    });
+                }
             };
 
             // Start recording with 1 second timeslice
             recorder.start(1000);
 
-            this.recorders.set(recorderId, { recorder, stream, chunks, startTime });
+            this.recorders.set(recorderId, entry);
 
             console.log('[VoiceRecorder] Started recording with ID:', recorderId);
             return { success: true };
 
         } catch (error) {
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+            }
             console.error('[VoiceRecorder] Failed to start:', error);
             return { success: false, error: error.message };
         }
@@ -122,13 +163,15 @@ class VoiceRecorderManager {
     }
 
     cleanup(recorderId) {
+        this.cancelledIds.add(recorderId);
         const data = this.recorders.get(recorderId);
         if (data) {
+            data.cancelled = true;
             if (data.stream) {
                 data.stream.getTracks().forEach(track => track.stop());
             }
             if (data.recorder && data.recorder.state !== 'inactive') {
-                data.recorder.stop();
+                try { data.recorder.stop(); } catch (_) {}
             }
         }
         this.recorders.delete(recorderId);

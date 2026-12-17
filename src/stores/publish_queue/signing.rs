@@ -1,5 +1,6 @@
 use crate::stores::signer::SignerType;
-use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeEventAsync, FinalizeUnsignedEvent, UnsignedEvent};
+use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, UnsignedEvent};
+use nostr::key::PublicKey;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const STORAGE_KEY_POW_DIFFICULTY: &str = "nostr_blue_pow_difficulty";
@@ -114,9 +115,31 @@ async fn mine_unsigned_event(
 }
 
 pub async fn sign_event_builder(builder: EventBuilder) -> Result<Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pubkey = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| PublicKey::parse(&pk).ok());
+    sign_event_builder_for_session(builder, expected_pubkey, Some(session_gen)).await
+}
+
+/// Sign `builder` with the currently attached signer while asserting both the
+/// active session generation and expected signing pubkey across async awaits.
+///
+/// Calls `get_public_key()` at most once (avoiding double NIP-07/46/55 RPCs)
+/// and refuses to call `sign_event` if the account switched mid-flight.
+pub async fn sign_event_builder_for_session(
+    builder: EventBuilder,
+    expected_pubkey: Option<PublicKey>,
+    session_gen: Option<u64>,
+) -> Result<Event, String> {
+    if let Some(expected_gen) = session_gen
+        && !crate::stores::auth_store::session_current(expected_gen)
+    {
+        return Err("Session changed before signing event".to_string());
+    }
     let signer =
         crate::stores::signer::get_signer().ok_or_else(|| "No signer available".to_string())?;
-    sign_event_builder_with_signer(builder, signer).await
+    let difficulty = default_pow_difficulty();
+    sign_event_builder_inner(builder, signer, difficulty, expected_pubkey, session_gen).await
 }
 
 pub async fn sign_event_builder_with_signer(
@@ -134,40 +157,59 @@ pub async fn sign_event_builder_with_pow(
     signer: SignerType,
     requested_difficulty: u8,
 ) -> Result<Event, String> {
+    sign_event_builder_inner(builder, signer, requested_difficulty, None, None).await
+}
+
+async fn sign_event_builder_inner(
+    builder: EventBuilder,
+    signer: SignerType,
+    requested_difficulty: u8,
+    expected_pubkey: Option<PublicKey>,
+    session_gen: Option<u64>,
+) -> Result<Event, String> {
     let builder = crate::utils::nips::nip89::tag_event_builder(builder);
     let effective_pow = if requested_difficulty > 0 {
-        let probe_pk = nostr::key::PublicKey::from_slice(&[1u8; 32]).expect("valid probe key");
-        let kind = builder.clone().finalize_unsigned(probe_pk).kind;
-        nostrblue_protocol::nip13_policy::clamp_difficulty(requested_difficulty, kind)
+        nostrblue_protocol::nip13_policy::clamp_difficulty(requested_difficulty, builder.kind)
     } else {
         0
     };
 
-    if effective_pow > 0 {
-        let blue_signer = signer.as_nostr_signer();
-        let pubkey = blue_signer.get_public_key().await?;
-        let unsigned = builder.finalize_unsigned(pubkey);
-        let mined = mine_unsigned_event(unsigned, effective_pow).await?;
-        return blue_signer.sign_event(mined).await;
+    // Fast path for local keys when no PoW mining is requested.
+    if effective_pow == 0
+        && let SignerType::Keys(ref keys) = signer
+    {
+        if let Some(expected) = expected_pubkey
+            && keys.public_key() != expected
+        {
+            return Err("Active signer pubkey mismatch".to_string());
+        }
+        if let Some(expected_gen) = session_gen
+            && !crate::stores::auth_store::session_current(expected_gen)
+        {
+            return Err("Session changed before signing event".to_string());
+        }
+        return builder
+            .finalize(keys)
+            .map_err(|e| format!("Failed to sign event: {}", e));
     }
 
-    match signer {
-        SignerType::Keys(keys) => builder
-            .finalize(&keys)
-            .map_err(|e| format!("Failed to sign event: {}", e)),
-        #[cfg(target_family = "wasm")]
-        SignerType::BrowserExtension(browser_signer) => builder
-            .finalize_async(&*browser_signer)
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e)),
-        SignerType::NostrConnect(remote_signer) => builder
-            .finalize_async(&*remote_signer)
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e)),
-        #[cfg(feature = "mobile_platform")]
-        SignerType::AndroidSigner(android_signer) => builder
-            .finalize_async(&*android_signer)
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e)),
+    let blue_signer = signer.as_nostr_signer();
+    let pubkey = blue_signer.get_public_key().await?;
+    if let Some(expected) = expected_pubkey
+        && pubkey != expected
+    {
+        return Err("Active signer pubkey mismatch".to_string());
     }
+    let unsigned = builder.finalize_unsigned(pubkey);
+    let unsigned = if effective_pow > 0 {
+        mine_unsigned_event(unsigned, effective_pow).await?
+    } else {
+        unsigned
+    };
+    if let Some(expected_gen) = session_gen
+        && !crate::stores::auth_store::session_current(expected_gen)
+    {
+        return Err("Session changed before signing event".to_string());
+    }
+    blue_signer.sign_event(unsigned).await
 }

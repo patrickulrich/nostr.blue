@@ -1,9 +1,15 @@
 //! Provider-aware AI chat service client.
-use crate::platform::http::http_client;
+use crate::platform::http::{http_client, read_response_bytes_bounded};
 use crate::stores::ai_provider_store::{AiProviderConfig, AiProviderKind, ProviderAuth};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
+
+const AI_REQUEST_TIMEOUT_SECS: u64 = 120;
+const MAX_CHAT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -97,9 +103,15 @@ pub struct ToolFunction {
     pub parameters: serde_json::Value,
 }
 
+fn default_function_tool_type() -> String {
+    "function".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
+    #[serde(rename = "type", default = "default_function_tool_type")]
+    pub call_type: String,
     pub function: ToolCallFunction,
 }
 
@@ -187,6 +199,7 @@ struct AnthropicCapabilitySupport {
 fn convert_to_anthropic_request(request: &ChatCompletionRequest) -> AnthropicMessagesRequest {
     let mut system_prompt = None;
     let mut messages = Vec::new();
+    let mut last_was_tool_result = false;
 
     for msg in &request.messages {
         match msg.role {
@@ -196,6 +209,7 @@ fn convert_to_anthropic_request(request: &ChatCompletionRequest) -> AnthropicMes
             ChatRole::User => {
                 let content = convert_user_content(&msg.content, &msg.tool_call_id);
                 messages.push(AnthropicMessage::User { content });
+                last_was_tool_result = false;
             }
             ChatRole::Assistant => {
                 let content = convert_assistant_content(
@@ -203,16 +217,30 @@ fn convert_to_anthropic_request(request: &ChatCompletionRequest) -> AnthropicMes
                     &msg.tool_calls,
                 );
                 messages.push(AnthropicMessage::Assistant { content });
+                last_was_tool_result = false;
             }
             ChatRole::Tool => {
                 if let Some(tool_call_id) = &msg.tool_call_id {
                     let tool_result_content = extract_text_content(&msg.content);
-                    let content = serde_json::json!([{
+                    let block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": tool_call_id,
                         "content": tool_result_content
-                    }]);
-                    messages.push(AnthropicMessage::User { content });
+                    });
+                    // Anthropic rejects consecutive `user` turns; coalesce adjacent
+                    // tool results from a parallel tool-call round into one `user` message.
+                    if last_was_tool_result
+                        && let Some(AnthropicMessage::User {
+                            content: serde_json::Value::Array(blocks),
+                        }) = messages.last_mut()
+                    {
+                        blocks.push(block);
+                    } else {
+                        messages.push(AnthropicMessage::User {
+                            content: serde_json::Value::Array(vec![block]),
+                        });
+                        last_was_tool_result = true;
+                    }
                 }
             }
         }
@@ -332,9 +360,10 @@ fn parse_anthropic_response(response: AnthropicMessagesResponse) -> ChatCompleti
             } => {
                 tool_calls.push(ToolCall {
                     id: id.clone(),
+                    call_type: default_function_tool_type(),
                     function: ToolCallFunction {
                         name: name.clone(),
-                        arguments: serde_json::to_string(input).unwrap_or_default(),
+                        arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
                     },
                 });
             }
@@ -468,14 +497,18 @@ pub async fn send_chat_message(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Chat request failed ({}): {}", status, body));
     }
 
-    response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse chat response: {}", e))
+    let body = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "chat response").await?;
+    serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "Failed to parse chat response: {}. Body preview: {}",
+            e,
+            preview_body(&body)
+        )
+    })
 }
 
 async fn send_anthropic_chat_message(
@@ -490,14 +523,12 @@ async fn send_anthropic_chat_message(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Anthropic request failed ({}): {}", status, body));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Anthropic response: {}", e))?;
+    let body =
+        read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "Anthropic response").await?;
     let anthropic_resp: AnthropicMessagesResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse Anthropic response: {}. Body preview: {}",
@@ -517,17 +548,19 @@ async fn fetch_anthropic_models(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!(
             "Failed to fetch Anthropic models ({}): {}",
             status, body
         ));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Anthropic models response: {}", e))?;
+    let body = read_bounded_text(
+        response,
+        MAX_MODELS_RESPONSE_BYTES,
+        "Anthropic models response",
+    )
+    .await?;
     let parsed: AnthropicModelsResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse Anthropic models response: {}. Body preview: {}",
@@ -567,7 +600,7 @@ async fn fetch_models_from_endpoint(
     let response = send_provider_request(provider, Method::GET, &url, None).await?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         let prefix = if status == StatusCode::NOT_FOUND {
             "404"
         } else {
@@ -579,10 +612,8 @@ async fn fetch_models_from_endpoint(
         ));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read models response: {}", e))?;
+    let body =
+        read_bounded_text(response, MAX_MODELS_RESPONSE_BYTES, "models response").await?;
     let mut parsed: ModelsResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse models response: {}. Body preview: {}",
@@ -766,13 +797,12 @@ async fn parse_image_generation_response(
 ) -> Result<ImageGenerationResponse, String> {
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Image request failed ({}): {}", status, body));
     }
 
-    let value: Value = response
-        .json()
-        .await
+    let body = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "image response").await?;
+    let value: Value = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse image response: {}", e))?;
     let data = value
         .get("data")
@@ -865,14 +895,119 @@ fn looks_like_base64(value: &str) -> bool {
         })
 }
 
+/// Validate an AI provider base URL at both save time and send time.
+///
+/// Rejects embedded credentials, query/fragment components, link-local / cloud
+/// metadata endpoints (`169.254.0.0/16`, `fe80::/10`, `::ffff:169.254.x.x`),
+/// unspecified addresses (`0.0.0.0`, `::`), and cleartext `http://` targeting
+/// public hosts (while still allowing local/LAN development hosts such as
+/// `http://127.0.0.1:11434/v1` or `http://192.168.1.15:8080/v1`).
+pub fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
+    let parsed =
+        Url::parse(base_url).map_err(|_| "Base URL must be an absolute URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL must not include embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL must not include a query string or fragment".to_string());
+    }
+    if is_disallowed_provider_host(&parsed) {
+        return Err(
+            "Base URL must not target link-local, cloud metadata, or unspecified addresses"
+                .to_string(),
+        );
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
+        "http" => Err(
+            "Base URL must use https unless it targets localhost or a private development host"
+                .to_string(),
+        ),
+        _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
+    }
+}
+
+fn is_disallowed_provider_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_link_local() || addr.is_unspecified(),
+        Some(url::Host::Ipv6(addr)) => {
+            if let Some(v4) = addr.to_ipv4_mapped() {
+                v4.is_link_local() || v4.is_unspecified()
+            } else {
+                addr.is_unspecified() || (addr.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+            lower == "0.0.0.0"
+                || lower.starts_with("169.254.")
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+        }
+        None => true,
+    }
+}
+
+async fn read_bounded_text(
+    response: Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_bounded(response, max_bytes)
+        .await
+        .map_err(|e| format!("Failed to read {context}: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn read_error_body(response: Response) -> String {
+    match read_response_bytes_bounded(response, MAX_ERROR_BODY_BYTES).await {
+        Ok(bytes) => preview_body(&String::from_utf8_lossy(&bytes)),
+        Err(_) => "<response body omitted>".to_string(),
+    }
+}
+
+async fn send_with_ai_timeout(request: reqwest::RequestBuilder) -> Result<Response, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = request
+        .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
+        .send()
+        .await;
+
+    #[cfg(target_arch = "wasm32")]
+    let result = match crate::platform::future::with_timeout_ms(
+        request.send(),
+        (AI_REQUEST_TIMEOUT_SECS * 1000) as u32,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return Err(format!(
+                "AI provider request timed out after {AI_REQUEST_TIMEOUT_SECS}s"
+            ));
+        }
+    };
+
+    result.map_err(|e| {
+        if e.is_timeout() {
+            format!("AI provider request timed out after {AI_REQUEST_TIMEOUT_SECS}s")
+        } else {
+            format!("Failed to send request: {}", e.without_url())
+        }
+    })
+}
+
 async fn send_provider_request(
     provider: &AiProviderConfig,
     method: Method,
     url: &str,
     body: Option<Vec<u8>>,
 ) -> Result<Response, String> {
+    validate_provider_base_url(&provider.base_url)?;
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
 
+    let mut request = client.request(method, url);
     match &provider.auth {
         ProviderAuth::PpqManaged { api_key } => {
             let Some(api_key) = api_key
@@ -882,17 +1017,7 @@ async fn send_provider_request(
             else {
                 return Err("PPQ account is not set up yet".to_string());
             };
-            let mut request = client.request(method, url);
             request = request.header("Authorization", format!("Bearer {api_key}"));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
         }
         ProviderAuth::Routstr { api_key } => {
             let Some(api_key) = api_key
@@ -902,47 +1027,24 @@ async fn send_provider_request(
             else {
                 return Err("Routstr account is not set up yet".to_string());
             };
-            let mut request = client.request(method, url);
             request = request.header("Authorization", format!("Bearer {api_key}"));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
         }
         ProviderAuth::BearerToken(api_key) => {
-            let mut request = client.request(method, url);
             request = request.header("Authorization", format!("Bearer {}", api_key));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
         }
         ProviderAuth::XApiKey(api_key) => {
-            let mut request = client.request(method, url);
             request = request
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01");
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
         }
     }
+
+    if let Some(body_bytes) = body {
+        request = request
+            .header("Content-Type", "application/json")
+            .body(body_bytes);
+    }
+    send_with_ai_timeout(request).await
 }
 
 fn parse_total_cost(pricing: &Value) -> Option<f64> {
@@ -1312,6 +1414,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Some(vec![ToolCall {
                         id: "toolu_123".to_string(),
+                        call_type: "function".to_string(),
                         function: ToolCallFunction {
                             name: "get_weather".to_string(),
                             arguments: r#"{"location":"SF"}"#.to_string(),
@@ -1416,5 +1519,103 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "claude-sonnet-4-20250514");
         assert_eq!(models[0].kind, ChatModelKind::Chat);
+    }
+
+    #[test]
+    fn tool_call_serializes_function_type_and_defaults_on_deserialize() {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            call_type: default_function_tool_type(),
+            function: ToolCallFunction {
+                name: "get_profile".to_string(),
+                arguments: r#"{"pubkey":"abc"}"#.to_string(),
+            },
+        };
+        let serialized = serde_json::to_value(&call).unwrap();
+        assert_eq!(serialized["type"], "function");
+
+        let without_type: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "call_2",
+            "function": { "name": "ping", "arguments": "{}" }
+        }))
+        .unwrap();
+        assert_eq!(without_type.call_type, "function");
+    }
+
+    #[test]
+    fn anthropic_request_coalesces_consecutive_tool_results_into_single_user_turn() {
+        let request = ChatCompletionRequest {
+            model: "claude-sonnet-4-20250514".to_string(),
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: ChatMessageContent::Text("Check two things".to_string()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: ChatMessageContent::Text(String::new()),
+                    tool_call_id: None,
+                    tool_calls: Some(vec![
+                        ToolCall {
+                            id: "toolu_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: "a".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        },
+                        ToolCall {
+                            id: "toolu_2".to_string(),
+                            call_type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: "b".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        },
+                    ]),
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: ChatMessageContent::Text("res1".to_string()),
+                    tool_call_id: Some("toolu_1".to_string()),
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: ChatMessageContent::Text("res2".to_string()),
+                    tool_call_id: Some("toolu_2".to_string()),
+                    tool_calls: None,
+                },
+            ],
+            tools: None,
+        };
+
+        let anthropic_req = convert_to_anthropic_request(&request);
+        assert_eq!(anthropic_req.messages.len(), 3);
+        match &anthropic_req.messages[2] {
+            AnthropicMessage::User {
+                content: serde_json::Value::Array(blocks),
+            } => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0]["tool_use_id"], "toolu_1");
+                assert_eq!(blocks[1]["tool_use_id"], "toolu_2");
+            }
+            other => panic!("expected coalesced user tool_result array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_base_url_blocks_cloud_metadata_and_link_local() {
+        assert!(validate_provider_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_provider_base_url("https://169.254.169.254/v1").is_err());
+        assert!(validate_provider_base_url("http://[fe80::1]/v1").is_err());
+        assert!(validate_provider_base_url("http://[::ffff:169.254.169.254]/v1").is_err());
+        assert!(validate_provider_base_url("http://0.0.0.0:8000/v1").is_err());
+        assert!(validate_provider_base_url("http://metadata.google.internal/v1").is_err());
+        assert!(validate_provider_base_url("https://api.example.com/v1").is_ok());
+        assert!(validate_provider_base_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_provider_base_url("http://192.168.1.15:8080/v1").is_ok());
     }
 }

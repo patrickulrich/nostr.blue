@@ -1,15 +1,19 @@
 //! Shop Checkout - Checkout flow with payment
 use crate::routes::Route;
 use crate::services::lnurl;
-use crate::stores::nwc_store;
+use crate::stores::auth_store;
+use crate::stores::nwc_store::{self, NwcPayOutcome};
 use crate::stores::profiles;
 use crate::stores::shop_store::{
-    clear_cart, create_shop_order, fetch_shipping_options, get_cart_count, set_cart_item_shipping,
-    CART_ITEMS, CART_TOTAL_SATS, create_shop_order_with_proofs};
+    calculate_item_total_sats, clear_cart, create_shop_order_with_proofs, fetch_shipping_options,
+    get_cart_count, set_cart_item_shipping, CART_ITEMS, CART_TOTAL_SATS,
+};
 use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
 use crate::utils::nip99::{CartItem, ShippingOption};
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
 /// Checkout steps
 #[derive(Clone, Copy, PartialEq)]
 enum CheckoutStep {
@@ -18,12 +22,14 @@ enum CheckoutStep {
     Payment,
     Complete,
 }
+
 /// Payment method
 #[derive(Clone, Copy, PartialEq)]
 enum PaymentMethod {
     Lightning,
 }
-/// Per-merchant payment tracking for multi-merchant Lightning
+
+/// Per-merchant payment tracking for single- and multi-merchant Lightning checkout
 #[derive(Clone, PartialEq)]
 struct MerchantPayment {
     pubkey: String,
@@ -32,13 +38,73 @@ struct MerchantPayment {
     amount_sats: u64,
     items: Vec<CartItem>,
     invoice: Option<String>,
+    payment_hash: Option<String>,
     paid: bool,
     preimage: Option<String>,
 }
+
+/// Account-scoped persisted Lightning receipt so paid preimages are never lost
+/// if checkout is cancelled, order delivery fails, or the app restarts mid-checkout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PersistedShopReceipt {
+    merchant_pubkey: String,
+    merchant_name: String,
+    amount_sats: u64,
+    preimage: String,
+    paid_at: u64,
+}
+
+fn shop_receipts_storage_key() -> String {
+    let pk = auth_store::get_pubkey().unwrap_or_else(|| "anon".to_string());
+    format!("shop_payment_receipts/{pk}")
+}
+
+fn persist_merchant_receipt(payment: &MerchantPayment) {
+    let Some(preimage) = payment.preimage.as_ref().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let key = shop_receipts_storage_key();
+    let mut receipts: Vec<PersistedShopReceipt> =
+        crate::platform::storage::get(&key).unwrap_or_default();
+    let already_saved = receipts
+        .iter()
+        .any(|r| r.merchant_pubkey == payment.pubkey && r.preimage == *preimage);
+    if !already_saved {
+        receipts.push(PersistedShopReceipt {
+            merchant_pubkey: payment.pubkey.clone(),
+            merchant_name: payment.name.clone(),
+            amount_sats: payment.amount_sats,
+            preimage: preimage.clone(),
+            paid_at: crate::platform::timestamp::now_secs(),
+        });
+        if let Err(e) = crate::platform::storage::set(&key, &receipts) {
+            log::warn!("Failed to persist shop payment receipt: {}", e);
+        }
+    }
+}
+
+fn clear_persisted_receipts_for(payments: &[MerchantPayment]) {
+    let key = shop_receipts_storage_key();
+    let Ok(mut receipts) = crate::platform::storage::get::<Vec<PersistedShopReceipt>>(&key) else {
+        return;
+    };
+    receipts.retain(|r| {
+        !payments.iter().any(|p| {
+            p.pubkey == r.merchant_pubkey
+                && p.preimage.as_deref() == Some(r.preimage.as_str())
+        })
+    });
+    if receipts.is_empty() {
+        let _ = crate::platform::storage::delete(&key);
+    } else if let Err(e) = crate::platform::storage::set(&key, &receipts) {
+        log::warn!("Failed to update persisted shop payment receipts: {}", e);
+    }
+}
+
 /// One payment proof per merchant, keyed by merchant pubkey. A preimage is a
 /// payment secret: a multi-merchant checkout must hand each merchant only
 /// the proof of that merchant's own payment.
-fn proofs_by_merchant(payments: &[MerchantPayment]) -> std::collections::HashMap<String, String> {
+fn proofs_by_merchant(payments: &[MerchantPayment]) -> HashMap<String, String> {
     payments
         .iter()
         .filter_map(|p| {
@@ -49,36 +115,288 @@ fn proofs_by_merchant(payments: &[MerchantPayment]) -> std::collections::HashMap
         .collect()
 }
 
-/// Group cart items by merchant and calculate subtotals
-fn group_items_by_merchant(items: &[CartItem]) -> Vec<(String, Vec<CartItem>, u64)> {
-    let mut groups: HashMap<String, (Vec<CartItem>, u64)> = HashMap::new();
+/// Group cart items deterministically by merchant and calculate exact satoshi
+/// subtotals (including quantity, fiat/BTC conversion, and selected shipping).
+/// Fails closed if any price/shipping option cannot be converted to sats or if
+/// a merchant's total is zero.
+fn group_items_by_merchant(items: &[CartItem]) -> Result<Vec<(String, Vec<CartItem>, u64)>, String> {
+    let mut groups: BTreeMap<String, (Vec<CartItem>, u64)> = BTreeMap::new();
     for item in items {
-        let pubkey = item.product.pubkey.clone();
-        let item_sats = if item.product.price.currency.eq_ignore_ascii_case("sats") {
-            item.product.price.amount as u64 * item.quantity as u64
-        } else {
-            0
-        };
-        let entry = groups.entry(pubkey).or_insert_with(|| (Vec::new(), 0));
+        let item_sats = calculate_item_total_sats(item)?;
+        let entry = groups
+            .entry(item.product.pubkey.clone())
+            .or_insert_with(|| (Vec::new(), 0));
         entry.0.push(item.clone());
-        entry.1 += item_sats;
+        entry.1 = entry
+            .1
+            .checked_add(item_sats)
+            .ok_or_else(|| format!("Merchant subtotal overflow for {}", truncate_pubkey(&item.product.pubkey)))?;
     }
-    groups
-        .into_iter()
-        .map(|(pk, (items, total))| (pk, items, total))
-        .collect()
+    let mut result = Vec::with_capacity(groups.len());
+    for (pk, (merchant_items, total)) in groups {
+        if total == 0 {
+            return Err(format!(
+                "Invalid zero-sat total for merchant {}",
+                truncate_pubkey(&pk)
+            ));
+        }
+        result.push((pk, merchant_items, total));
+    }
+    Ok(result)
 }
+
 /// Check a merchant's invoice against the amount the buyer approved before
-/// it is paid over NWC or shown as a QR code. The invoice comes from the
-/// merchant's LNURL server, so its amount, network and expiry are theirs to
-/// get wrong — or to abuse.
-fn check_merchant_invoice(invoice: &str, amount_sats: u64) -> Result<(), String> {
-    crate::utils::bolt11::validate_invoice(
+/// it is paid over NWC or shown as a QR code. Returns the invoice's payment
+/// hash hex on success.
+fn check_merchant_invoice(invoice: &str, amount_sats: u64) -> Result<String, String> {
+    let parsed = crate::utils::bolt11::validate_invoice(
         invoice,
         crate::utils::bolt11::InvoiceExpectation::for_sats(amount_sats)?,
-    )
-    .map(|_| ())
+    )?;
+    Ok(parsed.payment_hash().to_string())
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_paid_shop_order(
+    mut merchant_payments: Signal<Vec<MerchantPayment>>,
+    mut lightning_invoice: Signal<Option<String>>,
+    mut show_invoice_qr: Signal<bool>,
+    mut payment_processing: Signal<bool>,
+    mut order_id: Signal<Option<String>>,
+    mut order_warning: Signal<Option<String>>,
+    mut pending_order_retry: Signal<bool>,
+    mut step: Signal<CheckoutStep>,
+    shipping_address: Signal<String>,
+) {
+    payment_processing.set(true);
+    let payments = merchant_payments.peek().clone();
+    let items: Vec<CartItem> = CART_ITEMS.read().clone();
+    let address = shipping_address.peek().clone();
+    let shipping = if address.trim().is_empty() {
+        None
+    } else {
+        Some(address)
+    };
+    let all_preimages: Vec<String> = payments
+        .iter()
+        .filter_map(|p| p.preimage.clone())
+        .collect();
+    let proof = all_preimages.join(",");
+    let merchant_proofs = proofs_by_merchant(&payments);
+
+    match create_shop_order_with_proofs(
+        items,
+        shipping,
+        None,
+        "lightning",
+        &proof,
+        merchant_proofs,
+    )
+    .await
+    {
+        Ok(id) => {
+            clear_persisted_receipts_for(&payments);
+            order_id.set(Some(id));
+            order_warning.set(None);
+            pending_order_retry.set(false);
+            clear_cart();
+            show_invoice_qr.set(false);
+            lightning_invoice.set(None);
+            merchant_payments.set(Vec::new());
+            step.set(CheckoutStep::Complete);
+        }
+        Err(e) => {
+            log::error!("Failed to create order after payment: {}", e);
+            // Preserve cart AND paid merchant preimages so the user can retry
+            // submitting the order without re-paying or losing proof of payment.
+            pending_order_retry.set(true);
+            show_invoice_qr.set(false);
+            lightning_invoice.set(None);
+            order_warning.set(Some(format!(
+                "All Lightning payments succeeded, but sending the order notification failed: {}. Your cart and payment proofs are preserved below — click \"Retry Sending Order\" or copy your preimages to contact the merchant directly.",
+                e
+            )));
+        }
+    }
+    payment_processing.set(false);
+}
+
+/// Iterative N-merchant payment runner (works uniformly for 1, 2, 3, ... N merchants).
+/// Skips already-paid merchants, validates every LNURL invoice before paying,
+/// uses verified NWC settlement (`pay_invoice_verified`) to prevent double payment,
+/// immediately persists each paid preimage, and falls back to manual QR only on
+/// definitive non-payment.
+#[allow(clippy::too_many_arguments)]
+async fn process_merchant_payments(
+    start_idx: usize,
+    mut merchant_payments: Signal<Vec<MerchantPayment>>,
+    mut current_merchant_idx: Signal<usize>,
+    mut lightning_invoice: Signal<Option<String>>,
+    mut show_invoice_qr: Signal<bool>,
+    mut payment_processing: Signal<bool>,
+    mut payment_error: Signal<Option<String>>,
+    order_id: Signal<Option<String>>,
+    order_warning: Signal<Option<String>>,
+    pending_order_retry: Signal<bool>,
+    step: Signal<CheckoutStep>,
+    shipping_address: Signal<String>,
+) {
+    payment_processing.set(true);
+    payment_error.set(None);
+
+    let total_merchants = merchant_payments.peek().len();
+    if total_merchants == 0 {
+        payment_error.set(Some("No merchants with Lightning addresses".to_string()));
+        payment_processing.set(false);
+        return;
+    }
+
+    for idx in start_idx..total_merchants {
+        let current = {
+            let guard = merchant_payments.peek();
+            match guard.get(idx) {
+                Some(p) => p.clone(),
+                None => break,
+            }
+        };
+        if current.paid {
+            continue;
+        }
+        current_merchant_idx.set(idx);
+
+        // Reuse an already-fetched invoice only if it still passes full BOLT11 validation
+        // (mainnet, unexpired with safety margin, exact sat amount).
+        let (invoice, payment_hash) = match current
+            .invoice
+            .as_deref()
+            .and_then(|inv| check_merchant_invoice(inv, current.amount_sats).ok().map(|h| (inv.to_string(), h)))
+        {
+            Some(valid) => valid,
+            None => {
+                log::info!(
+                    "Requesting invoice for merchant {}/{} ({}) for {} sats",
+                    idx + 1,
+                    total_merchants,
+                    current.name,
+                    current.amount_sats
+                );
+                let inv = match lnurl::get_invoice_from_lud16(
+                    &current.lud16,
+                    current.amount_sats,
+                    Some(&format!("Order: {}", current.name)),
+                )
+                .await
+                {
+                    Ok(inv) => inv,
+                    Err(e) => {
+                        payment_error.set(Some(format!(
+                            "Failed to get invoice from {}: {}",
+                            current.name, e
+                        )));
+                        show_invoice_qr.set(false);
+                        payment_processing.set(false);
+                        return;
+                    }
+                };
+                match check_merchant_invoice(&inv, current.amount_sats) {
+                    Ok(hash) => (inv, hash),
+                    Err(e) => {
+                        payment_error.set(Some(format!(
+                            "Refusing to pay invoice from {}: {}",
+                            current.name, e
+                        )));
+                        show_invoice_qr.set(false);
+                        payment_processing.set(false);
+                        return;
+                    }
+                }
+            }
+        };
+
+        {
+            let mut updated = merchant_payments.peek().clone();
+            if idx < updated.len() {
+                updated[idx].invoice = Some(invoice.clone());
+                updated[idx].payment_hash = Some(payment_hash.clone());
+                merchant_payments.set(updated);
+            }
+        }
+        lightning_invoice.set(Some(invoice.clone()));
+
+        if nwc_store::is_connected() {
+            match nwc_store::pay_invoice_verified(invoice.clone()).await {
+                NwcPayOutcome::Paid { preimage, .. } => {
+                    log::info!("Paid merchant {}/{} via NWC", idx + 1, total_merchants);
+                    let recorded_proof = preimage
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| format!("nwc_settled:{payment_hash}"));
+                    let mut updated = merchant_payments.peek().clone();
+                    if idx < updated.len() {
+                        updated[idx].paid = true;
+                        updated[idx].preimage = Some(recorded_proof);
+                        persist_merchant_receipt(&updated[idx]);
+                        merchant_payments.set(updated);
+                    }
+                    continue;
+                }
+                NwcPayOutcome::Ambiguous(msg) => {
+                    log::warn!(
+                        "Ambiguous NWC payment status for merchant {}/{} ({}): {}",
+                        idx + 1,
+                        total_merchants,
+                        current.name,
+                        msg
+                    );
+                    payment_error.set(Some(format!(
+                        "Payment status for {} could not be confirmed ({}). Check your Lightning wallet before retrying so you are not charged twice. Any earlier merchant receipts are preserved below.",
+                        current.name, msg
+                    )));
+                    show_invoice_qr.set(false);
+                    payment_processing.set(false);
+                    return;
+                }
+                NwcPayOutcome::Failed(msg) => {
+                    log::warn!(
+                        "NWC payment declined for merchant {}/{} ({}): {}; showing QR fallback",
+                        idx + 1,
+                        total_merchants,
+                        current.name,
+                        msg
+                    );
+                    show_invoice_qr.set(true);
+                    payment_processing.set(false);
+                    return;
+                }
+            }
+        } else {
+            show_invoice_qr.set(true);
+            payment_processing.set(false);
+            return;
+        }
+    }
+
+    let all_paid = {
+        let guard = merchant_payments.peek();
+        !guard.is_empty() && guard.iter().all(|p| p.paid)
+    };
+    if all_paid {
+        submit_paid_shop_order(
+            merchant_payments,
+            lightning_invoice,
+            show_invoice_qr,
+            payment_processing,
+            order_id,
+            order_warning,
+            pending_order_retry,
+            step,
+            shipping_address,
+        )
+        .await;
+    } else {
+        payment_processing.set(false);
+    }
+}
+
 /// Checkout page
 #[component]
 pub fn ShopCheckout() -> Element {
@@ -87,59 +405,73 @@ pub fn ShopCheckout() -> Element {
     let mut shipping_address = use_signal(String::new);
     let mut payment_processing = use_signal(|| false);
     let mut payment_error = use_signal(|| None::<String>);
-    let mut order_id = use_signal(|| None::<String>);
+    let mut pricing_error = use_signal(|| None::<String>);
+    let order_id = use_signal(|| None::<String>);
     let mut order_warning = use_signal(|| None::<String>);
+    let mut pending_order_retry = use_signal(|| false);
     let mut lightning_invoice = use_signal(|| None::<String>);
     let mut show_invoice_qr = use_signal(|| false);
-    let mut merchant_lud16 = use_signal(|| None::<String>);
     let mut all_merchants_have_lightning = use_signal(|| false);
     let mut merchants_without_lightning = use_signal(Vec::<String>::new);
     let mut merchant_payments = use_signal(Vec::<MerchantPayment>::new);
     let mut current_merchant_idx = use_signal(|| 0usize);
     let mut multi_merchant_mode = use_signal(|| false);
+    let mut profile_fetch_stamp = use_signal(|| 0u64);
+
     let cart_items = CART_ITEMS.read();
     let total_sats = *CART_TOTAL_SATS.read();
     let item_count = get_cart_count();
     let nwc_connected = nwc_store::is_connected();
-    let merchant_pubkeys: Vec<String> = {
-        let mut pks: Vec<String> = cart_items
-            .iter()
-            .map(|i| i.product.pubkey.clone())
-            .collect();
-        pks.sort();
-        pks.dedup();
-        pks
-    };
-    let pks_for_effect = merchant_pubkeys.clone();
-    let cart_items_for_effect: Vec<CartItem> = cart_items.clone();
+
+    // Reactively recompute merchant subtotals whenever CART_ITEMS changes
+    // (including when shipping options are selected in ShippingStep), while
+    // never wiping merchant_payments once any merchant has already been paid.
     use_effect(move || {
-        let pks = pks_for_effect.clone();
-        let items = cart_items_for_effect.clone();
-        if pks.is_empty() {
+        let items: Vec<CartItem> = CART_ITEMS.read().clone();
+        if merchant_payments.peek().iter().any(|p| p.paid) {
             return;
         }
-        let grouped = group_items_by_merchant(&items);
+        if items.is_empty() {
+            pricing_error.set(None);
+            all_merchants_have_lightning.set(false);
+            merchants_without_lightning.set(Vec::new());
+            merchant_payments.set(Vec::new());
+            multi_merchant_mode.set(false);
+            return;
+        }
+        let grouped = match group_items_by_merchant(&items) {
+            Ok(g) => {
+                pricing_error.set(None);
+                g
+            }
+            Err(err) => {
+                pricing_error.set(Some(err));
+                all_merchants_have_lightning.set(false);
+                merchant_payments.set(Vec::new());
+                multi_merchant_mode.set(false);
+                return;
+            }
+        };
         let is_multi = grouped.len() > 1;
+        let next_stamp = profile_fetch_stamp.peek().wrapping_add(1);
+        profile_fetch_stamp.set(next_stamp);
         spawn(async move {
             let mut all_have_lud16 = true;
             let mut missing_lightning: Vec<String> = Vec::new();
-            let mut first_lud16: Option<String> = None;
             let mut payments: Vec<MerchantPayment> = Vec::new();
             for (pk, merchant_items, amount) in grouped {
                 let profile_result = profiles::fetch_profile(pk.clone()).await;
                 if let Ok(profile) = profile_result {
                     let name = profile.name.clone().unwrap_or_else(|| truncate_pubkey(&pk));
                     if let Some(ref lud16) = profile.lud16 {
-                        if first_lud16.is_none() {
-                            first_lud16 = Some(lud16.clone());
-                        }
                         payments.push(MerchantPayment {
                             pubkey: pk.clone(),
-                            name: name.clone(),
+                            name,
                             lud16: lud16.clone(),
                             amount_sats: amount,
                             items: merchant_items,
                             invoice: None,
+                            payment_hash: None,
                             paid: false,
                             preimage: None,
                         });
@@ -152,19 +484,24 @@ pub fn ShopCheckout() -> Element {
                     missing_lightning.push(truncate_pubkey(&pk));
                 }
             }
-            all_merchants_have_lightning.set(all_have_lud16);
+            if *profile_fetch_stamp.peek() != next_stamp {
+                return;
+            }
+            if merchant_payments.peek().iter().any(|p| p.paid) {
+                return;
+            }
+            all_merchants_have_lightning.set(all_have_lud16 && !payments.is_empty());
             merchants_without_lightning.set(missing_lightning);
             merchant_payments.set(payments);
             multi_merchant_mode.set(is_multi);
-            if let Some(lud16) = first_lud16 {
-                merchant_lud16.set(Some(lud16));
-            }
         });
     });
+
     let has_physical_items = cart_items
         .iter()
         .any(|item| item.product.requires_shipping());
     let total_formatted = format_sats_with_separator(total_sats);
+
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -254,13 +591,15 @@ pub fn ShopCheckout() -> Element {
                                             }
                                             div { class: "text-right",
                                                 {
-                                                    let item_price = if item.product.price.currency.eq_ignore_ascii_case("sats") {
-                                                        item.product.price.amount as u64 * item.quantity as u64
-                                                    } else {
-                                                        0
-                                                    };
-                                                    rsx! {
-                                                        p { class: "font-medium text-amber-500", "⚡{format_sats_with_separator(item_price)}" }
+                                                    match calculate_item_total_sats(item) {
+                                                        Ok(item_sats) => rsx! {
+                                                            p { class: "font-medium text-amber-500", "⚡{format_sats_with_separator(item_sats)}" }
+                                                        },
+                                                        Err(_) => rsx! {
+                                                            p { class: "text-sm text-destructive",
+                                                                "{item.product.price.display()} (rate unavailable)"
+                                                            }
+                                                        },
                                                     }
                                                 }
                                             }
@@ -303,7 +642,7 @@ pub fn ShopCheckout() -> Element {
                                 h2 { class: "text-lg font-semibold", "Select Payment Method" }
                                 div { class: "space-y-3",
                                     {
-                                        let lightning_available = *all_merchants_have_lightning.read();
+                                        let lightning_available = *all_merchants_have_lightning.read() && pricing_error.read().is_none();
                                         let merchants_missing = merchants_without_lightning.read().clone();
                                         let is_selected = *payment_method.read() == PaymentMethod::Lightning;
                                         rsx! {
@@ -375,7 +714,13 @@ pub fn ShopCheckout() -> Element {
                                                         div {
                                                             key: "{payment.pubkey}",
                                                             class: "flex justify-between text-sm",
-                                                            span { class: "text-muted-foreground", "{payment.name}" }
+                                                            span { class: "text-muted-foreground",
+                                                                if payment.paid {
+                                                                    "✓ {payment.name}"
+                                                                } else {
+                                                                    "{payment.name}"
+                                                                }
+                                                            }
                                                             span { class: "text-amber-500", "⚡{format_sats_with_separator(payment.amount_sats)}" }
                                                         }
                                                     }
@@ -386,9 +731,19 @@ pub fn ShopCheckout() -> Element {
                                         rsx! {}
                                     }
                                 }
-                                if let Some(err) = payment_error.read().as_ref() {
-                                    div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4",
+                                if let Some(err) = pricing_error.read().as_ref() {
+                                    div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 text-sm",
                                         "{err}"
+                                    }
+                                }
+                                if let Some(err) = payment_error.read().as_ref() {
+                                    div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 text-sm",
+                                        "{err}"
+                                    }
+                                }
+                                if let Some(warn) = order_warning.read().as_ref() {
+                                    div { class: "bg-amber-500/10 border border-amber-500/50 text-amber-600 dark:text-amber-400 rounded-lg p-4 text-sm",
+                                        "{warn}"
                                     }
                                 }
                                 if *show_invoice_qr.read() {
@@ -407,143 +762,67 @@ pub fn ShopCheckout() -> Element {
                                                         if idx < updated.len() {
                                                             updated[idx].paid = true;
                                                             updated[idx].preimage = Some(preimage);
+                                                            persist_merchant_receipt(&updated[idx]);
                                                             merchant_payments.set(updated.clone());
                                                         }
-                                                        let all_paid = updated.iter().all(|p| p.paid);
-                                                        if all_paid {
-                                                            let items: Vec<_> = CART_ITEMS.read().clone();
-                                                            let address = shipping_address.read().clone();
-                                                            let shipping = if address.is_empty() { None } else { Some(address.clone()) };
-                                                            let all_preimages: Vec<String> = updated
-                                                                .iter()
-                                                                .filter_map(|p| p.preimage.clone())
-                                                                .collect();
-                                                            let proof = all_preimages.join(",");
-                                                            let merchant_proofs = proofs_by_merchant(&updated);
-                                                            spawn(async move {
-                                                                match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs).await
-                                                                {
-                                                                    Ok(id) => {
-                                                                        order_id.set(Some(id));
-                                                                        clear_cart();
-                                                                        show_invoice_qr.set(false);
-                                                                        lightning_invoice.set(None);
-                                                                        merchant_payments.set(Vec::new());
-                                                                        step.set(CheckoutStep::Complete);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        log::error!("Failed to create order: {}", e);
-                                                                        let id = crate::utils::format::generate_unique_id();
-                                                                        order_id.set(Some(id));
-                                                                        order_warning
-                                                                            .set(
-                                                                                Some(
-                                                                                    format!(
-                                                                                        "All payments confirmed but order notification failed: {}",
-                                                                                        e,
-                                                                                    ),
-                                                                                ),
-                                                                            );
-                                                                        clear_cart();
-                                                                        show_invoice_qr.set(false);
-                                                                        step.set(CheckoutStep::Complete);
-                                                                    }
-                                                                }
-                                                                payment_processing.set(false);
-                                                            });
-                                                        } else {
-                                                            let next_idx = idx + 1;
-                                                            if next_idx < updated.len() {
-                                                                current_merchant_idx.set(next_idx);
-                                                                let next = updated[next_idx].clone();
-                                                                spawn(async move {
-                                                                    match lnurl::get_invoice_from_lud16(
-                                                                            &next.lud16,
-                                                                            next.amount_sats,
-                                                                            Some(&format!("Order: {}", next.name)),
-                                                                        )
-                                                                        .await
-                                                                    {
-                                                                        Ok(invoice) => {
-                                                                            if let Err(e) = check_merchant_invoice(&invoice, next.amount_sats) {
-                                                                                payment_error.set(Some(format!(
-                                                                                    "Refusing to pay invoice from {}: {}",
-                                                                                    next.name, e
-                                                                                )));
-                                                                                show_invoice_qr.set(false);
-                                                                                payment_processing.set(false);
-                                                                                return;
-                                                                            }
-                                                                            let mut upd = merchant_payments.read().clone();
-                                                                            upd[next_idx].invoice = Some(invoice.clone());
-                                                                            merchant_payments.set(upd);
-                                                                            lightning_invoice.set(Some(invoice));
-                                                                        }
-                                                                        Err(e) => {
-                                                                            payment_error
-                                                                                .set(
-                                                                                    Some(
-                                                                                        format!("Failed to get invoice from {}: {}", next.name, e),
-                                                                                    ),
-                                                                                );
-                                                                            show_invoice_qr.set(false);
-                                                                            payment_processing.set(false);
-                                                                        }
-                                                                    }
-                                                                });
-                                                            }
-                                                        }
+                                                        show_invoice_qr.set(false);
+                                                        lightning_invoice.set(None);
+                                                        spawn(process_merchant_payments(
+                                                            idx + 1,
+                                                            merchant_payments,
+                                                            current_merchant_idx,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            payment_processing,
+                                                            payment_error,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
                                                     },
                                                     on_cancel: move |_| {
                                                         show_invoice_qr.set(false);
                                                         lightning_invoice.set(None);
-                                                        merchant_payments.set(Vec::new());
-                                                        current_merchant_idx.set(0);
                                                         payment_processing.set(false);
+                                                        // Never wipe paid merchant proofs on cancel!
+                                                        if !merchant_payments.peek().iter().any(|p| p.paid) {
+                                                            current_merchant_idx.set(0);
+                                                        }
                                                     },
                                                 }
                                             }
                                         } else if let Some(invoice) = lightning_invoice.read().as_ref() {
+                                            let amount_for_qr = payments
+                                                .first()
+                                                .map(|p| p.amount_sats)
+                                                .unwrap_or(total_sats);
                                             rsx! {
                                                 LightningInvoiceDisplay {
                                                     invoice: invoice.clone(),
-                                                    amount_sats: total_sats,
+                                                    amount_sats: amount_for_qr,
                                                     on_paid: move |preimage: String| {
-                                                        let items: Vec<_> = CART_ITEMS.read().clone();
-                                                        let address = shipping_address.read().clone();
-                                                        let shipping = if address.is_empty() { None } else { Some(address.clone()) };
-                                                        spawn(async move {
-                                                            match create_shop_order(items, shipping, None, "lightning", &preimage).await
-                                                            {
-                                                                Ok(id) => {
-                                                                    order_id.set(Some(id));
-                                                                    clear_cart();
-                                                                    show_invoice_qr.set(false);
-                                                                    lightning_invoice.set(None);
-                                                                    step.set(CheckoutStep::Complete);
-                                                                }
-                                                                Err(e) => {
-                                                                    log::error!("Failed to create order: {}", e);
-                                                                    let id = crate::utils::format::generate_unique_id();
-                                                                    order_id.set(Some(id));
-                                                                    order_warning
-                                                                        .set(
-                                                                            Some(
-                                                                                format!(
-                                                                                    "Payment confirmed but order notification failed: {}. \
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        Please contact merchant directly with your Order ID.",
-                                                                                    e,
-                                                                                ),
-                                                                            ),
-                                                                        );
-                                                                    clear_cart();
-                                                                    show_invoice_qr.set(false);
-                                                                    lightning_invoice.set(None);
-                                                                    step.set(CheckoutStep::Complete);
-                                                                }
-                                                            }
-                                                            payment_processing.set(false);
-                                                        });
+                                                        let mut updated = merchant_payments.read().clone();
+                                                        if let Some(first) = updated.first_mut() {
+                                                            first.paid = true;
+                                                            first.preimage = Some(preimage);
+                                                            persist_merchant_receipt(first);
+                                                            merchant_payments.set(updated);
+                                                        }
+                                                        show_invoice_qr.set(false);
+                                                        lightning_invoice.set(None);
+                                                        spawn(submit_paid_shop_order(
+                                                            merchant_payments,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            payment_processing,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
                                                     },
                                                     on_cancel: move |_| {
                                                         show_invoice_qr.set(false);
@@ -559,336 +838,103 @@ pub fn ShopCheckout() -> Element {
                                 }
                                 if !*show_invoice_qr.read() {
                                     {
-                                        let method = *payment_method.read();
-                                        let lightning_ready = *all_merchants_have_lightning.read();
-                                        let can_pay_lightning = method == PaymentMethod::Lightning && lightning_ready;
-                                        let can_pay = can_pay_lightning;
+                                        let payments = merchant_payments.read().clone();
+                                        let any_paid = payments.iter().any(|p| p.paid);
+                                        let all_paid = !payments.is_empty() && payments.iter().all(|p| p.paid);
                                         let processing = *payment_processing.read();
-                                        rsx! {
-                                            button {
-                                                class: "w-full py-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
-                                                disabled: !can_pay || processing,
-                                                onclick: move |_| {
-                                                    payment_processing.set(true);
-                                                    payment_error.set(None);
-                                                    let method = *payment_method.read();
-                                                    let total = total_sats;
-                                                    let address = shipping_address.read().clone();
-                                                    let items: Vec<_> = CART_ITEMS.read().clone();
-                                                    let lud16 = merchant_lud16.read().clone();
-                                                    spawn(async move {
-                                                        match method {
-                                                            PaymentMethod::Lightning => {
-                                                                let payments = merchant_payments.read().clone();
-                                                                let is_multi = *multi_merchant_mode.read();
-                                                                if payments.is_empty() {
-                                                                    payment_error
-                                                                        .set(
-                                                                            Some("No merchants with Lightning addresses".to_string()),
-                                                                        );
-                                                                    payment_processing.set(false);
-                                                                    return;
-                                                                }
-                                                                if is_multi {
-                                                                    log::info!(
-                                                                        "Multi-merchant mode: {} merchants to pay", payments.len()
-                                                                    );
-                                                                    current_merchant_idx.set(0);
-                                                                    let first = &payments[0];
-                                                                    log::info!(
-                                                                        "Getting invoice from {} for {} sats", first.name, first
-                                                                        .amount_sats
-                                                                    );
-                                                                    match lnurl::get_invoice_from_lud16(
-                                                                            &first.lud16,
-                                                                            first.amount_sats,
-                                                                            Some(&format!("Order: {}", first.name)),
-                                                                        )
-                                                                        .await
-                                                                    {
-                                                                        Ok(invoice) => {
-                                                                            if let Err(e) = check_merchant_invoice(&invoice, first.amount_sats) {
-                                                                                payment_error.set(Some(format!(
-                                                                                    "Refusing to pay invoice from {}: {}",
-                                                                                    first.name, e
-                                                                                )));
-                                                                                payment_processing.set(false);
-                                                                                return;
-                                                                            }
-                                                                            let mut updated = payments.clone();
-                                                                            updated[0].invoice = Some(invoice.clone());
-                                                                            merchant_payments.set(updated);
-                                                                            if nwc_store::is_connected() {
-                                                                                match nwc_store::pay_invoice(invoice.clone()).await {
-                                                                                    Ok(response) => {
-                                                                                        log::info!("Paid merchant 1/{}", payments.len());
-                                                                                        let mut updated = merchant_payments.read().clone();
-                                                                                        updated[0].paid = true;
-                                                                                        updated[0].preimage = Some(response.preimage);
-                                                                                        merchant_payments.set(updated.clone());
-                                                                                        if payments.len() > 1 {
-                                                                                            current_merchant_idx.set(1);
-                                                                                            let next = updated[1].clone();
-                                                                                            spawn(async move {
-                                                                                                match lnurl::get_invoice_from_lud16(
-                                                                                                        &next.lud16,
-                                                                                                        next.amount_sats,
-                                                                                                        Some(&format!("Order: {}", next.name)),
-                                                                                                    )
-                                                                                                    .await
-                                                                                                {
-                                                                                                    Ok(invoice) => {
-                                                                                                        if let Err(e) = check_merchant_invoice(&invoice, next.amount_sats) {
-                                                                                                            payment_error.set(Some(format!(
-                                                                                                                "Refusing to pay invoice from {}: {}",
-                                                                                                                next.name, e
-                                                                                                            )));
-                                                                                                            show_invoice_qr.set(false);
-                                                                                                            payment_processing.set(false);
-                                                                                                            return;
-                                                                                                        }
-                                                                                                        let mut upd = merchant_payments.read().clone();
-                                                                                                        upd[1].invoice = Some(invoice.clone());
-                                                                                                        merchant_payments.set(upd);
-                                                                                                        lightning_invoice.set(Some(invoice.clone()));
-                                                                                                        if nwc_store::is_connected() {
-                                                                                                            match nwc_store::pay_invoice(invoice).await {
-                                                                                                                Ok(resp) => {
-                                                                                                                    log::info!("Paid merchant 2/{} via NWC", payments.len());
-                                                                                                                    let mut upd = merchant_payments.read().clone();
-                                                                                                                    upd[1].paid = true;
-                                                                                                                    upd[1].preimage = Some(resp.preimage.clone());
-                                                                                                                    merchant_payments.set(upd.clone());
-                                                                                                                    let all_paid = upd.iter().all(|p| p.paid);
-                                                                                                                    if all_paid {
-                                                                                                                        let items: Vec<_> = CART_ITEMS.read().clone();
-                                                                                                                        let address = shipping_address.read().clone();
-                                                                                                                        let shipping = if address.is_empty() {
-                                                                                                                            None
-                                                                                                                        } else {
-                                                                                                                            Some(address.clone())
-                                                                                                                        };
-                                                                                                                        let all_preimages: Vec<String> = upd
-                                                                                                                            .iter()
-                                                                                                                            .filter_map(|p| p.preimage.clone())
-                                                                                                                            .collect();
-                                                                                                                        let proof = all_preimages.join(",");
-                                                                                                                        let merchant_proofs = proofs_by_merchant(&upd);
-                                                                                                                        match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs)
-                                                                                                                            .await
-                                                                                                                        {
-                                                                                                                            Ok(id) => {
-                                                                                                                                order_id.set(Some(id));
-                                                                                                                                clear_cart();
-                                                                                                                                show_invoice_qr.set(false);
-                                                                                                                                lightning_invoice.set(None);
-                                                                                                                                merchant_payments.set(Vec::new());
-                                                                                                                                step.set(CheckoutStep::Complete);
-                                                                                                                            }
-                                                                                                                            Err(e) => {
-                                                                                                                                log::error!("Failed to create order: {}", e);
-                                                                                                                                let id = crate::utils::format::generate_unique_id();
-                                                                                                                                order_id.set(Some(id));
-                                                                                                                                order_warning
-                                                                                                                                    .set(
-                                                                                                                                        Some(
-                                                                                                                                            format!(
-                                                                                                                                                "All payments confirmed but order notification failed: {}",
-                                                                                                                                                e,
-                                                                                                                                            ),
-                                                                                                                                        ),
-                                                                                                                                    );
-                                                                                                                                clear_cart();
-                                                                                                                                show_invoice_qr.set(false);
-                                                                                                                                step.set(CheckoutStep::Complete);
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                        payment_processing.set(false);
-                                                                                                                    } else {
-                                                                                                                        current_merchant_idx.set(2);
-                                                                                                                        show_invoice_qr.set(true);
-                                                                                                                    }
-                                                                                                                }
-                                                                                                                Err(e) => {
-                                                                                                                    log::warn!(
-                                                                                                                        "NWC auto-pay failed for merchant 2: {}, showing QR", e
-                                                                                                                    );
-                                                                                                                    show_invoice_qr.set(true);
-                                                                                                                }
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            show_invoice_qr.set(true);
-                                                                                                        }
-                                                                                                    }
-                                                                                                    Err(e) => {
-                                                                                                        payment_error
-                                                                                                            .set(
-                                                                                                                Some(
-                                                                                                                    format!("Failed to get invoice from {}: {}", next.name, e),
-                                                                                                                ),
-                                                                                                            );
-                                                                                                        show_invoice_qr.set(false);
-                                                                                                        payment_processing.set(false);
-                                                                                                    }
-                                                                                                }
-                                                                                            });
-                                                                                        } else {
-                                                                                            let all_preimages: Vec<String> = merchant_payments
-                                                                                                .read()
-                                                                                                .iter()
-                                                                                                .filter_map(|p| p.preimage.clone())
-                                                                                                .collect();
-                                                                                            let proof = all_preimages.join(",");
-                                                                                            let merchant_proofs = proofs_by_merchant(&merchant_payments.read());
-                                                                                            let shipping = if address.is_empty() {
-                                                                                                None
-                                                                                            } else {
-                                                                                                Some(address.clone())
-                                                                                            };
-                                                                                            match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs)
-                                                                                                .await
-                                                                                            {
-                                                                                                Ok(id) => {
-                                                                                                    order_id.set(Some(id));
-                                                                                                    clear_cart();
-                                                                                                    step.set(CheckoutStep::Complete);
-                                                                                                }
-                                                                                                Err(e) => {
-                                                                                                    log::error!("Failed to create order: {}", e);
-                                                                                                    let id = crate::utils::format::generate_unique_id();
-                                                                                                    order_id.set(Some(id));
-                                                                                                    order_warning
-                                                                                                        .set(
-                                                                                                            Some(
-                                                                                                                format!(
-                                                                                                                    "Payment confirmed but order notification failed: {}",
-                                                                                                                    e,
-                                                                                                                ),
-                                                                                                            ),
-                                                                                                        );
-                                                                                                    clear_cart();
-                                                                                                    step.set(CheckoutStep::Complete);
-                                                                                                }
-                                                                                            }
-                                                                                            payment_processing.set(false);
-                                                                                        }
-                                                                                    }
-                                                                                    Err(e) => {
-                                                                                        log::warn!("NWC auto-pay failed: {}, showing QR", e);
-                                                                                        lightning_invoice.set(Some(invoice));
-                                                                                        show_invoice_qr.set(true);
-                                                                                    }
-                                                                                }
-                                                                            } else {
-                                                                                lightning_invoice.set(Some(invoice));
-                                                                                show_invoice_qr.set(true);
-                                                                            }
-                                                                        }
-                                                                        Err(e) => {
-                                                                            payment_error
-                                                                                .set(
-                                                                                    Some(
-                                                                                        format!("Failed to get invoice from {}: {}", first.name, e),
-                                                                                    ),
-                                                                                );
-                                                                            payment_processing.set(false);
-                                                                        }
-                                                                    }
-                                                                } else {
-                                                                    let Some(lud16_addr) = lud16 else {
-                                                                        payment_error
-                                                                            .set(Some("Merchant has no Lightning address".to_string()));
-                                                                        payment_processing.set(false);
-                                                                        return;
-                                                                    };
-                                                                    log::info!("Requesting invoice from {}", lud16_addr);
-                                                                    match lnurl::get_invoice_from_lud16(
-                                                                            &lud16_addr,
-                                                                            total,
-                                                                            Some("Shop order"),
-                                                                        )
-                                                                        .await
-                                                                    {
-                                                                        Ok(invoice) => {
-                                                                            if let Err(e) = check_merchant_invoice(&invoice, total) {
-                                                                                payment_error.set(Some(format!(
-                                                                                    "Refusing to pay invoice: {}", e
-                                                                                )));
-                                                                                payment_processing.set(false);
-                                                                                return;
-                                                                            }
-                                                                            log::info!("Got invoice: {}", invoice);
-                                                                            if nwc_store::is_connected() {
-                                                                                log::info!("NWC connected, attempting auto-pay...");
-                                                                                match nwc_store::pay_invoice(invoice.clone()).await {
-                                                                                    Ok(response) => {
-                                                                                        log::info!("Payment successful!");
-                                                                                        let preimage = response.preimage;
-                                                                                        let shipping = if address.is_empty() {
-                                                                                            None
-                                                                                        } else {
-                                                                                            Some(address.clone())
-                                                                                        };
-                                                                                        match create_shop_order(
-                                                                                                items,
-                                                                                                shipping,
-                                                                                                None,
-                                                                                                "lightning",
-                                                                                                &preimage,
-                                                                                            )
-                                                                                            .await
-                                                                                        {
-                                                                                            Ok(id) => {
-                                                                                                order_id.set(Some(id));
-                                                                                                clear_cart();
-                                                                                                step.set(CheckoutStep::Complete);
-                                                                                            }
-                                                                                            Err(e) => {
-                                                                                                log::error!("Failed to create order: {}", e);
-                                                                                                let id = crate::utils::format::generate_unique_id();
-                                                                                                order_id.set(Some(id));
-                                                                                                order_warning
-                                                                                                    .set(
-                                                                                                        Some(
-                                                                                                            format!(
-                                                                                                                "Payment confirmed but order notification failed: {}. \
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            Please contact merchant directly with your Order ID.",
-                                                                                                                e,
-                                                                                                            ),
-                                                                                                        ),
-                                                                                                    );
-                                                                                                clear_cart();
-                                                                                                step.set(CheckoutStep::Complete);
-                                                                                            }
-                                                                                        }
-                                                                                        payment_processing.set(false);
-                                                                                    }
-                                                                                    Err(e) => {
-                                                                                        log::warn!("NWC auto-pay failed: {}, showing QR", e);
-                                                                                        lightning_invoice.set(Some(invoice));
-                                                                                        show_invoice_qr.set(true);
-                                                                                    }
-                                                                                }
-                                                                            } else {
-                                                                                lightning_invoice.set(Some(invoice));
-                                                                                show_invoice_qr.set(true);
-                                                                            }
-                                                                        }
-                                                                        Err(e) => {
-                                                                            payment_error
-                                                                                .set(Some(format!("Failed to get invoice: {}", e)));
-                                                                            payment_processing.set(false);
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    });
-                                                },
-                                                if processing {
-                                                    "Processing..."
-                                                } else {
-                                                    "Pay ⚡{total_formatted} sats"
+                                        let retry_mode = *pending_order_retry.read() || all_paid;
+                                        if any_paid {
+                                            let next_unpaid_idx = payments.iter().position(|p| !p.paid).unwrap_or(0);
+                                            rsx! {
+                                                PaidReceiptsCard {
+                                                    payments: payments.clone(),
+                                                    all_paid: retry_mode,
+                                                    processing,
+                                                    on_retry_order: move |_| {
+                                                        payment_error.set(None);
+                                                        spawn(submit_paid_shop_order(
+                                                            merchant_payments,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            payment_processing,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
+                                                    },
+                                                    on_resume_payments: move |_| {
+                                                        payment_error.set(None);
+                                                        spawn(process_merchant_payments(
+                                                            next_unpaid_idx,
+                                                            merchant_payments,
+                                                            current_merchant_idx,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            payment_processing,
+                                                            payment_error,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
+                                                    },
+                                                    on_dismiss: move |_| {
+                                                        let current_payments = merchant_payments.peek().clone();
+                                                        clear_persisted_receipts_for(&current_payments);
+                                                        clear_cart();
+                                                        merchant_payments.set(Vec::new());
+                                                        pending_order_retry.set(false);
+                                                        order_warning.set(None);
+                                                        payment_error.set(None);
+                                                        current_merchant_idx.set(0);
+                                                    },
+                                                }
+                                            }
+                                        } else {
+                                            let method = *payment_method.read();
+                                            let lightning_ready = *all_merchants_have_lightning.read()
+                                                && pricing_error.read().is_none()
+                                                && !payments.is_empty();
+                                            let can_pay = method == PaymentMethod::Lightning && lightning_ready;
+                                            let checkout_total: u64 = payments
+                                                .iter()
+                                                .map(|p| p.amount_sats)
+                                                .sum();
+                                            let display_total = if checkout_total > 0 {
+                                                format_sats_with_separator(checkout_total)
+                                            } else {
+                                                total_formatted.clone()
+                                            };
+                                            rsx! {
+                                                button {
+                                                    class: "w-full py-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
+                                                    disabled: !can_pay || processing,
+                                                    onclick: move |_| {
+                                                        payment_error.set(None);
+                                                        order_warning.set(None);
+                                                        spawn(process_merchant_payments(
+                                                            0,
+                                                            merchant_payments,
+                                                            current_merchant_idx,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            payment_processing,
+                                                            payment_error,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
+                                                    },
+                                                    if processing {
+                                                        "Processing..."
+                                                    } else {
+                                                        "Pay ⚡{display_total} sats"
+                                                    }
                                                 }
                                             }
                                         }
@@ -941,6 +987,109 @@ pub fn ShopCheckout() -> Element {
         }
     }
 }
+
+/// Preserved receipts card shown whenever at least one merchant has been paid
+/// and checkout is paused, cancelled, or retrying order delivery.
+#[component]
+fn PaidReceiptsCard(
+    payments: Vec<MerchantPayment>,
+    all_paid: bool,
+    processing: bool,
+    on_retry_order: EventHandler<()>,
+    on_resume_payments: EventHandler<()>,
+    on_dismiss: EventHandler<()>,
+) -> Element {
+    let mut copied_pubkey = use_signal(|| None::<String>);
+    let paid_payments: Vec<MerchantPayment> = payments.into_iter().filter(|p| p.paid).collect();
+    rsx! {
+        div { class: "bg-card border border-amber-500/40 rounded-lg p-4 space-y-4",
+            div {
+                h3 { class: "font-semibold text-base", "Saved Payment Receipts" }
+                p { class: "text-xs text-muted-foreground mt-1",
+                    "These Lightning payments are already settled. Keep or copy your payment proofs below."
+                }
+            }
+            div { class: "space-y-2",
+                for payment in paid_payments.iter() {
+                    {
+                        let pk_for_copy = payment.pubkey.clone();
+                        let proof = payment.preimage.clone().unwrap_or_default();
+                        let proof_for_copy = proof.clone();
+                        let is_copied = copied_pubkey.read().as_deref() == Some(payment.pubkey.as_str());
+                        rsx! {
+                            div {
+                                key: "{payment.pubkey}-receipt",
+                                class: "p-3 bg-muted/50 rounded-lg space-y-1",
+                                div { class: "flex items-center justify-between text-sm",
+                                    span { class: "font-medium",
+                                        "{payment.name} ({truncate_pubkey(&payment.pubkey)})"
+                                    }
+                                    span { class: "text-amber-500 font-medium",
+                                        "⚡{format_sats_with_separator(payment.amount_sats)} sats"
+                                    }
+                                }
+                                if !proof.is_empty() {
+                                    div { class: "flex items-center gap-2",
+                                        code { class: "text-xs font-mono break-all flex-1 text-muted-foreground",
+                                            "{proof}"
+                                        }
+                                        button {
+                                            class: "px-2 py-1 text-xs border border-border rounded hover:bg-accent shrink-0",
+                                            onclick: move |_| {
+                                                let p = proof_for_copy.clone();
+                                                let pk = pk_for_copy.clone();
+                                                spawn(async move {
+                                                    if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
+                                                        copied_pubkey.set(Some(pk));
+                                                        crate::platform::timer::sleep_ms(2000).await;
+                                                        copied_pubkey.set(None);
+                                                    }
+                                                });
+                                            },
+                                            if is_copied { "Copied" } else { "Copy Proof" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "space-y-2",
+                if all_paid {
+                    button {
+                        class: "w-full py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
+                        disabled: processing,
+                        onclick: move |_| on_retry_order.call(()),
+                        if processing {
+                            "Sending Order..."
+                        } else {
+                            "Retry Sending Order"
+                        }
+                    }
+                } else {
+                    button {
+                        class: "w-full py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
+                        disabled: processing,
+                        onclick: move |_| on_resume_payments.call(()),
+                        if processing {
+                            "Processing..."
+                        } else {
+                            "Resume Remaining Payments"
+                        }
+                    }
+                }
+                button {
+                    class: "w-full py-2 text-xs text-muted-foreground hover:text-destructive transition",
+                    disabled: processing,
+                    onclick: move |_| on_dismiss.call(()),
+                    "I've saved my proofs — Dismiss & Clear Cart"
+                }
+            }
+        }
+    }
+}
+
 /// Step indicator component
 #[component]
 fn StepIndicator(label: &'static str, active: bool, completed: bool) -> Element {
@@ -970,6 +1119,7 @@ fn StepIndicator(label: &'static str, active: bool, completed: bool) -> Element 
         }
     }
 }
+
 /// Lightning invoice display component with QR code
 #[component]
 fn LightningInvoiceDisplay(
@@ -1016,7 +1166,6 @@ fn LightningInvoiceDisplay(
             div { class: "bg-muted/50 rounded-lg p-3",
                 p { class: "text-xs font-mono break-all text-muted-foreground",
                     {
-                        
                         if invoice.len() > 60 {
                             format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
                         } else {
@@ -1092,6 +1241,7 @@ fn LightningInvoiceDisplay(
         }
     }
 }
+
 /// Multi-merchant payment display component
 #[component]
 fn MultiMerchantPaymentDisplay(
@@ -1104,6 +1254,10 @@ fn MultiMerchantPaymentDisplay(
     let current = payments.get(current_idx);
     let paid_count = payments.iter().filter(|p| p.paid).count();
     let total_count = payments.len();
+    let has_more_unpaid = payments
+        .iter()
+        .enumerate()
+        .any(|(idx, p)| idx != current_idx && !p.paid);
     rsx! {
         div { class: "bg-card border border-border rounded-lg p-6 space-y-4",
             div { class: "text-center",
@@ -1179,7 +1333,6 @@ fn MultiMerchantPaymentDisplay(
                         div { class: "bg-muted/50 rounded-lg p-3",
                             p { class: "text-xs font-mono break-all text-muted-foreground",
                                 {
-                                    
                                     if invoice.len() > 60 {
                                         format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
                                     } else {
@@ -1216,7 +1369,7 @@ fn MultiMerchantPaymentDisplay(
                             onclick: move |_| {
                                 on_payment_confirmed.call("manual_payment".to_string());
                             },
-                            if current_idx + 1 < total_count {
+                            if has_more_unpaid {
                                 "I've Paid - Next Merchant →"
                             } else {
                                 "I've Paid - Complete Order"
@@ -1238,12 +1391,12 @@ fn MultiMerchantPaymentDisplay(
                 "Cancel"
             }
             p { class: "text-xs text-muted-foreground text-center",
-                "Each merchant receives payment directly. \
-                Manual confirmation trusts your honesty."
+                "Each merchant receives payment directly. Manual confirmation trusts your honesty."
             }
         }
     }
 }
+
 /// Shipping step component with address and shipping options
 #[component]
 fn ShippingStep(
@@ -1267,9 +1420,10 @@ fn ShippingStep(
             let mut opts_map = HashMap::new();
             for item in items {
                 if !item.product.shipping_options.is_empty()
-                    && let Ok(opts) = fetch_shipping_options(&item.product.shipping_options).await {
-                        opts_map.insert(item.product.naddr.clone(), opts);
-                    }
+                    && let Ok(opts) = fetch_shipping_options(&item.product.shipping_options).await
+                {
+                    opts_map.insert(item.product.naddr.clone(), opts);
+                }
             }
             shipping_options_map.set(opts_map);
             shipping_loading.set(false);
@@ -1283,7 +1437,7 @@ fn ShippingStep(
                     .read()
                     .get(&item.product.naddr)
                     .and_then(|opts| opts.iter().find(|o| &o.naddr == selected_naddr))
-                    .map(|opt| opt.base_price as u64)
+                    .and_then(|opt| opt.to_sats())
             })
         })
         .sum();
@@ -1415,5 +1569,177 @@ fn ShippingStep(
                 "Continue to Payment"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::nip99::{
+        Product, ProductFormat, ProductPrice, ProductType, ProductVisibility, ShippingService,
+    };
+
+    fn sample_product(pubkey: &str, d_tag: &str, amount: f64, currency: &str) -> Product {
+        let coord = format!("30402:{pubkey}:{d_tag}");
+        Product {
+            event_id: format!("ev-{d_tag}"),
+            pubkey: pubkey.to_string(),
+            d_tag: d_tag.to_string(),
+            naddr: coord.clone(),
+            coordinate: coord,
+            created_at: 0,
+            published_at: None,
+            title: format!("Product {d_tag}"),
+            summary: None,
+            description: None,
+            price: ProductPrice {
+                amount,
+                currency: currency.to_string(),
+                frequency: None,
+            },
+            stock: Some(10),
+            images: Vec::new(),
+            specs: Vec::new(),
+            weight: None,
+            dimensions: None,
+            shipping_options: Vec::new(),
+            categories: Vec::new(),
+            location: None,
+            geohash: None,
+            visibility: ProductVisibility::OnSale,
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            parent_product: None,
+            collections: Vec::new(),
+            condition: None,
+            download_url: None,
+            license_key: None,
+            content_hash: None,
+            file_size: None,
+            file_type: None,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn group_items_by_merchant_handles_three_plus_merchants_and_btc_and_shipping() {
+        let shipping_naddr = "30406:merchant-b:express-test".to_string();
+        let shipping = ShippingOption {
+            event_id: "ev-ship".to_string(),
+            pubkey: "merchant-b".to_string(),
+            d_tag: "express-test".to_string(),
+            naddr: shipping_naddr.clone(),
+            coordinate: shipping_naddr.clone(),
+            created_at: 0,
+            title: "Express".to_string(),
+            description: None,
+            base_price: 2_500.0,
+            currency: "sats".to_string(),
+            countries: vec!["US".to_string()],
+            regions: Vec::new(),
+            service: ShippingService::Express,
+            carrier: None,
+            duration_min: None,
+            duration_max: None,
+            duration_unit: None,
+            location: None,
+            geohash: None,
+            weight_min: None,
+            weight_max: None,
+            dim_min: None,
+            dim_max: None,
+            price_per_weight: None,
+            price_per_volume: None,
+            price_per_distance: None,
+        };
+        crate::stores::shop_store::cache_shipping(shipping);
+
+        let items = vec![
+            CartItem {
+                product: sample_product("merchant-a", "item1", 10_000.0, "sats"),
+                quantity: 2,
+                selected_shipping: None,
+            },
+            CartItem {
+                product: sample_product("merchant-b", "item2", 0.001, "BTC"),
+                quantity: 1,
+                selected_shipping: Some(shipping_naddr),
+            },
+            CartItem {
+                product: sample_product("merchant-c", "item3", 5_000.0, "sat"),
+                quantity: 3,
+                selected_shipping: None,
+            },
+        ];
+
+        let grouped = group_items_by_merchant(&items).expect("all three merchants should price cleanly");
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].0, "merchant-a");
+        assert_eq!(grouped[0].2, 20_000);
+        assert_eq!(grouped[1].0, "merchant-b");
+        assert_eq!(grouped[1].2, 102_500);
+        assert_eq!(grouped[2].0, "merchant-c");
+        assert_eq!(grouped[2].2, 15_000);
+    }
+
+    #[test]
+    fn group_items_by_merchant_fails_closed_on_unconvertible_or_zero_price() {
+        let zero_item = vec![CartItem {
+            product: sample_product("merchant-zero", "free", 0.0, "sats"),
+            quantity: 1,
+            selected_shipping: None,
+        }];
+        assert!(group_items_by_merchant(&zero_item).is_err());
+
+        let missing_shipping = vec![CartItem {
+            product: sample_product("merchant-ship", "p1", 1_000.0, "sats"),
+            quantity: 1,
+            selected_shipping: Some("30406:merchant-ship:unloaded-shipping".to_string()),
+        }];
+        assert!(group_items_by_merchant(&missing_shipping).is_err());
+    }
+
+    #[test]
+    fn proofs_by_merchant_isolates_per_merchant_preimages() {
+        let payments = vec![
+            MerchantPayment {
+                pubkey: "pk-a".to_string(),
+                name: "Alice".to_string(),
+                lud16: "alice@example.com".to_string(),
+                amount_sats: 1000,
+                items: Vec::new(),
+                invoice: None,
+                payment_hash: None,
+                paid: true,
+                preimage: Some("preimage-a".to_string()),
+            },
+            MerchantPayment {
+                pubkey: "pk-b".to_string(),
+                name: "Bob".to_string(),
+                lud16: "bob@example.com".to_string(),
+                amount_sats: 2000,
+                items: Vec::new(),
+                invoice: None,
+                payment_hash: None,
+                paid: false,
+                preimage: None,
+            },
+            MerchantPayment {
+                pubkey: "pk-c".to_string(),
+                name: "Carol".to_string(),
+                lud16: "carol@example.com".to_string(),
+                amount_sats: 3000,
+                items: Vec::new(),
+                invoice: None,
+                payment_hash: None,
+                paid: true,
+                preimage: Some("preimage-c".to_string()),
+            },
+        ];
+        let proofs = proofs_by_merchant(&payments);
+        assert_eq!(proofs.len(), 2);
+        assert_eq!(proofs.get("pk-a").map(String::as_str), Some("preimage-a"));
+        assert!(!proofs.contains_key("pk-b"));
+        assert_eq!(proofs.get("pk-c").map(String::as_str), Some("preimage-c"));
     }
 }

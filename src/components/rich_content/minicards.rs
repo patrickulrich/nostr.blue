@@ -14,7 +14,7 @@ use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
 use crate::utils::nip58::BadgeDefinition;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview};
 use crate::utils::nkbip03::Citation;
-use crate::utils::radio::{get_ranked_stream_urls, RadioStation};
+use crate::utils::radio::RadioStation;
 use crate::utils::recipe::RecipeMetadata;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
@@ -604,14 +604,7 @@ pub(super) fn render_radio_station_minicard(station: &RadioStation, naddr: &str)
                 return;
             }
         drop(player_state);
-        let ranked_streams = get_ranked_stream_urls(&station_for_play.streams);
-        if ranked_streams.is_empty() {
-            log::warn!("Station has no available streams: {}", station_for_play.name);
-            return;
-        }
-        music_player::set_available_streams(ranked_streams);
-        let music_track = station_for_play.clone().into();
-        music_player::play_track(music_track, None, None);
+        music_player::play_radio_station(&station_for_play, None);
     };
     rsx! {
         div {

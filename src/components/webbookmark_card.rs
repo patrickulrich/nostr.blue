@@ -30,6 +30,7 @@ fn redact_url_for_log(url: &str) -> String {
 }
 #[component]
 pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEvent>>) -> Element {
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let content_warning = nip36::get_content_warning(&event.tags);
     let url = get_url(&event);
     let title = get_title(&event);
@@ -155,6 +156,9 @@ pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEven
             }
         }
     };
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     if *deleting.read() {
         return rsx! {
             div { class: "bg-card rounded-lg border border-border p-4 opacity-50",

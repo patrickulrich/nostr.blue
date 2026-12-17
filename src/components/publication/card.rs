@@ -10,7 +10,12 @@ use dioxus::prelude::*;
 /// Publication card for feed display
 #[component]
 pub fn PublicationCard(publication: PublicationIndex) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(publication.event.clone());
     let nav = use_navigator();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let author_hex = publication.event.pubkey.to_hex();
     let author_profile = profiles::get_profile(&author_hex);
     let author_name = author_profile
@@ -89,7 +94,12 @@ pub fn PublicationCard(publication: PublicationIndex) -> Element {
 /// Compact publication card for lists
 #[component]
 pub fn PublicationCardCompact(publication: PublicationIndex) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(publication.event.clone());
     let nav = use_navigator();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let naddr = publication.naddr.clone();
     let card_click = move |_| {
         nav.push(Route::PublicationDetail {

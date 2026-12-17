@@ -469,12 +469,65 @@ impl UnifiedEvent {
     }
 }
 
-/// Cache RSVPs for an event
+/// Determine whether `candidate` is strictly newer than `existing` per NIP-01
+/// addressable replacement semantics: higher `created_at` wins, with
+/// lexicographically smaller `event_id` breaking ties.
+pub fn is_newer_rsvp(candidate: &CalendarRsvp, existing: &CalendarRsvp) -> bool {
+    (
+        candidate.created_at,
+        std::cmp::Reverse(candidate.event_id.as_str()),
+    ) > (
+        existing.created_at,
+        std::cmp::Reverse(existing.event_id.as_str()),
+    )
+}
+
+/// Deduplicate RSVPs by responder pubkey, keeping only the newest RSVP per author.
+pub fn dedupe_rsvps_by_pubkey(rsvps: Vec<CalendarRsvp>) -> Vec<CalendarRsvp> {
+    let mut latest: HashMap<String, CalendarRsvp> = HashMap::with_capacity(rsvps.len());
+    for rsvp in rsvps {
+        match latest.entry(rsvp.pubkey.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if is_newer_rsvp(&rsvp, entry.get()) {
+                    entry.insert(rsvp);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(rsvp);
+            }
+        }
+    }
+    latest.into_values().collect()
+}
+
+/// Deduplicate RSVPs by target event coordinate, keeping only the newest RSVP per event.
+pub fn dedupe_rsvps_by_coordinate(rsvps: Vec<CalendarRsvp>) -> Vec<CalendarRsvp> {
+    let mut latest: HashMap<String, CalendarRsvp> = HashMap::with_capacity(rsvps.len());
+    for rsvp in rsvps {
+        if rsvp.event_coordinate.is_empty() {
+            continue;
+        }
+        match latest.entry(rsvp.event_coordinate.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if is_newer_rsvp(&rsvp, entry.get()) {
+                    entry.insert(rsvp);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(rsvp);
+            }
+        }
+    }
+    latest.into_values().collect()
+}
+
+/// Cache RSVPs for an event (deduplicated to latest per responder pubkey)
 pub fn cache_rsvps(event_coordinate: &str, rsvps: Vec<CalendarRsvp>) {
+    let deduped = dedupe_rsvps_by_pubkey(rsvps);
     RSVPS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(event_coordinate.to_string(), rsvps);
+        .insert(event_coordinate.to_string(), deduped);
 }
 /// Get RSVPs for an event
 pub fn get_rsvps(event_coordinate: &str) -> Vec<CalendarRsvp> {
@@ -491,15 +544,28 @@ pub fn get_rsvp_count(event_coordinate: &str) -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(event_coordinate)
-        .map(|r| r.len())
+        .map(|r| {
+            r.iter()
+                .filter(|rsvp| rsvp.status == crate::utils::nip52::RsvpStatus::Accepted)
+                .count()
+        })
         .unwrap_or(0)
 }
-/// Cache user's own RSVP
+/// Cache user's own RSVP (newest-wins by `(created_at, Reverse(event_id))`)
 pub fn cache_my_rsvp(rsvp: CalendarRsvp) {
-    MY_RSVPS_CACHE
+    let mut cache = MY_RSVPS_CACHE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(rsvp.event_coordinate.clone(), rsvp);
+        .unwrap_or_else(|e| e.into_inner());
+    match cache.entry(rsvp.event_coordinate.clone()) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if is_newer_rsvp(&rsvp, entry.get()) {
+                entry.insert(rsvp);
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(rsvp);
+        }
+    }
 }
 /// Get user's RSVP for an event
 pub fn get_my_rsvp(event_coordinate: &str) -> Option<CalendarRsvp> {

@@ -6,13 +6,70 @@
 //! therefore mirrored into lock-guarded statics by [`refresh_relay_mirrors`],
 //! which runs on the Dioxus runtime whenever the relay configuration changes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
+use lru::LruCache;
 use nostr_sdk::error::Error as SdkError;
 use nostr_sdk::policy::{AdmitPolicy, AdmitStatus};
 use nostr_sdk::prelude::*;
+
+/// Maximum entries tracked in [`VERIFIED_EVENT_SIGS`].
+///
+/// Strictly exceeds `nostr-sdk 0.45.4`'s internal `MAX_VERIFICATION_CACHE_SIZE`
+/// (128,000) so no event ID still cached by the SDK can be evicted from our
+/// `(EventId -> Signature)` integrity mirror first. Backed by
+/// `LruCache::unbounded()` + manual eviction so cold-start memory is zero.
+const MAX_VERIFIED_SIG_CACHE_ENTRIES: usize = 131_072;
+
+static VERIFIED_EVENT_SIGS: LazyLock<Mutex<LruCache<EventId, nostr::event::Signature>>> =
+    LazyLock::new(|| Mutex::new(LruCache::unbounded()));
+
+/// Verify event ID integrity and guard against signature substitution on
+/// cached event IDs.
+///
+/// `nostr-sdk 0.45.4`'s `verify_and_cache` stores `LruCache<EventId, ()>` and
+/// returns `Ok(())` on cache hit without checking `event.verify_id()` or
+/// `event.sig`. Running lock-free `event.verify_id()` here ensures no field
+/// (`pubkey`, `created_at`, `kind`, `tags`, `content`) was tampered with on a
+/// cached ID, and comparing `event.sig` against our `(EventId -> Signature)`
+/// mirror forces off-lock `event.verify_signature()` if a different signature
+/// ever arrives for the same ID (zero extra Schnorr cost on valid traffic).
+fn verify_event_integrity(event: &Event) -> Result<(), &'static str> {
+    if !event.verify_id() {
+        return Err("Event ID mismatch");
+    }
+    let cached_sig = {
+        let mut cache = VERIFIED_EVENT_SIGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&event.id).copied()
+    };
+    match cached_sig {
+        Some(prev_sig) if prev_sig == event.sig => Ok(()),
+        Some(_) => {
+            if !event.verify_signature() {
+                return Err("Invalid event signature");
+            }
+            let mut cache = VERIFIED_EVENT_SIGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put(event.id, event.sig);
+            Ok(())
+        }
+        None => {
+            let mut cache = VERIFIED_EVENT_SIGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put(event.id, event.sig);
+            while cache.len() > MAX_VERIFIED_SIG_CACHE_ENTRIES {
+                let _ = cache.pop_lru();
+            }
+            Ok(())
+        }
+    }
+}
 
 /// Default maximum accepted `content` length, in bytes.
 const MAX_CONTENT_BYTES: usize = 100_000;
@@ -155,6 +212,130 @@ static AUTH_APPROVED_RELAYS: LazyLock<RwLock<HashSet<String>>> =
 static DYNAMIC_AUTH_APPROVED: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// High-level reason why nostr.blue connected to a relay, surfaced in the
+/// Tier-3 NIP-42 AUTH banner so users know *why* a relay is requesting their
+/// identity before clicking Allow Once / Always / Never (`A8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthRelayPurpose {
+    UserRelay,
+    DmInbox,
+    Outbox,
+    Group,
+    Search,
+    Indexer,
+    Attestation,
+    Radio,
+    P2p,
+    Ephemeral,
+    #[default]
+    Unknown,
+}
+
+impl AuthRelayPurpose {
+    /// Human-readable label rendered in the NIP-42 authorization banner.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UserRelay => "Your Relay List (NIP-65)",
+            Self::DmInbox => "DM Inbox (NIP-17)",
+            Self::Outbox => "Author Outbox",
+            Self::Group => "NIP-29 Group",
+            Self::Search => "Search Relay (NIP-50)",
+            Self::Indexer => "Profile / Relay Directory",
+            Self::Attestation => "Attestations Relay",
+            Self::Radio => "Internet Radio Relay",
+            Self::P2p => "Mostro P2P Exchange",
+            Self::Ephemeral => "On-Demand Event Lookup",
+            Self::Unknown => "External Relay",
+        }
+    }
+
+    /// Priority used when multiple subsystems touch the same relay URL:
+    /// higher-priority user-configured purposes win over transient lookups.
+    fn priority(self) -> u8 {
+        match self {
+            Self::UserRelay => 90,
+            Self::DmInbox => 85,
+            Self::Group => 80,
+            Self::P2p => 75,
+            Self::Search => 60,
+            Self::Attestation => 55,
+            Self::Radio => 55,
+            Self::Indexer => 50,
+            Self::Outbox => 40,
+            Self::Ephemeral => 20,
+            Self::Unknown => 0,
+        }
+    }
+}
+
+/// Configured relay purposes rebuilt wholesale on every [`refresh_relay_mirrors`]
+/// call so removing a relay from NIP-65 / DM / search / indexer lists immediately
+/// drops its stale `UserRelay` / `DmInbox` label.
+static CONFIGURED_RELAY_PURPOSES: LazyLock<RwLock<HashMap<String, AuthRelayPurpose>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Runtime-discovered relay purposes (outbox, NIP-29 groups, P2P, attestations,
+/// ephemeral lookups) accumulated during the session and cleared on logout.
+static DYNAMIC_RELAY_PURPOSES: LazyLock<RwLock<HashMap<String, AuthRelayPurpose>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn insert_purpose_by_priority(
+    map: &mut HashMap<String, AuthRelayPurpose>,
+    url: &str,
+    purpose: AuthRelayPurpose,
+) {
+    let key = relay_key(url);
+    if key.is_empty() || purpose == AuthRelayPurpose::Unknown {
+        return;
+    }
+    let keep_existing = map
+        .get(&key)
+        .is_some_and(|existing| existing.priority() > purpose.priority());
+    if !keep_existing {
+        map.insert(key, purpose);
+    }
+}
+
+/// Record the runtime connection purpose for `url`, preserving higher-priority
+/// purposes when multiple subsystems reference the same relay.
+pub fn record_relay_purpose(url: &str, purpose: AuthRelayPurpose) {
+    let mut map = DYNAMIC_RELAY_PURPOSES
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    insert_purpose_by_priority(&mut map, url, purpose);
+}
+
+/// Look up the recorded connection purpose for `url` (`Unknown` if unrecorded),
+/// taking the higher-priority match across configured and runtime purposes.
+pub fn relay_purpose(url: &str) -> AuthRelayPurpose {
+    let key = relay_key(url);
+    let configured = read(&CONFIGURED_RELAY_PURPOSES)
+        .get(&key)
+        .copied()
+        .unwrap_or(AuthRelayPurpose::Unknown);
+    let dynamic = read(&DYNAMIC_RELAY_PURPOSES)
+        .get(&key)
+        .copied()
+        .unwrap_or(AuthRelayPurpose::Unknown);
+    if configured.priority() >= dynamic.priority() {
+        configured
+    } else {
+        dynamic
+    }
+}
+
+/// Clear all recorded relay purposes (called on logout/account switch).
+pub fn clear_relay_purposes() {
+    CONFIGURED_RELAY_PURPOSES
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    DYNAMIC_RELAY_PURPOSES
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
 /// Mirror of the user's NIP-51 blocked relay list, consulted on connection.
 static BLOCKED_RELAYS_MIRROR: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
@@ -240,6 +421,7 @@ pub fn refresh_relay_mirrors() {
     use dioxus::prelude::ReadableExt;
 
     let mut approved: HashSet<String> = HashSet::new();
+    let mut configured_purposes: HashMap<String, AuthRelayPurpose> = HashMap::new();
     // Subscribing reads: inside [`spawn_relay_mirror_sync`] they register the
     // reactive context for every signal consulted here.
     let signed_in = *crate::stores::nostr_client::HAS_SIGNER.read();
@@ -260,61 +442,107 @@ pub fn refresh_relay_mirrors() {
             .is_some_and(|m| m.dm_relays_updated_at > 0 && !m.dm_relays.is_empty());
         if let Some(metadata) = user_metadata.as_ref() {
             if metadata.updated_at > 0 {
-                approved.extend(metadata.relays.iter().map(|relay| relay_key(&relay.url)));
+                for relay in &metadata.relays {
+                    approved.insert(relay_key(&relay.url));
+                    insert_purpose_by_priority(
+                        &mut configured_purposes,
+                        &relay.url,
+                        AuthRelayPurpose::UserRelay,
+                    );
+                }
             }
             if metadata.dm_relays_updated_at > 0 {
-                approved.extend(metadata.dm_relays.iter().map(|url| relay_key(url)));
+                for url in &metadata.dm_relays {
+                    approved.insert(relay_key(url));
+                    insert_purpose_by_priority(
+                        &mut configured_purposes,
+                        url,
+                        AuthRelayPurpose::DmInbox,
+                    );
+                }
             }
         }
         if !has_user_nip65 {
-            approved.extend(
-                crate::stores::relay::pool::DEFAULT_RELAYS
-                    .iter()
-                    .map(|url| relay_key(url)),
-            );
+            for url in crate::stores::relay::pool::DEFAULT_RELAYS {
+                approved.insert(relay_key(url));
+                insert_purpose_by_priority(
+                    &mut configured_purposes,
+                    url,
+                    AuthRelayPurpose::UserRelay,
+                );
+            }
         }
         if !has_user_dm_relays {
-            approved.extend(
-                crate::stores::relay::nip65::DEFAULT_DM_RELAYS
-                    .iter()
-                    .map(|url| relay_key(url)),
-            );
+            for url in crate::stores::relay::nip65::DEFAULT_DM_RELAYS {
+                approved.insert(relay_key(url));
+                insert_purpose_by_priority(
+                    &mut configured_purposes,
+                    url,
+                    AuthRelayPurpose::DmInbox,
+                );
+            }
+        }
+        // Only auto-approve custom user-configured indexers (kind 10086);
+        // hardcoded default indexers require explicit Tier-3 approval if they
+        // ever challenge with NIP-42 AUTH (`A8`).
+        for url in crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS {
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Indexer);
         }
         if !indexer_relays.is_empty() {
-            approved.extend(indexer_relays.iter().map(|url| relay_key(url)));
-        } else {
-            approved.extend(
-                crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
-                    .iter()
-                    .map(|url| relay_key(url)),
-            );
+            for url in indexer_relays.iter() {
+                approved.insert(relay_key(url));
+                insert_purpose_by_priority(
+                    &mut configured_purposes,
+                    url,
+                    AuthRelayPurpose::Indexer,
+                );
+            }
         }
         // Kind 10013 private outbox relays (drafts, private storage),
         // Kind 10089 trusted relays, Kind 10012 favorite relays,
-        // Kind 10007 search relays (excluding observer-capable WoT relays, which
-        // accept explicit `observer:<hex>` lenses without needing NIP-42 AUTH),
-        // and local user-configured relays.
-        approved.extend(outbox_relays.iter().map(|url| relay_key(url)));
-        approved.extend(trusted_relays.iter().map(|url| relay_key(url)));
-        approved.extend(favorite_relays.iter().map(|url| relay_key(url)));
-        approved.extend(
-            search_relays
-                .iter()
-                .filter(|url| !crate::stores::relay::nip11_info::supports_wot_observer(url))
-                .map(|url| relay_key(url)),
-        );
-        approved.extend(local_relays.iter().map(|url| relay_key(url)));
+        // user-configured Kind 10007 search relays (excluding observer-capable
+        // WoT relays, which accept explicit `observer:<hex>` lenses without
+        // needing NIP-42 AUTH), and local user-configured relays.
+        for url in outbox_relays.iter() {
+            approved.insert(relay_key(url));
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+        }
+        for url in trusted_relays.iter() {
+            approved.insert(relay_key(url));
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+        }
+        for url in favorite_relays.iter() {
+            approved.insert(relay_key(url));
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+        }
+        for url in crate::stores::relay::nip65::DEFAULT_SEARCH_RELAYS {
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Search);
+        }
+        let search_is_user_list =
+            crate::stores::relay::nip65::is_search_relays_user_configured();
+        for url in search_relays.iter() {
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Search);
+            if search_is_user_list
+                && !crate::stores::relay::nip11_info::supports_wot_observer(url)
+            {
+                approved.insert(relay_key(url));
+            }
+        }
+        for url in local_relays.iter() {
+            approved.insert(relay_key(url));
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+        }
     } else {
-        approved.extend(
-            crate::stores::relay::pool::DEFAULT_RELAYS
-                .iter()
-                .map(|url| relay_key(url)),
-        );
-        approved.extend(
-            crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
-                .iter()
-                .map(|url| relay_key(url)),
-        );
+        for url in crate::stores::relay::pool::DEFAULT_RELAYS {
+            approved.insert(relay_key(url));
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+        }
+        for url in crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS {
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Indexer);
+        }
+        for url in crate::stores::relay::nip65::DEFAULT_SEARCH_RELAYS {
+            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Search);
+        }
     }
     let blocked: HashSet<String> = crate::stores::relay::nip65::BLOCKED_RELAYS
         .read()
@@ -324,6 +552,9 @@ pub fn refresh_relay_mirrors() {
 
     *AUTH_APPROVED_RELAYS.write().unwrap_or_else(|p| p.into_inner()) = approved;
     *BLOCKED_RELAYS_MIRROR.write().unwrap_or_else(|p| p.into_inner()) = blocked;
+    *CONFIGURED_RELAY_PURPOSES
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = configured_purposes;
 }
 
 /// Keep the relay mirrors in sync with the reactive relay configuration for
@@ -382,6 +613,16 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
         Box::pin(async move {
+            if let Err(reason) = verify_event_integrity(event) {
+                log::warn!(
+                    "Rejected tampered event {} (kind {}) from {}: {}",
+                    event.id,
+                    event.kind.as_u16(),
+                    relay_url,
+                    reason,
+                );
+                return Ok(AdmitStatus::rejected(reason));
+            }
             let max_content = max_content_bytes_for_kind(event.kind);
             if event.content.len() > max_content {
                 log::warn!(
@@ -615,6 +856,41 @@ mod tests {
         let sub = SubscriptionId::new("test");
         assert_eq!(
             futures::executor::block_on(policy().admit_event(&relay, &sub, &protected)).unwrap(),
+            AdmitStatus::Success
+        );
+    }
+
+    #[test]
+    fn tampered_content_or_sig_reusing_cached_id_is_rejected() {
+        use nostr::event::FinalizeEvent;
+        let policy = policy();
+        let relay = url("wss://relay.example");
+        let sub = SubscriptionId::new("test");
+        let keys = nostr::key::Keys::generate();
+        let valid = nostr::event::EventBuilder::new(Kind::TextNote, "authentic")
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &valid)).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // Tampered content keeping the verified EventId must be rejected.
+        let mut forged_content = valid.clone();
+        forged_content.content = "forged payload".to_string();
+        assert_ne!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &forged_content)).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // Tampered signature keeping the verified EventId and fields must be rejected.
+        let other = nostr::event::EventBuilder::new(Kind::TextNote, "other")
+            .finalize(&keys)
+            .unwrap();
+        let mut forged_sig = valid.clone();
+        forged_sig.sig = other.sig;
+        assert_ne!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &forged_sig)).unwrap(),
             AdmitStatus::Success
         );
     }

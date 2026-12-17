@@ -11,13 +11,19 @@
 
 use dioxus::prelude::*;
 
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::routes::Route;
 use crate::services::mostro_deeplink;
+use crate::utils::format::truncate_pubkey;
 
-/// Root-level component that handles Mostro deep links.
-/// Renders nothing — it's a side-effect component.
+/// Router-scoped component that handles Mostro deep links, safe navigation,
+/// and the explicit daemon-switch confirmation modal.
 #[component]
 pub fn MostroDeepLinkHandler() -> Element {
+    let mut switching = use_signal(|| false);
+    let mut switch_error = use_signal(|| None::<String>);
+    let open = use_signal(|| true);
+
     // Phase 11.2: on mount, check window.location.hash for a `mostro:`
     // deep link and listen for hashchange events.
     use_future(move || async move {
@@ -48,11 +54,127 @@ pub fn MostroDeepLinkHandler() -> Element {
     let _pending = crate::stores::mostro::deeplink::PENDING_DEEP_LINK();
     use_effect(move || {
         if let Some(naddr) = crate::stores::mostro::deeplink::take_pending_deep_link() {
-            let _ = navigator().replace(Route::MostroOrderDetail { naddr });
+            if let Some(router) =
+                dioxus::router::try_router().or_else(dioxus::router::root_router)
+            {
+                let _ = router.replace(Route::MostroOrderDetail { naddr });
+            } else {
+                log::warn!("MostroDeepLinkHandler: router unavailable for deep-link navigation");
+            }
         }
     });
 
-    rsx! {}
+    let prompt = crate::stores::mostro::deeplink::PENDING_DAEMON_SWITCH_PROMPT.read().clone();
+    let Some(prompt) = prompt else {
+        return rsx! {};
+    };
+
+    let prompt_for_confirm = prompt.clone();
+    let prompt_for_view_only = prompt.clone();
+
+    rsx! {
+        Modal {
+            open,
+            on_close: Some(EventHandler::new(move |_| {
+                if !*switching.read() {
+                    switch_error.set(None);
+                    crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
+                }
+            })),
+            class: "relative w-full max-w-md p-6 space-y-4".to_string(),
+            DialogTitle { class: "text-lg font-bold",
+                "Switch Mostro Escrow Daemon?"
+            }
+            DialogDescription { class: "text-sm text-muted-foreground",
+                "This deep link references an order on a different Mostro escrow daemon. Switching changes your active daemon and syncs the choice across your devices."
+            }
+            div { class: "rounded-lg border border-border bg-muted/40 p-3 space-y-2 text-xs",
+                if let Some(ref cur) = prompt.current_pubkey {
+                    div {
+                        span { class: "text-muted-foreground", "Current daemon: " }
+                        code { class: "font-mono", "{truncate_pubkey(cur)}" }
+                    }
+                }
+                div {
+                    span { class: "text-muted-foreground", "New daemon: " }
+                    code { class: "font-mono break-all text-foreground", "{prompt.target_pubkey}" }
+                }
+                div {
+                    span { class: "text-muted-foreground", "Relays:" }
+                    ul { class: "mt-1 space-y-0.5 font-mono text-foreground break-all",
+                        for relay in prompt.target_relays.iter() {
+                            li { key: "{relay}", "{relay}" }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = switch_error.read().as_ref() {
+                div { class: "rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive",
+                    "{err}"
+                }
+            }
+            div { class: "flex flex-col gap-2 pt-2",
+                button {
+                    class: "w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50",
+                    disabled: *switching.read(),
+                    onclick: move |_| {
+                        let p = prompt_for_confirm.clone();
+                        switching.set(true);
+                        switch_error.set(None);
+                        spawn(async move {
+                            let cfg = match crate::stores::mostro::node_config::MostroNodeConfig::new(
+                                p.target_pubkey.clone(),
+                                p.target_relays.clone(),
+                                Some("confirmed (deep link)".to_string()),
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    switch_error.set(Some(e));
+                                    switching.set(false);
+                                    return;
+                                }
+                            };
+                            match crate::stores::mostro::node_config::save_config(cfg).await {
+                                Ok(()) => {
+                                    crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
+                                    crate::stores::mostro::deeplink::set_pending_deep_link(p.naddr);
+                                }
+                                Err(e) => {
+                                    switch_error.set(Some(format!("Failed to switch daemon: {e}")));
+                                }
+                            }
+                            switching.set(false);
+                        });
+                    },
+                    if *switching.read() {
+                        "Switching Daemon..."
+                    } else {
+                        "Switch Daemon & Open Order"
+                    }
+                }
+                button {
+                    class: "w-full rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-accent transition disabled:opacity-50",
+                    disabled: *switching.read(),
+                    onclick: move |_| {
+                        let naddr = prompt_for_view_only.naddr.clone();
+                        switch_error.set(None);
+                        crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
+                        crate::stores::mostro::deeplink::set_pending_deep_link(naddr);
+                    },
+                    "View Order Without Switching"
+                }
+                button {
+                    class: "w-full py-1.5 text-xs text-muted-foreground hover:text-foreground transition",
+                    disabled: *switching.read(),
+                    onclick: move |_| {
+                        switch_error.set(None);
+                        crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
+                    },
+                    "Cancel"
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "web")]

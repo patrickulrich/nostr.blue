@@ -463,10 +463,9 @@ pub async fn send_order_message(
     let order_tags = build_order_message_tags(&content);
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
-        let mut rumor = crate::utils::nips::nip89::tag_event_builder(
-            EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), message_json).tags(order_tags),
-        )
-        .finalize_unsigned(sender_pk);
+        let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), message_json)
+            .tags(order_tags)
+            .finalize_unsigned(sender_pk);
         rumor.ensure_id();
         rumor
     };
@@ -534,10 +533,9 @@ pub async fn send_payment_receipt(
     ];
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
-        let mut rumor = crate::utils::nips::nip89::tag_event_builder(
-            EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), &content).tags(tags),
-        )
-        .finalize_unsigned(sender_pk);
+        let mut rumor = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), &content)
+            .tags(tags)
+            .finalize_unsigned(sender_pk);
         rumor.ensure_id();
         rumor
     };
@@ -610,6 +608,7 @@ fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<(
 ///
 /// This creates an order and sends the initial order message to the merchant.
 /// Returns the order ID.
+#[allow(dead_code)]
 pub async fn create_shop_order(
     items: Vec<CartItem>,
     shipping_address: Option<String>,

@@ -12,11 +12,13 @@ pub use crate::services::bible_api::{
 };
 use crate::services::scripture_offline::BibleOffline;
 pub use crate::utils::nip84::Highlight as BibleHighlight;
-use crate::utils::nip84::{self, Highlight, HighlightSource};
+use crate::utils::nip84::{
+    self, Highlight, HighlightColor, HighlightSource, RichHighlightParams, ScriptureHighlightRef,
+};
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr_sdk::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 type StdResult<T, E> = std::result::Result<T, E>;
 /// Re-export KIND_HIGHLIGHT from nip84 for backwards compatibility
@@ -78,10 +80,90 @@ pub static FAVORITE_TRANSLATIONS: GlobalSignal<Vec<String>> = Signal::global(|| 
 pub static DOWNLOADED_TRANSLATIONS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 /// Currently downloading translation ID
 pub static DOWNLOAD_IN_PROGRESS: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
-/// Last viewed position (for "Continue Reading" feature)
+/// A saved reading trail entry for the "Continue Reading" list.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BibleReadingPosition {
+    pub translation: String,
+    pub book: String,
+    pub book_name: String,
+    pub chapter: u32,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+const MAX_RECENT_POSITIONS: usize = 4;
+const LAST_POSITION_STORAGE_KEY: &str = "nostr_blue_bible_last_position";
+const RECENT_POSITIONS_STORAGE_KEY: &str = "nostr_blue_bible_recent_positions_v1";
+
+/// Most recent reading position (kept in sync with the head of `RECENT_POSITIONS`).
 /// Tuple: (translation, book_id, book_common_name, chapter)
 pub static LAST_POSITION: GlobalSignal<Option<(String, String, String, u32)>> =
     GlobalSignal::new(|| None);
+/// Recent distinct reading trails (deduplicated per translation + book, newest first).
+pub static RECENT_POSITIONS: GlobalSignal<Vec<BibleReadingPosition>> = GlobalSignal::new(Vec::new);
+
+fn upsert_recent_position(
+    list: &mut Vec<BibleReadingPosition>,
+    entry: BibleReadingPosition,
+) {
+    list.retain(|item| {
+        !(item.translation.eq_ignore_ascii_case(&entry.translation)
+            && item.book.eq_ignore_ascii_case(&entry.book))
+    });
+    list.insert(0, entry);
+    list.truncate(MAX_RECENT_POSITIONS);
+}
+
+fn persist_reading_positions(list: &[BibleReadingPosition]) {
+    let _ = crate::platform::storage::set(RECENT_POSITIONS_STORAGE_KEY, list);
+    let head = list.first().map(|p| {
+        (
+            p.translation.clone(),
+            p.book.clone(),
+            p.book_name.clone(),
+            p.chapter,
+        )
+    });
+    if let Some(ref pos) = head {
+        let _ = crate::platform::storage::set(LAST_POSITION_STORAGE_KEY, pos);
+    } else {
+        let _ = crate::platform::storage::delete(LAST_POSITION_STORAGE_KEY);
+    }
+    *LAST_POSITION.write() = head;
+}
+
+/// Record that the user actively read a Bible chapter (called ONLY by the
+/// chapter reader route — never by Verse of the Day or comparison previews).
+pub fn record_reading_position(translation: &str, book: &str, book_name: &str, chapter: u32) {
+    let entry = BibleReadingPosition {
+        translation: translation.to_string(),
+        book: book.to_string(),
+        book_name: book_name.to_string(),
+        chapter,
+        updated_at: crate::platform::timestamp::now_secs(),
+    };
+    let mut list = RECENT_POSITIONS.peek().clone();
+    if list.is_empty()
+        && let Ok(saved) =
+            crate::platform::storage::get::<Vec<BibleReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+    {
+        list = saved;
+    }
+    upsert_recent_position(&mut list, entry);
+    persist_reading_positions(&list);
+    *RECENT_POSITIONS.write() = list;
+}
+
+/// Dismiss a single reading trail from "Continue Reading".
+pub fn remove_reading_position(translation: &str, book: &str) {
+    let mut list = RECENT_POSITIONS.peek().clone();
+    list.retain(|item| {
+        !(item.translation.eq_ignore_ascii_case(translation)
+            && item.book.eq_ignore_ascii_case(book))
+    });
+    persist_reading_positions(&list);
+    *RECENT_POSITIONS.write() = list;
+}
 /// Latest requested translation for race guard (prevents stale data on fast navigation)
 static LATEST_REQUESTED_TRANSLATION: GlobalSignal<String> = GlobalSignal::new(String::new);
 /// Latest requested chapter key for race guard (prevents stale data on fast navigation)
@@ -108,7 +190,7 @@ pub fn cache_chapter(translation: &str, book: &str, chapter: u32, response: Chap
     let cached = CachedChapter {
         response,
         api_url,
-        fetched_at: Timestamp::now().as_secs(),
+        fetched_at: crate::platform::timestamp::now_secs(),
     };
     CHAPTER_CACHE
         .lock()
@@ -138,6 +220,21 @@ pub fn clear_chapter_cache() {
 /// Initialize the Bible store - fetch translations and default books
 /// Only marks as initialized after ALL setup completes successfully
 pub async fn initialize() -> StdResult<(), String> {
+    if RECENT_POSITIONS.peek().is_empty()
+        && let Ok(saved) =
+            crate::platform::storage::get::<Vec<BibleReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && !saved.is_empty()
+    {
+        if let Some(first) = saved.first() {
+            *LAST_POSITION.write() = Some((
+                first.translation.clone(),
+                first.book.clone(),
+                first.book_name.clone(),
+                first.chapter,
+            ));
+        }
+        *RECENT_POSITIONS.write() = saved;
+    }
     if *BIBLE_STORE_INITIALIZED.read() {
         return Ok(());
     }
@@ -190,19 +287,15 @@ pub async fn load_books(translation: &str) -> StdResult<Vec<Book>, String> {
         }
     }
 }
-/// Load a chapter (with caching and offline support)
+/// Load a chapter (with caching and offline support).
+/// Does NOT mutate reading history — callers displaying a chapter to the user
+/// explicitly invoke [`record_reading_position`].
 pub async fn load_chapter(
     translation: &str,
     book: &str,
     chapter: u32,
 ) -> StdResult<ChapterResponse, String> {
     if let Some(cached) = get_cached_chapter(translation, book, chapter) {
-        *LAST_POSITION.write() = Some((
-            translation.to_string(),
-            book.to_string(),
-            cached.response.book.common_name.clone(),
-            chapter,
-        ));
         return Ok(cached.response);
     }
     if is_offline_available(translation) {
@@ -215,12 +308,6 @@ pub async fn load_chapter(
         };
         if let Some(data) = offline {
             cache_chapter(translation, book, chapter, data.clone());
-            *LAST_POSITION.write() = Some((
-                translation.to_string(),
-                book.to_string(),
-                data.book.common_name.clone(),
-                chapter,
-            ));
             return Ok(data);
         }
     }
@@ -232,12 +319,6 @@ pub async fn load_chapter(
             cache_chapter(translation, book, chapter, response.clone());
             if *LATEST_REQUESTED_CHAPTER.read() == chapter_key {
                 *LOADING_CHAPTER.write() = false;
-                *LAST_POSITION.write() = Some((
-                    translation.to_string(),
-                    book.to_string(),
-                    response.book.common_name.clone(),
-                    chapter,
-                ));
             }
             Ok(response)
         }
@@ -249,8 +330,58 @@ pub async fn load_chapter(
         }
     }
 }
-/// Create a highlight event for verse(s)
-/// Delegates to centralized nip84::create_highlight with Bible-specific defaults.
+/// Create a rich public NIP-84 Bible highlight event with NIP-73 `i`/`k` tags,
+/// NIP-32 ribbon color, mood/topic hashtags, and optional Home feed quote note.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_rich_highlight(
+    verse_text: &str,
+    reference: &str,
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    verses: &[u32],
+    comment: Option<&str>,
+    color: HighlightColor,
+    extra_tags: Vec<String>,
+    also_post_note: bool,
+) -> StdResult<nostr::event::Event, String> {
+    let first_verse = verses.iter().copied().min();
+    let source_url = get_nostr_blue_bible_verse_url(translation, book, chapter, first_verse);
+    let i_tags = nip84::build_bible_i_tags(book, chapter, verses);
+    let mut hashtags = vec!["faith".to_string(), "bible".to_string()];
+    for t in extra_tags {
+        let norm = t.trim().trim_start_matches('#').to_ascii_lowercase();
+        if !norm.is_empty() && !hashtags.contains(&norm) {
+            hashtags.push(norm);
+        }
+    }
+    let alt = format!("Bible highlight: {reference}");
+    let event = nip84::create_rich_highlight(RichHighlightParams {
+        content: verse_text,
+        source: HighlightSource::Url(source_url),
+        context: Some(reference),
+        comment,
+        hashtags: hashtags.clone(),
+        external_ids: i_tags,
+        external_kind: Some("bible"),
+        color: Some(color),
+        alt: Some(&alt),
+    })
+    .await?;
+    log::info!("Bible highlight published: {}", event.id.to_hex());
+    if also_post_note
+        && let Err(e) = nip84::publish_highlight_quote_note(&event, comment, &hashtags).await
+    {
+        log::warn!("Failed to publish quote note for Bible highlight: {e}");
+    }
+    if let Some(parsed) = nip84::parse_highlight(&event) {
+        USER_HIGHLIGHTS.write().insert(0, parsed.clone());
+        CURRENT_CHAPTER_HIGHLIGHTS.write().insert(0, parsed);
+    }
+    Ok(event)
+}
+
+/// Create a highlight event for verse(s) (backwards-compatible wrapper).
 pub async fn create_highlight(
     verse_text: &str,
     reference: &str,
@@ -259,24 +390,21 @@ pub async fn create_highlight(
     chapter: u32,
     comment: Option<&str>,
 ) -> StdResult<EventId, String> {
-    let source_url = get_nostr_blue_bible_url(translation, book, chapter);
-    let event_id = nip84::create_highlight(
+    let verses = nip84::parse_verses_from_context(reference);
+    let ev = create_rich_highlight(
         verse_text,
-        HighlightSource::Url(source_url),
-        Some(reference),
+        reference,
+        translation,
+        book,
+        chapter,
+        &verses,
         comment,
-        vec!["bible"],
+        HighlightColor::Gold,
+        Vec::new(),
+        false,
     )
     .await?;
-    log::info!("Bible highlight published: {}", event_id.to_hex());
-    if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
-        if let Err(e) = fetch_user_highlights(&pubkey).await {
-            log::warn!("Failed to refresh highlights after publish: {}", e);
-        }
-    } else {
-        log::warn!("Could not get pubkey to refresh highlights");
-    }
-    Ok(event_id)
+    Ok(ev.id)
 }
 /// Fetch user's Bible highlights
 /// Uses centralized nip84 module and filters for Bible-specific highlights.
@@ -296,25 +424,34 @@ pub async fn fetch_user_highlights(pubkey: &PublicKey) -> StdResult<Vec<BibleHig
         }
     }
 }
-/// Fetch all highlights for a specific chapter (from all users)
-/// Uses centralized nip84 module for URL-based highlight fetching.
+/// Fetch all highlights for a specific chapter (from all users, across ALL
+/// translations via NIP-73 `i` tag plus legacy `r` URL compatibility).
 pub async fn fetch_chapter_highlights(
     translation: &str,
     book: &str,
     chapter: u32,
 ) -> StdResult<Vec<BibleHighlight>, String> {
-    let bible_url = get_nostr_blue_bible_url(translation, book, chapter);
-    *LATEST_REQUESTED_HIGHLIGHT_URL.write() = bible_url.clone();
+    let chapter_i = nip84::bible_chapter_i_tag(book, chapter);
+    let legacy_url = get_nostr_blue_bible_url(translation, book, chapter);
+    let faith_url = get_nostr_blue_bible_verse_url(translation, book, chapter, None);
+    let req_key = format!("{chapter_i}:{translation}");
+    *LATEST_REQUESTED_HIGHLIGHT_URL.write() = req_key.clone();
     CURRENT_CHAPTER_HIGHLIGHTS.write().clear();
-    match nip84::fetch_highlights_by_url(&bible_url).await {
+    match nip84::fetch_highlights_by_external_ids_and_urls(
+        std::slice::from_ref(&chapter_i),
+        &[legacy_url, faith_url],
+        150,
+    )
+    .await
+    {
         Ok(highlights) => {
-            if *LATEST_REQUESTED_HIGHLIGHT_URL.read() == bible_url {
+            if *LATEST_REQUESTED_HIGHLIGHT_URL.read() == req_key {
                 *CURRENT_CHAPTER_HIGHLIGHTS.write() = highlights.clone();
             }
             log::info!(
                 "Fetched {} chapter highlights for {}",
                 highlights.len(),
-                bible_url
+                chapter_i
             );
             Ok(highlights)
         }
@@ -350,27 +487,68 @@ fn highlight_matches_url(highlight: &Highlight, url: &str) -> bool {
 fn get_highlight_reference(highlight: &Highlight) -> Option<&str> {
     highlight.context.as_deref()
 }
-/// Check if a verse is highlighted by the current user
-pub fn is_verse_highlighted(translation: &str, book: &str, chapter: u32, verse: u32) -> bool {
+fn highlight_matches_chapter(
+    highlight: &Highlight,
+    book: &str,
+    chapter: u32,
+    legacy_url: &str,
+) -> bool {
+    if let Some(ScriptureHighlightRef::Bible {
+        book: ref hb,
+        chapter: hc,
+        ..
+    }) = highlight.scripture_ref
+    {
+        return hb.eq_ignore_ascii_case(book) && hc == chapter;
+    }
+    highlight_matches_url(highlight, legacy_url)
+}
+
+fn highlight_covers_verse(highlight: &Highlight, verse: u32) -> bool {
+    if let Some(ref sref) = highlight.scripture_ref
+        && sref.contains_verse(verse)
+    {
+        return true;
+    }
+    get_highlight_reference(highlight)
+        .map(|r| verse_matches_reference(r, verse))
+        .unwrap_or(false)
+}
+
+/// Check if a verse is highlighted by the current user (either public NIP-84 or
+/// private encrypted highlight) and return its ribbon color + whether it's private.
+pub fn get_user_verse_highlight_style(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    verse: u32,
+) -> Option<(HighlightColor, bool)> {
+    let chapter_key = nip84::bible_chapter_i_tag(book, chapter);
+    if let Some(priv_h) = crate::stores::faith_store::private_highlight_for_verse(&chapter_key, verse)
+    {
+        return Some((priv_h.color, true));
+    }
     let bible_url = get_nostr_blue_bible_url(translation, book, chapter);
     let user_highlights = USER_HIGHLIGHTS.read();
-    user_highlights.iter().any(|h| {
-        highlight_matches_url(h, &bible_url)
-            && get_highlight_reference(h)
-                .map(|r| verse_matches_reference(r, verse))
-                .unwrap_or(false)
-    })
+    user_highlights
+        .iter()
+        .find(|h| {
+            highlight_matches_chapter(h, book, chapter, &bible_url)
+                && highlight_covers_verse(h, verse)
+        })
+        .map(|h| (h.color.unwrap_or(HighlightColor::Gold), false))
+}
+
+/// Check if a verse is highlighted by the current user (public or private)
+pub fn is_verse_highlighted(translation: &str, book: &str, chapter: u32, verse: u32) -> bool {
+    get_user_verse_highlight_style(translation, book, chapter, verse).is_some()
 }
 /// Get highlight count for a verse from all users
 pub fn get_verse_highlight_count(verse: u32) -> usize {
     let highlights = CURRENT_CHAPTER_HIGHLIGHTS.read();
     highlights
         .iter()
-        .filter(|h| {
-            get_highlight_reference(h)
-                .map(|r| verse_matches_reference(r, verse))
-                .unwrap_or(false)
-        })
+        .filter(|h| highlight_covers_verse(h, verse))
         .count()
 }
 /// Get highlight stats for the current chapter
@@ -379,12 +557,19 @@ pub fn get_chapter_highlight_stats() -> ChapterHighlightStats {
     let mut stats = ChapterHighlightStats::default();
     for h in highlights.iter() {
         stats.total += 1;
-        if let Some(reference) = get_highlight_reference(h)
-            && let Some((start, end)) = extract_verses_from_reference(reference) {
-                for verse in start..=end {
-                    *stats.verse_counts.entry(verse).or_insert(0) += 1;
-                }
+        if let Some(ScriptureHighlightRef::Bible { ref verses, .. }) = h.scripture_ref
+            && !verses.is_empty()
+        {
+            for &verse in verses {
+                *stats.verse_counts.entry(verse).or_insert(0) += 1;
             }
+        } else if let Some(reference) = get_highlight_reference(h)
+            && let Some((start, end)) = extract_verses_from_reference(reference)
+        {
+            for verse in start..=end {
+                *stats.verse_counts.entry(verse).or_insert(0) += 1;
+            }
+        }
     }
     stats
 }
@@ -400,23 +585,17 @@ pub fn get_user_highlight_for_verse(
     user_highlights
         .iter()
         .find(|h| {
-            highlight_matches_url(h, &bible_url)
-                && get_highlight_reference(h)
-                    .map(|r| verse_matches_reference(r, verse))
-                    .unwrap_or(false)
+            highlight_matches_chapter(h, book, chapter, &bible_url)
+                && highlight_covers_verse(h, verse)
         })
         .cloned()
 }
-/// Get all highlights for a specific verse (from all users)
+/// Get all public highlights for a specific verse (from all users)
 pub fn get_highlights_for_verse(verse: u32) -> Vec<BibleHighlight> {
     let highlights = CURRENT_CHAPTER_HIGHLIGHTS.read();
     highlights
         .iter()
-        .filter(|h| {
-            get_highlight_reference(h)
-                .map(|r| verse_matches_reference(r, verse))
-                .unwrap_or(false)
-        })
+        .filter(|h| highlight_covers_verse(h, verse))
         .cloned()
         .collect()
 }
@@ -476,6 +655,62 @@ pub fn search_cached_verses(query: &str, limit: usize) -> Vec<BibleSearchResult>
             }
         }
     }
+    results
+}
+
+/// Search across all offline-downloaded Bible translations FIRST, then merge
+/// with in-memory cached chapters (deduped by translation/book/chapter/verse).
+pub async fn search_all_verses(
+    query: &str,
+    preferred_translation: Option<&str>,
+    limit: usize,
+) -> Vec<BibleSearchResult> {
+    let mut results = Vec::new();
+    let mut seen: HashSet<(String, String, u32, u32)> = HashSet::new();
+
+    if let Ok(store) = BibleOffline::open().await {
+        for hit in store
+            .search_downloaded(query, preferred_translation, limit)
+            .await
+        {
+            let key = (
+                hit.translation.clone(),
+                hit.book.clone(),
+                hit.chapter,
+                hit.verse,
+            );
+            if seen.insert(key) {
+                let api_url = get_chapter_api_url(&hit.translation, &hit.book, hit.chapter);
+                results.push(BibleSearchResult {
+                    translation: hit.translation,
+                    book: hit.book,
+                    book_name: hit.book_name,
+                    chapter: hit.chapter,
+                    verse: hit.verse,
+                    text: hit.text,
+                    api_url,
+                });
+            }
+        }
+    }
+
+    if results.len() < limit {
+        for hit in search_cached_verses(query, limit) {
+            let key = (
+                hit.translation.clone(),
+                hit.book.clone(),
+                hit.chapter,
+                hit.verse,
+            );
+            if seen.insert(key) {
+                results.push(hit);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
     results
 }
 /// Get translation by ID
@@ -577,11 +812,10 @@ pub fn split_books_by_testament(books: &[Book]) -> TestamentBooks {
 }
 /// Format chapter navigation URL (relative path for internal routing)
 pub fn format_bible_url(translation: &str, book: &str, chapter: u32) -> String {
-    format!("/bible/{}/{}/{}", translation, book, chapter)
+    format!("/faith/bible/{}/{}/{}", translation, book, chapter)
 }
-/// Generate the canonical nostr.blue Bible URL for NIP-84 highlights.
-/// This URL is used in r-tags to link back to the source content.
-/// URL-encodes translation and book to handle spaces/special chars (e.g., "1 Samuel").
+/// Legacy canonical nostr.blue Bible URL (still queried alongside NIP-73 `i` tags
+/// for backwards compatibility with previously published highlights).
 pub fn get_nostr_blue_bible_url(translation: &str, book: &str, chapter: u32) -> String {
     format!(
         "https://nostr.blue/bible/{}/{}/{}",
@@ -589,6 +823,24 @@ pub fn get_nostr_blue_bible_url(translation: &str, book: &str, chapter: u32) -> 
         urlencoding::encode(book),
         chapter,
     )
+}
+/// Canonical `/faith/bible/...` URL with optional `?verse=N` deep link.
+pub fn get_nostr_blue_bible_verse_url(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    verse: Option<u32>,
+) -> String {
+    let base = format!(
+        "https://nostr.blue/faith/bible/{}/{}/{}",
+        urlencoding::encode(translation),
+        urlencoding::encode(book),
+        chapter,
+    );
+    match verse {
+        Some(v) => format!("{base}?verse={v}"),
+        None => base,
+    }
 }
 /// Clear all store state
 pub fn clear_store() {
@@ -600,6 +852,7 @@ pub fn clear_store() {
     *CURRENT_CHAPTER_HIGHLIGHTS.write() = Vec::new();
     *CURRENT_BOOKS.write() = Vec::new();
     *LAST_POSITION.write() = None;
+    *RECENT_POSITIONS.write() = Vec::new();
     *TRANSLATIONS.write() = Vec::new();
     *ALL_TRANSLATIONS.write() = Vec::new();
     *GROUPED_TRANSLATIONS.write() = BTreeMap::new();
@@ -614,4 +867,53 @@ pub fn clear_store() {
     *LATEST_REQUESTED_CHAPTER.write() = String::new();
     *LATEST_REQUESTED_HIGHLIGHT_URL.write() = String::new();
     *BIBLE_STORE_INITIALIZED.write() = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_positions_dedups_by_book_and_caps_at_four() {
+        let mut list = Vec::new();
+        for (idx, (book, name, ch)) in [
+            ("JDG", "Judges", 3),
+            ("ROM", "Romans", 8),
+            ("JHN", "John", 1),
+            ("GEN", "Genesis", 1),
+            ("PSA", "Psalms", 23),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            upsert_recent_position(
+                &mut list,
+                BibleReadingPosition {
+                    translation: "BSB".to_string(),
+                    book: book.to_string(),
+                    book_name: name.to_string(),
+                    chapter: ch,
+                    updated_at: idx as u64 + 1,
+                },
+            );
+        }
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].book, "PSA");
+        assert!(!list.iter().any(|p| p.book == "JDG"));
+
+        // Advancing Romans from chapter 8 to chapter 9 moves it to top without duplicating.
+        upsert_recent_position(
+            &mut list,
+            BibleReadingPosition {
+                translation: "BSB".to_string(),
+                book: "ROM".to_string(),
+                book_name: "Romans".to_string(),
+                chapter: 9,
+                updated_at: 100,
+            },
+        );
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].book, "ROM");
+        assert_eq!(list[0].chapter, 9);
+    }
 }

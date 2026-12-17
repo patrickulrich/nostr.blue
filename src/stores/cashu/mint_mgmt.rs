@@ -40,38 +40,28 @@ fn wallet_snapshot_publish_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 async fn publish_wallet_snapshot(privkey: &str, mints: &[String]) -> Result<Event, String> {
-    let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let nostr_signer = signer.as_nostr_signer();
-    // Derive the pubkey from the ACTIVE signer (same rule as
-    // `events::wallet_signer`). A stale cached pubkey
-    // that diverges from the signer would NIP-44-encrypt the wallet
-    // snapshot to the wrong key and fail signature verification.
-    let pubkey = nostr_signer
-        .get_public_key()
-        .await
-        .map_err(|e| format!("Failed to get pubkey: {}", e))?;
-    let mut content_array: Vec<Vec<&str>> = vec![vec!["privkey", privkey]];
-    for mint in mints {
-        content_array.push(vec!["mint", mint.as_str()]);
-    }
-    let json_content = serde_json::to_string(&content_array)
-        .map_err(|e| format!("Failed to serialize wallet data: {}", e))?;
-    let encrypted = nostr_signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = crate::utils::nips::nip89::tag_event_builder(nostr::event::EventBuilder::new(
-        Kind::CashuWallet,
-        encrypted,
-    ));
-    let event = {
-        use nostr::event::FinalizeUnsignedEvent;
-        nostr_signer
-            .sign_event(builder.finalize_unsigned(pubkey))
-            .await
-            .map_err(|e| format!("Failed to sign wallet event: {}", e))?
+    // Preserve the active 64-byte NUT-13 seed on every mint add/remove so
+    // kind-17375 replacements never wipe the persisted seed from relays.
+    let seed_hex: Option<zeroize::Zeroizing<String>> = match super::internal::derive_wallet_seed().await {
+        Ok(mut seed) => {
+            let encoded = zeroize::Zeroizing::new(hex::encode(seed));
+            zeroize::Zeroize::zeroize(&mut seed);
+            Some(encoded)
+        }
+        Err(e) => {
+            log::warn!(
+                "Could not read active wallet seed while updating kind-17375 snapshot: {}",
+                e
+            );
+            None
+        }
     };
-
+    let (event, _mint_urls) = super::init::build_wallet_snapshot_event(
+        privkey,
+        seed_hex.as_deref().map(String::as_str),
+        mints,
+    )
+    .await?;
     Ok(event)
 }
 
@@ -645,13 +635,25 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
 /// It checks the mint for any proofs we might have derived but not recorded locally.
 pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
     use crate::stores::cashu_cdk_bridge;
-    log::info!("Starting proof restoration for mint: {}", mint_url);
-    let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
+    let normalized_mint = normalize_mint_url(mint_url);
+    let _lock_guard = try_acquire_mint_lock(&normalized_mint).ok_or_else(|| {
         super::errors::CashuWalletError::MintConnection {
-            mint_url: mint_url.to_string(),
+            mint_url: normalized_mint.clone(),
+            message: format!("Another operation is in progress for mint: {}", normalized_mint),
+        }
+    })?;
+    log::info!("Starting proof restoration for mint: {}", normalized_mint);
+    let wallet = cashu_cdk_bridge::get_wallet(&normalized_mint).await.map_err(|e| {
+        super::errors::CashuWalletError::MintConnection {
+            mint_url: normalized_mint.clone(),
             message: e,
         }
     })?;
+    let pre_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
     match wallet
         .restore_with_opts(cdk::wallet::NUT13Options::default())
         .await
@@ -659,17 +661,38 @@ pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
         Ok(amount) => {
             let restored_sats = u64::from(amount.unspent);
             if restored_sats > 0 {
-                log::info!("Restored {} sats from mint {}", restored_sats, mint_url);
+                log::info!("Restored {} sats from mint {}", restored_sats, normalized_mint);
+                if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
+                    let newly_restored: Vec<super::types::ProofData> = post_proofs
+                        .iter()
+                        .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+                        .map(super::proofs::cdk_proof_to_proof_data)
+                        .collect();
+                    if !newly_restored.is_empty()
+                        && let Err(e) = super::events::publish_orphaned_proofs_event(
+                            &normalized_mint,
+                            &newly_restored,
+                            &wallet.unit.to_string(),
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            "Failed to publish NIP-60 event for restored proofs from {}: {}",
+                            normalized_mint,
+                            e
+                        );
+                    }
+                }
                 if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
                     log::warn!("Failed to sync after restoration: {}", e);
                 }
             } else {
-                log::debug!("No proofs to restore from mint {}", mint_url);
+                log::debug!("No proofs to restore from mint {}", normalized_mint);
             }
             Ok(restored_sats)
         }
         Err(e) => {
-            log::warn!("Restore failed for mint {}: {}", mint_url, e);
+            log::warn!("Restore failed for mint {}: {}", normalized_mint, e);
             Err(super::errors::CashuWalletError::Cdk(e))
         }
     }

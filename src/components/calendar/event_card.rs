@@ -52,6 +52,15 @@ fn render_badges(event: &UnifiedEvent) -> Element {
 }
 #[component]
 pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: Option<Option<String>>) -> Element {
+    let visibility = crate::stores::social::content_policy::use_metadata_visibility(
+        String::new(),
+        event.pubkey().to_string(),
+        event.created_at(),
+        format!("{} {}", event.title(), event.summary().unwrap_or("")),
+    );
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let time_display = format_event_time(&event);
     let location_info = get_location_info(&event);
     let rsvp_count = if event.is_calendar_event() {
@@ -152,6 +161,15 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
 /// Compact Event Card for sidebar/list views
 #[component]
 pub fn EventCardCompact(event: UnifiedEvent, #[props(default = None)] content_warning: Option<Option<String>>) -> Element {
+    let visibility = crate::stores::social::content_policy::use_metadata_visibility(
+        String::new(),
+        event.pubkey().to_string(),
+        event.created_at(),
+        format!("{} {}", event.title(), event.summary().unwrap_or("")),
+    );
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let time_display = format_event_time_short(&event);
     let detail_route = get_event_detail_route(&event);
     rsx! {

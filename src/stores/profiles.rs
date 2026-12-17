@@ -156,6 +156,11 @@ pub static PROFILE_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, 
     std::sync::LazyLock::new(|| {
         std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(5000).unwrap()))
     });
+/// Serializes unit tests that mutate the process-wide `PROFILE_CACHE` static
+/// (notably `account_reset::tests::registry_resets_every_listed_signal`).
+#[cfg(test)]
+pub(crate) static PROFILE_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// O(1) per-pubkey reactive profile registry backed by `SelectorScope::hash_child_unmapped`.
 /// Components using [`get_profile_tracked`] re-render ONLY when their specific
 /// pubkey's metadata changes, avoiding O(N×M) wakeups on `PROFILE_CACHE_VERSION`.
@@ -857,6 +862,26 @@ pub fn evict_profile(pubkey: &str) {
     }
 }
 
+/// Evict least-recently-used profile entries down to `keep_cap` under memory
+/// pressure (non-destructive; evicted profiles reload lazily from DB/relays).
+pub fn trim_profiles_cache(keep_cap: usize) -> usize {
+    let mut evicted = 0usize;
+    {
+        let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        while cache.len() > keep_cap {
+            if cache.pop_lru().is_none() {
+                break;
+            }
+            evicted += 1;
+        }
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        use crate::stores::entity_store::EntityStoreExt;
+        PROFILE_REGISTRY.resolve().trim_lru(keep_cap);
+    }
+    evicted
+}
+
 /// Ingest a kind-0 metadata event directly into `PROFILE_CACHE` and
 /// `PROFILE_REGISTRY` (newest-wins by `event_created_at`). Called by the
 /// central `event_cache::ingest_event` funnel on the Dioxus runtime.
@@ -864,18 +889,23 @@ pub fn upsert_profile_from_event(event: &Event) {
     if event.kind != Kind::Metadata {
         return;
     }
-    let Ok(profile) = parse_profile_event(event) else {
+    let Ok(mut profile) = parse_profile_event(event) else {
         return;
     };
     let incoming_ts = event.created_at.as_secs();
     {
         let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let is_stale = cache
-            .peek(&profile.pubkey)
-            .and_then(|cur| cur.event_created_at)
-            .is_some_and(|cur_ts| cur_ts > incoming_ts);
-        if is_stale {
-            return;
+        if let Some(cur) = cache.peek(&profile.pubkey)
+            && let Some(cur_ts) = cur.event_created_at
+        {
+            if cur_ts > incoming_ts || (cur_ts == incoming_ts && *cur == profile) {
+                return;
+            }
+            if cur_ts == incoming_ts {
+                // Genuine same-second profile edit: preserve existing
+                // revalidation throttle stamp instead of resetting to None.
+                profile.last_revalidated_at = cur.last_revalidated_at;
+            }
         }
         cache.put(profile.pubkey.clone(), profile.clone());
     }
@@ -1203,13 +1233,15 @@ pub async fn fetch_profiles_batch(
     }
     Ok(results)
 }
-/// Prefetch multiple profiles (useful for loading conversation lists)
+/// Prefetch multiple profiles in a single batched fire-and-forget task
+/// (collapsing N per-pubkey REQs into one batched REQ without blocking callers).
 pub async fn prefetch_profiles(pubkeys: Vec<String>) {
-    for pubkey in pubkeys {
-        spawn(async move {
-            let _ = fetch_profile(pubkey).await;
-        });
+    if pubkeys.is_empty() {
+        return;
     }
+    spawn(async move {
+        let _ = fetch_profiles_batch(pubkeys).await;
+    });
 }
 /// Optimized batch profile fetcher that works with PublicKey directly
 ///
@@ -1716,9 +1748,9 @@ mod tests {
 
     #[test]
     fn mark_profile_revalidated_stamps_the_cached_entry() {
-        // GlobalSignal reads/writes require a Dioxus runtime; a throwaway
-        // VirtualDom provides one, and a fresh runtime also isolates this
-        // thread's PROFILE_CACHE instance from every other test.
+        let _lock = PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         fn blank_runtime_app() -> Element {
             rsx! {}
         }
@@ -2023,5 +2055,54 @@ mod tests {
         // always sets `Some`).
         assert!(!incoming_replaces(None, Some(1)));
         assert!(!incoming_replaces(None, None));
+    }
+
+    #[test]
+    fn upsert_profile_from_event_preserves_revalidation_on_duplicate_or_same_second_edit() {
+        let _lock = PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let keys = Keys::generate();
+        let pk_hex = keys.public_key().to_hex();
+        let ts = Timestamp::from(1_700_000_000);
+        let ev1 = EventBuilder::new(Kind::Metadata, r#"{"name":"alice"}"#)
+            .custom_created_at(ts)
+            .finalize(&keys)
+            .unwrap();
+
+        upsert_profile_from_event(&ev1);
+        let stamp = Utc::now();
+        {
+            let mut cache = PROFILE_CACHE.lock().unwrap();
+            if let Some(entry) = cache.get_mut(&pk_hex) {
+                entry.last_revalidated_at = Some(stamp);
+            }
+        }
+
+        // Exact duplicate delivery must NOT reset last_revalidated_at.
+        upsert_profile_from_event(&ev1);
+        {
+            let cache = PROFILE_CACHE.lock().unwrap();
+            let entry = cache.peek(&pk_hex).expect("cached profile");
+            assert_eq!(entry.last_revalidated_at, Some(stamp));
+        }
+
+        // Same-second profile edit updates fields while preserving last_revalidated_at.
+        let ev2 = EventBuilder::new(Kind::Metadata, r#"{"name":"alice-updated"}"#)
+            .custom_created_at(ts)
+            .finalize(&keys)
+            .unwrap();
+        upsert_profile_from_event(&ev2);
+        {
+            let mut cache = PROFILE_CACHE.lock().unwrap();
+            let entry = cache.peek(&pk_hex).expect("cached profile");
+            assert_eq!(entry.name.as_deref(), Some("alice-updated"));
+            assert_eq!(entry.last_revalidated_at, Some(stamp));
+            cache.pop(&pk_hex);
+        }
     }
 }

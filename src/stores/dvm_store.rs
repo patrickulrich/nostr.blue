@@ -91,6 +91,31 @@ pub static DVM_FEED_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None
 /// Last request event ID (for response matching)
 pub static DVM_LAST_REQUEST_ID: GlobalSignal<Option<EventId>> = Signal::global(|| None);
 /// Discover content discovery DVM providers (kind 31990 with #k=5300)
+async fn dvm_query_target(
+    client: &nostr_sdk::client::Client,
+    filter: Filter,
+) -> nostr_client::FetchTarget {
+    let dvm_strs: Vec<String> = DVM_RELAYS.iter().map(|s| (*s).to_string()).collect();
+    let mut urls =
+        crate::stores::relay::coverage::ensure_gossip_relays_connected(client, &dvm_strs).await;
+    let read_relays = client
+        .relays()
+        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+        .await;
+    for (url, relay) in read_relays {
+        if relay.status().is_connected() && !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if urls.is_empty() {
+        nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        nostr_client::FetchTarget::Targeted(
+            urls.into_iter().map(|u| (u, vec![filter.clone()])).collect(),
+        )
+    }
+}
+
 pub async fn discover_content_dvms() -> Result<Vec<DvmProvider>, String> {
     {
         let mut loading = DVM_PROVIDERS_LOADING.write();
@@ -103,11 +128,6 @@ pub async fn discover_content_dvms() -> Result<Vec<DvmProvider>, String> {
         *DVM_PROVIDERS_LOADING.write() = false;
         "Client not initialized".to_string()
     })?;
-    for relay_url in DVM_RELAYS {
-        if let Ok(url) = nostr::types::url::RelayUrl::parse(relay_url) {
-            let _ = client.add_relay(url).await;
-        }
-    }
     nostr_client::ensure_relays_ready(&client).await;
     let filter = Filter::new()
         .kind(Kind::from(KIND_APP_HANDLER))
@@ -116,10 +136,11 @@ pub async fn discover_content_dvms() -> Result<Vec<DvmProvider>, String> {
             "5300",
         )
         .limit(100);
+    let target = dvm_query_target(&client, filter).await;
     log::info!("Discovering content discovery DVMs (kind 31990 with #k=5300)");
     let events = nostr_client::fetch_with_client(
         &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
+        target,
         nostr_client::FetchProfile::Slow,
     )
     .await
@@ -170,12 +191,27 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
             format!("Failed to submit job: {}", e)
         })?;
     let request_id = event.id;
+    let mut target_relays = crate::stores::relay::get_write_relays();
+    for relay_url in DVM_RELAYS {
+        if !target_relays
+            .iter()
+            .any(|r| r.trim_end_matches('/') == relay_url.trim_end_matches('/'))
+        {
+            target_relays.push((*relay_url).to_string());
+        }
+    }
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("dvm".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+        Some(target_relays),
+        metadata,
+    )
+    .await;
     log::info!(
         "Content discovery request submitted: {}",
         request_id.to_hex()
@@ -197,9 +233,10 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
             return Err("DVM response timeout - no response received".to_string());
         }
         crate::platform::timer::sleep_ms(1000).await;
+        let response_target = dvm_query_target(&client, response_filter.clone()).await;
         if let Ok(responses) = nostr_client::fetch_with_client(
             &client,
-            nostr_client::FetchTarget::Auto(vec![response_filter.clone()]),
+            response_target,
             nostr_client::FetchProfile::Fast,
         )
         .await
@@ -229,9 +266,10 @@ async fn fetch_recent_dvm_results(dvm_pubkey: PublicKey) -> Result<Vec<Event>, S
         .kind(Kind::from(KIND_CONTENT_DISCOVERY_RESULT))
         .author(dvm_pubkey)
         .limit(1);
+    let target = dvm_query_target(&client, filter).await;
     let responses = nostr_client::fetch_with_client(
         &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
+        target,
         nostr_client::FetchProfile::Std,
     )
     .await

@@ -174,8 +174,15 @@ pub fn diff_refs(repo_path: &str, base: &str, head: &str) -> Result<String, Stri
         .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), None)
         .map_err(|e| e.to_string())?;
 
+    /// Maximum unified diff size returned to UI (2 MiB) to prevent OOM on giant binary/generated diffs.
+    const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
     let mut output = String::new();
-    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+    let mut truncated = false;
+    let print_res = diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+        if output.len() >= MAX_DIFF_BYTES {
+            truncated = true;
+            return false;
+        }
         let prefix = match line.origin() {
             '+' => "+",
             '-' => "-",
@@ -184,11 +191,25 @@ pub fn diff_refs(repo_path: &str, base: &str, head: &str) -> Result<String, Stri
         };
         output.push_str(prefix);
         if let Ok(content) = std::str::from_utf8(line.content()) {
+            let remaining = MAX_DIFF_BYTES.saturating_sub(output.len());
+            if content.len() > remaining {
+                let end = content.floor_char_boundary(remaining);
+                output.push_str(&content[..end]);
+                truncated = true;
+                return false;
+            }
             output.push_str(content);
         }
         true
-    })
-    .map_err(|e| e.to_string())?;
+    });
+    if let Err(e) = print_res
+        && !truncated
+    {
+        return Err(e.to_string());
+    }
+    if truncated {
+        output.push_str("\n\n--- Diff truncated at 2 MiB ---\n");
+    }
 
     Ok(output)
 }

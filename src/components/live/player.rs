@@ -269,8 +269,9 @@ pub struct LiveStreamPlayerProps {
 }
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"
-// Store for Video.js player instances
+// Store for Video.js player instances and disposed element IDs
 window.videojsPlayers = window.videojsPlayers || new Map();
+window.__nbDisposedVideoJs = window.__nbDisposedVideoJs || new Set();
 
 // Load Video.js from CDN if not already loaded
 export async function loadVideoJs() {
@@ -337,7 +338,11 @@ export async function initVideoJsPlayer(videoId, url, autoplay, initToken) {
     // Load Video.js library
     await loadVideoJs();
 
-    if (videoElement.dataset.liveInitToken !== initToken) {
+    if (
+        window.__nbDisposedVideoJs.has(videoId)
+        || !videoElement.isConnected
+        || videoElement.dataset.liveInitToken !== initToken
+    ) {
         return null;
     }
 
@@ -389,7 +394,11 @@ export async function initVideoJsPlayer(videoId, url, autoplay, initToken) {
     });
 
     // Store player instance
-    if (videoElement.dataset.liveInitToken !== initToken) {
+    if (
+        window.__nbDisposedVideoJs.has(videoId)
+        || !videoElement.isConnected
+        || videoElement.dataset.liveInitToken !== initToken
+    ) {
         player.dispose();
         return null;
     }
@@ -413,6 +422,11 @@ export function destroyVideoJsPlayer(videoId) {
     }
 }
 
+export function markVideoJsDisposed(videoId) {
+    window.__nbDisposedVideoJs.add(videoId);
+    destroyVideoJsPlayer(videoId);
+}
+
 export function destroyVideoJsPlayerIfToken(videoId, expectedToken) {
     const videoElement = document.getElementById(videoId);
     if (!videoElement || videoElement.dataset.liveInitToken !== expectedToken) {
@@ -431,6 +445,8 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "destroyVideoJsPlayer")]
     fn destroy_video_js_player(video_id: &str);
+    #[wasm_bindgen(js_name = "markVideoJsDisposed")]
+    fn mark_video_js_disposed(video_id: &str);
     #[wasm_bindgen(js_name = "destroyVideoJsPlayerIfToken")]
     fn destroy_video_js_player_if_token(video_id: &str, expected_token: &str);
 }
@@ -557,6 +573,15 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             }
         },
     ));
+    // Cleanup Video.js on unmount for Web (cancels in-flight CDN loads too).
+    #[cfg(feature = "web")]
+    {
+        let video_id_for_web_cleanup = video_id.clone();
+        use_drop(move || {
+            mounted.set(false);
+            mark_video_js_disposed(&video_id_for_web_cleanup);
+        });
+    }
     // Cleanup HLS on unmount for native platforms.
     // Can't use struct Drop (document::eval becomes NoOp there).
     // use_drop runs while the Dioxus runtime is still active.

@@ -124,12 +124,10 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
             else {
                 return;
             };
-            let Some(z) = crate::services::aggregation::verified_zap(event, None) else {
+            let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, &my_pk)
+            else {
                 return;
             };
-            if z.recipient != my_pk {
-                return;
-            }
             let body = if z.amount_sats() > 0 {
                 format!("You received {} sats ⚡", z.amount_sats())
             } else {
@@ -415,7 +413,7 @@ pub async fn start_realtime_subscription() {
             None => return,
         };
         nostr_client::ensure_relays_ready(&client).await;
-        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_read_relays(
             "notifications:live",
             &client,
         )
@@ -646,7 +644,7 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         if !realtime_generation_is_live(generation) {
             return;
         }
-        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_read_relays(
             "notifications:live",
             &client,
         )

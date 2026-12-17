@@ -107,14 +107,22 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
         });
     });
 
-    let subscription_filter = group_relays_ready
-        .peek()
+    let relays_ready = *group_relays_ready.read();
+    let cached_relay_pk =
+        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&relay_url);
+    let subscription_filter = relays_ready
         .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
-    let metadata_subscription_filter = group_relays_ready
-        .peek()
-        .then(|| crate::stores::social::group_store::group_metadata_subscription_filter(&group_id));
+    let metadata_subscription_filter = relays_ready.then(|| {
+        crate::stores::social::group_store::group_metadata_subscription_filter(
+            &group_id,
+            cached_relay_pk,
+        )
+    });
+    let mut state_ts_admins = use_signal(|| 0u64);
+    let mut state_ts_members = use_signal(|| 0u64);
+    let mut state_ts_roles = use_signal(|| 0u64);
     // Live `#d`-tagged relay-authored metadata/admin/member/role updates (39000..=39003),
-    // verified against the relay's NIP-11 pubkey when available.
+    // verified against the relay's NIP-11 signing pubkey (`self` or `pubkey`) when available.
     {
         let mut group_signal = group;
         let mut members_signal = members_list;
@@ -126,16 +134,20 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
             None,
             vec![relay_url.clone()],
             move |event| {
-                if let Some(relay_pk) =
-                    crate::stores::relay::nip11_info::cached_relay_pubkey(&sub_relay)
-                    && event.pubkey != relay_pk {
-                        return;
-                    }
+                let relay_pk =
+                    crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
+                if let Some(pk) = relay_pk
+                    && event.pubkey != pk
+                {
+                    return;
+                }
+                let ev_ts = event.created_at.as_secs();
                 match event.kind.as_u16() {
                     39000 => {
-                        if let Some(g) =
+                        if let Some(mut g) =
                             crate::stores::social::group_store::parse_group_metadata(event, &sub_relay)
                         {
+                            g.relay_verified = relay_pk.is_some();
                             let is_newer = group_signal
                                 .peek()
                                 .as_ref()
@@ -145,16 +157,19 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                             }
                         }
                     }
-                    39001 => {
+                    39001 if ev_ts >= *state_ts_admins.peek() => {
+                        state_ts_admins.set(ev_ts);
                         let admins = crate::stores::social::group_store::parse_group_admins(event);
                         admins_signal.set(admins);
                     }
-                    39002 => {
+                    39002 if ev_ts >= *state_ts_members.peek() => {
+                        state_ts_members.set(ev_ts);
                         let members: Vec<String> =
                             crate::stores::social::group_store::parse_group_members(event);
                         members_signal.set(members);
                     }
-                    39003 => {
+                    39003 if ev_ts >= *state_ts_roles.peek() => {
+                        state_ts_roles.set(ev_ts);
                         let roles: Vec<GroupRole> =
                             crate::stores::social::group_store::parse_group_roles(event);
                         cache_roles(&sub_relay, &sub_group_id, roles);
@@ -228,15 +243,37 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     if let Some(zapped) = zapped {
                         let receipt = event.clone();
                         let group_for_zap = sub_group_id.clone();
+                        let zapped_hex = zapped.to_hex();
+                        let cached_target_event = messages_signal
+                            .peek()
+                            .iter()
+                            .find(|m| m.id == zapped_hex)
+                            .map(|m| m.event.clone());
                         crate::platform::spawn::spawn_forever_catch_unwind(
                             "group_zap_receipt",
                             async move {
-                                let receipts = vec![receipt.clone()];
-                                crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
-                                let Some(zap) = crate::services::aggregation::verified_zap(
-                                    &receipt,
-                                    Some(&zapped),
-                                ) else {
+                                let target_event = match cached_target_event {
+                                    Some(ev) => Some(ev),
+                                    None => match crate::stores::nostr_client::get_client() {
+                                        Some(c) => c.database().event_by_id(&zapped).await.ok().flatten(),
+                                        None => None,
+                                    },
+                                };
+                                let Some(target_event) = target_event else {
+                                    // Fail closed: cannot verify recipient binding for an unknown message.
+                                    return;
+                                };
+                                let allowed =
+                                    crate::services::aggregation::allowed_zap_recipients(&target_event);
+                                crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed)
+                                    .await;
+                                let Some(zap) =
+                                    crate::services::aggregation::verified_zap_for_recipients(
+                                        &receipt,
+                                        Some(&zapped),
+                                        &allowed,
+                                    )
+                                else {
                                     return;
                                 };
                                 let amount = zap.amount_sats();
@@ -262,6 +299,20 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     }
                 }
                 9000 => {
+                    let relay_pk =
+                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
+                    let admin_pks: std::collections::HashSet<String> = admins_list
+                        .peek()
+                        .iter()
+                        .map(|a| a.pubkey.to_ascii_lowercase())
+                        .collect();
+                    if !crate::stores::social::group_store::is_authorized_moderation_event(
+                        event,
+                        relay_pk,
+                        &admin_pks,
+                    ) {
+                        return;
+                    }
                     if let Some(ref pk) = user_pk {
                         let relay = sub_relay.clone();
                         let gid = sub_group_id.clone();
@@ -300,6 +351,20 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     }
                 }
                 9001 => {
+                    let relay_pk =
+                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
+                    let admin_pks: std::collections::HashSet<String> = admins_list
+                        .peek()
+                        .iter()
+                        .map(|a| a.pubkey.to_ascii_lowercase())
+                        .collect();
+                    if !crate::stores::social::group_store::is_authorized_moderation_event(
+                        event,
+                        relay_pk,
+                        &admin_pks,
+                    ) {
+                        return;
+                    }
                     if let Some(ref pk) = user_pk {
                         let relay = sub_relay.clone();
                         let gid = sub_group_id.clone();
@@ -314,6 +379,20 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     }
                 }
                 9005 => {
+                    let relay_pk =
+                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
+                    let admin_pks: std::collections::HashSet<String> = admins_list
+                        .peek()
+                        .iter()
+                        .map(|a| a.pubkey.to_ascii_lowercase())
+                        .collect();
+                    if !crate::stores::social::group_store::is_authorized_moderation_event(
+                        event,
+                        relay_pk,
+                        &admin_pks,
+                    ) {
+                        return;
+                    }
                     let deleted_by = event.pubkey.to_hex();
                     let msg = GroupMessage {
                         id: format!("sys-del-{}", event.id.to_hex()),
@@ -399,6 +478,7 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                         is_closed: false,
                         created_at: 0,
                         event: None,
+                        relay_verified: false,
                     })),
                 }
                 if let Ok(msgs) = messages_result {
@@ -523,6 +603,17 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     }
                     if group.read().as_ref().map(|g| g.name.is_none()).unwrap_or(false) {
                         span { class: "text-xs px-2 py-0.5 rounded bg-muted text-muted-foreground", "Unmanaged" }
+                    }
+                    if group
+                        .read()
+                        .as_ref()
+                        .is_some_and(|g| g.event.is_some() && !g.relay_verified)
+                    {
+                        span {
+                            class: "text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300",
+                            title: "Could not verify relay signing key via NIP-11 (often due to missing CORS headers on Web). Privileged moderation actions require a verified key.",
+                            "Unverified relay key (CORS)"
+                        }
                     }
                     if is_member && !*loading.read() {
                         button {

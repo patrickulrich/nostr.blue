@@ -927,6 +927,7 @@ pub struct GitComment {
 impl GitComment {
     /// Parse a GitComment from a Kind 1111 (Comment) event
     pub fn from_event(event: &Event) -> Option<Self> {
+        use nostr::nips::nip22::Nip22Tag;
         if event.kind != Kind::Comment {
             return None;
         }
@@ -934,9 +935,21 @@ impl GitComment {
         let mut root_event_id = None;
         let mut repository = None;
         for tag in event.tags.iter() {
-            if let Ok(Nip10Tag::Event { id, marker, .. }) = Nip10Tag::try_from(tag) {
+            if let Ok(Nip22Tag::Event { id, uppercase, .. }) = Nip22Tag::try_from(tag) {
+                if uppercase {
+                    if root_event_id.is_none() {
+                        root_event_id = Some(id.to_hex());
+                    }
+                } else if target_event_id.is_none() {
+                    target_event_id = Some(id.to_hex());
+                }
+            } else if let Ok(Nip10Tag::Event { id, marker, .. }) = Nip10Tag::try_from(tag) {
                 match marker {
-                    Some(Marker::Root) => root_event_id = Some(id.to_hex()),
+                    Some(Marker::Root) => {
+                        if root_event_id.is_none() {
+                            root_event_id = Some(id.to_hex());
+                        }
+                    }
                     Some(Marker::Reply) | None => {
                         if target_event_id.is_none() {
                             target_event_id = Some(id.to_hex());
@@ -948,7 +961,7 @@ impl GitComment {
                 repository = Some(coordinate.clone());
             }
         }
-        let target_event_id = target_event_id?;
+        let target_event_id = target_event_id.or_else(|| root_event_id.clone())?;
         let repository_naddr = repository.map(|coord| {
             Nip19Coordinate::new(coord, vec![])
                 .to_bech32()
@@ -1220,5 +1233,55 @@ mod tests {
         assert_eq!(IssueStatus::Applied.to_kind(), Kind::GitStatusApplied);
         assert_eq!(IssueStatus::Closed.to_kind(), Kind::GitStatusClosed);
         assert_eq!(IssueStatus::Draft.to_kind(), Kind::GitStatusDraft);
+    }
+
+    #[test]
+    fn git_comment_roundtrips_nip22_comment_builder_and_legacy_nip10() {
+        use nostr::nips::nip22::{CommentBuilder, CommentTarget};
+        let issue_author = Keys::generate();
+        let commenter = Keys::generate();
+        let issue_id = EventId::from_byte_array([0x33; 32]);
+
+        let root_target =
+            CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author.public_key()), None);
+        let parent_target =
+            CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author.public_key()), None);
+        let event = CommentBuilder::new("looks good", parent_target)
+            .root(root_target)
+            .into_event_builder()
+            .finalize(&commenter)
+            .unwrap();
+
+        let parsed = GitComment::from_event(&event).expect("NIP-22 CommentBuilder event must parse");
+        assert_eq!(parsed.target_event_id, issue_id.to_hex());
+        assert_eq!(parsed.root_event_id, Some(issue_id.to_hex()));
+        assert_eq!(parsed.content, "looks good");
+
+        // Nested reply: uppercase E points to issue_id, lowercase e points to parent_comment_id.
+        let parent_comment_id = EventId::from_byte_array([0x44; 32]);
+        let nested = CommentBuilder::new(
+            "nested reply",
+            CommentTarget::event(parent_comment_id, Kind::Comment, Some(commenter.public_key()), None),
+        )
+        .root(CommentTarget::event(
+            issue_id,
+            Kind::GitIssue,
+            Some(issue_author.public_key()),
+            None,
+        ))
+        .into_event_builder()
+        .finalize(&commenter)
+        .unwrap();
+        let parsed_nested = GitComment::from_event(&nested).expect("nested NIP-22 comment parses");
+        assert_eq!(parsed_nested.root_event_id, Some(issue_id.to_hex()));
+        assert_eq!(parsed_nested.target_event_id, parent_comment_id.to_hex());
+
+        // Legacy NIP-10 comment fallback still parses.
+        let legacy = EventBuilder::new(Kind::Comment, "legacy")
+            .tag(Tag::event(issue_id))
+            .finalize(&commenter)
+            .unwrap();
+        let parsed_legacy = GitComment::from_event(&legacy).expect("legacy NIP-10 comment parses");
+        assert_eq!(parsed_legacy.target_event_id, issue_id.to_hex());
     }
 }

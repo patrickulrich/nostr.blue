@@ -222,8 +222,8 @@ pub fn Privacy() -> Element {
                             "PPQ (api.ppq.ai) or any custom OpenAI-compatible or Anthropic-compatible provider you configure. Your chat messages, conversation history, and any data fetched by AI tools (such as Nostr events from your relays) are sent to the AI provider you select. PPQ account credentials (a created account key, an imported Credit ID, or a managed API key) are stored locally and synced only through your encrypted Nostr preferences. If you enable NWC auto-topup with PPQ, your NWC wallet connection URI is shared with PPQ's servers."
                         }
                         li {
-                            strong { "Geocoding Services (Web Only): " }
-                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address."
+                            strong { "Maps and location services: " }
+                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address. OpenFreeMap, OpenStreetMap or your chosen map server receives tile requests for the visible area. Directions send the start and destination to Valhalla, OSRM or your chosen server. Sharing a location sends it to the app you select. Place searches send approximate map areas to Nostr relays. Bitcoin pins are cached on this device. Selecting a merchant requests its details and nearby communities from BTCMap or your configured provider. Camera searches send the visible area to Overpass unless you configure a mirror. Radar requests tiles from Iowa Environmental Mesonet, RainViewer or your chosen provider."
                         }
                         li {
                             strong { "Wavlake: " }
@@ -249,7 +249,7 @@ pub fn Privacy() -> Element {
                         li { "The Android app uses Google Play Services (CredentialManager and AuthorizationClient) for Google Sign-In when you use the cloud backup feature" }
                     }
                     p {
-                        "Based on the current Android manifest, nostr.blue does not request location, contacts, camera, or microphone permissions on Android."
+                        "Android may request approximate or precise location for location features, camera access for scanning, and microphone access for recording. You can search or set a starting point on the map without granting location access."
                     }
                 }
                 section { class: "space-y-4",

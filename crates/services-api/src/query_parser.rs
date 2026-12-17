@@ -13,6 +13,13 @@ pub enum SearchType {
         author: Option<PublicKey>,
         relays: Vec<String>,
     },
+    /// Ambiguous 64-character hex identifier that could be either an event ID
+    /// or (when it lies on secp256k1) a public key. Callers resolve existence
+    /// before routing rather than assuming profile-only.
+    HexLookup {
+        event_id: EventId,
+        pubkey: Option<PublicKey>,
+    },
     AddressLookup {
         coordinate: Coordinate,
         relays: Vec<String>,
@@ -104,19 +111,11 @@ pub fn detect_search_type(input: &str) -> SearchType {
         };
     }
 
-    if let Ok(pk) = PublicKey::from_hex(normalized) {
-        return SearchType::ProfileLookup {
-            pubkey: pk,
-            relays: vec![],
-        };
-    }
-
-    if let Ok(id) = EventId::from_hex(normalized) {
-        return SearchType::NoteLookup {
-            event_id: id,
-            author: None,
-            relays: vec![],
-        };
+    if let Ok(event_id) = EventId::from_hex(normalized) {
+        let pubkey = PublicKey::from_slice(event_id.as_bytes())
+            .ok()
+            .filter(|pk| pk.xonly().is_ok());
+        return SearchType::HexLookup { event_id, pubkey };
     }
 
     if let Some(tag) = normalized.strip_prefix('#')
@@ -863,6 +862,30 @@ mod tests {
         match detect_search_type(&bech32) {
             SearchType::NoteLookup { .. } => {}
             other => panic!("Expected NoteLookup, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_detect_raw_64_hex_returns_hex_lookup() {
+        // Valid secp256k1 x-coordinate (from a generated keypair): both event_id and pubkey set.
+        let keys = Keys::generate();
+        let pk_hex = keys.public_key().to_hex();
+        match detect_search_type(&pk_hex) {
+            SearchType::HexLookup { event_id, pubkey } => {
+                assert_eq!(event_id.to_hex(), pk_hex);
+                assert_eq!(pubkey, Some(keys.public_key()));
+            }
+            other => panic!("Expected HexLookup for valid-curve hex, got {:?}", other),
+        }
+
+        // Field value >= secp256k1 prime p (all 0xff bytes): valid event ID, NOT a valid pubkey.
+        let non_curve_hex = "ff".repeat(32);
+        match detect_search_type(&non_curve_hex) {
+            SearchType::HexLookup { event_id, pubkey } => {
+                assert_eq!(event_id.to_hex(), non_curve_hex);
+                assert_eq!(pubkey, None);
+            }
+            other => panic!("Expected HexLookup with pubkey=None, got {:?}", other),
         }
     }
 }

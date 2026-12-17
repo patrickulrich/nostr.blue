@@ -1,7 +1,9 @@
 // nostr.blue Service Worker
-const CACHE_NAME = 'nostr-blue-v3';
+const CACHE_NAME = 'nostr-blue-v4';
 const DEFAULT_NOTIFICATION_PATH = '/notifications';
+const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
+  '/disable-create-task.js',
   '/git-worker.js',
   '/moq-nest.js',
   '/hls-manager.js',
@@ -47,6 +49,7 @@ function resolveNotificationUrl(raw) {
 const STATIC_ASSETS = [
   '/',
   '/index.html',  // Required for SPA offline fallback routing
+  '/disable-create-task.js',
   '/manifest.json'
   // Note: Hashed CSS (/assets/tailwind-[hash].css) is cached on first fetch via
   // stale-while-revalidate strategy in the fetch handler. The hash changes on each
@@ -85,14 +88,13 @@ self.addEventListener('install', (event) => {
       } catch (err) {
         console.warn('[SW] Failed to discover hashed assets:', err);
       }
-    }).then(() => {
-      // skipWaiting must be inside waitUntil to ensure caching completes first
-      self.skipWaiting();
     })
+    // Wait for explicit `skipWaiting` message from PwaUpdateBanner instead of
+    // force-reloading active tabs mid-session.
   );
 });
 
-// Activate - clean old caches
+// Activate - clean old caches and prune stale hashed assets
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
@@ -104,7 +106,28 @@ self.addEventListener('activate', (event) => {
             return caches.delete(k);
           })
       )
-    ).then(() => self.clients.claim())
+    ).then(async () => {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const cachedKeys = await cache.keys();
+        // Keep navigation cache bounded and prune orphaned /assets/ revisions.
+        const navKeys = [];
+        for (const req of cachedKeys) {
+          const p = new URL(req.url).pathname;
+          if (!p.startsWith('/assets/') && !p.startsWith('/icons/') && !p.includes('.')) {
+            navKeys.push(req);
+          }
+        }
+        if (navKeys.length > MAX_CACHED_NAV_ENTRIES) {
+          await Promise.all(
+            navKeys.slice(0, navKeys.length - MAX_CACHED_NAV_ENTRIES).map((req) => cache.delete(req))
+          );
+        }
+      } catch (err) {
+        console.warn('[SW] Cache prune skipped:', err);
+      }
+      return self.clients.claim();
+    })
   );
 });
 
@@ -160,11 +183,12 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          // Cache successful navigation responses
+          // Cache navigation responses under canonical '/index.html' (SPA shell)
+          // instead of duplicating every visited route URL in CacheStorage.
           if (response.ok) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, clone);
+              cache.put('/index.html', clone);
             });
           }
           return response;

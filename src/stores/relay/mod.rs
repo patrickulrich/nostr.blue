@@ -48,7 +48,7 @@ pub mod signals;
 pub mod specialty;
 pub mod suggestions;
 pub use connection::{
-    any_user_read_relay_connected, ensure_radio_relay_connected, ensure_relays_ready,
+    any_user_read_relay_connected, ensure_relays_ready,
     ensure_video_relay_connected, fetch_event_by_coordinate_with_relays, fetch_events_from_relays,
     try_connect_relays, wait_for_user_read_relay_connected,
     wait_for_user_read_relays_quorum, wait_for_user_relays, USER_READ_RELAY_QUORUM_FRACTION,
@@ -109,10 +109,8 @@ pub use signals::{
     RELAY_POOL, USER_RELAYS_APPLIED,
 };
 pub use specialty::{
-    add_relays, ensure_attestation_relay_connected, ensure_connected, ensure_dm_relays_connected,
-    ensure_gif_relay,
-    ensure_radio_relay, ensure_radio_relays_connected_bounded, ensure_search_relays_connected,
-    ensure_video_relay, ensure_video_relay_connected_bounded, p2p_urls,
-    remove_relays, urls as specialty_urls,
-    resolve_p2p_relay_urls,
+    count_radio_stations, ensure_attestation_relay_connected, ensure_connected,
+    ensure_dm_relays_connected, ensure_gif_relay, ensure_radio_relay_connected,
+    ensure_search_relays_connected, ensure_video_relay, ensure_video_relay_connected_bounded,
+    p2p_urls, radio_publish_target_relays, resolve_p2p_relay_urls, urls as specialty_urls,
 };

@@ -22,6 +22,7 @@ async fn stop_and_collect(
     duration: f64,
     mut state: Signal<RecorderState>,
     mut blob_url_cache: Signal<Option<String>>,
+    is_mounted: Signal<bool>,
 ) {
     let stop_script = format!(
         "window.voiceRecorderManager.stopRecording('{}')",
@@ -34,6 +35,9 @@ async fn stop_and_collect(
             const MAX_ATTEMPTS: u32 = 50;
             loop {
                 crate::platform::timer::sleep_ms(200).await;
+                if !*is_mounted.peek() {
+                    return;
+                }
                 attempts += 1;
                 if attempts > MAX_ATTEMPTS {
                     log::error!("Timeout waiting for recording result");
@@ -50,6 +54,9 @@ async fn stop_and_collect(
                     && !result.is_null() && !result.is_undefined()
                         && let Ok(success) = Reflect::get(&result, &JsValue::from_str("success")) {
                             if success.as_bool().unwrap_or(false) {
+                                if !*is_mounted.peek() {
+                                    return;
+                                }
                                 let dur = if let Ok(dur_val) =
                                     Reflect::get(&result, &JsValue::from_str("duration"))
                                 {
@@ -77,6 +84,13 @@ async fn stop_and_collect(
                                 );
                                 if let Ok(url_val) = js_sys::eval(&create_blob_script)
                                     && let Some(url) = url_val.as_string() {
+                                        if !*is_mounted.peek() {
+                                            let _ = js_sys::eval(&format!(
+                                                "URL.revokeObjectURL('{}')",
+                                                url
+                                            ));
+                                            return;
+                                        }
                                         // A manual Stop racing the 60 s mark
                                         // can run this path twice; never leak
                                         // the previous preview URL.
@@ -230,6 +244,7 @@ pub fn VoiceRecorder(
                                                     elapsed,
                                                     monitor_state,
                                                     monitor_blob_url_cache,
+                                                    is_mounted,
                                                 )
                                                 .await;
                                                 break;
@@ -264,7 +279,7 @@ pub fn VoiceRecorder(
             let recorder_id = recorder_id.clone();
             let duration = *current_time.read();
             spawn(async move {
-                stop_and_collect(recorder_id, duration, state, blob_url_cache).await;
+                stop_and_collect(recorder_id, duration, state, blob_url_cache, is_mounted).await;
             });
         }
     };

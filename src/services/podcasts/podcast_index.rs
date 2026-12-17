@@ -6,7 +6,6 @@
 #![cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 use crate::platform::http::http_client;
 use crate::utils::nip98 as nip98_utils;
-use crate::utils::validation::parse_http_url;
 // `instant::Instant` is `performance.now()` on wasm — `std::time::Instant`
 // panics at runtime there ("time not implemented on this platform").
 use instant::Instant;
@@ -146,6 +145,24 @@ pub struct ValueModel {
     pub method: Option<String>,
     pub suggested: Option<String>,
 }
+/// Deserialize a Podcast Index JSON field that may arrive as either a string
+/// (`"696969"`) or an integer (`696969`).
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValueDestination {
     pub name: Option<String>,
@@ -153,6 +170,17 @@ pub struct ValueDestination {
     #[serde(rename = "type")]
     pub dest_type: Option<String>,
     pub split: Option<u32>,
+    #[serde(
+        default,
+        rename = "customKey",
+        alias = "custom_key",
+        deserialize_with = "deserialize_opt_string_or_u64"
+    )]
+    pub custom_key: Option<String>,
+    #[serde(default, rename = "customValue", alias = "custom_value")]
+    pub custom_value: Option<String>,
+    #[serde(default)]
+    pub fee: Option<bool>,
 }
 /// Category from Podcast Index
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -529,21 +557,23 @@ pub async fn get_v4v_music_chart() -> Result<V4VMusicChart, String> {
     *V4V_CHART_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), chart.clone()));
     Ok(chart)
 }
+const MAX_PROXIED_PODCAST_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Generic helper to fetch JSON content through the proxy.
 ///
-/// Validates the input URL, builds the proxy URL, handles NIP-98 authentication,
-/// and parses the JSON response. Timeout is handled by the shared HTTP client.
+/// Validates the input URL against SSRF, builds the proxy URL, handles NIP-98
+/// authentication, and parses the bounded JSON response.
 async fn fetch_via_proxy<T: for<'de> Deserialize<'de>>(
     url: &str,
     resource_type: &str,
 ) -> Result<T, String> {
-    if parse_http_url(url).is_none() {
-        return Err(format!(
-            "Invalid {} URL - must be http or https",
-            resource_type
-        ));
-    }
-    let proxy_url = format!("{}/proxy/fetch?url={}", API_BASE, urlencoding::encode(url));
+    let validated = crate::platform::http::validate_media_download_url(url, false)
+        .map_err(|e| format!("Invalid {} URL: {}", resource_type, e))?;
+    let proxy_url = format!(
+        "{}/proxy/fetch?url={}",
+        API_BASE,
+        urlencoding::encode(validated.as_str())
+    );
     log::debug!("[podcast_index] fetching {} via proxy", resource_type);
     let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET, None).await?;
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
@@ -577,20 +607,19 @@ async fn fetch_via_proxy<T: for<'de> Deserialize<'de>>(
             resource_type, status
         ));
     }
-    response
-        .json()
+    crate::platform::http::read_response_json_bounded(response, MAX_PROXIED_PODCAST_RESOURCE_BYTES)
         .await
         .map_err(|e| format!("Failed to parse {} JSON: {}", resource_type, e))
 }
 /// Helper to fetch text content through the proxy.
 async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, String> {
-    if parse_http_url(url).is_none() {
-        return Err(format!(
-            "Invalid {} URL - must be http or https",
-            resource_type
-        ));
-    }
-    let proxy_url = format!("{}/proxy/fetch?url={}", API_BASE, urlencoding::encode(url));
+    let validated = crate::platform::http::validate_media_download_url(url, false)
+        .map_err(|e| format!("Invalid {} URL: {}", resource_type, e))?;
+    let proxy_url = format!(
+        "{}/proxy/fetch?url={}",
+        API_BASE,
+        urlencoding::encode(validated.as_str())
+    );
     log::debug!("[podcast_index] fetching {} via proxy", resource_type);
     let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET, None).await?;
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
@@ -624,8 +653,7 @@ async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, 
             resource_type, status
         ));
     }
-    response
-        .text()
+    crate::platform::http::read_response_text_bounded(response, MAX_PROXIED_PODCAST_RESOURCE_BYTES)
         .await
         .map_err(|e| format!("Failed to read {}: {}", resource_type, e))
 }

@@ -4,9 +4,11 @@
 //! An error never quotes the body: it says how long the body was. A body
 //! may carry a key, and an error is logged and shown.
 
-use nostrblue_platform::http::{http_client, send_with_timeout};
+use nostrblue_platform::http::{http_client, read_response_bytes_bounded, send_with_timeout};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
+
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// An answer as it came: the status, the body as JSON (`Null` when it was
 /// empty), and how long the body was.
@@ -51,11 +53,11 @@ pub async fn send(
     }
     let response = send_with_timeout(request, &format!("send {service} request")).await?;
     let status = response.status();
-    let body = response
-        .text()
+    let bytes = read_response_bytes_bounded(response, MAX_JSON_RESPONSE_BYTES)
         .await
-        .map_err(|e| format!("Failed to read {service} response: {}", e))?;
-    let body_len = body.len();
+        .map_err(|e| format!("Failed to read {service} response: {e}"))?;
+    let body = String::from_utf8_lossy(&bytes);
+    let body_len = bytes.len();
     let value = if body.trim().is_empty() {
         Value::Null
     } else {

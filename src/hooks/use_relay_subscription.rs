@@ -70,6 +70,27 @@ pub fn use_relay_subscription(
     use_relay_subscription_inner(filter, None, None, None, on_event);
 }
 
+/// Pin a `since` [`Timestamp`] for a live relay subscription until `key` changes.
+///
+/// Works identically for plain component props (e.g. `String`, `EventId`) and
+/// `Signal`-derived keys without writing to any signal during render, avoiding
+/// per-render `Timestamp::now()` `CLOSE`+`REQ` churn while refreshing `since`
+/// cleanly whenever the component navigates to a different target while mounted.
+pub fn use_pinned_since<K: PartialEq + 'static>(key: K) -> Timestamp {
+    let state = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(None::<(K, Timestamp)>))
+    });
+    let mut guard = state.borrow_mut();
+    match guard.as_ref() {
+        Some((prev_key, ts)) if *prev_key == key => *ts,
+        _ => {
+            let now = Timestamp::from(crate::platform::timestamp::now_secs());
+            *guard = Some((key, now));
+            now
+        }
+    }
+}
+
 #[allow(clippy::arc_with_non_send_sync)]
 pub fn use_relay_subscription_opts(
     filter: Option<Filter>,
@@ -137,12 +158,12 @@ fn use_relay_subscription_inner(
 
     // Track `NOSTR_CLIENT` + `client_generation()` so client rebuilds re-arm
     // active subscriptions on the new pool.
-    let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
+    let client_ready = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
 
     use_effect(use_reactive(
-        (&filter, &relay_urls, &client_gen),
-        move |(filter, relay_urls, _client_gen)| {
+        (&filter, &relay_urls, &client_gen, &client_ready),
+        move |(filter, relay_urls, _client_gen, _client_ready)| {
             let on_event = on_event_slot.clone();
             let cancelled = cancelled.clone();
             let generation = generation.clone();
@@ -217,30 +238,56 @@ fn use_relay_subscription_inner(
                     None
                 };
 
-                let cleanup_pre_registered =
-                    |handle: Option<DispatcherHandle>,
-                     fallback_cancel: Option<tokio::sync::oneshot::Sender<()>>,
-                     client: Arc<Client>,
-                     sub_id: SubscriptionId,
-                     should_unsub: bool| {
+                // RAII pre-subscribe guard: if this task is cancelled mid-await
+                // (e.g. component unmount during `subscribe_with_close_opts`),
+                // synchronously unregister the holder & dispatcher entry and
+                // schedule a runtime-safe `CLOSE` so neither dispatcher entries
+                // nor relay REQs ever leak.
+                struct PreSubscribeGuard {
+                    sub_id: SubscriptionId,
+                    client: Arc<Client>,
+                    handle: Option<DispatcherHandle>,
+                    fallback_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+                    should_unsub: bool,
+                    armed: bool,
+                }
+                impl Drop for PreSubscribeGuard {
+                    fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
+                        self.armed = false;
                         crate::stores::subscription_coordinator::unregister_subscription_holder(
-                            &sub_id,
+                            &self.sub_id,
                         );
-                        drop(fallback_cancel);
-                        crate::platform::spawn::spawn_forever_catch_unwind(
-                            "relay_sub_abort",
-                            async move {
-                                if let Some(h) = handle {
-                                    h.unregister().await;
-                                } else if should_unsub {
+                        drop(self.fallback_cancel.take());
+                        // Dropping `DispatcherHandle` synchronously removes its
+                        // dispatcher entry without requiring a Dioxus runtime.
+                        drop(self.handle.take());
+                        if self.should_unsub && !std::thread::panicking() {
+                            let client = self.client.clone();
+                            let sub_id = self.sub_id.clone();
+                            crate::platform::spawn::spawn_cleanup_catch_unwind(
+                                "relay_sub_abort",
+                                async move {
                                     let _ = client.unsubscribe(&sub_id).await;
-                                }
-                            },
-                        );
-                    };
+                                },
+                            );
+                        }
+                    }
+                }
+                let mut pre_guard = PreSubscribeGuard {
+                    sub_id: sub_id.clone(),
+                    client: client.clone(),
+                    handle,
+                    fallback_cancel,
+                    should_unsub: false,
+                    armed: true,
+                };
 
                 let result = match relay_urls {
                     None => {
+                        pre_guard.should_unsub = true;
                         subscribe_with_close_opts(&client, &filter, None, close_opts, sub_id.clone())
                             .await
                     }
@@ -257,15 +304,9 @@ fn use_relay_subscription_inner(
                             log::debug!(
                                 "use_relay_subscription_to: no target relays, not subscribing"
                             );
-                            cleanup_pre_registered(
-                                handle,
-                                fallback_cancel,
-                                client,
-                                sub_id,
-                                false,
-                            );
                             return;
                         }
+                        pre_guard.should_unsub = true;
                         match subscribe_with_close_opts(
                             &client,
                             &filter,
@@ -280,22 +321,21 @@ fn use_relay_subscription_inner(
                                 // Targeted subscriptions hard-fail the ENTIRE call if
                                 // any URL is not a pool member (`RelayNotFound` — see
                                 // nostr-relay-pool subscribe_targeted). Intersect with
-                                // pool membership and retry.
-                                let members: std::collections::HashSet<String> = client
+                                // canonical `RelayUrl` pool membership and retry.
+                                let members: std::collections::HashSet<RelayUrl> = client
                                     .relays()
                                     .all()
                                     .await
-                                    .keys()
-                                    .map(|u| u.as_str().to_string())
+                                    .into_keys()
                                     .collect();
                                 let member_urls: Vec<RelayUrl> = urls
                                     .iter()
-                                    .filter(|u| members.contains(u.as_str()))
+                                    .filter(|u| members.contains(u))
                                     .cloned()
                                     .collect();
                                 let dropped: Vec<&str> = urls
                                     .iter()
-                                    .filter(|u| !members.contains(u.as_str()))
+                                    .filter(|u| !members.contains(u))
                                     .map(|u| u.as_str())
                                     .collect();
                                 if !dropped.is_empty() {
@@ -311,13 +351,7 @@ fn use_relay_subscription_inner(
                                     log::warn!(
                                         "use_relay_subscription: no target relay is in the pool, not subscribing"
                                     );
-                                    cleanup_pre_registered(
-                                        handle,
-                                        fallback_cancel,
-                                        client,
-                                        sub_id,
-                                        false,
-                                    );
+                                    pre_guard.should_unsub = false;
                                     return;
                                 }
                                 subscribe_with_close_opts(
@@ -334,28 +368,23 @@ fn use_relay_subscription_inner(
                 };
 
                 if stale() {
-                    cleanup_pre_registered(
-                        handle,
-                        fallback_cancel,
-                        client,
-                        sub_id,
-                        result.is_ok(),
-                    );
+                    pre_guard.should_unsub = result.is_ok();
                     return;
                 }
 
                 match result {
                     Ok(_output) => {
+                        pre_guard.armed = false;
                         sub_state.set(Some(Arc::new(SubState {
                             sub_id,
                             client,
-                            handle,
-                            fallback_cancel,
+                            handle: pre_guard.handle.take(),
+                            fallback_cancel: pre_guard.fallback_cancel.take(),
                         })));
                     }
                     Err(e) => {
                         log::error!("use_relay_subscription: {}", e);
-                        cleanup_pre_registered(handle, fallback_cancel, client, sub_id, false);
+                        pre_guard.should_unsub = false;
                     }
                 }
             });
@@ -368,7 +397,7 @@ fn use_relay_subscription_inner(
         let old = sub_state.try_write().ok().and_then(|mut w| w.take());
         if let Some(old) = old {
             crate::stores::subscription_coordinator::unregister_subscription_holder(&old.sub_id);
-            crate::platform::spawn::spawn_forever_catch_unwind("relay_sub_cleanup", async move {
+            crate::platform::spawn::spawn_cleanup_catch_unwind("relay_sub_cleanup", async move {
                 match Arc::try_unwrap(old) {
                     Ok(mut s) => {
                         drop(s.fallback_cancel.take());

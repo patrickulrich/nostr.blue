@@ -88,13 +88,21 @@ pub async fn publish_discussion_comment(
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
+    let root_target = CommentTarget::event(
+        discussion_id,
+        Kind::Custom(Discussion::KIND),
+        Some(discussion_author),
+        None,
+    );
     let comment_to = CommentTarget::event(
         discussion_id,
         Kind::Custom(Discussion::KIND),
         Some(discussion_author),
         None,
     );
-    let mut builder = CommentBuilder::new(content, comment_to).into_event_builder();
+    let mut builder = CommentBuilder::new(content, comment_to)
+        .root(root_target)
+        .into_event_builder();
     if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));
     }
@@ -109,10 +117,26 @@ pub async fn publish_discussion_comment(
 }
 /// Fetch comments for a discussion (by EventId)
 pub async fn fetch_discussion_comments(discussion_id: EventId) -> Result<Vec<GitComment>, String> {
-    let filter = Filter::new().kind(Kind::Comment).event(discussion_id);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
-        .await
-        .map_err(|e| format!("Failed to fetch comments: {}", e))?;
+    let filter_upper = Filter::new()
+        .kind(Kind::Comment)
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), discussion_id.to_hex());
+    let filter_lower = Filter::new().kind(Kind::Comment).event(discussion_id);
+    let (res_upper, res_lower) = futures::join!(
+        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
+        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
+    );
+    let events = match (res_upper, res_lower) {
+        (Ok(u), Ok(l)) => {
+            let mut seen = std::collections::HashSet::new();
+            u.into_iter()
+                .chain(l)
+                .filter(|ev| seen.insert(ev.id))
+                .collect::<Vec<_>>()
+        }
+        (Ok(u), Err(_)) => u,
+        (Err(_), Ok(l)) => l,
+        (Err(e), Err(_)) => return Err(format!("Failed to fetch comments: {}", e)),
+    };
     Ok(events.iter().filter_map(GitComment::from_event).collect())
 }
 /// Publish discussion by naddr string

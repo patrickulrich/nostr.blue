@@ -145,6 +145,7 @@ fn has_bech32_direct_nav(query: &str) -> bool {
         query_parser::SearchType::ProfileLookup { .. }
             | query_parser::SearchType::NoteLookup { .. }
             | query_parser::SearchType::AddressLookup { .. }
+            | query_parser::SearchType::HexLookup { .. }
     )
 }
 
@@ -283,11 +284,20 @@ fn render_dropdown(
                                     class: if is_selected { "w-full px-4 py-2 flex items-center gap-3 bg-blue-50 dark:bg-blue-900 cursor-pointer transition text-left" } else { "w-full px-4 py-2 flex items-center gap-3 hover:bg-gray-100 dark:hover:bg-gray-700 cursor-pointer transition text-left" },
                                     onclick: move |_| {
                                         // NIP-19 strings navigate directly to their
-                                        // viewer instead of full-text-searching the
-                                        // bech32 string.
-                                        navigator.push(Route::Nip19Handler {
-                                            identifier: q_for_click.clone(),
-                                        });
+                                        // viewer; raw 64-hex routes through Search
+                                        // to disambiguate note vs profile.
+                                        if matches!(
+                                            query_parser::detect_search_type(&q_for_click),
+                                            query_parser::SearchType::HexLookup { .. }
+                                        ) {
+                                            navigator.push(Route::Search {
+                                                q: q_for_click.clone(),
+                                            });
+                                        } else {
+                                            navigator.push(Route::Nip19Handler {
+                                                identifier: q_for_click.clone(),
+                                            });
+                                        }
                                         query.set(String::new());
                                         show_dropdown.set(false);
                                     },

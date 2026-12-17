@@ -133,7 +133,21 @@ pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
                             absorb_tag(&mut data, tag);
                         }
                     }
-                    Err(e) => log::debug!("Mute list content is not a readable private list: {e}"),
+                    Err(e) => {
+                        let requires_signer = dioxus::dioxus_core::Runtime::try_current()
+                            .is_some()
+                            && crate::stores::auth_store::AUTH_STATE
+                                .peek()
+                                .login_method
+                                .as_ref()
+                                .is_some_and(crate::stores::auth_store::LoginMethod::requires_signer);
+                        if requires_signer {
+                            return Err(format!(
+                                "Failed to decrypt private mute list entries: {e}"
+                            ));
+                        }
+                        log::debug!("Mute list content is not a readable private list: {e}");
+                    }
                 }
             }
             Ok(data)
@@ -373,11 +387,11 @@ pub async fn report_post(
     let target_pubkey =
         PublicKey::parse(&author_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let report = Report::from_str(&report_type).unwrap_or(Report::Other);
+    // Per NIP-56, note/event reports carry an unmarked `p` tag identifying the
+    // reported note's author alongside the marked `e` tag. Marking `p` with the
+    // report type misattributes a post report as a profile-level report.
     let tags = vec![
-        Tag::from(nostr::nips::nip56::Nip56Tag::PublicKey {
-            public_key: target_pubkey,
-            report: report.clone(),
-        }),
+        Tag::public_key(target_pubkey),
         Tag::from(nostr::nips::nip56::Nip56Tag::Event {
             id: target_event_id,
             report,

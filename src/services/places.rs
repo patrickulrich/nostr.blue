@@ -1,5 +1,4 @@
 use crate::utils::event::{build_naddr, tag_value};
-use chrono::Datelike;
 use crate::stores::nostr_client;
 use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag, Tag};
 
@@ -76,66 +75,12 @@ pub fn place_naddr(pubkey: &str, d_tag: &str) -> String {
         .unwrap_or_else(|| format!("{}:{}:{}", PLACES_KIND, pubkey, d_tag))
 }
 
-pub fn is_place_open(hours: &str) -> Option<bool> {
-    let now = chrono::Utc::now();
-    let weekday = now.weekday().num_days_from_monday() as usize;
-    let day_prefixes = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
-    let day = day_prefixes.get(weekday)?;
-    let current_time = now.format("%H%M").to_string();
-    let current_num: u32 = current_time.parse().ok()?;
-
-    for segment in hours.split(&[',', ';'][..]) {
-        let segment = segment.trim().replace('_', " ");
-        if !segment.starts_with(day) {
-            if segment.contains('-') {
-                continue;
-            }
-            if !segment.contains("Mo") && !segment.contains("Tu") && !segment.contains("We")
-                && !segment.contains("Th") && !segment.contains("Fr")
-                && !segment.contains("Sa") && !segment.contains("Su")
-            {
-                continue;
-            }
-            continue;
-        }
-        if let Some(time_part) = segment.split_whitespace().nth(1) {
-            let parts: Vec<&str> = time_part.split('-').collect();
-            if parts.len() == 2 {
-                let open: u32 = parts[0].replace(':', "").parse().ok()?;
-                let close: u32 = parts[1].replace(':', "").parse().ok()?;
-                let close = if close < open { close + 2400 } else { close };
-                let current_adj = if current_num < open && close > 2400 {
-                    current_num + 2400
-                } else {
-                    current_num
-                };
-                return Some(current_adj >= open && current_adj <= close);
-            }
-        }
-    }
-    None
-}
-
 pub fn geohash_prefix(lat: f64, lng: f64, precision: usize) -> String {
     geohash::encode(geohash::Coord { x: lng, y: lat }, precision)
         .unwrap_or_default()
         .chars()
         .take(precision)
         .collect()
-}
-
-pub fn geohash_precisions_for_zoom(zoom: f64) -> Vec<usize> {
-    let mut precisions = vec![2];
-    if zoom >= 7.0 {
-        precisions.push(3);
-    }
-    if zoom >= 11.0 {
-        precisions.push(4);
-    }
-    if zoom >= 14.0 {
-        precisions.push(5);
-    }
-    precisions
 }
 
 fn dedup_places(places: Vec<Place>) -> Vec<Place> {
@@ -182,6 +127,8 @@ pub struct Place {
     pub website: Option<String>,
     pub logo_url: Option<String>,
     pub opening_hours: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
     pub wheelchair: Option<String>,
     pub address: Option<PlaceAddress>,
     pub osm_ref: Option<String>,
@@ -193,23 +140,7 @@ pub struct Place {
     pub btcmap_match: Option<BtcMapPlace>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct BtcMapPlace {
-    pub id: u64,
-    pub lat: f64,
-    pub lon: f64,
-    pub name: Option<String>,
-    pub icon: Option<String>,
-    pub address: Option<String>,
-    pub opening_hours: Option<String>,
-    pub phone: Option<String>,
-    pub website: Option<String>,
-    pub osm_id: Option<String>,
-    pub comments: Option<u32>,
-    pub verified_at: Option<String>,
-    pub boosted_until: Option<String>,
-    pub deleted_at: Option<String>,
-}
+pub use nostrblue_services_api::btcmap::Merchant as BtcMapPlace;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OsmEnrichment {
@@ -232,6 +163,14 @@ static OSM_CACHE: Lazy<Mutex<HashMap<String, (OsmEnrichment, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 const OSM_CACHE_TTL: Duration = Duration::from_secs(3600);
+const MAX_OSM_CACHE_ENTRIES: usize = 200;
+
+/// Clear the in-memory OSM enrichment cache (used on memory pressure).
+pub fn clear_osm_cache() {
+    if let Ok(mut cache) = OSM_CACHE.lock() {
+        cache.clear();
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OsmApiResponse {
@@ -248,6 +187,10 @@ pub async fn fetch_osm_enrichment(osm_ref: &str) -> Option<OsmEnrichment> {
         return None;
     }
 
+    let legacy;
+    let osm_ref=if let Some(id)=osm_ref.strip_prefix("osm:node:"){
+        legacy=format!("N{id}"); &legacy
+    }else{osm_ref};
     let first = osm_ref.chars().next()?;
     if first != 'N' {
         log::debug!("Places: skipping non-node OSM ref '{}'", osm_ref);
@@ -328,6 +271,17 @@ pub async fn fetch_osm_enrichment(osm_ref: &str) -> Option<OsmEnrichment> {
     };
 
     if let Ok(mut cache) = OSM_CACHE.lock() {
+        cache.retain(|_, (_, fetched_at)| fetched_at.elapsed() < OSM_CACHE_TTL);
+        while cache.len() >= MAX_OSM_CACHE_ENTRIES {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
         cache.insert(osm_ref.to_string(), (enrichment.clone(), Instant::now()));
     }
 
@@ -423,7 +377,10 @@ pub fn parse_place(event: &Event) -> Option<Place> {
     let mut opening_hours = non_empty_tag_value(event, "opening_hours");
     let mut logo_url = non_empty_tag_value(event, "logo_url");
     let wheelchair = non_empty_tag_value(event, "wheelchair");
-    let mut osm_ref = get_tag_value_with_third(event, "i", "osm_ref");
+    let mut osm_ref = event.tags.iter().filter_map(|tag| {
+        let t=tag.as_slice();
+        (t.first()?.as_str()=="i").then_some(t.get(1)?)?.parse::<nostrblue_protocol::places::OsmId>().ok()
+    }).next().map(|id|id.to_string());
     if osm_ref.is_none() {
         osm_ref = get_tag_value_with_third(event, "r", "osm_ref");
     }
@@ -496,6 +453,7 @@ pub fn parse_place(event: &Event) -> Option<Place> {
         website,
         logo_url,
         opening_hours,
+        timezone: non_empty_tag_value(event, "timezone"),
         wheelchair,
         address,
         osm_ref,
@@ -625,20 +583,12 @@ pub fn build_place_event_builder(
     nostr::event::EventBuilder::new(Kind::Custom(PLACES_KIND), &geojson).tags(tags)
 }
 
-
-
-pub async fn fetch_btcmap_places_in_viewport(lat: f64, lon: f64, radius_km: f64) -> Result<Vec<BtcMapPlace>, String> {
-    let url = format!(
-        "https://api.btcmap.org/v4/places/search?lat={}&lon={}&radius_km={}&fields=id,lat,lon,name,address,phone,website,opening_hours,osm_id,icon,verified_at",
-        lat, lon, radius_km
-    );
-    let client = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("BTCMap search failed: {}", e))?;
-
-    response.json::<Vec<BtcMapPlace>>().await.map_err(|e| format!("BTCMap search parse failed: {}", e))
+pub fn open_now(p:&Place)->Option<bool>{
+    let local = p.timezone.as_deref().and_then(|zone| {
+        let tz = zone.parse::<chrono_tz::Tz>().ok()?;
+        let now = chrono::DateTime::from_timestamp(crate::platform::timestamp::now_secs() as i64, 0)?;
+        Some(now.with_timezone(&tz).naive_local())
+    });
+    p.opening_hours.as_deref()
+        .and_then(|hours| nostrblue_protocol::places::is_place_open(hours, local))
 }

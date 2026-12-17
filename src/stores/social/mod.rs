@@ -1,6 +1,7 @@
 pub mod attestation_store;
 pub mod channel_store;
 pub mod community_store;
+pub mod content_policy;
 pub mod dms;
 pub mod group_store;
 pub mod marmot_store;

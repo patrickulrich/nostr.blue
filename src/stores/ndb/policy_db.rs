@@ -9,7 +9,7 @@
 //! - **NIP-62** request-to-vanish (`kind 62` author purge/suppression)
 //! - **Local `wipe()`** (monotonic watermark suppressing pre-wipe records)
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -26,10 +26,14 @@ use nostr_database::{
 };
 
 const KIND_REQUEST_TO_VANISH: u16 = 62;
-const MAX_DELETED_IDS: usize = 50_000;
+const MAX_TRUSTED_DELETED_IDS: usize = 50_000;
+const MAX_SPECULATIVE_DELETED_IDS: usize = 20_000;
+const MAX_SPECULATIVE_PER_AUTHOR: usize = 500;
 const MAX_DELETED_COORDS: usize = 10_000;
 const MAX_VANISHED_PUBKEYS: usize = 10_000;
 const MAX_WIPED_IDS: usize = 100_000;
+/// NIP-59 randomized gift-wrap timestamp tolerance (±2 days).
+const NIP59_TIMESTAMP_JITTER_SECS: u64 = 2 * 86_400;
 
 static ACTIVE_POLICY_STATE: OnceLock<RwLock<Option<Arc<RwLock<PolicyState>>>>> = OnceLock::new();
 
@@ -56,29 +60,135 @@ pub fn is_event_suppressed_by_policy(event: &Event) -> bool {
 
 #[derive(Default, Debug)]
 struct PolicyState {
-    /// Deleted event IDs mapped to the set of author pubkeys that authorized
-    /// the deletion (prevents cross-author deletion forgery per NIP-09, and
-    /// allows multiple deleters for an ID without overwriting the real author).
-    deleted_ids: HashMap<EventId, HashSet<PublicKey>>,
+    /// Trusted deleted event IDs (from local `delete(filter)`, `kind: 5`
+    /// targeting an already-stored event by the same author, or `kind: 5`
+    /// authored by the logged-in account). Never evicted by untrusted remote spam.
+    trusted_deleted_ids: HashMap<EventId, HashSet<PublicKey>>,
+    /// Speculative remote `kind: 5` `e`-tags for not-yet-seen event IDs
+    /// (supports out-of-order NIP-09 while bounded per-author & globally FIFO so
+    /// spam cannot evict trusted deletions).
+    speculative_deleted_ids: HashMap<EventId, HashSet<PublicKey>>,
+    speculative_by_author: HashMap<PublicKey, VecDeque<EventId>>,
+    speculative_order: VecDeque<(EventId, PublicKey)>,
     /// Deleted addressable coordinates `(kind, author_pubkey, d_tag)` -> deletion timestamp.
     deleted_coords: HashMap<(u16, PublicKey, String), u64>,
     /// Pubkeys that published a NIP-62 request-to-vanish -> vanish event `created_at`.
     vanished_pubkeys: HashMap<PublicKey, u64>,
-    /// Event IDs present at the time `wipe()` was called. Cleared for any ID
-    /// explicitly re-saved after the wipe so historical events from relays can
-    /// always be re-ingested (never blackholed by `created_at`).
+    /// True once `wipe()` has run in this session (or a pending wipe was still
+    /// recorded on disk when opened). Suppresses all pre-wipe LMDB rows in O(1)
+    /// without hitting `nostr-ndb`'s 10,000-row query cap.
+    wiped_in_session: bool,
+    /// Event IDs explicitly saved *after* `wipe()`, so historical events from
+    /// relays can always be re-ingested without being blackholed by `created_at`.
+    readmitted_after_wipe: HashSet<EventId>,
+    /// Legacy persisted `wiped_ids` rows from older sidecar databases.
     wiped_ids: HashSet<EventId>,
 }
 
 impl PolicyState {
-    fn insert_deleted_id(&mut self, id: EventId, author: PublicKey) {
-        if !self.deleted_ids.contains_key(&id)
-            && self.deleted_ids.len() >= MAX_DELETED_IDS
-            && let Some(victim) = self.deleted_ids.keys().next().copied()
+    fn is_clean_for_fast_path(&self) -> bool {
+        self.trusted_deleted_ids.is_empty()
+            && self.speculative_deleted_ids.is_empty()
+            && self.deleted_coords.is_empty()
+            && self.vanished_pubkeys.is_empty()
+            && !self.wiped_in_session
+            && self.wiped_ids.is_empty()
+    }
+
+    fn insert_trusted_deleted_id(&mut self, id: EventId, author: PublicKey) {
+        if !self.trusted_deleted_ids.contains_key(&id)
+            && self.trusted_deleted_ids.len() >= MAX_TRUSTED_DELETED_IDS
+            && let Some(victim) = self.trusted_deleted_ids.keys().next().copied()
         {
-            self.deleted_ids.remove(&victim);
+            self.trusted_deleted_ids.remove(&victim);
         }
-        self.deleted_ids.entry(id).or_default().insert(author);
+        self.trusted_deleted_ids.entry(id).or_default().insert(author);
+    }
+
+    fn insert_speculative_deleted_id(&mut self, id: EventId, author: PublicKey) {
+        if self
+            .trusted_deleted_ids
+            .get(&id)
+            .is_some_and(|s| s.contains(&author))
+            || self
+                .speculative_deleted_ids
+                .get(&id)
+                .is_some_and(|s| s.contains(&author))
+        {
+            return;
+        }
+        let author_queue = self.speculative_by_author.entry(author).or_default();
+        while author_queue.len() >= MAX_SPECULATIVE_PER_AUTHOR {
+            if let Some(old_id) = author_queue.pop_front()
+                && let Some(set) = self.speculative_deleted_ids.get_mut(&old_id)
+            {
+                set.remove(&author);
+                if set.is_empty() {
+                    self.speculative_deleted_ids.remove(&old_id);
+                }
+            }
+        }
+        while self.speculative_deleted_ids.len() >= MAX_SPECULATIVE_DELETED_IDS {
+            let Some((old_id, old_author)) = self.speculative_order.pop_front() else {
+                break;
+            };
+            if let Some(set) = self.speculative_deleted_ids.get_mut(&old_id) {
+                set.remove(&old_author);
+                if set.is_empty() {
+                    self.speculative_deleted_ids.remove(&old_id);
+                }
+            }
+            if let Some(q) = self.speculative_by_author.get_mut(&old_author) {
+                if q.front() == Some(&old_id) {
+                    q.pop_front();
+                } else if let Some(pos) = q.iter().position(|x| x == &old_id) {
+                    q.remove(pos);
+                }
+                if q.is_empty() {
+                    self.speculative_by_author.remove(&old_author);
+                }
+            }
+        }
+        self.speculative_deleted_ids
+            .entry(id)
+            .or_default()
+            .insert(author);
+        self.speculative_by_author
+            .entry(author)
+            .or_default()
+            .push_back(id);
+        self.speculative_order.push_back((id, author));
+    }
+
+    fn is_deleted_by(&self, id: &EventId, author: &PublicKey) -> bool {
+        self.trusted_deleted_ids
+            .get(id)
+            .is_some_and(|s| s.contains(author))
+            || self
+                .speculative_deleted_ids
+                .get(id)
+                .is_some_and(|s| s.contains(author))
+    }
+
+    fn is_vanished(&self, event: &Event) -> bool {
+        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey)
+            && event.kind.as_u16() != KIND_REQUEST_TO_VANISH
+            && event.created_at.as_secs() <= vanished_at
+        {
+            return true;
+        }
+        // NIP-62 parity with nostr-sqlite: suppress kind-1059 gift wraps `#p`-tagged
+        // to a vanished pubkey (allowing NIP-59's ±2-day timestamp jitter).
+        if event.kind == Kind::GiftWrap
+            && event.tags.public_keys().any(|pk| {
+                self.vanished_pubkeys.get(&pk).is_some_and(|&v_at| {
+                    event.created_at.as_secs() <= v_at.saturating_add(NIP59_TIMESTAMP_JITTER_SECS)
+                })
+            })
+        {
+            return true;
+        }
+        false
     }
 
     fn insert_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {
@@ -125,27 +235,24 @@ impl PolicyState {
         if event.is_expired_at(now) {
             return Some(RejectedReason::Expired);
         }
-        if self.wiped_ids.contains(&event.id) {
+        if (self.wiped_in_session && !self.readmitted_after_wipe.contains(&event.id))
+            || self.wiped_ids.contains(&event.id)
+        {
             return Some(RejectedReason::Deleted);
         }
-        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey) {
-            // Keep the vanish event itself if newer, suppress all earlier events from author.
-            if event.kind.as_u16() != KIND_REQUEST_TO_VANISH
-                && event.created_at.as_secs() <= vanished_at
-            {
-                return Some(RejectedReason::Vanished);
-            }
+        if self.is_vanished(event) {
+            return Some(RejectedReason::Vanished);
         }
-        if let Some(deleters) = self.deleted_ids.get(&event.id)
-            && deleters.contains(&event.pubkey) {
-                return Some(RejectedReason::Deleted);
-            }
+        if event.kind != Kind::EventDeletion && self.is_deleted_by(&event.id, &event.pubkey) {
+            return Some(RejectedReason::Deleted);
+        }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
             if let Some(&deleted_at) = self.deleted_coords.get(&key)
-                && event.created_at.as_secs() <= deleted_at {
-                    return Some(RejectedReason::Deleted);
-                }
+                && event.created_at.as_secs() <= deleted_at
+            {
+                return Some(RejectedReason::Deleted);
+            }
         }
         None
     }
@@ -155,22 +262,19 @@ impl PolicyState {
         if event.is_expired_at(now) {
             return Some(RejectedReason::Expired);
         }
-        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey)
-            && event.kind.as_u16() != KIND_REQUEST_TO_VANISH
-                && event.created_at.as_secs() <= vanished_at
-            {
-                return Some(RejectedReason::Vanished);
-            }
-        if let Some(deleters) = self.deleted_ids.get(&event.id)
-            && deleters.contains(&event.pubkey) {
-                return Some(RejectedReason::Deleted);
-            }
+        if self.is_vanished(event) {
+            return Some(RejectedReason::Vanished);
+        }
+        if event.kind != Kind::EventDeletion && self.is_deleted_by(&event.id, &event.pubkey) {
+            return Some(RejectedReason::Deleted);
+        }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
             if let Some(&deleted_at) = self.deleted_coords.get(&key)
-                && event.created_at.as_secs() <= deleted_at {
-                    return Some(RejectedReason::Deleted);
-                }
+                && event.created_at.as_secs() <= deleted_at
+            {
+                return Some(RejectedReason::Deleted);
+            }
         }
         None
     }
@@ -304,14 +408,14 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
 
         if let Ok(mut stmt) = conn.prepare(
             "SELECT event_id, author_pubkey FROM deleted_ids_v2 ORDER BY rowid DESC LIMIT ?1",
-        ) && let Ok(rows) = stmt.query_map([MAX_DELETED_IDS as i64], |row| {
+        ) && let Ok(rows) = stmt.query_map([MAX_TRUSTED_DELETED_IDS as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         }) {
             for row in rows.flatten() {
                 if let (Ok(id), Ok(pk)) =
                     (EventId::from_hex(&row.0), PublicKey::from_hex(&row.1))
                 {
-                    state.insert_deleted_id(id, pk);
+                    state.insert_trusted_deleted_id(id, pk);
                 }
             }
         }
@@ -344,6 +448,16 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                     state.insert_vanished_pubkey(pk, row.1);
                 }
             }
+        }
+        let wipe_pending: i64 = conn
+            .query_row(
+                "SELECT val FROM meta WHERE key = 'wipe_pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if wipe_pending == 1 {
+            state.wiped_in_session = true;
         }
         if let Ok(mut stmt) =
             conn.prepare("SELECT event_id FROM wiped_ids ORDER BY rowid DESC LIMIT ?1")
@@ -436,7 +550,7 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         });
     }
 
-    fn record_policy_event(&self, event: &Event) {
+    async fn record_policy_event(&self, event: &Event) {
         if event.kind == Kind::EventDeletion {
             let mut new_ids = Vec::new();
             let mut new_coords = Vec::new();
@@ -466,16 +580,40 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
             }
             if !new_ids.is_empty() || !new_coords.is_empty() {
                 let ts = event.created_at.as_secs();
+                let is_self_author = crate::stores::auth_store::mirrored_pubkey()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(&event.pubkey.to_hex()));
+                let mut trusted_ids = Vec::new();
+                let mut speculative_ids = Vec::new();
+                for id in new_ids {
+                    let verified_local = is_self_author
+                        || self
+                            .inner
+                            .event_by_id(&id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ev| {
+                                ev.pubkey == event.pubkey && ev.kind != Kind::EventDeletion
+                            });
+                    if verified_local {
+                        trusted_ids.push(id);
+                    } else {
+                        speculative_ids.push(id);
+                    }
+                }
                 if let Ok(mut st) = self.state.write() {
-                    for id in &new_ids {
-                        st.insert_deleted_id(*id, event.pubkey);
+                    for id in &trusted_ids {
+                        st.insert_trusted_deleted_id(*id, event.pubkey);
+                    }
+                    for id in &speculative_ids {
+                        st.insert_speculative_deleted_id(*id, event.pubkey);
                     }
                     for (k, pk, d) in &new_coords {
                         st.insert_deleted_coord((*k, *pk, d.clone()), ts);
                     }
                 }
                 let id_pairs: Vec<(EventId, PublicKey)> =
-                    new_ids.into_iter().map(|id| (id, event.pubkey)).collect();
+                    trusted_ids.into_iter().map(|id| (id, event.pubkey)).collect();
                 self.persist_deleted_ids_bg(id_pairs);
                 self.persist_deleted_coords_bg(new_coords, ts);
             }
@@ -512,19 +650,42 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
+            // NIP-01 parity with nostr-sqlite: never persist ephemeral events
+            // (20000..=29999) into LMDB; live `ClientNotification::Event` still
+            // fires when `save_event` returns `Rejected(Ephemeral)`.
+            if event.kind.is_ephemeral() {
+                return Ok(SaveEventStatus::Rejected(RejectedReason::Ephemeral));
+            }
             let now = Timestamp::now();
-            let mut removed_from_wiped = false;
-            if let Ok(mut st) = self.state.write() {
+            // Read-lock fast path for normal events; take the write lock only
+            // when re-admitting a post-wipe save or recording policy events.
+            let needs_readmit = if let Ok(st) = self.state.read() {
                 if let Some(reason) = st.is_event_rejected_for_save(event, now) {
                     return Ok(SaveEventStatus::Rejected(reason));
                 }
-                // An explicit post-wipe save re-admits this event ID cleanly.
-                removed_from_wiped = st.wiped_ids.remove(&event.id);
+                (st.wiped_in_session && !st.readmitted_after_wipe.contains(&event.id))
+                    || st.wiped_ids.contains(&event.id)
+            } else {
+                false
+            };
+            if needs_readmit {
+                let mut removed_from_wiped = false;
+                if let Ok(mut st) = self.state.write() {
+                    if let Some(reason) = st.is_event_rejected_for_save(event, now) {
+                        return Ok(SaveEventStatus::Rejected(reason));
+                    }
+                    if st.wiped_in_session {
+                        st.readmitted_after_wipe.insert(event.id);
+                    }
+                    removed_from_wiped = st.wiped_ids.remove(&event.id);
+                }
+                if removed_from_wiped {
+                    self.remove_wiped_id_bg(event.id);
+                }
             }
-            if removed_from_wiped {
-                self.remove_wiped_id_bg(event.id);
+            if event.kind == Kind::EventDeletion || event.kind.as_u16() == KIND_REQUEST_TO_VANISH {
+                self.record_policy_event(event).await;
             }
-            self.record_policy_event(event);
             self.inner.save_event(event).await
         })
     }
@@ -534,21 +695,43 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
         event_id: &'a EventId,
     ) -> Pin<Box<dyn Future<Output = Result<DatabaseEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
+            // Check inner ID existence FIRST so cache misses (the hot path for
+            // newly arriving events) pay only one lightweight lookup.
+            let status = self.inner.check_id(event_id).await?;
+            if status != DatabaseEventStatus::Saved {
+                return Ok(status);
+            }
             if let Some(event) = self.inner.event_by_id(event_id).await? {
                 let now = Timestamp::now();
                 if let Ok(st) = self.state.read()
-                    && st.is_event_suppressed(&event, now).is_some() {
-                        return Ok(DatabaseEventStatus::Deleted);
-                    }
+                    && st.is_event_suppressed(&event, now).is_some()
+                {
+                    return Ok(DatabaseEventStatus::Deleted);
+                }
                 return Ok(DatabaseEventStatus::Saved);
             }
-            // Do NOT return `Deleted` purely from `deleted_ids.contains_key`
-            // when the event is uncached: we do not know the target event's
-            // author yet, so returning `Deleted` here would allow any attacker
-            // to censor uncached events via forged cross-author `kind: 5`.
-            // `save_event()` enforces the author-verified NIP-09 check once the
-            // full event arrives.
-            self.inner.check_id(event_id).await
+            Ok(DatabaseEventStatus::NotExistent)
+        })
+    }
+
+    fn negentropy_items(
+        &self,
+        filter: Filter,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(EventId, Timestamp)>, DbError>> + Send + '_>> {
+        Box::pin(async move {
+            let clean = self
+                .state
+                .read()
+                .ok()
+                .is_some_and(|st| st.is_clean_for_fast_path());
+            if clean {
+                return self.inner.negentropy_items(filter).await;
+            }
+            let events = self.query(filter).await?;
+            Ok(events
+                .into_iter()
+                .map(|ev| (ev.id, ev.created_at))
+                .collect())
         })
     }
 
@@ -637,7 +820,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
             if !pairs.is_empty() {
                 if let Ok(mut st) = self.state.write() {
                     for &(id, pk) in &pairs {
-                        st.insert_deleted_id(id, pk);
+                        st.insert_trusted_deleted_id(id, pk);
                     }
                 }
                 self.persist_deleted_ids_bg(pairs);
@@ -651,23 +834,17 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
 
     fn wipe(&self) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
         Box::pin(async move {
-            // Snapshot currently-present event IDs to suppress them if the
-            // underlying backend (`NdbDatabase`) ignores `wipe()`, AND set the
-            // persistent `wipe_pending` flag in SQLite so the next cold start
-            // deletes the on-disk `nostr-blue-ndb/` LMDB directory cleanly.
-            let existing_ids: Vec<EventId> = self
-                .inner
-                .query(Filter::new())
-                .await
-                .map(|set| set.into_iter().map(|e| e.id).collect())
-                .unwrap_or_default();
+            // O(1) session wipe: suppress all pre-wipe LMDB rows (regardless of
+            // row count — avoids nostr-ndb's 10,000-row query cap) until
+            // explicitly re-saved via `save_event()`, AND set persistent
+            // `wipe_pending = 1` in SQLite so the next cold start deletes the
+            // on-disk `nostr-blue-ndb/` LMDB directory cleanly.
             if let Ok(mut st) = self.state.write() {
-                for &id in &existing_ids {
-                    st.insert_wiped_id(id);
-                }
+                st.wiped_in_session = true;
+                st.readmitted_after_wipe.clear();
+                st.wiped_ids.clear();
             }
             if let Some(db) = self.sidecar.clone() {
-                let ids_to_persist = existing_ids;
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut conn) = db.lock()
                         && let Ok(tx) = conn.transaction()
@@ -677,12 +854,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                              ON CONFLICT(key) DO UPDATE SET val = 1",
                             [],
                         );
-                        for id in ids_to_persist.iter().take(MAX_WIPED_IDS) {
-                            let _ = tx.execute(
-                                "INSERT OR IGNORE INTO wiped_ids (event_id) VALUES (?1)",
-                                rusqlite::params![id.to_hex()],
-                            );
-                        }
+                        let _ = tx.execute("DELETE FROM wiped_ids", []);
                         let _ = tx.commit();
                     }
                 })
@@ -1009,5 +1181,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn nip09_kind5_cannot_delete_another_kind5_in_or_out_of_order() {
+        // Mirror NdbDatabase (which does not run its own NIP-09 deletion pass)
+        // so this test directly exercises PolicyNdbDatabase's NIP-09 rules.
+        let inner = MemoryDatabase::builder().process_nip09(false).build();
+        let db = PolicyNdbDatabase::in_memory(inner);
+        let alice = Keys::generate();
+
+        let note = EventBuilder::new(Kind::TextNote, "victim")
+            .finalize(&alice)
+            .unwrap();
+        let d1 = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(note.id))
+            .finalize(&alice)
+            .unwrap();
+        let d2 = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(d1.id))
+            .finalize(&alice)
+            .unwrap();
+
+        // Out-of-order: D2(e=D1) arrives BEFORE D1(e=note).
+        assert!(db.save_event(&note).await.unwrap().is_success());
+        assert!(db.save_event(&d2).await.unwrap().is_success());
+        assert!(
+            db.save_event(&d1).await.unwrap().is_success(),
+            "NIP-09 deletion of a deletion must NOT block D1"
+        );
+        assert!(db.event_by_id(&d1.id).await.unwrap().is_some());
+        assert!(
+            db.event_by_id(&note.id).await.unwrap().is_none(),
+            "D1 must still suppress note"
+        );
+
+        // In-order: D3(e=D1) arrives AFTER D1 is already stored (distinct
+        // content so D3 has a distinct event ID from D2).
+        let d3 = EventBuilder::new(Kind::EventDeletion, "in-order delete attempt")
+            .tag(Tag::event(d1.id))
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&d3).await.unwrap().is_success());
+        assert!(
+            db.event_by_id(&d1.id).await.unwrap().is_some(),
+            "in-order D3 must not suppress D1"
+        );
+        assert!(db.event_by_id(&note.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn speculative_kind5_spam_cannot_evict_trusted_deletions() {
+        let db = PolicyNdbDatabase::in_memory(MemoryDatabase::unbounded());
+        let alice = Keys::generate();
+        let spammer = Keys::generate();
+
+        let alice_note = EventBuilder::new(Kind::TextNote, "delete me")
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&alice_note).await.unwrap().is_success());
+        db.delete(Filter::new().id(alice_note.id)).await.unwrap();
+
+        // Spammer sends kind-5 referencing > MAX_SPECULATIVE_PER_AUTHOR uncached IDs.
+        let mut spam_tags = Vec::new();
+        for i in 0..(MAX_SPECULATIVE_PER_AUTHOR + 50) {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            spam_tags.push(Tag::event(EventId::from_byte_array(bytes)));
+        }
+        let spam_del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(spam_tags)
+            .finalize(&spammer)
+            .unwrap();
+        let _ = db.save_event(&spam_del).await.unwrap();
+
+        assert!(
+            db.event_by_id(&alice_note.id).await.unwrap().is_none(),
+            "trusted local deletion must never be evicted by speculative remote spam"
+        );
+        let st = db.state.read().unwrap();
+        assert!(
+            st.speculative_by_author
+                .get(&spammer.public_key())
+                .map_or(0, |q| q.len())
+                <= MAX_SPECULATIVE_PER_AUTHOR
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_ephemeral_suppresses_vanished_giftwraps_and_filters_negentropy() {
+        let db = PolicyNdbDatabase::in_memory(MemoryDatabase::unbounded());
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Ephemeral event rejected on save.
+        let eph = EventBuilder::new(Kind::Custom(20001), "ephemeral ping")
+            .finalize(&alice)
+            .unwrap();
+        assert_eq!(
+            db.save_event(&eph).await.unwrap(),
+            SaveEventStatus::Rejected(RejectedReason::Ephemeral)
+        );
+
+        // GiftWrap addressed to bob is suppressed after bob vanishes globally.
+        let wrap = EventBuilder::new(Kind::GiftWrap, "ciphertext")
+            .tag(Tag::public_key(bob.public_key()))
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&wrap).await.unwrap().is_success());
+        let vanish_bob = EventBuilder::new(Kind::Custom(KIND_REQUEST_TO_VANISH), "bye")
+            .tag(Tag::custom("relay", ["ALL_RELAYS"]))
+            .finalize(&bob)
+            .unwrap();
+        assert!(db.save_event(&vanish_bob).await.unwrap().is_success());
+        assert!(
+            db.event_by_id(&wrap.id).await.unwrap().is_none(),
+            "NIP-62 vanish must suppress kind-1059 gift wraps tagged to vanished pubkey"
+        );
+
+        // Negentropy items must exclude deleted, vanished, and wiped rows.
+        let keep = EventBuilder::new(Kind::TextNote, "keep")
+            .finalize(&alice)
+            .unwrap();
+        let del_target = EventBuilder::new(Kind::TextNote, "drop")
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&keep).await.unwrap().is_success());
+        assert!(db.save_event(&del_target).await.unwrap().is_success());
+        let del = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(del_target.id))
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&del).await.unwrap().is_success());
+
+        let neg = db
+            .negentropy_items(Filter::new().author(alice.public_key()).kind(Kind::TextNote))
+            .await
+            .unwrap();
+        assert_eq!(neg.len(), 1);
+        assert_eq!(neg[0].0, keep.id);
+
+        // After wipe(), negentropy_items returns empty until post-wipe saves arrive.
+        db.wipe().await.unwrap();
+        let neg_after_wipe = db
+            .negentropy_items(Filter::new().author(alice.public_key()).kind(Kind::TextNote))
+            .await
+            .unwrap();
+        assert!(neg_after_wipe.is_empty());
     }
 }

@@ -36,6 +36,17 @@ pub struct GitHubOwner {
     #[serde(rename = "type")]
     pub owner_type: String,
 }
+fn is_safe_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('?')
+        && !seg.contains('#')
+        && !seg.contains('@')
+}
+
 /// Parse a GitHub URL to extract owner and repo
 pub fn parse_github_url(url: &str) -> Option<(String, String)> {
     let url = url.trim().trim_end_matches(".git").trim_end_matches('/');
@@ -44,7 +55,10 @@ pub fn parse_github_url(url: &str) -> Option<(String, String)> {
     if let Ok(parsed) = url::Url::parse(url) {
         if parsed.domain() == Some("github.com") || parsed.domain() == Some("www.github.com") {
             let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-            if segments.len() >= 2 {
+            if segments.len() >= 2
+                && is_safe_github_segment(segments[0])
+                && is_safe_github_segment(segments[1])
+            {
                 return Some((segments[0].to_string(), segments[1].to_string()));
             }
         }
@@ -54,7 +68,10 @@ pub fn parse_github_url(url: &str) -> Option<(String, String)> {
     // Fallback for git@github.com:owner/repo SSH format (not RFC-compliant, won't parse above)
     if let Some(rest) = url.strip_prefix("git@github.com:") {
         let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() >= 2 {
+        if parts.len() >= 2
+            && is_safe_github_segment(parts[0])
+            && is_safe_github_segment(parts[1])
+        {
             return Some((parts[0].to_string(), parts[1].to_string()));
         }
     }
@@ -62,7 +79,10 @@ pub fn parse_github_url(url: &str) -> Option<(String, String)> {
     // Fallback for bare github.com/owner/repo (no scheme, won't parse above)
     if let Some(rest) = url.strip_prefix("github.com/") {
         let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() >= 2 {
+        if parts.len() >= 2
+            && is_safe_github_segment(parts[0])
+            && is_safe_github_segment(parts[1])
+        {
             return Some((parts[0].to_string(), parts[1].to_string()));
         }
     }
@@ -71,7 +91,14 @@ pub fn parse_github_url(url: &str) -> Option<(String, String)> {
 }
 /// Fetch repository metadata from GitHub
 pub async fn fetch_github_repo(owner: &str, repo: &str) -> Result<GitHubRepo, String> {
-    let url = format!("https://api.github.com/repos/{}/{}", owner, repo);
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
+        return Err("Invalid GitHub repository owner or name".to_string());
+    }
+    let url = format!(
+        "https://api.github.com/repos/{}/{}",
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+    );
     let response = nostrblue_platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&url)
@@ -99,9 +126,13 @@ pub async fn fetch_repo_from_url(github_url: &str) -> Result<GitHubRepo, String>
 }
 /// Fetch user's repositories
 pub async fn fetch_user_repos(username: &str, limit: usize) -> Result<Vec<GitHubRepo>, String> {
+    if !is_safe_github_segment(username) {
+        return Err("Invalid GitHub username".to_string());
+    }
     let url = format!(
         "https://api.github.com/users/{}/repos?sort=updated&per_page={}",
-        username, limit,
+        urlencoding::encode(username),
+        limit,
     );
     let response = nostrblue_platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -172,9 +203,14 @@ pub async fn fetch_commits(
     repo: &str,
     limit: usize,
 ) -> Result<Vec<GitHubCommit>, String> {
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
+        return Err("Invalid GitHub repository owner or name".to_string());
+    }
     let url = format!(
         "https://api.github.com/repos/{}/{}/commits?per_page={}",
-        owner, repo, limit,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        limit,
     );
     let response = nostrblue_platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -200,10 +236,13 @@ pub async fn fetch_file_commits(
     git_ref: &str,
     limit: usize,
 ) -> Result<Vec<GitHubCommit>, String> {
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
+        return Err("Invalid GitHub repository owner or name".to_string());
+    }
     let url = format!(
         "https://api.github.com/repos/{}/{}/commits?path={}&sha={}&per_page={}",
-        owner,
-        repo,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
         urlencoding::encode(path),
         urlencoding::encode(git_ref),
         limit,
@@ -226,7 +265,14 @@ pub async fn fetch_file_commits(
 }
 /// Fetch branches
 pub async fn fetch_branches(owner: &str, repo: &str) -> Result<Vec<String>, String> {
-    let url = format!("https://api.github.com/repos/{}/{}/branches", owner, repo);
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
+        return Err("Invalid GitHub repository owner or name".to_string());
+    }
+    let url = format!(
+        "https://api.github.com/repos/{}/{}/branches",
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+    );
     let response = nostrblue_platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&url)

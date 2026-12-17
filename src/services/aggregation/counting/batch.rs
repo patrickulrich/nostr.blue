@@ -1,9 +1,9 @@
 use super::super::*;
 use super::attribution::{apply_count_for_reference, attribute_referenced_events};
 use super::fetch::{
-    fetch_paginated_interaction_events, fetch_paginated_quote_events, resolve_anchor_authors,
+    fetch_paginated_interaction_events, fetch_paginated_quote_events, resolve_anchor_recipients,
 };
-use super::zap_verify::{prime_zap_recipient_keys, prime_zap_recipient_pubkeys, LNURL_KEY_PRIME_BUDGET};
+use super::zap_verify::prime_zap_recipient_keys_filtered;
 use super::{
     interaction_backfill_limits, interaction_pagination_limits, ALL_COUNT_KINDS,
     FIRST_LOAD_COUNT_KINDS, INTERACTION_EVENT_BATCH_SIZE, NON_ZAP_COUNT_KINDS,
@@ -235,6 +235,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
     if event_ids.is_empty() {
         return Ok(InteractionCountsBatch::default());
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let (cached_counts, cache_hits, uncached_ids) = {
         let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
             log::warn!("Counts cache mutex was poisoned, recovering");
@@ -268,10 +269,18 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
     // Phase 1 attribution: this bulk backfill is a main-thread stall
     // suspect (every fetched event parses + verifies on the UI thread).
     let _span = crate::platform::perf::begin("count_fetch");
-    // 3c-8: resolve the anchor authors once (single DB query by ids) so
-    // every chunk's relay leg targets the relays covering these authors
-    // instead of broadcasting to the whole connected pool.
-    let anchor_authors = resolve_anchor_authors(&client, &uncached_ids).await;
+    // 3c-8: resolve anchor authors + NIP-57 zap split recipients once so every
+    // chunk targets author-covering relays AND zap verification binds strictly
+    // to each anchor's legitimate recipients.
+    let anchor_recipients = resolve_anchor_recipients(&client, &uncached_ids).await;
+    let anchor_authors: Vec<nostr::key::PublicKey> = {
+        let mut seen = HashSet::new();
+        anchor_recipients
+            .values()
+            .filter_map(|pks| pks.first().copied())
+            .filter(|pk| seen.insert(*pk))
+            .collect()
+    };
     let mut event_map: HashMap<EventId, Event> = HashMap::new();
     // A chunk hitting its own budget means its observation may be
     // truncated (the pagination loop stops at the cap) — the union is
@@ -370,8 +379,13 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         events.len()
     );
     // Zap receipts can only be verified once their recipients' LNURL
-    // provider keys are known: resolve them before counting.
-    prime_zap_recipient_keys(&events).await;
+    // provider keys are known: prime ONLY legitimate anchor recipients
+    // (avoiding attacker-triggered LNURL probe amplification).
+    let allowed_recipients_union: HashSet<nostr::key::PublicKey> = anchor_recipients
+        .values()
+        .flat_map(|pks| pks.iter().copied())
+        .collect();
+    prime_zap_recipient_keys_filtered(&events, Some(&allowed_recipients_union)).await;
     let edit_events: Vec<Event> = events
         .iter()
         .filter(|e| e.kind.as_u16() == 1010)
@@ -405,6 +419,10 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         }
         for referenced in refs {
             let event_key = referenced.id.to_hex();
+            let allowed = anchor_recipients
+                .get(&event_key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let counts = freshly_fetched.entry(event_key.clone()).or_default();
             apply_count_for_reference(
                 &event,
@@ -413,6 +431,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
                 &mut reactions_seen,
                 &event_key,
                 current_user_pk,
+                allowed,
             );
         }
     }
@@ -437,7 +456,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         // 5-min TTL. Skip the insert (rows stay uncached; the next caller
         // re-observes them) when any budget fired.
         if complete {
-            cache.insert_batch(freshly_fetched.clone());
+            cache.insert_batch_for_session(freshly_fetched.clone(), session_gen);
         } else {
             log::info!(
                 "Skipping L2 counts-cache pinning for {} rows: the relay observation was truncated",

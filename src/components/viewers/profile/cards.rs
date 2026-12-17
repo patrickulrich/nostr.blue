@@ -161,7 +161,12 @@ pub(crate) fn VertsVideoCard(event: NostrEvent) -> Element {
 }
 
 #[component]
-pub(crate) fn ZapEntryCard(event: NostrEvent, show_recipient: bool) -> Element {
+pub(crate) fn ZapEntryCard(
+    event: NostrEvent,
+    profile_pubkey: PublicKey,
+    show_recipient: bool,
+) -> Element {
+    let _lnurl_ver = crate::services::payments::lnurl::LNURL_PUBKEY_VERSION();
     // DIP-03: classify the embedded zap request (kind 9734) from `description`.
     let zap_request_event = dip03::parse_description_event(&event);
     let anon_kind = zap_request_event
@@ -276,7 +281,13 @@ pub(crate) fn ZapEntryCard(event: NostrEvent, show_recipient: bool) -> Element {
     } else {
         public_message
     };
-    let zap_amount = crate::services::aggregation::extract_zap_amount(&event);
+    let zap_amount = if show_recipient {
+        crate::services::aggregation::verified_zap_sent_by(&event, &profile_pubkey)
+            .map(|zap| zap.amount_sats())
+    } else {
+        crate::services::aggregation::verified_zap_for_profile(&event, &profile_pubkey)
+            .map(|zap| zap.amount_sats())
+    };
     let profile_sig = use_signal(|| None::<nostr::nips::nip01::Metadata>);
     let profile_hex = identity_pubkey.as_ref().map(|pk| pk.to_hex());
     {

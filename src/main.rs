@@ -335,7 +335,6 @@ fn App() -> Element {
         #[cfg(feature = "mostro")]
         {
             mostro::init_node_config_from_cache();
-            mostro::init();
             mostro::init_trades_from_cache();
             mostro::init_restore_from_cache();
             stores::ui::p2p_settings::init_from_cache();
@@ -343,16 +342,35 @@ fn App() -> Element {
         // Initialize app-wide display locale (saved preference or system/browser auto-detect).
         stores::ui::i18n::init_locale();
         spawn(async move {
+            let vault_status = crate::platform::secure_storage::init_web_vault().await;
+            let vault_locked = vault_status
+                == crate::platform::secure_storage::WebVaultInitStatus::LockedPassphrase;
+            // Record deferred boot restore BEFORE surfacing the unlock modal so an
+            // immediate unlock cannot race `initialize_client()` and miss restore.
+            if vault_locked {
+                log::info!("Web vault is locked; waiting for passphrase/PIN unlock before restoring session");
+                components::web_vault_modal::mark_boot_restore_deferred();
+            }
+            components::web_vault_modal::refresh_web_vault_signals();
+            // Hydrate Mostro keys only after WebCrypto vault init (and only when
+            // unlocked; if locked, `WebVaultUnlockModal` calls `mostro::init()`
+            // after unlock).
+            if !vault_locked {
+                #[cfg(feature = "mostro")]
+                mostro::init();
+            }
             match nostr_client::initialize_client().await {
                 Ok(_) => {
                     log::info!("Nostr client initialized");
-                    auth_store::restore_session_async().await;
-                    // The boot-time restore has returned on every path
-                    // (signer attached, password prompt raised, or restore
-                    // failed): pre-signer waits may now conclude "no
-                    // signer" without racing the restore.
-                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
-                    nostr_client::notify_readiness_gates();
+                    if !vault_locked {
+                        auth_store::restore_session_async().await;
+                        // The boot-time restore has returned on every path
+                        // (signer attached, password prompt raised, or restore
+                        // failed): pre-signer waits may now conclude "no
+                        // signer" without racing the restore.
+                        *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                        nostr_client::notify_readiness_gates();
+                    }
                     spawn_unified_prefs_load_retry();
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit
@@ -360,7 +378,11 @@ fn App() -> Element {
                     // relay-pool population in `set_signer` and could return false
                     // negatives on NIP-46/55 logins, forcing a re-prompt.
                     futures::join!(
-                        nwc_store::restore_connection(),
+                        async {
+                            if auth_store::is_authenticated() {
+                                nwc_store::restore_connection().await;
+                            }
+                        },
                         async {
                             #[cfg(feature = "marketplace")]
                             if let Err(e) = shop_store::init_shop_store().await {
@@ -380,6 +402,7 @@ fn App() -> Element {
                     // No session can be restored without a client: release
                     // the boot-time pre-signer waiters.
                     *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                    nostr_client::notify_readiness_gates();
                 }
             }
         });
@@ -429,6 +452,7 @@ fn App() -> Element {
             Router::<routes::Route> {}
         }
         components::password_modal::PasswordModal {}
+        components::web_vault_modal::WebVaultUnlockModal {}
         components::FundsKeyModal {}
         components::nip46_overlay::Nip46Overlay {}
         components::MediaLightbox {}
@@ -439,7 +463,6 @@ fn App() -> Element {
                 {
                     rsx! {
                         components::mostro::MostroBackgroundUpkeep {}
-                        components::mostro_deeplink_handler::MostroDeepLinkHandler {}
                     }
                 }
                 #[cfg(not(feature = "mostro"))]

@@ -234,6 +234,7 @@ pub fn flush(author: Option<&str>) {
     let author = author.map(str::to_string);
     spawn_forever_catch_unwind("story_view_receipts", async move {
         let _guard = FLUSHING.lock().await;
+        let session_gen = super::session_generation();
         let Some(me_hex) = OWNER.read().clone() else {
             return;
         };
@@ -255,6 +256,12 @@ pub fn flush(author: Option<&str>) {
         }
         let signer = signer.as_nostr_signer();
         for (author_hex, ids) in batch {
+            if super::session_generation() != session_gen
+                || crate::stores::auth_store::get_pubkey().as_deref() != Some(me_hex.as_str())
+                || OWNER.peek().as_deref() != Some(me_hex.as_str())
+            {
+                return;
+            }
             let Ok(author_pk) = PublicKey::parse(&author_hex) else {
                 continue;
             };
@@ -279,6 +286,12 @@ pub fn flush(author: Option<&str>) {
                 })
             })
             .await;
+            if super::session_generation() != session_gen
+                || crate::stores::auth_store::get_pubkey().as_deref() != Some(me_hex.as_str())
+                || OWNER.peek().as_deref() != Some(me_hex.as_str())
+            {
+                return;
+            }
             match outcome {
                 Ok(()) => {
                     push_sent(&mut SENT.write(), &ids);
@@ -297,6 +310,12 @@ pub fn flush(author: Option<&str>) {
                 }
             }
         }
+        if super::session_generation() != session_gen
+            || crate::stores::auth_store::get_pubkey().as_deref() != Some(me_hex.as_str())
+            || OWNER.peek().as_deref() != Some(me_hex.as_str())
+        {
+            return;
+        }
         persist_pending(&me_hex);
         persist_sent(&me_hex);
     });
@@ -305,6 +324,7 @@ pub fn flush(author: Option<&str>) {
 /// Empty both lists for `me` (logout), and the count of the batches that
 /// were dropped from them.
 pub fn clear(me: &str) {
+    super::bump_session_generation();
     *PENDING.write() = Pending::default();
     *SENT.write() = Vec::new();
     *OWNER.write() = None;

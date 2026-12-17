@@ -342,7 +342,7 @@ async fn store_key_from_google_restore(
     crate::platform::storage::delete(STORAGE_KEY_NSEC)?;
 
     if let Some(uri) = nwc_uri {
-        let _ = crate::stores::nwc_store::save_nwc_uri_secure(uri);
+        let _ = crate::stores::nwc_store::save_nwc_uri_secure_async(uri).await;
     }
 
     *KEYS.write() = Some(keys.clone());
@@ -383,12 +383,7 @@ pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, pres
                     log::warn!("Failed to clear AI chat history during account switch: {}", e);
                 }
             }
-            supersede_session();
-            crate::stores::notifications::stop_realtime_subscription().await;
-            crate::stores::relay::stop_relay_list_subscription().await;
-            crate::stores::user_prefs::sidecar::stop_subscriptions().await;
-            crate::stores::user_prefs::sidecar::flush_all().await;
-            crate::stores::user_prefs::save::discard_pending();
+            stop_and_flush_session_before_supersede().await;
             let _ = nostr_client::set_read_only().await;
             for storage_key in [
                 STORAGE_KEY_NSEC,
@@ -402,10 +397,10 @@ pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, pres
             ] {
                 let _ = crate::platform::storage::delete(storage_key);
             }
-            let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+            let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
             set_bunker_reconnect_error(None);
             clear_nip46_auth_url();
-            crate::stores::nwc_store::disconnect_nwc(false);
+            crate::stores::nwc_store::disconnect_nwc_async(false).await;
             #[cfg(feature = "mostro")]
             crate::stores::mostro::client::unregister_monitors().await;
             clear_auth();
@@ -477,16 +472,11 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     let pubkey_str = pubkey.to_string();
     let prev_account = AUTH_STATE.read().pubkey.clone();
     // Switching sessions (e.g. from a signed-in account to read-only):
-    // invalidate any in-flight post-login pipeline, stop live subscriptions,
-    // flush pending preference snapshots while the old signer is still attached,
+    // stop live subscriptions, flush pending preference snapshots while the old
+    // signer & session are still active, discard stragglers, supersede session,
     // clear KEYS and stored secret credentials, and reset all account-scoped
     // state so nothing from the prior session leaks into read-only mode.
-    supersede_session();
-    crate::stores::notifications::stop_realtime_subscription().await;
-    crate::stores::relay::stop_relay_list_subscription().await;
-    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
-    crate::stores::user_prefs::sidecar::flush_all().await;
-    crate::stores::user_prefs::save::discard_pending();
+    stop_and_flush_session_before_supersede().await;
     nostr_client::set_read_only().await?;
     for storage_key in [
         STORAGE_KEY_NSEC,
@@ -499,10 +489,10 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     ] {
         let _ = crate::platform::storage::delete(storage_key);
     }
-    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+    let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
-    crate::stores::nwc_store::disconnect_nwc(false);
+    crate::stores::nwc_store::disconnect_nwc_async(false).await;
     #[cfg(feature = "mostro")]
     crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();

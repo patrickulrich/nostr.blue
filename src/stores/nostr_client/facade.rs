@@ -570,18 +570,50 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn quorum_floor_blocks_break_until_min_collect_elapses() {
-        // Regression shape of the marketplace browse bug: relays EOSE
-        // instantly with an event already collected, so the quorum is met
-        // milliseconds into the fetch. With a floor, the break must wait for
-        // the floor timer (not fire on the early EOSE), and the timer branch
-        // must end the fetch at the floor instead of running to the timeout.
+        // Regression shape of the marketplace browse bug: 2 of 3 relays EOSE
+        // instantly with an event already collected while a 3rd relay is still
+        // open (answered == 2 >= threshold, answered < target). With a floor,
+        // the break must wait for the floor timer (not fire on the early
+        // partial quorum), and the timer branch must end the fetch at the floor
+        // instead of running to the timeout.
+        use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        #[derive(Debug)]
+        struct SlowRelay;
+
+        impl QueryPolicy for SlowRelay {
+            fn admit_query<'a>(
+                &'a self,
+                _query: &'a mut Filter,
+                _addr: &'a std::net::SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
         let keys = nostr::key::Keys::generate();
-        let (client, urls) = mock_setup(3).await;
+        let fast1 = LocalRelay::builder().build();
+        let fast2 = LocalRelay::builder().build();
+        let slow = LocalRelay::builder().query_policy(SlowRelay).build();
+        fast1.run().await.unwrap();
+        fast2.run().await.unwrap();
+        slow.run().await.unwrap();
+        let fast1_url = fast1.url().await.to_string();
+        let fast2_url = fast2.url().await.to_string();
+        let slow_url = slow.url().await.to_string();
+
+        let client = Client::default();
+        for url in [&fast1_url, &fast2_url, &slow_url] {
+            client.add_relay(url).await.unwrap();
+        }
+        client.connect().await;
 
         let event = mock_note(&keys, "floored");
         client
             .send_event(&event)
-            .to(urls.iter())
+            .to([&fast1_url, &fast2_url])
             .ok_timeout(Duration::from_secs(5))
             .await
             .unwrap();
@@ -603,11 +635,49 @@ mod tests {
         assert_eq!(events.len(), 1, "floored fetch still collects the event");
         assert!(
             elapsed >= floor,
-            "quorum+event must NOT break before the floor (broke at {elapsed:?})"
+            "partial quorum+event must NOT break before the floor (broke at {elapsed:?})"
         );
         assert!(
             elapsed < Duration::from_secs(5),
             "floor timer must end the fetch at the floor, not the timeout ({elapsed:?})"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn all_relays_eose_exits_immediately_even_with_floor() {
+        // When 100% of reached relays have already answered EOSE, no further
+        // events can arrive on this REQ, so we must exit immediately rather
+        // than waiting out `min_collect`.
+        let keys = nostr::key::Keys::generate();
+        let (client, urls) = mock_setup(3).await;
+
+        let event = mock_note(&keys, "all answered");
+        client
+            .send_event(&event)
+            .to(urls.iter())
+            .ok_timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let filter = Filter::new().kind(nostr::event::Kind::TextNote).limit(10);
+        let floor = Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        let events = super::super::fetching::fetch_events_quorum_multi(
+            &client,
+            vec![filter],
+            Duration::from_secs(10),
+            usize::MAX,
+            floor,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(events.len(), 1, "all-EOSE fetch collects the event");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "100% EOSE must exit immediately without waiting out the 3s floor (took {elapsed:?})"
         );
     }
 

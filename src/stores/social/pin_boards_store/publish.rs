@@ -73,7 +73,10 @@ pub(crate) fn union_board_addresses(new: Vec<String>, existing: Vec<String>) -> 
 /// (same `d` coordinate). Pins are addressable (NIP-01), so re-pinning
 /// replaces the prior event; the caller merges board A tags to avoid
 /// silently removing the pin from earlier boards.
-async fn fetch_my_existing_pin_boards(d_tag: &str) -> Vec<String> {
+///
+/// Fails closed (`Err`) on relay fetch error so an additive merge never
+/// silently overwrites earlier board memberships with an empty set.
+async fn fetch_my_existing_pin_boards(d_tag: &str) -> std::result::Result<Vec<String>, String> {
     // Cache scan first (pins are keyed by event id, so scan values).
     if let Some(pubkey) = crate::stores::auth_store::get_pubkey() {
         let cached = PINS_CACHE
@@ -83,37 +86,36 @@ async fn fetch_my_existing_pin_boards(d_tag: &str) -> Vec<String> {
             .find(|(_, pin)| pin.pubkey == pubkey && pin.d_tag == d_tag)
             .map(|(_, pin)| pin.board_addresses.clone());
         if let Some(boards) = cached {
-            return boards;
+            return Ok(boards);
         }
     }
     // Fall back to a relay lookup by coordinate.
     let pubkey = match crate::stores::auth_store::get_pubkey() {
         Some(p) => p,
-        None => return Vec::new(),
+        None => return Ok(Vec::new()),
     };
-    let Ok(pubkey) = nostr::key::PublicKey::from_hex(&pubkey) else {
-        return Vec::new();
-    };
+    let pubkey = nostr::key::PublicKey::from_hex(&pubkey)
+        .map_err(|e| format!("Invalid active pubkey: {e}"))?;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_PIN))
         .author(pubkey)
         .identifier(d_tag)
         .limit(1);
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await {
-        Ok(events) => events
-            .iter()
-            .filter_map(|e| {
-                parse_pin_event(e).map(|pin| {
-                    pin.board_addresses
-                        .into_iter()
-                        .filter(|a| a.starts_with("30067:"))
-                        .collect::<Vec<_>>()
-                })
+    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
+        .await
+        .map_err(|e| format!("Failed to fetch existing pin boards before merging: {e}"))?;
+    Ok(events
+        .iter()
+        .filter_map(|e| {
+            parse_pin_event(e).map(|pin| {
+                pin.board_addresses
+                    .into_iter()
+                    .filter(|a| a.starts_with("30067:"))
+                    .collect::<Vec<_>>()
             })
-            .flatten()
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+        })
+        .flatten()
+        .collect())
 }
 
 /// Resolve the final board set for a pin publish. Additive intent
@@ -145,9 +147,14 @@ pub async fn publish_pin(input: PinInput) -> std::result::Result<String, String>
     // their own selection) union with the existing boards so the pin stays
     // on earlier boards; authoritative callers (merge_boards=false — the
     // full pin form) use their selection as-is so deselection works.
+    let existing_boards = if input.merge_boards {
+        fetch_my_existing_pin_boards(&d_tag).await?
+    } else {
+        Vec::new()
+    };
     let board_addresses = resolve_board_addresses(
         input.board_addresses.clone(),
-        fetch_my_existing_pin_boards(&d_tag).await,
+        existing_boards,
         input.merge_boards,
     );
     let mut tags: Vec<Tag> = vec![Tag::identifier(&d_tag)];

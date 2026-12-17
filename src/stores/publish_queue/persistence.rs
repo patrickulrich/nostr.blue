@@ -288,6 +288,8 @@ mod native {
                 metadata: HashMap::new(),
                 kind: None,
                 d_tag: None,
+                owner_pubkey: None,
+                relay_outcomes: HashMap::new(),
             };
             add_queued_event(&ev).await.unwrap();
 

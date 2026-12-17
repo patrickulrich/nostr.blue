@@ -1,54 +1,40 @@
 //! Station favorites (kind 30078) — WaveFunc interop shape.
 //!
-//! Each user keeps a favorites list as an addressable kind 30078 event with
-//! `l` = `wavefunc_user_favourite_list`, plain `["a", "31237:pubkey:d"]`
+//! Each user keeps one or more favorites lists as addressable kind 30078 events
+//! with `l` = `wavefunc_user_favourite_list`, plain `["a", "31237:pubkey:d"]`
 //! entry tags (WaveFunc reads only `tag[1]` — no relay/petname/added_at),
 //! a `name` tag, and a content JSON `{name}`. The default list ("My Favorite
-//! Stations") is auto-created on the first favorite, mirroring WaveFunc's
-//! `useFavorites.ts`.
+//! Stations") is auto-created on the first favorite.
 //!
-//! Loading goes through the facade's client-parameterized fetch
-//! (`nostr_client::fetch_with_client`, quorum-EOSE — same relay reach as the
-//! rest of the radio baseline since the radio relays carry READ flags);
-//! publishing goes through the publish queue with
-//! `target_relays: None` after `ensure_radio_relays_connected_bounded` — the
-//! radio relays carry the default READ|WRITE flags, so the queue's fast-path
-//! delivers to them alongside the user's write relays (identical to
-//! `publish_station`). Kind 30078 is addressable, so rapid heart-toggles
-//! coalesce. The first favorite creates the list; after that a toggle is a
-//! delta on the list's newest verified version
-//! (`replaceable_publish::publish_verified_replaceable`), never a rebuild
-//! from the set in memory — so a favorite added on another device, or a tag
-//! this client does not write, survives the edit.
+//! Loading goes through dual-path radio fetching (`nostr_client::fetch_radio_events`,
+//! querying `GOSSIP`-only `wss://relay.wavefunc.live` in parallel with the `READ`
+//! pool), filtering out NIP-09 `kind 5` deleted lists. Publishing goes through
+//! `publish_queue` targeting `radio_publish_target_relays()` (user write relays
+//! plus `wss://relay.wavefunc.live`) with `ALLOW_WRITE_FALLBACK = "1"`. Edits
+//! apply as verified deltas via `publish_verified_replaceable_with_options`,
+//! attaching `#l: wavefunc_user_favourite_list` and probing the radio relay so
+//! WaveFunc-created lists never fail base verification.
 //!
 //! # Load lifecycle
 //!
-//! The load is triggered once per login from `run_post_login_init`
-//! (detached `spawn_forever` context) and may be re-triggered idempotently
-//! from the UI (favorites tab, hearts, station viewer). The status is a
-//! state machine (`RadioFavoritesStatus`), not booleans:
+//! Loaded lazily on demand from `/radio` and `RadioViewer` (inside detached
+//! `spawn_forever_catch_unwind` once `HAS_SIGNER` is ready) so non-radio logins
+//! never open an unused specialty WebSocket:
 //!
 //! - Concurrent callers coalesce on `LOAD_LOCK`: at most one fetch runs and
-//!   the rest observe its result. The previous boolean guard treated
-//!   "another load is in flight" as a failure, surfacing spurious
-//!   "Couldn't load your favorites" errors.
-//! - The load is cancel-safe: component-scoped spawns are cancelled on
-//!   unmount (Dioxus drops a component's futures), so `LoadingGuard`
-//!   demotes `Loading` back to `Idle` when the future is dropped
-//!   mid-flight. Without it, `loading` stranded `true` forever and every
-//!   later attempt early-returned into the error path.
-//! - A fetch against a client that a login/logout rebuild swapped
-//!   mid-flight is retried once on the current client (same
-//!   Arc-identity guard as `nostr_client::fetch_radio_events`) — a dead
-//!   pool's relay map is force-cleared, so `subscribe` errors out.
+//!   the rest observe its result.
+//! - Cancel-safe via `LoadingGuard`: a dropped future demotes `Loading` back to
+//!   `Idle` instead of stranding the latch.
+//! - Client-rebuild aware via `nostr_client::fetch_radio_events`.
 
 use crate::stores::nostr_client;
 use crate::stores::replaceable_publish::{
-    publish_verified_replaceable, wait_for_delivery, ListMutation,
+    publish_verified_replaceable_with_options, wait_for_delivery, ListMutation,
+    ReplaceablePublishOptions,
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -81,16 +67,31 @@ impl RadioFavoritesStatus {
     }
 }
 
+/// One user-owned favorites list (`kind 30078`, `#l: wavefunc_user_favourite_list`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RadioFavoritesList {
+    pub coordinate: String,
+    pub d_tag: String,
+    pub name: String,
+    pub created_at: u64,
+    pub stations: HashSet<String>,
+}
+
 /// Favorites list state
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RadioFavoritesState {
     /// Load lifecycle (replaces the old `loading`/`loaded` booleans, which
     /// conflated "in flight" with "failed").
     pub status: RadioFavoritesStatus,
-    /// Favorite station coordinates (`31237:pubkey:d`)
+    /// Union of favorite station coordinates (`31237:pubkey:d`) across all
+    /// active non-deleted favorites lists.
     pub favorites: HashSet<String>,
-    /// Coordinate of the user's list event (`30078:pubkey:d`)
+    /// Coordinate of the user's primary/active list event (`30078:pubkey:d`),
+    /// used as the mutation target when toggling hearts.
     pub list_coordinate: Option<String>,
+    /// All active non-deleted favorites lists for the user (supports users with
+    /// multiple named lists created in WaveFunc).
+    pub lists: Vec<RadioFavoritesList>,
 }
 
 /// Global favorites state
@@ -195,86 +196,174 @@ pub async fn load() -> Result<(), String> {
             SingleLetterTag::from_char('l').unwrap(),
             FAVORITES_LIST_LABEL,
         )
-        .limit(5);
+        .limit(30);
 
     let _loading = LoadingGuard::arm();
 
-    // A login/logout rebuild swaps `NOSTR_CLIENT` and force-clears the old
-    // pool; every SDK call on the dead client then fails (most visibly
-    // `subscribe`, whose gossip filter breakdown yields "broken down
-    // filters are empty"). Retry once on the *current* client when the one
-    // we captured went stale (Arc identity check — no error-string
-    // matching), mirroring `nostr_client::fetch_radio_events`.
-    let mut last_err = String::new();
-    for _attempt in 0..2 {
-        let Some(client) = nostr_client::get_client() else {
-            last_err = "Client not initialized".to_string();
-            break;
-        };
-        // Bounded (~5s): the unbounded `ensure_radio_relay_connected`
-        // waits up to 30s per radio relay sequentially, widening the
-        // cancel/stale-client window for no gain — REQs queue on
-        // still-Connecting relays and later fetches pick them up.
-        crate::stores::relay::ensure_radio_relays_connected_bounded(
-            &client,
-            Duration::from_secs(5),
-        )
-        .await;
+    let events = match nostr_client::fetch_radio_events(filter, Duration::from_secs(10)).await {
+        Ok(events) => events,
+        Err(err) => {
+            // A failed fetch is NOT "no list exists" — leaving the status at
+            // `Failed` (not `Loaded`) means the next toggle/visit retries instead
+            // of publishing a fresh list (new random d-tag) that orphans the
+            // user's previously published favorites.
+            log::warn!("Failed to load radio favorites (will retry on next attempt): {err}");
+            RADIO_FAVORITES.write().status = RadioFavoritesStatus::Failed(err.clone());
+            return Err(err);
+        }
+    };
 
-        let result = nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(vec![filter.clone()]),
-            nostr_client::FetchProfile::Std,
-        )
-        .await;
+    // Fetch NIP-09 deletions targeting the discovered list coordinates so
+    // deleted lists are excluded. Include `#a` on the filter to satisfy
+    // `relay.wavefunc.live`'s strict social-target filter policy.
+    let list_coords: Vec<String> = events
+        .iter()
+        .filter_map(|e| {
+            let d = e.tags.identifier()?;
+            Some(format!("30078:{}:{}", e.pubkey.to_hex(), d))
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let deletion_events = if list_coords.is_empty() {
+        Vec::new()
+    } else {
+        let del_filter = Filter::new()
+            .kind(Kind::EventDeletion)
+            .author(pubkey)
+            .custom_tags(SingleLetterTag::from_char('a').unwrap(), list_coords)
+            .limit(100);
+        nostr_client::fetch_radio_events(del_filter, Duration::from_secs(5))
+            .await
+            .unwrap_or_default()
+    };
 
-        match result {
-            Ok(events) => {
-                let newest = events.into_iter().max_by_key(|e| e.created_at);
-                let mut state = RADIO_FAVORITES.write();
-                state.status = RadioFavoritesStatus::Loaded;
-                if let Some(event) = newest {
-                    apply_list_event(&mut state, &event);
+    let active_lists = resolve_active_lists(&events, &deletion_events);
+    let mut state = RADIO_FAVORITES.write();
+    state.status = RadioFavoritesStatus::Loaded;
+    apply_active_lists(&mut state, active_lists);
+    Ok(())
+}
+
+/// Extract list display name from `name` tag or JSON `content.name`.
+fn extract_list_name(event: &nostr::event::Event) -> String {
+    if let Some(name) = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "name")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&event.content)
+        && let Some(name) = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    DEFAULT_LIST_NAME.to_string()
+}
+
+/// Deduplicate kind-30078 favorites lists by `d` tag (newest wins) while
+/// filtering out any event or address deleted by a NIP-09 `kind 5` event
+/// signed by the same author. Pure; testable without a Dioxus runtime.
+pub(crate) fn resolve_active_lists(
+    list_events: &[nostr::event::Event],
+    deletion_events: &[nostr::event::Event],
+) -> Vec<RadioFavoritesList> {
+    let mut deleted_ids: HashSet<String> = HashSet::new();
+    let mut deleted_coords: HashMap<String, u64> = HashMap::new();
+    for del in deletion_events {
+        let del_ts = del.created_at.as_secs();
+        for tag in del.tags.iter() {
+            let slice = tag.as_slice();
+            match (slice.first().map(String::as_str), slice.get(1)) {
+                (Some("e"), Some(eid)) => {
+                    deleted_ids.insert(eid.clone());
                 }
-                return Ok(());
-            }
-            Err(e) => {
-                let err = e.to_string();
-                let stale = nostr_client::get_client()
-                    .as_ref()
-                    .map(|current| !std::sync::Arc::ptr_eq(current, &client))
-                    .unwrap_or(false);
-                last_err = err;
-                if !stale {
-                    // Live client: the error is real (relays down).
-                    break;
+                (Some("a"), Some(coord)) => {
+                    deleted_coords
+                        .entry(coord.clone())
+                        .and_modify(|ts| *ts = (*ts).max(del_ts))
+                        .or_insert(del_ts);
                 }
-                log::info!(
-                    "radio favorites: client rebuilt mid-flight ({last_err}), retrying on current client"
-                );
+                _ => {}
             }
         }
     }
 
-    // A failed fetch is NOT "no list exists" — leaving the status at
-    // `Failed` (not `Loaded`) means the next toggle/visit retries instead
-    // of publishing a fresh list (new random d-tag) that orphans the
-    // user's previously published favorites.
-    log::warn!("Failed to load radio favorites (will retry on next attempt): {last_err}");
-    RADIO_FAVORITES.write().status = RadioFavoritesStatus::Failed(last_err.clone());
-    Err(last_err)
+    let mut newest_by_coord: HashMap<String, &nostr::event::Event> = HashMap::new();
+    for ev in list_events {
+        if deleted_ids.contains(&ev.id.to_hex()) {
+            continue;
+        }
+        let Some(d) = ev.tags.identifier().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let coord = format!("30078:{}:{}", ev.pubkey.to_hex(), d);
+        if deleted_coords
+            .get(&coord)
+            .is_some_and(|del_ts| *del_ts >= ev.created_at.as_secs())
+        {
+            continue;
+        }
+        newest_by_coord
+            .entry(coord)
+            .and_modify(|existing| {
+                if ev.created_at > existing.created_at {
+                    *existing = ev;
+                }
+            })
+            .or_insert(ev);
+    }
+
+    let mut lists: Vec<RadioFavoritesList> = newest_by_coord
+        .into_iter()
+        .map(|(coordinate, ev)| RadioFavoritesList {
+            coordinate,
+            d_tag: ev.tags.identifier().unwrap_or_default().to_string(),
+            name: extract_list_name(ev),
+            created_at: ev.created_at.as_secs(),
+            stations: favorites_from_tags(ev.tags.iter()),
+        })
+        .collect();
+    lists.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.d_tag.cmp(&b.d_tag))
+    });
+    lists
 }
 
-/// Populate state from a kind 30078 list event (pure; testable without a
-/// Dioxus runtime).
+/// Apply resolved active lists to `RadioFavoritesState` (pure; testable).
+fn apply_active_lists(state: &mut RadioFavoritesState, lists: Vec<RadioFavoritesList>) {
+    let mut union = HashSet::new();
+    for list in &lists {
+        union.extend(list.stations.iter().cloned());
+    }
+    // Prefer a list named "My Favorite Stations" as the default mutation target,
+    // otherwise fall back to the most recently updated list.
+    let primary_coord = lists
+        .iter()
+        .find(|l| l.name.eq_ignore_ascii_case(DEFAULT_LIST_NAME))
+        .or_else(|| lists.first())
+        .map(|l| l.coordinate.clone());
+    state.list_coordinate = primary_coord;
+    state.favorites = union;
+    state.lists = lists;
+}
+
+/// Populate state from a single kind 30078 list event (pure; testable without
+/// a Dioxus runtime).
+#[cfg(test)]
 fn apply_list_event(state: &mut RadioFavoritesState, event: &nostr::event::Event) {
-    let d = event
-        .tags
-        .identifier()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    state.list_coordinate = Some(format!("30078:{}:{}", event.pubkey.to_hex(), d));
-    state.favorites = favorites_from_tags(event.tags.iter());
+    let lists = resolve_active_lists(std::slice::from_ref(event), &[]);
+    apply_active_lists(state, lists);
 }
 
 /// The stations a list's tags favorite: the `a` entries that name a station.
@@ -343,39 +432,51 @@ pub async fn toggle_favorite(
     }
     let pubkey = nostr_client::get_cached_pubkey()?;
     let coordinate = station.coordinate.clone();
-    let (d_tag, has_list, currently_favorite) = {
+    let (target_d_tag, has_list, currently_favorite) = {
         let state = RADIO_FAVORITES.read();
-        let d = state
-            .list_coordinate
+        let currently_fav = state.favorites.contains(&coordinate);
+        // When removing a favorite that lives on a specific non-primary list,
+        // target that list so unfavoriting always actually removes it.
+        let chosen_coord = if currently_fav {
+            state
+                .lists
+                .iter()
+                .find(|l| l.stations.contains(&coordinate))
+                .map(|l| l.coordinate.clone())
+                .or_else(|| state.list_coordinate.clone())
+        } else {
+            state.list_coordinate.clone()
+        };
+        let d = chosen_coord
             .as_ref()
             .and_then(|c| c.split(':').nth(2).map(|s| s.to_string()))
             .unwrap_or_default();
-        (d, state.list_coordinate.is_some(), state.favorites.contains(&coordinate))
+        (d, chosen_coord.is_some(), currently_fav)
     };
     let now_favorite = !currently_favorite;
 
     // WaveFunc uses a random uuid as the list d-tag; a list we create gets
     // one too, and an existing one keeps its own.
-    let d_tag = if d_tag.is_empty() {
+    let d_tag = if target_d_tag.is_empty() {
         uuid::Uuid::new_v4().to_string()
     } else {
-        d_tag
+        target_d_tag
     };
 
-    // The radio relays are not among the user's write relays; the queue's
-    // fast path delivers to them only once they are connected.
-    if let Some(client) = nostr_client::get_client() {
-        crate::stores::relay::ensure_radio_relays_connected_bounded(
-            &client,
-            Duration::from_secs(5),
-        )
-        .await;
-    }
+    // Ensure the GOSSIP-only radio relay is connected so both base verification
+    // and publish delivery reach `wss://relay.wavefunc.live` alongside the
+    // user's write relays.
+    let radio_relay_url = if let Some(client) = nostr_client::get_client() {
+        crate::stores::relay::ensure_radio_relay_connected(&client).await
+    } else {
+        None
+    };
+    let publish_targets = crate::stores::relay::radio_publish_target_relays();
 
-    let (favorites, event_id) = if !has_list {
+    let (updated_list_favorites, event_id) = if !has_list {
         // No list yet, as the completed load established: create the default
         // one, in the shape the module docs describe.
-        let mut favorites = RADIO_FAVORITES.read().favorites.clone();
+        let mut favorites = HashSet::new();
         favorites.insert(coordinate.clone());
         let content = serde_json::json!({ "name": DEFAULT_LIST_NAME }).to_string();
         let builder = EventBuilder::new(Kind::from(30078), content)
@@ -384,28 +485,44 @@ pub async fn toggle_favorite(
             .await
             .map_err(|e| format!("Failed to sign: {e}"))?;
         let event_id = event.id;
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+            "1".to_string(),
+        );
         crate::stores::publish_queue::enqueue_and_await(
             event,
             crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-            None,
-            std::collections::HashMap::new(),
+            Some(publish_targets),
+            metadata,
         )
         .await?;
         (favorites, event_id)
     } else {
-        // An edit is a delta on the list's newest verified version. The
-        // signal is then read off what was published, not off what was in
-        // memory.
+        // An edit is a delta on the list's newest verified version. Pass `#l`
+        // and the radio relay so `wss://relay.wavefunc.live` accepts the base
+        // probe and receives the updated list alongside the user's write relays.
         let mutation = if now_favorite {
             add_favorite(&coordinate)
         } else {
             remove_favorite(&coordinate)
         };
-        let published = publish_verified_replaceable(
+        let extra_probe_relays: Vec<String> = radio_relay_url.into_iter().collect();
+        let options = ReplaceablePublishOptions {
+            extra_filter_tags: vec![(
+                SingleLetterTag::from_char('l').unwrap(),
+                FAVORITES_LIST_LABEL.to_string(),
+            )],
+            extra_probe_relays,
+            target_relays: Some(publish_targets),
+            allow_write_fallback: true,
+        };
+        let published = publish_verified_replaceable_with_options(
             Kind::from(30078),
             Some(d_tag.clone()),
             mutation,
             crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
+            options,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -414,9 +531,28 @@ pub async fn toggle_favorite(
     };
     log::info!("Favorites list {d_tag} is event {event_id}");
 
+    let coord_str = format!("30078:{pubkey}:{d_tag}");
     let mut state = RADIO_FAVORITES.write();
-    state.favorites = favorites;
-    state.list_coordinate = Some(format!("30078:{pubkey}:{d_tag}"));
+    if let Some(existing_list) = state.lists.iter_mut().find(|l| l.coordinate == coord_str) {
+        existing_list.stations = updated_list_favorites;
+        existing_list.created_at = Timestamp::now().as_secs();
+    } else {
+        state.lists.push(RadioFavoritesList {
+            coordinate: coord_str.clone(),
+            d_tag: d_tag.clone(),
+            name: DEFAULT_LIST_NAME.to_string(),
+            created_at: Timestamp::now().as_secs(),
+            stations: updated_list_favorites,
+        });
+    }
+    let mut union = HashSet::new();
+    for list in &state.lists {
+        union.extend(list.stations.iter().cloned());
+    }
+    state.favorites = union;
+    if state.list_coordinate.is_none() {
+        state.list_coordinate = Some(coord_str);
+    }
     state.status = RadioFavoritesStatus::Loaded;
     Ok(now_favorite)
 }
@@ -544,5 +680,56 @@ mod tests {
         assert!(!RadioFavoritesStatus::Loading.is_loaded());
         assert!(RadioFavoritesStatus::Loaded.is_loaded());
         assert!(!RadioFavoritesStatus::Failed("err".into()).is_loaded());
+    }
+
+    #[test]
+    fn test_resolve_active_lists_filters_nip09_deleted_and_merges_multi_list() {
+        let keys = nostr::key::Keys::generate();
+        let make_list = |d: &str, name: &str, coords: &[&str], ts: u64| {
+            let mut tags = vec![
+                Tag::custom("d", vec![d]),
+                Tag::custom("l", vec![FAVORITES_LIST_LABEL]),
+                Tag::custom("name", vec![name]),
+            ];
+            for c in coords {
+                tags.push(Tag::custom("a", vec![c.to_string()]));
+            }
+            EventBuilder::new(
+                Kind::from(30078),
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .custom_created_at(Timestamp::from(ts))
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap()
+        };
+
+        let list_default = make_list("def-1", DEFAULT_LIST_NAME, &["31237:aa:st-1"], 100);
+        let list_extra = make_list("extra-2", "Late Night", &["31237:bb:st-2"], 200);
+        let list_deleted = make_list("del-3", "Old List", &["31237:cc:st-3"], 150);
+
+        let del_coord = format!("30078:{}:del-3", keys.public_key().to_hex());
+        let del_event = EventBuilder::new(Kind::EventDeletion, "")
+            .custom_created_at(Timestamp::from(160))
+            .tags([Tag::custom("a", vec![del_coord])])
+            .finalize(&keys)
+            .unwrap();
+
+        let active = resolve_active_lists(&[list_default, list_extra, list_deleted], &[del_event]);
+        assert_eq!(active.len(), 2);
+        let mut state = RadioFavoritesState::default();
+        apply_active_lists(&mut state, active);
+        assert_eq!(
+            state.favorites,
+            HashSet::from([
+                "31237:aa:st-1".to_string(),
+                "31237:bb:st-2".to_string(),
+            ])
+        );
+        // Prefers the default list as primary mutation target.
+        assert!(state
+            .list_coordinate
+            .as_deref()
+            .is_some_and(|c| c.ends_with(":def-1")));
     }
 }

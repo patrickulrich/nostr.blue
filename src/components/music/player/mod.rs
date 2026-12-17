@@ -189,13 +189,25 @@ pub fn PersistentMusicPlayer() -> Element {
     {
         let current_track_for_bind = store.current_track().cloned();
         let is_playing_for_bind = store.is_playing().cloned();
+        let is_visible_for_bind = store.is_visible().cloned();
+        let replay_seq_for_bind = store.replay_seq().cloned();
+        let mut last_replay_seq = use_signal(|| replay_seq_for_bind);
         use_effect(use_reactive(
-            (&current_track_for_bind, &is_playing_for_bind),
-            move |(current_track, is_playing)| {
+            (
+                &current_track_for_bind,
+                &is_playing_for_bind,
+                &is_visible_for_bind,
+                &replay_seq_for_bind,
+            ),
+            move |(current_track, is_playing, is_visible, replay_seq)| {
+            let force_replay = replay_seq != *last_replay_seq.peek();
+            if force_replay {
+                last_replay_seq.set(replay_seq);
+            }
             native_source_bound.set(false);
             let bind_token = native_bind_token.bump();
 
-            let Some(track) = current_track.as_ref() else {
+            let Some(track) = (if is_visible { current_track.as_ref() } else { None }) else {
                 spawn(async move {
                     let audio_id_json = serde_json::to_string(&"global-music-player-audio")
                         .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
@@ -203,6 +215,9 @@ pub fn PersistentMusicPlayer() -> Element {
                         r#"
                         (function() {{
                             let audio = document.getElementById({audio_id});
+                            if (window.hlsManager) {{
+                                window.hlsManager.detach({audio_id});
+                            }}
                             if (!audio) return;
                             audio.pause();
                             audio.src = "";
@@ -210,9 +225,6 @@ pub fn PersistentMusicPlayer() -> Element {
                             delete audio.dataset.currentUrl;
                             delete audio.dataset.pendingUrl;
                             delete audio.dataset.bindToken;
-                            if (window.hlsManager) {{
-                                window.hlsManager.detach({audio_id});
-                            }}
                         }})();
                         "#,
                         audio_id = audio_id_json,
@@ -223,7 +235,9 @@ pub fn PersistentMusicPlayer() -> Element {
             };
 
             let media_url = track.media_url.clone();
-            let is_hls = media_url.to_lowercase().contains(".m3u8");
+            let is_hls = music_player::current_stream_is_hls()
+                || crate::utils::radio::StreamFormat::from_url(&media_url).is_hls();
+            let force_replay_literal = if force_replay { "true" } else { "false" };
             spawn(async move {
                 if is_hls
                     && let Err(e) = ensure_audio_hls_manager().await {
@@ -253,7 +267,10 @@ pub fn PersistentMusicPlayer() -> Element {
                                     audio.dataset.isPlaying = {is_playing};
                                     if (audio.dataset.currentUrl === {media_url}) {{
                                         audio.dataset.bindToken = "{bind_token}";
-                                        if ({is_playing} && audio.paused) {{
+                                        if ({force_replay}) {{
+                                            try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                            audio.play().catch(e => console.log('Play failed:', e));
+                                        }} else if ({is_playing} && audio.paused) {{
                                             audio.play().catch(e => console.log('Play failed:', e));
                                         }} else if (!{is_playing} && !audio.paused) {{
                                             audio.pause();
@@ -288,6 +305,7 @@ pub fn PersistentMusicPlayer() -> Element {
                         media_url = media_url_json,
                         is_playing = is_playing_literal,
                         bind_token = bind_token,
+                        force_replay = force_replay_literal,
                     )
                 } else {
                     format!(
@@ -324,7 +342,10 @@ pub fn PersistentMusicPlayer() -> Element {
                                     }}
                                 }} else {{
                                     audio.dataset.bindToken = "{bind_token}";
-                                    if ({is_playing} && audio.paused) {{
+                                    if ({force_replay}) {{
+                                        try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                        audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                    }} else if ({is_playing} && audio.paused) {{
                                         audio.play().catch(e => console.log('Play failed:', e.name, e.message));
                                     }} else if (!{is_playing} && !audio.paused) {{
                                         audio.pause();
@@ -337,6 +358,7 @@ pub fn PersistentMusicPlayer() -> Element {
                         media_url = media_url_json,
                         is_playing = is_playing_literal,
                         bind_token = bind_token,
+                        force_replay = force_replay_literal,
                     )
                 };
                 match document::eval(&script).await {

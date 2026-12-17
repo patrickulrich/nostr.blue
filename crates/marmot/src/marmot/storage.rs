@@ -7,13 +7,24 @@ use openmls::extensions::{
     AppDataDictionary, AppDataDictionaryExtension, Extension, ExtensionType, Extensions,
 };
 use openmls::prelude::{
-    BasicCredential, Capabilities, CredentialType, CredentialWithKey, ProposalType,
+    BasicCredential, Capabilities, CredentialType, CredentialWithKey, KeyPackageRef, ProposalType,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::storage::StorageProvider;
 use openmls_traits::OpenMlsProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use tls_codec::{
+    Deserialize as TlsDeserializeTrait, Serialize as TlsSerializeTrait, VLByteSlice,
+};
+
+fn generate_random_kp_slot_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| format!("generate random KeyPackage slot ID: {e}"))?;
+    Ok(format!("nb-{}", hex::encode(bytes)))
+}
 
 /// Serializable persisted snapshot of a [`MarmotEngine`] instance (intended to be
 /// stored inside account-scoped encrypted storage).
@@ -34,6 +45,18 @@ struct MarmotEngineSnapshot {
     /// for decrypting older `encrypted-media-v2` attachments.
     #[serde(default)]
     retained_media_keys: HashMap<String, Vec<(u64, String)>>,
+    /// Per-device random `d`-slot ID for addressable kind-30443 KeyPackages.
+    #[serde(default)]
+    kp_slot_id: Option<String>,
+    /// Currently active published KeyPackageRef hex.
+    #[serde(default)]
+    active_kp_ref_hex: Option<String>,
+    /// Superseded `(kp_ref_hex, retire_at_unix_secs)` awaiting 24h grace-window GC.
+    #[serde(default)]
+    retired_key_packages: Vec<(String, u64)>,
+    /// Persisted accepted/dismissed Welcome wrap event IDs (bounded FIFO).
+    #[serde(default)]
+    handled_welcome_ids: Vec<String>,
 }
 
 
@@ -69,7 +92,72 @@ impl MarmotEngine {
             group_index: HashMap::new(),
             retained_group_event_keys: HashMap::new(),
             retained_media_keys: HashMap::new(),
+            kp_slot_id: generate_random_kp_slot_id()?,
+            active_kp_ref_hex: None,
+            retired_key_packages: Vec::new(),
+            handled_welcome_ids: Vec::new(),
         })
+    }
+
+    /// Stable per-device `d`-slot ID used for kind-`30443` KeyPackages.
+    pub fn kp_slot_id(&self) -> &str {
+        &self.kp_slot_id
+    }
+
+    /// Whether a NIP-59 Welcome `wrap_event_id` has already been accepted or dismissed.
+    pub fn is_welcome_handled(&self, wrap_event_id: &str) -> bool {
+        self.handled_welcome_ids
+            .iter()
+            .any(|id| id == wrap_event_id)
+    }
+
+    /// Record a handled (accepted or dismissed) Welcome `wrap_event_id` in the
+    /// bounded FIFO so replayed Welcomes never resurface across restarts.
+    pub fn mark_welcome_handled(&mut self, wrap_event_id: String) {
+        if self.is_welcome_handled(&wrap_event_id) {
+            return;
+        }
+        self.handled_welcome_ids.push(wrap_event_id);
+        if self.handled_welcome_ids.len() > MAX_HANDLED_WELCOME_IDS {
+            let excess = self.handled_welcome_ids.len() - MAX_HANDLED_WELCOME_IDS;
+            self.handled_welcome_ids.drain(0..excess);
+        }
+    }
+
+    /// Record `new_kp_ref_hex` as active, schedule the prior active KeyPackage
+    /// for deletion after [`RETIRED_KP_GRACE_SECS`] (24h), and immediately GC
+    /// any previously retired KeyPackages whose grace window has elapsed.
+    pub fn retire_active_key_package(&mut self, new_kp_ref_hex: String, now_secs: u64) -> usize {
+        if let Some(prev) = self.active_kp_ref_hex.replace(new_kp_ref_hex.clone())
+            && prev != new_kp_ref_hex
+            && !self.retired_key_packages.iter().any(|(r, _)| r == &prev)
+        {
+            self.retired_key_packages
+                .push((prev, now_secs.saturating_add(RETIRED_KP_GRACE_SECS)));
+        }
+        self.prune_retired_key_packages(now_secs)
+    }
+
+    /// Delete every superseded KeyPackage whose grace window has elapsed
+    /// (`retire_at <= now_secs`) from OpenMLS storage. Returns the number pruned.
+    pub fn prune_retired_key_packages(&mut self, now_secs: u64) -> usize {
+        let mut pruned = 0usize;
+        let mut remaining = Vec::with_capacity(self.retired_key_packages.len());
+        for (kp_ref_hex, retire_at) in std::mem::take(&mut self.retired_key_packages) {
+            if retire_at <= now_secs {
+                if let Ok(ref_bytes) = hex::decode(&kp_ref_hex)
+                    && let Ok(encoded) = VLByteSlice(&ref_bytes).tls_serialize_detached()
+                    && let Ok(kp_ref) = KeyPackageRef::tls_deserialize_exact(&encoded)
+                {
+                    let _ = StorageProvider::delete_key_package(self.provider.storage(), &kp_ref);
+                }
+                pruned += 1;
+            } else {
+                remaining.push((kp_ref_hex, retire_at));
+            }
+        }
+        self.retired_key_packages = remaining;
+        pruned
     }
 
     /// Nostr identity pubkey (64-char lowercase hex) bound to this engine.
@@ -142,6 +230,10 @@ impl MarmotEngine {
                 .map(|b| BASE64_STANDARD.encode(b)),
             retained_group_event_keys: encode_key_map(&self.retained_group_event_keys),
             retained_media_keys: encode_key_map(&self.retained_media_keys),
+            kp_slot_id: Some(self.kp_slot_id.clone()),
+            active_kp_ref_hex: self.active_kp_ref_hex.clone(),
+            retired_key_packages: self.retired_key_packages.clone(),
+            handled_welcome_ids: self.handled_welcome_ids.clone(),
         };
         serde_json::to_string(&snapshot).map_err(|e| format!("serialize MLS snapshot: {e}"))
     }
@@ -223,6 +315,16 @@ impl MarmotEngine {
             out
         };
 
+        let kp_slot_id = match snapshot.kp_slot_id {
+            Some(slot) if !slot.trim().is_empty() => slot,
+            _ => generate_random_kp_slot_id()?,
+        };
+        let mut handled_welcome_ids = snapshot.handled_welcome_ids;
+        if handled_welcome_ids.len() > MAX_HANDLED_WELCOME_IDS {
+            let excess = handled_welcome_ids.len() - MAX_HANDLED_WELCOME_IDS;
+            handled_welcome_ids.drain(0..excess);
+        }
+
         Ok(Self {
             identity_pubkey_hex: pk.to_hex(),
             identity_pubkey_bytes,
@@ -233,6 +335,10 @@ impl MarmotEngine {
             group_index: snapshot.group_index,
             retained_group_event_keys: decode_key_map(snapshot.retained_group_event_keys),
             retained_media_keys: decode_key_map(snapshot.retained_media_keys),
+            kp_slot_id,
+            active_kp_ref_hex: snapshot.active_kp_ref_hex,
+            retired_key_packages: snapshot.retired_key_packages,
+            handled_welcome_ids,
         })
     }
 

@@ -20,7 +20,6 @@ use dioxus::prelude::*;
 use mostro_core::prelude::*;
 use nostr::nips::nip44;
 use nostr::prelude::*;
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use serde::{Deserialize, Serialize};
 use std::result::Result;
 
@@ -1143,11 +1142,8 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     };
 
     // 1. Open the REQ for the reply BEFORE send (race-free), its listener
-    //    attached before the REQ goes out. WaitForEventsAfterEOSE keeps the
-    //    sub open for the first live event after EOSE (the reply).
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(1))
-        .timeout(Some(std::time::Duration::from_secs(20)));
+    //    attached before the REQ goes out. Timeout & immediate CLOSE are
+    //    owned by `reply_watch.wait(20s)` + `reply_watch.close()`.
     let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
         .iter()
         .map(|url| (url.clone(), vec![reply_filter.clone()]))
@@ -1155,7 +1151,7 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     let mut reply_watch = ReqWatcher::open(
         client.clone(),
         SubTarget::Targeted(targets),
-        Some(auto_close),
+        None,
         "mostro recover_order_by_id",
     )
     .await?;

@@ -587,20 +587,10 @@ impl Nip55Signer {
                         echoed_nonce.as_deref(),
                         RESPONSE_NONCE_SUPPORTED,
                     ) {
-                        if echoed_nonce.is_some() {
-                            log::warn!(
-                                "NIP-55: ignoring signer response for mismatched nonce: {}",
-                                err
-                            );
-                            if start.elapsed() >= APPROVAL_TIMEOUT {
-                                Self::clear_pending_result();
-                                return Err(SignerError::from(
-                                    "NIP-55 signer operation approval timed out",
-                                ));
-                            }
-                            tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
-                            continue;
-                        }
+                        log::warn!(
+                            "NIP-55: rejecting signer response for invalid/mismatched nonce: {}",
+                            err
+                        );
                         Self::clear_pending_result();
                         return Err(err);
                     }

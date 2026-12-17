@@ -18,22 +18,42 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     });
 
     // Drain off-runtime ingested events from NotificationDispatcher / publish_queue
-    // into the central GlobalEntityStore graph (`NOTES`, `ADDRESSABLES`, `PROFILES`, `WOT`)
-    // and relay coverage provenance.
+    // into the central GlobalEntityStore graph (`NOTES`, `PROFILES`, `WOT`)
+    // and relay coverage provenance in time-sliced batches so backfill bursts
+    // never block browser/UI frames.
     let _event_ingest_task = use_future(|| async move {
         loop {
             crate::stores::event_cache::INGEST_NOTIFY.notified().await;
             // Brief 16ms coalesce so backfill bursts batch cleanly on the UI thread.
             crate::platform::timer::sleep_ms(16).await;
-            crate::stores::event_cache::drain_ingested_events();
+            loop {
+                let (_, has_more) =
+                    crate::stores::event_cache::drain_ingested_events_budgeted(64, 4);
+                if !has_more {
+                    break;
+                }
+                crate::platform::timer::sleep_ms(0).await;
+            }
+        }
+    });
+
+    // Coordinated memory-pressure trim watcher (Android `onTrimMemory` JNI
+    // bridge + extended background visibility).
+    let _memory_trim_task = use_future(|| async move {
+        loop {
+            let code = crate::platform::memory_pressure::wait_for_memory_pressure().await;
+            if let Some(level) = crate::stores::memory_trim::TrimLevel::from_pressure_code(code) {
+                crate::stores::memory_trim::trim_caches(level);
+            }
         }
     });
 
     // Screen-scoped SubscriptionCoordinator coalescer for quoted/referenced
     // events plus lifecycle-aware visibility watcher (pauses coalescers after
-    // 30s in background).
+    // 30s in background and triggers a moderate cache trim after 60s hidden).
     let _coord_event_refs = use_future(crate::stores::subscription_coordinator::run_event_ref_finder_loop);
     let _visibility_watcher = use_future(|| async move {
+        let hidden_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let mut eval = document::eval(
             r#"
             (function() {
@@ -55,6 +75,19 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         );
         while let Ok(hidden) = eval.recv::<bool>().await {
             crate::stores::subscription_coordinator::set_app_visibility(hidden);
+            let next_gen = hidden_gen.get().wrapping_add(1);
+            hidden_gen.set(next_gen);
+            if hidden {
+                let gen_ref = std::rc::Rc::clone(&hidden_gen);
+                spawn(async move {
+                    crate::platform::timer::sleep(std::time::Duration::from_secs(60)).await;
+                    if gen_ref.get() == next_gen {
+                        crate::platform::memory_pressure::notify_memory_pressure(
+                            crate::platform::memory_pressure::TRIM_MODERATE,
+                        );
+                    }
+                });
+            }
         }
     });
 
@@ -224,25 +257,41 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
 
     // Always-on DM & Marmot Welcome background watcher:
     // connects DM inbox relays once authenticated, loads persisted read cursors,
-    // runs an initial DM sync if none has completed yet, and maintains a single
-    // non-churning live subscription for NIP-59 gift wraps (NIP-17 DMs + Marmot
-    // kind-444 Welcomes) and legacy NIP-04 DMs so unread badges and OS alerts
-    // work across every route.
+    // runs an initial full DM history sync BEFORE starting the live subscription
+    // (so live EOSE cursors never truncate full history), reacts to mid-session
+    // kind-10050 DM relay list edits without churning on kind-10002 edits, and
+    // maintains a non-churning live subscription across every route.
     let mut bg_dm_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let dm_metadata_key: Vec<String> = {
+        let mut list = crate::stores::relay::USER_RELAY_METADATA
+            .read()
+            .as_ref()
+            .map(|m| m.dm_relays.clone())
+            .unwrap_or_default();
+        list.sort();
+        list.dedup();
+        list
+    };
+    let active_auth_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
     use_effect(use_reactive(
         (
             &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
             &crate::stores::auth_store::AUTH_STATE.read().is_authenticated,
             &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
+            &dm_metadata_key,
+            &active_auth_pk,
         ),
-        move |(client_init, is_auth, relays_ready)| {
+        move |(client_init, is_auth, relays_ready, _dm_meta, _pk)| {
             if !client_init || !is_auth {
-                bg_dm_relays.set(Vec::new());
+                if !bg_dm_relays.peek().is_empty() {
+                    bg_dm_relays.set(Vec::new());
+                }
                 return;
             }
             if !relays_ready {
                 return;
             }
+            let session_gen = crate::stores::auth_store::session_generation();
             spawn(async move {
                 if let Some(pk) = crate::stores::auth_store::get_pubkey() {
                     crate::stores::dms::load_read_state(&pk);
@@ -250,16 +299,44 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 if let Err(e) = crate::stores::social::marmot_store::ensure_initialized_async().await {
                     log::debug!("Background MLS vault init skipped/failed: {e}");
                 }
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     return;
                 };
-                let urls = crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
+                let mut urls =
+                    crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                urls.sort();
+                urls.dedup();
                 if !urls.is_empty() {
-                    bg_dm_relays.set(urls);
-                    if !crate::stores::dms::has_synced()
-                        && let Err(e) = crate::stores::dms::init_dms().await {
+                    let prev_urls = bg_dm_relays.peek().clone();
+                    let relays_changed = prev_urls != urls;
+                    let had_prior_relays = !prev_urls.is_empty();
+
+                    // Run the initial full history sync BEFORE setting `bg_dm_relays`
+                    // so `"dms:live"` never writes a live EOSE cursor that truncates
+                    // full history. Even if initial sync errors transiently, STILL
+                    // set `bg_dm_relays` afterward so live DMs stay active.
+                    if !crate::stores::dms::has_synced() {
+                        if let Err(e) = crate::stores::dms::ensure_dms_synced().await {
                             log::debug!("Background initial DM sync skipped/failed: {e}");
                         }
+                    } else if had_prior_relays && relays_changed {
+                        // Mid-session kind-10050 change: catch up on newly added DM relays.
+                        if let Err(e) = crate::stores::dms::init_dms().await {
+                            log::debug!("Mid-session DM relay change catch-up failed: {e}");
+                        }
+                    }
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    if relays_changed {
+                        bg_dm_relays.set(urls);
+                    }
                 }
                 if !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty() {
                     let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
@@ -340,14 +417,54 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     // Always-on live Marmot MLS `kind 445` subscription across all joined groups'
     // `0x8004` relays, using a mount-pinned `since` cursor so incoming messages
     // never tear down or churn the subscription.
+    //
+    // Group `0x8004` relays may not be in the user's NIP-65 READ pool, so we
+    // add & connect them as session-persistent `GOSSIP` relays first (avoiding
+    // `RelayNotFound` drops in `use_relay_subscription_to`).
     let mls_live_since = use_hook(|| {
         nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(24 * 60 * 60)
     });
-    let (bg_mls_h_tags, bg_mls_relays) = if dm_our_pk.is_some() {
+    let (bg_mls_h_tags, raw_mls_relays) = if dm_our_pk.is_some() {
         crate::stores::social::marmot_store::active_subscription_targets()
     } else {
         (Vec::new(), Vec::new())
     };
+    let mut bg_mls_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    use_effect(use_reactive(
+        (
+            &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
+            &crate::stores::auth_store::AUTH_STATE.read().is_authenticated,
+            &raw_mls_relays,
+        ),
+        move |(client_init, is_auth, target_urls)| {
+            if !client_init || !is_auth || target_urls.is_empty() {
+                if !bg_mls_relays.peek().is_empty() {
+                    bg_mls_relays.set(Vec::new());
+                }
+                return;
+            }
+            let session_gen = crate::stores::auth_store::session_generation();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let connected = crate::stores::relay::coverage::ensure_gossip_relays_connected(
+                    &client,
+                    &target_urls,
+                )
+                .await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                let mut next: Vec<String> = connected.into_iter().map(|u| u.to_string()).collect();
+                next.sort();
+                next.dedup();
+                if *bg_mls_relays.peek() != next {
+                    bg_mls_relays.set(next);
+                }
+            });
+        },
+    ));
     let bg_mls_filter = if dm_our_pk.is_some() && !bg_mls_h_tags.is_empty() {
         Some(
             nostr::filter::Filter::new()
@@ -363,10 +480,11 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     } else {
         None
     };
+    let resolved_mls_relays = bg_mls_relays.read().clone();
     crate::hooks::use_relay_subscription_to(
         bg_mls_filter,
         None,
-        bg_mls_relays,
+        resolved_mls_relays,
         move |event: &nostr::event::Event| {
             crate::stores::social::marmot_store::process_live_group_event(event.clone());
         },

@@ -272,13 +272,14 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.blossom", Locale::En), "Blossom");
     m.insert(("nav.bible", Locale::En), "Bible");
     m.insert(("nav.quran", Locale::En), "Quran");
+    m.insert(("nav.faith", Locale::En), "Faith");
     m.insert(("nav.highlights", Locale::En), "Highlights");
     m.insert(("nav.ai_chat", Locale::En), "AI Chat");
     m.insert(("nav.nests", Locale::En), "Nests");
     m.insert(("nav.weather", Locale::En), "Weather");
     m.insert(("nav.games", Locale::En), "Games");
     m.insert(("nav.places", Locale::En), "Places");
-    m.insert(("nav.deflock", Locale::En), "DeFlock");
+    m.insert(("nav.maps", Locale::En), "Maps");
     m.insert(("nav.more", Locale::En), "More");
     m.insert(("nav.edit_sidebar", Locale::En), "Edit Sidebar");
 
@@ -481,13 +482,14 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.blossom", Locale::Es), "Blossom");
     m.insert(("nav.bible", Locale::Es), "Biblia");
     m.insert(("nav.quran", Locale::Es), "Corán");
+    m.insert(("nav.faith", Locale::Es), "Fe");
     m.insert(("nav.highlights", Locale::Es), "Destacados");
     m.insert(("nav.ai_chat", Locale::Es), "Chat IA");
     m.insert(("nav.nests", Locale::Es), "Nests");
     m.insert(("nav.weather", Locale::Es), "Clima");
     m.insert(("nav.games", Locale::Es), "Juegos");
     m.insert(("nav.places", Locale::Es), "Lugares");
-    m.insert(("nav.deflock", Locale::Es), "DeFlock");
+    m.insert(("nav.maps", Locale::Es), "Mapas");
     m.insert(("nav.more", Locale::Es), "Más");
     m.insert(("nav.edit_sidebar", Locale::Es), "Editar barra lateral");
 
@@ -684,13 +686,14 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.blossom", Locale::It), "Blossom");
     m.insert(("nav.bible", Locale::It), "Bibbia");
     m.insert(("nav.quran", Locale::It), "Corano");
+    m.insert(("nav.faith", Locale::It), "Fede");
     m.insert(("nav.highlights", Locale::It), "Evidenziazioni");
     m.insert(("nav.ai_chat", Locale::It), "Chat IA");
     m.insert(("nav.nests", Locale::It), "Nests");
     m.insert(("nav.weather", Locale::It), "Meteo");
     m.insert(("nav.games", Locale::It), "Giochi");
     m.insert(("nav.places", Locale::It), "Luoghi");
-    m.insert(("nav.deflock", Locale::It), "DeFlock");
+    m.insert(("nav.maps", Locale::It), "Mappe");
     m.insert(("nav.more", Locale::It), "Altro");
     m.insert(("nav.edit_sidebar", Locale::It), "Modifica barra laterale");
 
@@ -887,13 +890,14 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.blossom", Locale::De), "Blossom");
     m.insert(("nav.bible", Locale::De), "Bibel");
     m.insert(("nav.quran", Locale::De), "Koran");
+    m.insert(("nav.faith", Locale::De), "Glaube");
     m.insert(("nav.highlights", Locale::De), "Markierungen");
     m.insert(("nav.ai_chat", Locale::De), "KI-Chat");
     m.insert(("nav.nests", Locale::De), "Nests");
     m.insert(("nav.weather", Locale::De), "Wetter");
     m.insert(("nav.games", Locale::De), "Spiele");
     m.insert(("nav.places", Locale::De), "Orte");
-    m.insert(("nav.deflock", Locale::De), "DeFlock");
+    m.insert(("nav.maps", Locale::De), "Karten");
     m.insert(("nav.more", Locale::De), "Mehr");
     m.insert(("nav.edit_sidebar", Locale::De), "Seitenleiste bearbeiten");
 
@@ -1090,13 +1094,14 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.blossom", Locale::Fr), "Blossom");
     m.insert(("nav.bible", Locale::Fr), "Bible");
     m.insert(("nav.quran", Locale::Fr), "Coran");
+    m.insert(("nav.faith", Locale::Fr), "Foi");
     m.insert(("nav.highlights", Locale::Fr), "Extraits");
     m.insert(("nav.ai_chat", Locale::Fr), "Chat IA");
     m.insert(("nav.nests", Locale::Fr), "Nests");
     m.insert(("nav.weather", Locale::Fr), "Météo");
     m.insert(("nav.games", Locale::Fr), "Jeux");
     m.insert(("nav.places", Locale::Fr), "Lieux");
-    m.insert(("nav.deflock", Locale::Fr), "DeFlock");
+    m.insert(("nav.maps", Locale::Fr), "Cartes");
     m.insert(("nav.more", Locale::Fr), "Plus");
     m.insert(("nav.edit_sidebar", Locale::Fr), "Modifier la barre latérale");
 

@@ -136,6 +136,8 @@ pub enum VerifiedPublishError {
     Sign(String),
     /// The event was enqueued in the publish queue but failed delivery or timed out.
     DeliveryFailed(String),
+    /// The active account session changed (logout or account switch) mid-operation.
+    SessionChanged,
 }
 
 impl std::fmt::Display for VerifiedPublishError {
@@ -153,6 +155,10 @@ impl std::fmt::Display for VerifiedPublishError {
             Self::InvalidBase(e) => write!(f, "The current list failed verification ({e}); nothing was changed."),
             Self::Sign(e) => write!(f, "Failed to sign the updated list: {e}"),
             Self::DeliveryFailed(e) => write!(f, "Failed to deliver updated list to relays: {e}"),
+            Self::SessionChanged => write!(
+                f,
+                "Account session changed before the list update could be published."
+            ),
         }
     }
 }
@@ -285,6 +291,27 @@ fn lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
 }
 
+/// Optional overrides for [`publish_verified_replaceable_with_options`].
+///
+/// Specialty relays with strict kind/tag allowlists (for example, kind-30078
+/// labeled application lists on `wss://relay.wavefunc.live`) require extra
+/// filter tags on base probes and explicit targeted read/write relays.
+#[derive(Clone, Debug, Default)]
+pub struct ReplaceablePublishOptions {
+    /// Additional single-letter filter tags applied when probing relays for
+    /// the newest base (e.g. `('l', "wavefunc_user_favourite_list")`).
+    pub extra_filter_tags: Vec<(SingleLetterTag, String)>,
+    /// Extra specialty relay URLs probed alongside the `READ` pool during base
+    /// verification and later rebase reconciliation.
+    pub extra_probe_relays: Vec<String>,
+    /// Explicit publish target relays passed to `publish_queue`. `None` uses
+    /// the default `WRITE` broadcast path.
+    pub target_relays: Option<Vec<String>>,
+    /// When `target_relays` is `Some(_)`, allow the publish queue's write
+    /// fallback if targeted relays are unreachable.
+    pub allow_write_fallback: bool,
+}
+
 /// How many READ-capability relays are currently connected.
 async fn connected_read_relays(client: &nostr_sdk::client::Client) -> usize {
     use nostr_sdk::relay::{RelayCapabilities, RelayStatus};
@@ -297,31 +324,104 @@ async fn connected_read_relays(client: &nostr_sdk::client::Client) -> usize {
         .count()
 }
 
+/// How many of `relay_urls` are currently connected in the pool.
+async fn connected_target_relays(
+    client: &nostr_sdk::client::Client,
+    relay_urls: &[String],
+) -> usize {
+    use nostr_sdk::relay::RelayStatus;
+    if relay_urls.is_empty() {
+        return 0;
+    }
+    let pool = client.relays().all().await;
+    relay_urls
+        .iter()
+        .filter_map(|u| RelayUrl::parse(u).ok())
+        .filter(|parsed| {
+            pool.get(parsed)
+                .is_some_and(|relay| relay.status() == RelayStatus::Connected)
+        })
+        .count()
+}
+
+/// Apply `extra_filter_tags` to a relay probe filter.
+fn apply_extra_filter_tags(
+    mut filter: Filter,
+    extra_filter_tags: &[(SingleLetterTag, String)],
+) -> Filter {
+    for (tag, value) in extra_filter_tags {
+        filter = filter.custom_tag(*tag, value.clone());
+    }
+    filter
+}
+
 fn event_key(pubkey: &PublicKey, kind: Kind, d_tag: Option<&str>) -> String {
     format!("{}:{}:{}", pubkey.to_hex(), kind.as_u16(), d_tag.unwrap_or(""))
 }
 
+/// One pending rebased mutation record awaiting remote comparison.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RebasedMutationRecord {
+    added: Vec<String>,
+    extra_filter_tags: Vec<(SingleLetterTag, String)>,
+    extra_probe_relays: Vec<String>,
+}
+
 /// Rebased mutations awaiting comparison with the relays: event key → the
-/// tags the mutation added, which a newer remote version may not carry.
-static REBASED_MUTATIONS: LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+/// tags the mutation added (plus any specialty filter/relay hints), which a
+/// newer remote version may not carry.
+static REBASED_MUTATIONS: LazyLock<std::sync::Mutex<HashMap<String, RebasedMutationRecord>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn record_rebase(key: &str, added: &[Tag]) {
-    let added: Vec<String> = added
-        .iter()
-        .map(|tag| tag.as_slice().join("\u{1f}"))
-        .collect();
-    if added.is_empty() {
-        return;
-    }
-    REBASED_MUTATIONS
+fn record_rebase(key: &str, added: &[Tag], remove: &[TagPredicate]) {
+    record_rebase_with_options(key, added, remove, &[], &[]);
+}
+
+fn record_rebase_with_options(
+    key: &str,
+    added: &[Tag],
+    remove: &[TagPredicate],
+    extra_filter_tags: &[(SingleLetterTag, String)],
+    extra_probe_relays: &[String],
+) {
+    let mut map = REBASED_MUTATIONS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.to_string(), added);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = map.entry(key.to_string()).or_default();
+    if !extra_filter_tags.is_empty() {
+        entry.extra_filter_tags = extra_filter_tags.to_vec();
+    }
+    if !extra_probe_relays.is_empty() {
+        entry.extra_probe_relays = extra_probe_relays.to_vec();
+    }
+    if !remove.is_empty() {
+        entry.added.retain(|existing| {
+            Tag::parse(existing.split('\u{1f}'))
+                .map(|tag| !remove.iter().any(|predicate| predicate(&tag)))
+                .unwrap_or(true)
+        });
+    }
+    for tag in added {
+        let encoded = tag_key(tag);
+        if !entry.added.contains(&encoded) {
+            entry.added.push(encoded);
+        }
+    }
+    if entry.added.is_empty() {
+        map.remove(key);
+    }
 }
 
 fn tag_key(tag: &Tag) -> String {
     tag.as_slice().join("\u{1f}")
+}
+
+fn find_missing_rebased_tags(added: &[String], remote_keys: &[String]) -> Vec<Tag> {
+    added
+        .iter()
+        .filter(|entry| !remote_keys.contains(entry))
+        .filter_map(|entry| Tag::parse(entry.split('\u{1f}')).ok())
+        .collect()
 }
 
 /// A change that did not survive a rebase: the relays hold a newer version of
@@ -343,7 +443,7 @@ pub struct RebaseConflict {
 /// another device published a newer version without it. Pending entries that
 /// cannot be checked yet (offline, still queued) stay pending.
 pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
-    let pending: Vec<(String, Vec<String>)> = {
+    let pending: Vec<(String, RebasedMutationRecord)> = {
         let map = REBASED_MUTATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -360,6 +460,7 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
         );
         return Vec::new();
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let Some(client) = nostr_client::get_client() else {
         return Vec::new();
     };
@@ -367,7 +468,11 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
         return Vec::new();
     };
     let mut conflicts = Vec::new();
-    for (key, added) in pending {
+    for (key, record) in pending {
+        let added = record.added;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return conflicts;
+        }
         // Only an entry this account recorded is checked. The key names the
         // account that recorded it; comparing another account's tags against
         // this account's event would report a false conflict and delete that
@@ -389,26 +494,98 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
         if let Some(d) = &d_tag {
             filter = filter.identifier(d.as_str());
         }
-        match nostr_client::fetch_with_client(
-            &client,
-            FetchTarget::Auto(vec![filter]),
-            FetchProfile::Std,
-        )
-        .await
-        {
+        filter = apply_extra_filter_tags(filter, &record.extra_filter_tags);
+
+        let fetch_res = if record.extra_probe_relays.is_empty() {
+            nostr_client::fetch_with_client(
+                &client,
+                FetchTarget::Auto(vec![filter]),
+                FetchProfile::Std,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        } else {
+            let radio_key = crate::services::admission_policy::relay_key(
+                crate::stores::relay::specialty_urls::RADIO,
+            );
+            if record.extra_probe_relays.iter().any(|u| {
+                crate::services::admission_policy::relay_key(u) == radio_key
+            }) {
+                crate::stores::relay::ensure_radio_relay_connected(&client).await;
+            }
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = record
+                .extra_probe_relays
+                .iter()
+                .filter_map(|u| RelayUrl::parse(u).ok())
+                .map(|url| (url, vec![filter.clone()]))
+                .collect();
+            let is_e2e = crate::stores::relay::e2e_override::active_e2e_relay().is_some();
+            let targeted_fut = async {
+                if targets.is_empty() {
+                    return Ok(Vec::new());
+                }
+                nostr_client::fetch_with_client(
+                    &client,
+                    FetchTarget::Targeted(targets),
+                    FetchProfile::Std,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            };
+            let auto_fut = async {
+                if is_e2e {
+                    return Ok(Vec::new());
+                }
+                nostr_client::fetch_with_client(
+                    &client,
+                    FetchTarget::Auto(vec![filter.clone()]),
+                    FetchProfile::Ui,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            };
+            let (t_res, a_res) = futures::future::join(targeted_fut, auto_fut).await;
+            if t_res.is_err() && a_res.is_err() {
+                Err(t_res
+                    .err()
+                    .or_else(|| a_res.err())
+                    .unwrap_or_else(|| "Relay probe failed".to_string()))
+            } else {
+                let mut combined = t_res.unwrap_or_default();
+                combined.extend(a_res.unwrap_or_default());
+                Ok(combined)
+            }
+        };
+        match fetch_res {
             Ok(events) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return conflicts;
+                }
                 let newest = events.into_iter().max_by_key(|event| event.created_at);
-                let remote: Vec<String> = newest
-                    .as_ref()
-                    .map(|event| event.tags.iter().map(tag_key).collect())
-                    .unwrap_or_default();
-                let lost: Vec<Tag> = added
-                    .iter()
-                    .filter(|added| !remote.contains(added))
-                    .filter_map(|added| Tag::parse(added.split('\u{1f}')).ok())
-                    .collect();
-                // Nothing on the relays at all is inconclusive, not a conflict.
-                if newest.is_some() && !lost.is_empty() {
+                let Some(newest_event) = newest else {
+                    // Nothing on the relays at all is inconclusive, not a conflict.
+                    continue;
+                };
+                let mut remote: Vec<String> = newest_event.tags.iter().map(tag_key).collect();
+                let missing_public = added.iter().any(|entry| !remote.contains(entry));
+                if missing_public && !newest_event.content.trim().is_empty() {
+                    match crate::utils::list_encryption::decrypt_private_tags(&newest_event).await {
+                        Ok(private_tags) => {
+                            if !crate::stores::auth_store::session_current(session_gen) {
+                                return conflicts;
+                            }
+                            remote.extend(private_tags.iter().map(tag_key));
+                        }
+                        Err(e) => {
+                            log::debug!(
+                                "Rebase check for {key} deferred (could not decrypt private tags): {e}"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let lost = find_missing_rebased_tags(&added, &remote);
+                if !lost.is_empty() {
                     log::warn!(
                         "Change to kind {} {} did not survive: a newer version is on the relays",
                         kind.as_u16(),
@@ -420,12 +597,10 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
                         lost_tags: lost,
                     });
                 }
-                if newest.is_some() {
-                    REBASED_MUTATIONS
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key);
-                }
+                REBASED_MUTATIONS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
             }
             Err(e) => log::debug!("Rebase check for {key} deferred: {e}"),
         }
@@ -506,7 +681,13 @@ pub(crate) mod account_state_test_hooks {
         REBASED_MUTATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key.clone(), vec!["t\u{1f}seed".to_string()]);
+            .insert(
+                key.clone(),
+                RebasedMutationRecord {
+                    added: vec!["t\u{1f}seed".to_string()],
+                    ..Default::default()
+                },
+            );
         let event = EventBuilder::new(Kind::MuteList, "")
             .finalize(&keys)
             .expect("signs");
@@ -544,9 +725,30 @@ pub async fn publish_verified_replaceable(
     mutation: ListMutation,
     event_type: QueueEventType,
 ) -> Result<Published, VerifiedPublishError> {
+    publish_verified_replaceable_with_options(
+        kind,
+        d_tag,
+        mutation,
+        event_type,
+        ReplaceablePublishOptions::default(),
+    )
+    .await
+}
+
+/// Variant of [`publish_verified_replaceable`] accepting specialty relay and
+/// filter-tag options (for example, kind-30078 lists hosted on strict specialty
+/// relays that require `#l` on base probes and explicit write routing).
+pub async fn publish_verified_replaceable_with_options(
+    kind: Kind,
+    d_tag: Option<String>,
+    mutation: ListMutation,
+    event_type: QueueEventType,
+    options: ReplaceablePublishOptions,
+) -> Result<Published, VerifiedPublishError> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err(VerifiedPublishError::NotSignedIn);
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let client = nostr_client::get_client().ok_or(VerifiedPublishError::NotSignedIn)?;
     let pubkey_hex = crate::stores::auth_store::get_pubkey()
         .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
@@ -556,17 +758,25 @@ pub async fn publish_verified_replaceable(
     let key = event_key(&pubkey, kind, d_tag.as_deref());
     let serialization_lock = lock_for(&key);
     let _serialization = serialization_lock.lock().await;
-
-    let mut filter = Filter::new().author(pubkey).kind(kind).limit(1);
-    if let Some(d) = &d_tag {
-        filter = filter.identifier(d.as_str());
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
     }
+
+    let mut db_filter = Filter::new().author(pubkey).kind(kind).limit(1);
+    if let Some(d) = &d_tag {
+        db_filter = db_filter.identifier(d.as_str());
+    }
+    let relay_filter = apply_extra_filter_tags(db_filter.clone(), &options.extra_filter_tags);
+
     let mut database = client
         .database()
-        .query(filter.clone())
+        .query(db_filter)
         .await
         .ok()
         .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
     if let Some(published) = last_published(&key)
         && database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
             database = Some(published);
@@ -577,11 +787,13 @@ pub async fn publish_verified_replaceable(
             &db.id.to_hex(),
         )
     });
-    let connected_read_relays = connected_read_relays(&client).await;
-    let relay = if connected_read_relays == 0 {
+    let connected_read = connected_read_relays(&client).await;
+    let connected_extra = connected_target_relays(&client, &options.extra_probe_relays).await;
+    let relay = if connected_read == 0 && connected_extra == 0 {
         Err("No relay connected to verify the current list".to_string())
-    } else {
-        match nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(5)).await
+    } else if options.extra_probe_relays.is_empty() {
+        match nostr_client::fetch_newest_with_quorum(&client, relay_filter, Duration::from_secs(5))
+            .await
         {
             Ok(Some(event)) => Ok(Some(event)),
             Ok(None) if pending_in_queue => {
@@ -592,7 +804,68 @@ pub async fn publish_verified_replaceable(
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
+    } else {
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = options
+            .extra_probe_relays
+            .iter()
+            .filter_map(|u| RelayUrl::parse(u).ok())
+            .map(|url| (url, vec![relay_filter.clone()]))
+            .collect();
+        let has_targeted = !targets.is_empty();
+        let is_e2e = crate::stores::relay::e2e_override::active_e2e_relay().is_some();
+        let run_read_quorum = connected_read > 0 && (!is_e2e || !has_targeted);
+
+        let targeted_fut = async {
+            if !has_targeted {
+                return Ok(None);
+            }
+            nostr_client::fetch_with_client(
+                &client,
+                FetchTarget::Targeted(targets),
+                FetchProfile::Ui,
+            )
+            .await
+            .map(|events| events.into_iter().max_by_key(|e| e.created_at))
+            .map_err(|e| e.to_string())
+        };
+        let quorum_fut = async {
+            if !run_read_quorum {
+                return Ok(None);
+            }
+            nostr_client::fetch_newest_with_quorum(
+                &client,
+                relay_filter.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+        };
+        let (targeted_res, quorum_res) = futures::future::join(targeted_fut, quorum_fut).await;
+        let any_ok = (has_targeted && targeted_res.is_ok()) || (run_read_quorum && quorum_res.is_ok());
+        if !any_ok {
+            Err(targeted_res
+                .err()
+                .or_else(|| quorum_res.err())
+                .unwrap_or_else(|| "Relay probe failed".to_string()))
+        } else {
+            let newest = [
+                targeted_res.ok().flatten(),
+                quorum_res.ok().flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .max_by_key(|e| e.created_at);
+            match newest {
+                Some(ev) => Ok(Some(ev)),
+                None if pending_in_queue => {
+                    Err("Previous update still pending delivery in publish queue".to_string())
+                }
+                None => Ok(None),
+            }
+        }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
     let base = decide_base(relay, database)?;
     let rebased = matches!(base, Base::Unverified(_));
     let base_event: Option<Event> = match &base {
@@ -611,11 +884,6 @@ pub async fn publish_verified_replaceable(
                 tags,
             });
         }
-    if rebased {
-        let mut added: Vec<Tag> = mutation.add.clone();
-        added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
-        record_rebase(&key, &added);
-    }
 
     let next_ts = base_event
         .as_ref()
@@ -624,11 +892,48 @@ pub async fn publish_verified_replaceable(
     let builder = EventBuilder::new(kind, content)
         .tags(tags.clone())
         .custom_created_at(next_ts);
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(VerifiedPublishError::Sign)?;
+    let event = publish_queue::signing::sign_event_builder_for_session(
+        builder,
+        Some(pubkey),
+        Some(session_gen),
+    )
+    .await
+    .map_err(|e| {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            VerifiedPublishError::SessionChanged
+        } else {
+            VerifiedPublishError::Sign(e)
+        }
+    })?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    if rebased {
+        let mut added: Vec<Tag> = mutation.add.clone();
+        added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
+        record_rebase_with_options(
+            &key,
+            &added,
+            &mutation.remove,
+            &options.extra_filter_tags,
+            &options.extra_probe_relays,
+        );
+    }
     remember_published(&key, &event);
-    let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
+    let mut metadata = HashMap::new();
+    if options.allow_write_fallback {
+        metadata.insert(
+            publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+            "1".to_string(),
+        );
+    }
+    let event_id = publish_queue::enqueue_and_return_id(
+        event,
+        event_type,
+        options.target_relays,
+        metadata,
+    )
+    .await;
     log::info!(
         "Published {} {} (rebased: {rebased})",
         kind.as_u16(),
@@ -706,6 +1011,7 @@ pub async fn publish_verified_private_list_mutation(
     if !*nostr_client::HAS_SIGNER.read() {
         return Err(VerifiedPublishError::NotSignedIn);
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let client = nostr_client::get_client().ok_or(VerifiedPublishError::NotSignedIn)?;
     let pubkey_hex = crate::stores::auth_store::get_pubkey()
         .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
@@ -715,6 +1021,9 @@ pub async fn publish_verified_private_list_mutation(
     let key = event_key(&pubkey, kind, d_tag.as_deref());
     let serialization_lock = lock_for(&key);
     let _serialization = serialization_lock.lock().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
 
     let mut filter = Filter::new().author(pubkey).kind(kind).limit(1);
     if let Some(d) = &d_tag {
@@ -726,6 +1035,9 @@ pub async fn publish_verified_private_list_mutation(
         .await
         .ok()
         .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
     if let Some(published) = last_published(&key)
         && database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
             database = Some(published);
@@ -750,6 +1062,9 @@ pub async fn publish_verified_private_list_mutation(
             Err(e) => Err(e),
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
     let base = decide_base(relay, database)?;
     let rebased = matches!(base, Base::Unverified(_));
     let base_event: Option<Event> = match &base {
@@ -763,13 +1078,21 @@ pub async fn publish_verified_private_list_mutation(
         .unwrap_or_default();
     let original_private: Vec<Tag> = match &base_event {
         Some(event) if !event.content.trim().is_empty() => {
-            crate::utils::list_encryption::decrypt_private_tags(event)
+            let decrypted = crate::utils::list_encryption::decrypt_private_tags(event)
                 .await
                 .map_err(|e| {
-                    VerifiedPublishError::InvalidBase(format!(
-                        "Cannot modify list: failed to decrypt existing private entries ({e})"
-                    ))
-                })?
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        VerifiedPublishError::SessionChanged
+                    } else {
+                        VerifiedPublishError::InvalidBase(format!(
+                            "Cannot modify list: failed to decrypt existing private entries ({e})"
+                        ))
+                    }
+                })?;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err(VerifiedPublishError::SessionChanged);
+            }
+            decrypted
         }
         _ => Vec::new(),
     };
@@ -794,15 +1117,20 @@ pub async fn publish_verified_private_list_mutation(
                 tags: public_tags,
             });
         }
-    if rebased {
-        let mut added: Vec<Tag> = mutation.add.clone();
-        added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
-        record_rebase(&key, &added);
-    }
 
-    let encrypted_content = crate::utils::list_encryption::encrypt_private_tags(&private_tags)
-        .await
-        .map_err(VerifiedPublishError::Sign)?;
+    let encrypted_content =
+        crate::utils::list_encryption::encrypt_private_tags_for_pubkey(&private_tags, pubkey)
+            .await
+            .map_err(|e| {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    VerifiedPublishError::SessionChanged
+                } else {
+                    VerifiedPublishError::Sign(e)
+                }
+            })?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
     let next_ts = base_event
         .as_ref()
         .map(|b| Timestamp::now().max(b.created_at + 1))
@@ -810,9 +1138,27 @@ pub async fn publish_verified_private_list_mutation(
     let builder = EventBuilder::new(kind, encrypted_content)
         .tags(public_tags.clone())
         .custom_created_at(next_ts);
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(VerifiedPublishError::Sign)?;
+    let event = publish_queue::signing::sign_event_builder_for_session(
+        builder,
+        Some(pubkey),
+        Some(session_gen),
+    )
+    .await
+    .map_err(|e| {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            VerifiedPublishError::SessionChanged
+        } else {
+            VerifiedPublishError::Sign(e)
+        }
+    })?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    if rebased {
+        let mut added: Vec<Tag> = mutation.add.clone();
+        added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
+        record_rebase(&key, &added, &mutation.remove);
+    }
     remember_published(&key, &event);
     let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
     log::info!(
@@ -1091,22 +1437,35 @@ impl<L: OptimisticList> OptimisticListSync<L> {
     /// the user's relays. A publish that changed nothing means the verified
     /// list already matched the request and the signal did not: reload it.
     pub async fn apply(change: ListChange<L::Entry>) -> Result<(), String> {
+        let session_gen = crate::stores::auth_store::session_generation();
         let mut list = L::read();
         let applied = change.apply(&mut list);
         L::write(list);
-        match Self::publish(&change).await {
+        match Self::publish(&change, session_gen).await {
             Ok(published) if published.changed => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err(VerifiedPublishError::SessionChanged.to_string());
+                }
                 L::cell().forget(change.entry());
                 Ok(())
             }
             Ok(_) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err(VerifiedPublishError::SessionChanged.to_string());
+                }
                 L::cell().forget(change.entry());
                 if let Err(e) = L::reload().await {
                     log::warn!("Could not reload the {} after an unchanged publish: {e}", L::NAME);
                 }
                 Ok(())
             }
+            Err(VerifiedPublishError::SessionChanged) => {
+                Err(VerifiedPublishError::SessionChanged.to_string())
+            }
             Err(error) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err(VerifiedPublishError::SessionChanged.to_string());
+                }
                 let mut list = L::read();
                 change.undo(&mut list, applied);
                 L::write(list);
@@ -1118,11 +1477,20 @@ impl<L: OptimisticList> OptimisticListSync<L> {
 
     /// Publish one change on the newest version of the list, retrying
     /// transient failures with backoff and waiting for delivery.
-    async fn publish(change: &ListChange<L::Entry>) -> Result<Published, VerifiedPublishError> {
+    async fn publish(
+        change: &ListChange<L::Entry>,
+        session_gen: u64,
+    ) -> Result<Published, VerifiedPublishError> {
         let _serialized = L::cell().serialized().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err(VerifiedPublishError::SessionChanged);
+        }
         L::set_status(ListSyncStatus::Syncing);
         let mut retry_count = 0u32;
         let result = loop {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err(VerifiedPublishError::SessionChanged);
+            }
             match publish_verified_replaceable(
                 L::KIND,
                 None,
@@ -1135,14 +1503,23 @@ impl<L: OptimisticList> OptimisticListSync<L> {
                     let delay = Duration::from_millis(1000 << retry_count);
                     log::warn!("{} publish failed ({error}); retrying in {delay:?}", L::NAME);
                     crate::platform::timer::sleep(delay).await;
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return Err(VerifiedPublishError::SessionChanged);
+                    }
                     retry_count += 1;
                 }
                 result => break result,
             }
         };
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err(VerifiedPublishError::SessionChanged);
+        }
         match result {
             Ok(published) => {
                 if let Err(err) = wait_for_delivery(published.event_id, L::NAME).await {
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return Err(VerifiedPublishError::SessionChanged);
+                    }
                     let delivery_err = VerifiedPublishError::DeliveryFailed(err);
                     L::set_status(ListSyncStatus::Failed {
                         error: delivery_err.to_string(),
@@ -1150,10 +1527,17 @@ impl<L: OptimisticList> OptimisticListSync<L> {
                     });
                     return Err(delivery_err);
                 }
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err(VerifiedPublishError::SessionChanged);
+                }
                 L::set_status(ListSyncStatus::Idle);
                 Ok(published)
             }
+            Err(VerifiedPublishError::SessionChanged) => Err(VerifiedPublishError::SessionChanged),
             Err(error) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err(VerifiedPublishError::SessionChanged);
+                }
                 L::set_status(ListSyncStatus::Failed {
                     error: error.to_string(),
                     retry_count,
@@ -1389,6 +1773,7 @@ mod tests {
             event_type: QueueEventType::Other("seed".to_string()),
             event_id: event_id.to_string(),
             pubkey: "pubkey".to_string(),
+            owner_pubkey: None,
             status,
             target_relays: None,
             created_at: 1,
@@ -1398,6 +1783,7 @@ mod tests {
             metadata: HashMap::new(),
             kind: None,
             d_tag: None,
+            relay_outcomes: HashMap::new(),
         }
     }
 
@@ -1468,5 +1854,78 @@ mod tests {
         // Another event's delivery says nothing about this one.
         assert!(!still_queued(&[queued(&"bb".repeat(32), QueueEventStatus::Pending)], &id));
         assert!(!still_queued(&[], &id));
+    }
+
+    #[test]
+    fn record_rebase_merges_additions_and_prunes_removed_tags() {
+        let keys = Keys::generate();
+        let key = event_key(&keys.public_key(), Kind::MuteList, None);
+        let tag_a = e_tag(1);
+        let tag_b = e_tag(2);
+        let tag_a_hex = tag_a.content().unwrap().to_string();
+
+        REBASED_MUTATIONS.lock().unwrap().remove(&key);
+        record_rebase(&key, std::slice::from_ref(&tag_a), &[]);
+        record_rebase(&key, &[tag_a.clone(), tag_b.clone()], &[]);
+        {
+            let map = REBASED_MUTATIONS.lock().unwrap();
+            let recorded = map.get(&key).expect("entry recorded");
+            assert_eq!(recorded.added.len(), 2, "duplicate tag_a must not be added twice");
+            assert!(recorded.added.contains(&tag_key(&tag_a)));
+            assert!(recorded.added.contains(&tag_key(&tag_b)));
+        }
+
+        // Offline remove of tag_a prunes it from pending rebase entries.
+        let remove_pred: TagPredicate = Box::new(move |t: &Tag| {
+            t.kind() == "e" && t.content() == Some(tag_a_hex.as_str())
+        });
+        record_rebase(&key, &[], &[remove_pred]);
+        {
+            let map = REBASED_MUTATIONS.lock().unwrap();
+            let recorded = map.get(&key).expect("tag_b remains");
+            assert_eq!(recorded.added, vec![tag_key(&tag_b)]);
+        }
+
+        // Private tag present in decrypted remote set reconciles with zero conflicts.
+        let missing = find_missing_rebased_tags(&[tag_key(&tag_b)], &[tag_key(&tag_b)]);
+        assert!(missing.is_empty());
+
+        REBASED_MUTATIONS.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn record_rebase_with_options_retains_extra_tags_and_relays() {
+        let keys = Keys::generate();
+        let key = event_key(&keys.public_key(), Kind::from(30078), Some("fav-list"));
+        let tag_a = Tag::custom("a", vec!["31237:aa:st-1"]);
+        let l_tag = (
+            SingleLetterTag::from_char('l').unwrap(),
+            "wavefunc_user_favourite_list".to_string(),
+        );
+        let relays = vec!["wss://relay.wavefunc.live".to_string()];
+
+        REBASED_MUTATIONS.lock().unwrap().remove(&key);
+        record_rebase_with_options(
+            &key,
+            std::slice::from_ref(&tag_a),
+            &[],
+            std::slice::from_ref(&l_tag),
+            &relays,
+        );
+        {
+            let map = REBASED_MUTATIONS.lock().unwrap();
+            let rec = map.get(&key).expect("record exists");
+            assert_eq!(rec.extra_filter_tags, vec![l_tag.clone()]);
+            assert_eq!(rec.extra_probe_relays, relays);
+        }
+        let filtered = apply_extra_filter_tags(
+            Filter::new().kind(Kind::from(30078)),
+            std::slice::from_ref(&l_tag),
+        );
+        assert!(filtered
+            .generic_tags
+            .get(&l_tag.0)
+            .is_some_and(|vals| vals.contains("wavefunc_user_favourite_list")));
+        REBASED_MUTATIONS.lock().unwrap().remove(&key);
     }
 }

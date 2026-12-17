@@ -1,3 +1,4 @@
+pub mod map;
 pub mod author_header;
 pub mod hidden_post_banner;
 pub use author_header::AuthorHeader;
@@ -102,6 +103,7 @@ pub use relay_auth_banner::RelayAuthBanner;
 pub mod feed_type_dropdown;
 pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;
+pub mod web_vault_modal;
 pub mod nip46_overlay;
 pub mod global_toast_drainer;
 #[cfg(feature = "mostro")]
@@ -253,6 +255,8 @@ pub use profile_editor_modal::ProfileEditorModal;
 pub mod sidebar_customizer_modal;
 pub use gif_picker::GifPicker;
 pub use mention_autocomplete::MentionAutocomplete;
+#[cfg(feature = "scripture")]
+pub use share_modal::PendingImageAttachment;
 pub use share_modal::{ShareKind, ShareModal, ShareTarget};
 pub use sidebar_customizer_modal::SidebarCustomizerModal;
 #[cfg(feature = "cashu")]

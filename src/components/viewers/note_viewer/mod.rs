@@ -515,7 +515,9 @@ pub fn NoteViewer(
     }));
 
     {
-        let reply_filter = note_data.read().as_ref().map(|event| {
+        let note_id = note_data.read().as_ref().map(|e| e.id);
+        let reply_since = crate::hooks::use_pinned_since(note_id);
+        let reply_filter = note_id.map(|id| {
             Filter::new()
                 .kinds(vec![
                     Kind::TextNote,
@@ -523,8 +525,8 @@ pub fn NoteViewer(
                     Kind::VoiceMessageReply,
                     Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT),
                 ])
-                .event(event.id)
-                .since(Timestamp::now())
+                .event(id)
+                .since(reply_since)
                 .limit(0)
         });
         use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {
@@ -542,12 +544,13 @@ pub fn NoteViewer(
     }
 
     {
-        let root_filter = note_data.read().as_ref().and_then(|event| {
+        let root_id_opt = note_data.read().as_ref().and_then(|event| {
             let root_id = resolve_thread_root_id(event)?;
-            if root_id == event.id {
-                return None;
-            }
-            Some(Filter::new()
+            (root_id != event.id).then_some(root_id)
+        });
+        let root_since = crate::hooks::use_pinned_since(root_id_opt);
+        let root_filter = root_id_opt.map(|root_id| {
+            Filter::new()
                 .kinds(vec![
                     Kind::TextNote,
                     Kind::Comment,
@@ -555,8 +558,8 @@ pub fn NoteViewer(
                     Kind::VoiceMessageReply,
                 ])
                 .event(root_id)
-                .since(Timestamp::now())
-                .limit(0))
+                .since(root_since)
+                .limit(0)
         });
         use_relay_subscription(root_filter, move |event: &nostr::event::Event| {
             if reply_ids.write().insert(event.id) {

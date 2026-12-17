@@ -1,7 +1,5 @@
 use super::super::*;
-use super::zap_verify::verified_zap;
-use crate::services::payments::lnurl;
-use crate::utils::nips::nip57_verify;
+use super::zap_verify::verified_zap_for_recipients;
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::{Event, EventId, Kind, SingleLetterTag};
 use std::collections::{HashMap, HashSet};
@@ -192,6 +190,7 @@ pub(super) fn apply_count_for_reference(
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     event_key: &str,
     current_user_pk: Option<nostr::key::PublicKey>,
+    allowed_zap_recipients: &[nostr::key::PublicKey],
 ) {
     let is_current_user = current_user_pk.is_some_and(|pk| event.pubkey == pk);
     if is_quote {
@@ -247,18 +246,17 @@ pub(super) fn apply_count_for_reference(
         }
         Kind::ZapReceipt => {
             // The receipt's zap request must reference the note being counted
-            // and be verified before incrementing either count or sat total.
+            // AND pay one of its legitimate recipients (author or NIP-57 zap split).
+            // Fails closed when `allowed_zap_recipients` is empty.
             let target = EventId::parse(event_key).ok();
-            if let Some(zap) = verified_zap(event, target.as_ref()) {
+            if let Some(zap) =
+                verified_zap_for_recipients(event, target.as_ref(), allowed_zap_recipients)
+            {
                 counts.zaps += 1;
                 counts.zap_amount_sats += zap.amount_sats();
                 if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
                     counts.user_zapped = Some(true);
                 }
-            } else if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
-                // Still warm the recipient's provider key so the next
-                // evaluation can count this receipt.
-                lnurl::request_lnurl_pubkey_resolution(&recipient);
             }
         }
         _ => {}

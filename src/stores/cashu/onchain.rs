@@ -122,7 +122,10 @@ pub async fn mint_onchain_deposit(
     quote_id: &str,
     _max_sats: Option<u64>,
 ) -> Result<u64, String> {
-    let wallet = create_ephemeral_wallet(mint_url, vec![]).await?;
+    let normalized_mint = super::utils::normalize_mint_url(mint_url);
+    let _lock_guard = super::signals::try_acquire_mint_lock(&normalized_mint)
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", normalized_mint))?;
+    let wallet = create_ephemeral_wallet(&normalized_mint, vec![]).await?;
     // `mint()` auto-resumes any crashed issue saga for this quote first —
     // the funds-safety net that makes a partial mint crash-safe. cdk mints
     // the full available difference; partial mints arrive with a follow-up
@@ -131,7 +134,68 @@ pub async fn mint_onchain_deposit(
         .mint(quote_id, SplitTarget::default(), None)
         .await
         .map_err(|e| format!("Failed to mint on-chain deposit: {}", e))?;
-    Ok(proofs.iter().map(|p| u64::from(p.amount)).sum())
+    let minted_sats: u64 = proofs
+        .iter()
+        .map(|p| u64::from(p.amount))
+        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
+        .ok_or("Minted amount overflow")?;
+    if !proofs.is_empty() {
+        let proof_data: Vec<super::types::ProofData> = proofs
+            .iter()
+            .map(super::proofs::cdk_proof_to_proof_data)
+            .collect();
+        let unit = wallet.unit.to_string();
+        match super::events::publish_orphaned_proofs_event(&normalized_mint, &proof_data, &unit)
+            .await
+        {
+            Ok(event_id) => {
+                log::info!(
+                    "Published NIP-60 token event {} for on-chain deposit ({} sats)",
+                    event_id,
+                    minted_sats
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to publish NIP-60 event for on-chain deposit ({} sats): {}. Storing local placeholder for orphan sync.",
+                    minted_sats,
+                    e
+                );
+                let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+                let token_data = super::types::TokenData {
+                    event_id: pending_id.clone(),
+                    mint: normalized_mint.clone(),
+                    unit,
+                    proofs: proof_data.clone(),
+                    created_at: crate::platform::timestamp::now_secs(),
+                };
+                if let Err(err) = super::signals::atomic_token_update(|tokens| {
+                    tokens.push(token_data);
+                    Ok(())
+                }) {
+                    log::warn!("Failed to record local on-chain token placeholder: {}", err);
+                } else {
+                    super::proofs::register_proofs_in_event_map(&pending_id, &proof_data);
+                    super::signals::update_wallet_balances();
+                }
+            }
+        }
+        // Remove quote from PENDING_MINT_QUOTES when fully issued.
+        if let Ok(status) = wallet.check_mint_quote(quote_id).await
+            && status.amount_issued >= status.amount_paid
+            && status.amount_paid > Amount::ZERO
+        {
+            PENDING_MINT_QUOTES
+                .resolve()
+                .data()
+                .write()
+                .retain(|q| q.quote_id != quote_id);
+        }
+        if let Err(e) = crate::stores::cashu_cdk_bridge::sync_wallet_state().await {
+            log::warn!("Failed to sync wallet state after on-chain deposit mint: {}", e);
+        }
+    }
+    Ok(minted_sats)
 }
 
 /// Validate a BTC address (any network — testnet/regtest mints included).

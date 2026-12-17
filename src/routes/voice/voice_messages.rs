@@ -147,6 +147,9 @@ async fn load_voice_messages(until: Option<u64>, authors: Option<&[PublicKey]>) 
         .kinds(vec![Kind::VoiceMessage, Kind::VoiceMessageReply])
         .limit(PAGE_SIZE);
     if let Some(authors) = authors {
+        if authors.is_empty() {
+            return Ok(Vec::new());
+        }
         filter = filter.authors(authors.to_vec());
     }
     if let Some(until_ts) = until {

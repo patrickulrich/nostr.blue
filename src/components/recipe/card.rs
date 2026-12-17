@@ -44,6 +44,8 @@ fn use_recipe_card_data(recipe: &CachedRecipe) -> RecipeCardData {
 /// the tags and the author.
 #[component]
 pub fn RecipeCard(recipe: CachedRecipe) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(recipe.event.clone());
     let RecipeCardData {
         title,
         image_url,
@@ -75,6 +77,9 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
             }
         });
     let event_id = recipe.event.id.to_hex();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "group relative bg-card rounded-lg border border-border overflow-hidden hover:border-primary/50 transition-all duration-200 hover:shadow-lg w-[160px]",
             div { class: "absolute top-1 right-1 z-20",

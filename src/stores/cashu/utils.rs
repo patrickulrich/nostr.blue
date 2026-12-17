@@ -23,8 +23,8 @@ pub fn normalize_mint_url(url: &str) -> String {
 /// Check if a mint URL matches a normalized mint URL
 /// Used for filtering tokens where stored URLs might not be normalized
 #[inline]
-pub fn mint_matches(stored_mint: &str, normalized_mint: &str) -> bool {
-    normalize_mint_url(stored_mint) == normalized_mint
+pub fn mint_matches(stored_mint: &str, other_mint: &str) -> bool {
+    normalize_mint_url(stored_mint) == normalize_mint_url(other_mint)
 }
 /// Get current timestamp using chrono (for non-WASM contexts)
 pub fn chrono_now_secs() -> u64 {

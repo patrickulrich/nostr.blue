@@ -1,4 +1,8 @@
 use dioxus::prelude::*;
+mod map_query;
+pub use map_query::MapQuery;
+mod maps;
+use maps::Maps;
 mod nav_link;
 mod redirects;
 mod sidebar_icons;
@@ -13,11 +17,9 @@ pub mod ai_chat;
 pub mod articles;
 pub mod attestations;
 pub mod badges;
-#[cfg(feature = "scripture")]
-pub mod bible;
 pub mod blossom;
 #[cfg(feature = "scripture")]
-pub mod quran;
+pub mod faith;
 pub mod bookmarks;
 #[cfg(feature = "cashu")]
 pub mod cashu_wallet;
@@ -93,9 +95,7 @@ use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, Publicat
 use attestations::Attestations;
 use badges::{BadgeNew, BadgesHome};
 #[cfg(feature = "scripture")]
-use bible::{BibleChapter, BibleHome, BibleSearch};
-#[cfg(feature = "scripture")]
-use quran::{QuranHome, QuranSearch, QuranSurah};
+use faith::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
 use blossom::BlossomPage;
 use bookmarks::Bookmarks;
 #[cfg(feature = "cashu")]

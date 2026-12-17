@@ -214,15 +214,12 @@ pub async fn fetch_events_from_indexers(
     // Stream incrementally with quorum-EOSE early exit instead of waiting for
     // ALL indexers to EOSE: one sluggish indexer can no longer stall past the
     // caller's budget and discard fast results from the other 5 indexers.
-    let mut notifications = client.notifications();
+    use crate::stores::notification_dispatcher::{SubFrame, SubFrameStream};
     let sub_id = SubscriptionId::generate();
+    let mut frames = SubFrameStream::open(client, sub_id.clone());
     if let Err(e) = client
         .subscribe(targets)
         .with_id(sub_id.clone())
-        .close_on(
-            nostr_sdk::prelude::SubscribeAutoCloseOptions::default()
-                .exit_policy(nostr_sdk::prelude::ReqExitPolicy::ExitOnEOSE),
-        )
         .await
     {
         log::warn!("Indexer fetch subscribe failed: {e}");
@@ -243,7 +240,7 @@ pub async fn fetch_events_from_indexers(
             }
             let client = self.client.clone();
             let sub_id = self.sub_id.clone();
-            crate::platform::spawn::spawn_forever_catch_unwind(
+            crate::platform::spawn::spawn_cleanup_catch_unwind(
                 "indexer_unsub_drop",
                 async move {
                     let _ = client.unsubscribe(&sub_id).await;
@@ -275,51 +272,32 @@ pub async fn fetch_events_from_indexers(
         tokio::select! {
             _ = &mut deadline => break,
             _ = grace_fut => break,
-            notif = notifications.next() => {
-                match notif {
-                    Some(nostr_sdk::client::ClientNotification::Event {
-                        subscription_id,
-                        event,
-                        ..
-                    }) if subscription_id == sub_id => {
-                        events_by_id.entry(event.id).or_insert(*event);
+            frame = frames.next_frame() => {
+                match frame {
+                    Some(SubFrame::Event(event)) => {
+                        events_by_id
+                            .entry(event.id)
+                            .or_insert_with(|| (*event).clone());
                     }
-                    Some(nostr_sdk::client::ClientNotification::Message { relay_url, message }) => {
-                        match message.as_ref() {
-                            nostr::message::relay::RelayMessage::Event { subscription_id, event }
-                                if subscription_id.as_ref() == &sub_id =>
-                            {
-                                events_by_id
-                                    .entry(event.id)
-                                    .or_insert_with(|| (**event).clone());
-                            }
-                            nostr::message::relay::RelayMessage::EndOfStoredEvents(id)
-                                if id.as_ref() == &sub_id =>
-                            {
-                                answered.insert(relay_url);
-                                if answered.len() >= reached {
-                                    break;
-                                }
-                                if answered.len() >= quorum && quorum_hit_at.is_none() {
-                                    quorum_hit_at = Some(instant::Instant::now());
-                                }
-                            }
-                            nostr::message::relay::RelayMessage::Closed { subscription_id, .. }
-                                if subscription_id.as_ref() == &sub_id =>
-                            {
-                                answered.insert(relay_url);
-                                if answered.len() >= reached {
-                                    break;
-                                }
-                                if answered.len() >= quorum && quorum_hit_at.is_none() {
-                                    quorum_hit_at = Some(instant::Instant::now());
-                                }
-                            }
-                            _ => {}
+                    Some(SubFrame::Eose(relay_url)) => {
+                        answered.insert(relay_url);
+                        if answered.len() >= reached {
+                            break;
+                        }
+                        if answered.len() >= quorum && quorum_hit_at.is_none() {
+                            quorum_hit_at = Some(instant::Instant::now());
                         }
                     }
-                    Some(nostr_sdk::client::ClientNotification::Shutdown) | None => break,
-                    Some(_) => {}
+                    Some(SubFrame::Closed { relay_url, .. }) => {
+                        answered.insert(relay_url);
+                        if answered.len() >= reached {
+                            break;
+                        }
+                        if answered.len() >= quorum && quorum_hit_at.is_none() {
+                            quorum_hit_at = Some(instant::Instant::now());
+                        }
+                    }
+                    Some(SubFrame::Shutdown) | None => break,
                 }
             }
         }
@@ -447,8 +425,11 @@ pub async fn publish_event_to_indexers(
         return Ok(0);
     }
     let ephemeral =
-        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(client, &indexer_urls)
-            .await;
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            client,
+            &indexer_urls,
+        )
+        .await;
     if ephemeral.connected.is_empty() {
         ephemeral.cleanup().await;
         log::warn!("Could not connect to any indexer relay for self-data publish");
@@ -459,25 +440,7 @@ pub async fn publish_event_to_indexers(
         .iter()
         .filter_map(|s| RelayUrl::parse(s).ok())
         .collect();
-    // Boot-added DISCOVERY-only indexers already sit in the pool without
-    // WRITE or GOSSIP, so `send_event().to(...)` rejects them with
-    // `write_disabled`. Temporarily grant `GOSSIP` for this single publish
-    // (preserving existing TCP/TLS connections and native SOCKS5 proxy) and
-    // restore immediately afterwards.
-    let mut temp_promoted: Vec<RelayUrl> = Vec::new();
-    for url in &urls {
-        if let Ok(Some(relay)) = client.relay(url).await
-            && !relay.capabilities().load().can_write() {
-                relay.capabilities().add(RelayCapabilities::GOSSIP);
-                temp_promoted.push(url.clone());
-            }
-    }
     let send_res = client.send_event(event).to(urls).await;
-    for url in &temp_promoted {
-        if let Ok(Some(relay)) = client.relay(url).await {
-            relay.capabilities().remove(RelayCapabilities::GOSSIP);
-        }
-    }
     ephemeral.cleanup().await;
     match send_res {
         Ok(output) => {

@@ -48,8 +48,19 @@ pub async fn publish_poll_vote_tracked(
         .await
         .map_err(|e| format!("Failed to sign poll vote: {}", e))?;
     let event_id = event.id.to_hex();
+    let mut metadata = std::collections::HashMap::new();
     let target_relays: Option<Vec<String>> = if !poll_relays.is_empty() {
-        Some(poll_relays.iter().map(|r| r.to_string()).collect())
+        let mut combined: Vec<String> = poll_relays.iter().map(|r| r.to_string()).collect();
+        for w in crate::stores::relay::get_write_relays() {
+            if !combined.iter().any(|u| u.trim_end_matches('/') == w.trim_end_matches('/')) {
+                combined.push(w);
+            }
+        }
+        metadata.insert(
+            crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+            "1".to_string(),
+        );
+        Some(combined)
     } else {
         None
     };
@@ -57,7 +68,7 @@ pub async fn publish_poll_vote_tracked(
         event,
         crate::stores::publish_queue::types::QueueEventType::Poll,
         target_relays,
-        std::collections::HashMap::new(),
+        metadata,
     ).await;
     log::info!("Poll vote enqueued: {} (queue: {})", event_id, queue_id);
     Ok(PublishResult::queued(queue_id, event_id))
@@ -120,8 +131,19 @@ pub async fn publish_poll_tracked(
         .await
         .map_err(|e| format!("Failed to sign poll: {}", e))?;
     let event_id = event.id.to_hex();
+    let mut metadata = std::collections::HashMap::new();
     let target_relays: Option<Vec<String>> = if !relay_urls.is_empty() {
-        Some(relay_urls.iter().map(|r| r.to_string()).collect())
+        let mut combined: Vec<String> = relay_urls.iter().map(|r| r.to_string()).collect();
+        for w in crate::stores::relay::get_write_relays() {
+            if !combined.iter().any(|u| u.trim_end_matches('/') == w.trim_end_matches('/')) {
+                combined.push(w);
+            }
+        }
+        metadata.insert(
+            crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+            "1".to_string(),
+        );
+        Some(combined)
     } else {
         None
     };
@@ -129,7 +151,7 @@ pub async fn publish_poll_tracked(
         event,
         crate::stores::publish_queue::types::QueueEventType::Poll,
         target_relays,
-        std::collections::HashMap::new(),
+        metadata,
     ).await;
     log::info!(
         "Poll '{}' enqueued: {} (queue: {})",

@@ -379,8 +379,10 @@ pub(super) fn spawn_count_flush_round(
         }
         if !pending.read().is_empty() {
             let failures = *failures_signal.read();
+            // Always drop `round_permit` BEFORE bumping `nonce_signal` so the
+            // rescheduled round is guaranteed to see the permit available.
+            drop(round_permit);
             if failures > 0 {
-                drop(round_permit);
                 let backoff = COUNT_FLUSH_DEBOUNCE_MS
                     .saturating_mul(1u32 << failures.min(4))
                     .min(COUNT_FLUSH_MAX_BACKOFF_MS);

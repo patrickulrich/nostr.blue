@@ -125,6 +125,9 @@ pub async fn promote_mostro_mnemonic_to_funds_key() -> Result<(), String> {
         let existing = crate::stores::mostro::keys::stored_mnemonic()
             .ok_or("No existing Mostro recovery phrase found to promote")?;
         onboarding::store_funds_mnemonic(&existing)?;
+        crate::platform::secure_storage::flush_web_vault()
+            .await
+            .map_err(|e| format!("Failed to commit funds recovery phrase to web vault: {e}"))?;
         onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
         onboarding::set_conversion_stage(ConversionStage::Completed);
         let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
@@ -357,6 +360,9 @@ pub async fn run_legacy_wallet_conversion(
             .map(|s| s.iter().map(|b| format!("{b:02x}")).collect::<String>());
         onboarding::archive_legacy_cashu_keys(old_privkey.as_deref(), old_seed_hex.as_deref())?;
         onboarding::store_funds_mnemonic(&valid_phrase)?;
+        crate::platform::secure_storage::flush_web_vault()
+            .await
+            .map_err(|e| format!("Failed to commit archived keys & recovery phrase to web vault: {e}"))?;
         onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
         onboarding::set_conversion_stage(ConversionStage::Archived);
         // Publish encrypted UserPrefsBlob containing archived keys + new phrase first.

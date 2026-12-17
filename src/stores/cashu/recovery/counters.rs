@@ -73,12 +73,7 @@ pub async fn recover_from_seed() -> Result<RecoverySummary, String> {
         if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
             log::warn!("Failed to sync wallet state after recovery: {}", e);
         }
-        if let Err(e) = fetch_tokens().await {
-            log::warn!("Failed to refresh tokens after recovery: {}", e);
-        }
-        if let Err(e) = inject_nip60_proofs_to_cdk().await {
-            log::warn!("Failed to inject proofs to CDK after recovery: {}", e);
-        }
+        super::super::signals::update_wallet_balances();
     }
     let message = if errors.is_empty() {
         if total_recovered > 0 {
@@ -105,18 +100,49 @@ pub async fn recover_from_seed() -> Result<RecoverySummary, String> {
         message,
     })
 }
-/// Recover proofs from seed for a specific mint using CDK's restore()
+/// Recover proofs from seed for a specific mint using CDK's restore() and
+/// immediately publish any newly recovered unspent proofs to NIP-60 so they
+/// survive cross-device reloads and `fetch_tokens()`.
 async fn recover_from_seed_for_mint(mint_url: &str) -> Result<u64, String> {
     use crate::stores::cashu_cdk_bridge;
     log::info!("Attempting seed recovery for mint: {}", mint_url);
     let wallet = cashu_cdk_bridge::get_wallet(mint_url)
         .await
         .map_err(|e| format!("Failed to get wallet: {}", e))?;
+    let pre_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
     let recovered_amount = wallet
         .restore_with_opts(cdk::wallet::NUT13Options::default())
         .await
         .map_err(|e| format!("Restore failed: {}", e))?;
-    Ok(u64::from(recovered_amount.unspent))
+    let sats = u64::from(recovered_amount.unspent);
+    if sats > 0
+        && let Ok(post_proofs) = wallet.get_unspent_proofs().await
+    {
+        let newly_restored: Vec<ProofData> = post_proofs
+            .iter()
+            .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+            .map(super::super::proofs::cdk_proof_to_proof_data)
+            .collect();
+        if !newly_restored.is_empty()
+            && let Err(e) = super::super::events::publish_orphaned_proofs_event(
+                mint_url,
+                &newly_restored,
+                &wallet.unit.to_string(),
+            )
+            .await
+        {
+            log::warn!(
+                "Failed to publish NIP-60 token event for seed-restored proofs at {}: {}",
+                mint_url,
+                e
+            );
+        }
+    }
+    Ok(sats)
 }
 /// Summary of seed recovery operation
 #[derive(Debug, Clone)]

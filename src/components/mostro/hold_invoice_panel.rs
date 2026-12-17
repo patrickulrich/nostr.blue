@@ -212,18 +212,19 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                                     return;
                                                 }
                                             }
-                                            match crate::stores::nwc_store::pay_invoice(inv).await {
-                                                Ok(_resp) => {
+                                            match crate::stores::nwc_store::pay_invoice_verified(inv).await {
+                                                crate::stores::nwc_store::NwcPayOutcome::Paid { .. } => {
                                                     let toast = dioxus_primitives::toast::consume_toast();
                                                     toast.info(
                                                         "Payment sent".to_string(),
                                                         dioxus_primitives::toast::ToastOptions::new()
-                                                            .description("Invoice paid successfully via connected wallet.".to_string())
+                                                            .description("Hold invoice accepted/paid via connected wallet.".to_string())
                                                             .duration(Duration::from_secs(3)),
                                                     );
                                                 }
-                                                Err(e) => {
-                                                    nwc_error.set(Some(e));
+                                                crate::stores::nwc_store::NwcPayOutcome::Ambiguous(msg)
+                                                | crate::stores::nwc_store::NwcPayOutcome::Failed(msg) => {
+                                                    nwc_error.set(Some(msg));
                                                 }
                                             }
                                             nwc_paying.set(false);

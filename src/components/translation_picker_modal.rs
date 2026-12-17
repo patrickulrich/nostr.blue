@@ -111,7 +111,7 @@ pub fn TranslationPickerModal(show: Signal<bool>, on_select: EventHandler<String
                 }
             }
 
-            div { class: "flex-1 overflow-y-auto p-4 space-y-4",
+            div { class: "flex-1 overflow-y-auto scrollbar-hide p-4 space-y-4",
                 if has_search {
                     if search_results.is_empty() {
                         div { class: "text-center py-8",
@@ -258,6 +258,7 @@ fn translation_row(
         .map(|l| format!(" ({})", l))
         .unwrap_or_default();
     let is_rtl = t.text_direction == "rtl";
+    let is_public_domain = t.license.as_ref().is_some_and(|l| l.public_domain);
     let book_count = if t.number_of_apocryphal_books.is_some() {
         format!(
             "{}+{} books",
@@ -274,10 +275,13 @@ fn translation_row(
             class: "flex items-center justify-between px-3 py-2 hover:bg-accent/50 rounded-lg transition group",
             div { class: "flex-1 min-w-0 cursor-pointer",
                 onclick: move |_| on_select.call(id.clone()),
-                div { class: "flex items-center gap-2",
+                div { class: "flex items-center gap-2 flex-wrap",
                     span { class: "text-sm font-medium", "{t.short_name}" }
                     if is_rtl {
                         span { class: "text-[10px] px-1.5 py-0.5 bg-muted rounded text-muted-foreground font-medium", "RTL" }
+                    }
+                    if is_public_domain {
+                        span { class: "text-[10px] px-1.5 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 rounded font-medium", "Public Domain" }
                     }
                 }
                 p { class: "text-xs text-muted-foreground truncate",

@@ -84,13 +84,13 @@ pub async fn send_mostro_message(
     .await
     .map_err(|e| format!("mostro {transport} wrap failed: {e}"))?;
 
-    publish_queue::enqueue(
+    publish_queue::enqueue_targeted(
         event,
         QueueEventType::Mostro,
-        Some(node_relays.to_vec()),
+        node_relays.to_vec(),
         HashMap::new(),
     )
-    .await;
+    .await?;
     Ok(())
 }
 

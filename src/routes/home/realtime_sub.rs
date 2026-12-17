@@ -56,10 +56,14 @@ pub(super) fn spawn_home_realtime_session(
                 Some(c) => c,
                 None => return,
             };
-            let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
-                &holder_id, &client,
+            let target_relay_set: std::collections::HashSet<nostr::types::url::RelayUrl> = urls
+                .iter()
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            let holder_since = crate::stores::subscription_coordinator::holder_since_for_relays(
+                &holder_id,
+                &target_relay_set,
             )
-            .await
             .map(|ts| ts.saturating_sub(120))
             .unwrap_or(0);
             let effective_since = Timestamp::from(since_timestamp.as_secs().max(holder_since));
@@ -166,12 +170,13 @@ pub(super) fn spawn_home_realtime_session(
                 None => return,
             };
             let now_secs = Timestamp::now().as_secs();
-            let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
-                &holder_id, &client,
-            )
-            .await
-            .map(|ts| ts.saturating_sub(120))
-            .unwrap_or(0);
+            let holder_since =
+                crate::stores::subscription_coordinator::holder_since_for_read_relays(
+                    &holder_id, &client,
+                )
+                .await
+                .map(|ts| ts.saturating_sub(120))
+                .unwrap_or(0);
             let since_secs = since_timestamp
                 .as_secs()
                 .max(holder_since)
@@ -288,21 +293,10 @@ pub(super) fn spawn_home_realtime_session(
             Some(c) => c,
             None => return,
         };
-        let holder_since = crate::stores::subscription_coordinator::holder_since_for_client(
-            &holder_id, &client,
-        )
-        .await
-        .map(|ts| ts.saturating_sub(120))
-        .unwrap_or(0);
-        let effective_since = Timestamp::from(since_timestamp.as_secs().max(holder_since));
-        const BATCH_SIZE: usize = 50;
-        const BATCH_DELAY_MS: u32 = 100;
-        let total_authors = authors.len();
-        let num_batches = total_authors.div_ceil(BATCH_SIZE);
+        let is_primary_following = !matches!(current_feed_type, FeedType::PeopleList(_));
         log::info!(
-            "Starting batched real-time subscription for {} authors in {} batches using gossip",
-            total_authors,
-            num_batches
+            "Starting targeted outbox real-time subscription for {} authors",
+            authors.len(),
         );
 
         #[cfg(feature = "native")]
@@ -345,145 +339,93 @@ pub(super) fn spawn_home_realtime_session(
             }),
         );
 
-        let mut gossip_exhausted = false;
-        for (batch_idx, author_batch) in authors.chunks(BATCH_SIZE).enumerate() {
-            if rt_stale.is_stale(rt_token) {
-                log::debug!(
-                    "home_follows: stale before batch {}/{}; aborting remaining batches",
-                    batch_idx + 1,
-                    num_batches
-                );
-                break;
-            }
-            let batch_authors = author_batch.to_vec();
-            let client = client.clone();
-            let batch_num = batch_idx + 1;
-            if batch_idx > 0 {
-                // Constant inter-batch pacing (linear O(N), not quadratic O(N^2)).
-                crate::platform::timer::sleep_ms(BATCH_DELAY_MS).await;
-            }
-            let filter = Filter::new()
-                .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                .authors(batch_authors.clone())
-                .since(effective_since)
-                .limit(0);
-            log::info!(
-                "Subscribing to batch {}/{} ({} authors){}",
-                batch_num,
-                num_batches,
-                batch_authors.len(),
-                if gossip_exhausted {
-                    " [connected-relay fallback]"
-                } else {
-                    ""
-                }
-            );
-
-            let gossip_result = if !gossip_exhausted {
-                match crate::stores::subscription_manager::subscribe_target(
-                    &client,
-                    crate::stores::subscription_manager::SubTarget::Auto(filter.clone()),
-                    None,
-                )
-                .await
-                {
-                    ok @ Ok(_) => Some(ok),
-                    Err(e) => {
-                        if e.kind() == nostr_sdk::error::ErrorKind::LimitExceeded {
-                            log::warn!(
-                                "Batch {}/{} hit relay pool cap; switching remaining batches to connected relays",
-                                batch_num,
-                                num_batches
-                            );
-                            gossip_exhausted = true;
-                            None
-                        } else if e.kind() == nostr_sdk::error::ErrorKind::NotFound {
-                            log::warn!(
-                                "Batch {}/{} relay removed from pool mid-build; switching batch to connected relays: {}",
-                                batch_num,
-                                num_batches,
-                                e
-                            );
-                            None
-                        } else {
-                            log::error!(
-                                "Failed to subscribe batch {}/{}: {}",
-                                batch_num,
-                                num_batches,
-                                e
-                            );
-                            continue;
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-
-            let result = match gossip_result {
-                Some(ok) => ok,
-                None => {
-                    let connected: Vec<nostr::types::url::RelayUrl> = client
-                        .relays()
-                        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
-                        .await
-                        .into_keys()
-                        .collect();
-                    if connected.is_empty() {
-                        log::warn!(
-                            "Batch {}/{} fallback skipped: no connected read relays",
-                            batch_num,
-                            num_batches
-                        );
-                        continue;
-                    }
-                    let fallback_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> =
-                        connected
-                            .into_iter()
-                            .map(|u| (u, vec![filter.clone()]))
-                            .collect();
-                    subscription_manager::subscribe_target(
-                        &client,
-                        subscription_manager::SubTarget::Targeted(fallback_targets),
-                        None,
+        // A1 + A3: Drive Home realtime with the reactive outbox planner and
+        // true per-relay EOSE cursors via `SubTarget::Targeted`, bypassing the
+        // SDK's gossip `HashMap::extend` overwrite bug and avoiding global
+        // cursor collapse across newly-connected relays.
+        let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+            &client,
+            &authors,
+            is_primary_following,
+        )
+        .await;
+        if rt_stale.is_stale(rt_token) {
+            return;
+        }
+        let per_relay_base: Vec<(nostr::types::url::RelayUrl, Filter)> = if !plan.relay_authors.is_empty() {
+            plan.relay_authors
+                .into_iter()
+                .map(|(url, assigned)| {
+                    (
+                        url,
+                        Filter::new()
+                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
+                            .authors(assigned)
+                            .limit(0),
                     )
-                    .await
-                }
-            };
+                })
+                .collect()
+        } else {
+            client
+                .relays()
+                .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+                .await
+                .into_keys()
+                .map(|url| {
+                    (
+                        url,
+                        Filter::new()
+                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
+                            .authors(authors.clone())
+                            .limit(0),
+                    )
+                })
+                .collect()
+        };
 
-            match result {
-                Ok(output) => {
-                    let subscription_id = output.value;
-                    if rt_stale.is_stale(rt_token) {
-                        log::debug!(
-                            "home_follows: stale after batch {}/{} subscribe; closing {:?}",
-                            batch_num,
-                            num_batches,
-                            subscription_id
-                        );
-                        let _ = client.unsubscribe(&subscription_id).await;
-                        break;
-                    }
-                    log::info!(
-                        "Batch {}/{} subscribed: {:?}",
-                        batch_num,
-                        num_batches,
+        // Pass `since_timestamp` strictly as the fallback for relays without
+        // their own recorded EOSE cursor (each relay with a cursor keeps its
+        // own `cursor_secs.saturating_sub(120)` without being dragged forward).
+        let targets = crate::stores::sub_assembler::build_per_relay_cursored_targets(
+            &holder_id,
+            per_relay_base,
+            Some(since_timestamp),
+        );
+        if targets.is_empty() {
+            log::warn!("home_follows: no connected target relays available for realtime sub");
+            return;
+        }
+        log::info!(
+            "Subscribing Home realtime across {} targeted outbox/read relays ({} authors)",
+            targets.len(),
+            authors.len()
+        );
+        match crate::stores::subscription_manager::subscribe_target(
+            &client,
+            crate::stores::subscription_manager::SubTarget::Targeted(targets),
+            None,
+        )
+        .await
+        {
+            Ok(output) => {
+                let subscription_id = output.value;
+                if rt_stale.is_stale(rt_token) {
+                    log::debug!(
+                        "home_follows: stale after targeted subscribe; closing {:?}",
                         subscription_id
                     );
-                    crate::stores::subscription_coordinator::register_subscription_holder(
-                        &subscription_id,
-                        holder_id.clone(),
-                    );
-                    subscription_ids.write().push(subscription_id);
+                    let _ = client.unsubscribe(&subscription_id).await;
+                    return;
                 }
-                Err(e) => {
-                    log::error!(
-                        "Failed to subscribe batch {}/{}: {}",
-                        batch_num,
-                        num_batches,
-                        e
-                    );
-                }
+                log::info!("Home realtime subscribed: {:?}", subscription_id);
+                crate::stores::subscription_coordinator::register_subscription_holder(
+                    &subscription_id,
+                    holder_id.clone(),
+                );
+                subscription_ids.write().push(subscription_id);
+            }
+            Err(e) => {
+                log::error!("Failed to subscribe Home realtime: {}", e);
             }
         }
     });

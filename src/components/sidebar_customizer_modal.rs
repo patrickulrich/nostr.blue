@@ -966,29 +966,21 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 }
             }
         }
-        SidebarItem::Bible => {
-            rsx! {
-                svg {
-                    "aria-hidden": "true",
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" }
-                    path { d: "M12 7v6" }
-                    path { d: "M9 10h6" }
+        SidebarItem::Faith => {
+            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+            let faith = SETTINGS.resolve().faith().cloned();
+            if faith.is_bible_only() {
+                rsx! {
+                    crate::components::icons::BibleIcon { class: class.to_string() }
                 }
-            }
-        }
-        SidebarItem::Quran => {
-            rsx! {
-                crate::components::icons::QuranIcon { class: class.to_string() }
+            } else if faith.is_quran_only() {
+                rsx! {
+                    crate::components::icons::QuranIcon { class: class.to_string() }
+                }
+            } else {
+                rsx! {
+                    BookOpenIcon { class: class.to_string() }
+                }
             }
         }
         SidebarItem::Topics => {
@@ -1055,9 +1047,9 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MapPinIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Deflock => {
+        SidebarItem::Maps => {
             rsx! {
-                crate::components::icons::EyeIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
     }

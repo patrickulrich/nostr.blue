@@ -678,24 +678,7 @@ fn build_custom_provider(
 }
 
 fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
-    let parsed =
-        Url::parse(base_url).map_err(|_| "Base URL must be an absolute URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Base URL must not include embedded credentials".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("Base URL must not include a query string or fragment".to_string());
-    }
-    match parsed.scheme() {
-        "https" => Ok(()),
-        // Plain http is accepted only for non-public hosts (localhost, RFC 1918,
-        // link-local, ...): the canonical host rules decide, not a local list.
-        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
-        "http" => Err(
-            "Base URL must use https unless it targets localhost or a private development host".to_string(),
-        ),
-        _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
-    }
+    crate::services::ai_chat::validate_provider_base_url(base_url)
 }
 
 fn sanitize_display_base_url(base_url: &str) -> String {

@@ -8,15 +8,15 @@ use crate::routes::Route;
 use crate::stores::calendar_store::{CalendarEventComment, UnifiedEvent};
 use crate::stores::{auth_store, calendar_store, nostr_client, profiles};
 use crate::utils::ics::{download_ics, export_event_to_ics};
-use crate::utils::nip52::{is_online_location, parse_calendar_rsvp, RsvpStatus, KIND_CALENDAR_RSVP};
+use crate::utils::nip52::{
+    is_online_location, parse_calendar_rsvp, CalendarRsvp, FreeBusy, RsvpStatus, KIND_CALENDAR_RSVP,
+};
 use crate::utils::nip53::{LiveActivityEvent, RoomPresence, KIND_ROOM_PRESENCE};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use nostr_sdk::relay::ReqExitPolicy;
-use nostr_sdk::relay::{SubscribeAutoCloseOptions};
 use nostr_sdk::prelude::{EventId, Filter, Kind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 #[component]
 pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
@@ -27,6 +27,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
     let mut rsvp_status = use_signal(|| None::<RsvpStatus>);
     let mut rsvp_loading = use_signal(|| false);
     let mut rsvp_count = use_signal(|| 0usize);
+    let mut rsvp_by_pubkey = use_signal(HashMap::<String, CalendarRsvp>::new);
     let mut room_presence = use_signal(Vec::<RoomPresence>::new);
     let mut parent_space_url = use_signal(|| None::<String>);
     let mut comments = use_signal(Vec::<CalendarEventComment>::new);
@@ -79,9 +80,24 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                             calendar_store::fetch_event_comments(&coord),
                         );
                         if let Ok(rsvps) = rsvp_result {
-                            rsvp_count.set(rsvps.len());
-                        }
-                        if let Some(my_rsvp) = calendar_store::get_my_rsvp(&coord) {
+                            let mut by_pk = HashMap::with_capacity(rsvps.len());
+                            for rsvp in rsvps {
+                                by_pk.insert(rsvp.pubkey.clone(), rsvp);
+                            }
+                            let attending = by_pk
+                                .values()
+                                .filter(|r| r.status == RsvpStatus::Accepted)
+                                .count();
+                            let fetched_my_status = auth_store::get_pubkey()
+                                .and_then(|pk| by_pk.get(&pk).map(|r| r.status));
+                            rsvp_by_pubkey.set(by_pk);
+                            rsvp_count.set(attending);
+                            if let Some(my_rsvp) = calendar_store::get_my_rsvp(&coord) {
+                                rsvp_status.set(Some(my_rsvp.status));
+                            } else if let Some(status) = fetched_my_status {
+                                rsvp_status.set(Some(status));
+                            }
+                        } else if let Some(my_rsvp) = calendar_store::get_my_rsvp(&coord) {
                             rsvp_status.set(Some(my_rsvp.status));
                         }
                         match comment_result {
@@ -168,6 +184,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
     {
         let mut rsvp_count = rsvp_count;
         let mut rsvp_status = rsvp_status;
+        let mut rsvp_by_pubkey = rsvp_by_pubkey;
         let mut seen_rsvp_ids = seen_rsvp_ids;
         let mut comments = comments;
         let mut seen_comment_ids = seen_comment_ids;
@@ -186,12 +203,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                     )
                     .limit(0)
             }),
-            Some(
-                SubscribeAutoCloseOptions::default()
-                    .exit_policy(ReqExitPolicy::WaitDurationAfterEOSE(
-                        std::time::Duration::from_secs(300),
-                    )),
-            ),
+            None,
             move |event: &nostr::event::Event| {
                 match event.kind.as_u16() {
                     KIND_CALENDAR_RSVP => {
@@ -203,10 +215,26 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                 "[CalendarEventDetail] Real-time RSVP from {}",
                                 rsvp.pubkey
                             );
-                            let current = *rsvp_count.peek();
-                            rsvp_count.set(current + 1);
-                            if my_pubkey.as_ref() == Some(&rsvp.pubkey) {
-                                rsvp_status.set(Some(rsvp.status));
+                            let mut updated = false;
+                            let attending = {
+                                let mut map = rsvp_by_pubkey.write();
+                                let should_replace = map
+                                    .get(&rsvp.pubkey)
+                                    .is_none_or(|existing| calendar_store::is_newer_rsvp(&rsvp, existing));
+                                if should_replace {
+                                    map.insert(rsvp.pubkey.clone(), rsvp.clone());
+                                    updated = true;
+                                }
+                                map.values()
+                                    .filter(|r| r.status == RsvpStatus::Accepted)
+                                    .count()
+                            };
+                            if updated {
+                                rsvp_count.set(attending);
+                                if my_pubkey.as_ref() == Some(&rsvp.pubkey) {
+                                    rsvp_status.set(Some(rsvp.status));
+                                    calendar_store::cache_my_rsvp(rsvp);
+                                }
                             }
                         }
                     }
@@ -250,6 +278,11 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
     {
         let mut room_presence = room_presence;
         let mut seen_presence_ids: Signal<HashSet<nostr::event::EventId>> = use_signal(HashSet::new);
+        let presence_since = nostr::types::time::Timestamp::from(
+            crate::hooks::use_pinned_since(sub_coord_for_presence.clone())
+                .as_secs()
+                .saturating_sub(300),
+        );
         use_relay_subscription_opts(
             sub_coord_for_presence.map(|coord| {
                 Filter::new()
@@ -258,15 +291,10 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                         nostr::filter::SingleLetterTag::LOWERCASE_A,
                         coord,
                     )
-                    .since(nostr::types::time::Timestamp::now() - 300)
+                    .since(presence_since)
                     .limit(0)
             }),
-            Some(
-                SubscribeAutoCloseOptions::default()
-                    .exit_policy(ReqExitPolicy::WaitDurationAfterEOSE(
-                        std::time::Duration::from_secs(300),
-                    )),
-            ),
+            None,
             move |event: &nostr::event::Event| {
                 if !seen_presence_ids.write().insert(event.id) {
                     return;
@@ -304,12 +332,41 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                     return;
                 }
             };
+            let prev_status = *rsvp_status.peek();
             match calendar_store::publish_rsvp(&coord, &author, status, "").await {
-                Ok(_) => {
+                Ok(event_id) => {
                     rsvp_status.set(Some(status));
-                    let current = *rsvp_count.read();
-                    if rsvp_status.read().is_none() {
-                        rsvp_count.set(current + 1);
+                    if let Some(my_pk) = auth_store::get_pubkey() {
+                        let optimistic = calendar_store::get_my_rsvp(&coord).unwrap_or(CalendarRsvp {
+                            d_tag: format!("rsvp-{coord}"),
+                            event_id,
+                            pubkey: my_pk.clone(),
+                            coordinate: format!("{}:{}:rsvp-{}", KIND_CALENDAR_RSVP, my_pk, coord),
+                            created_at: crate::platform::timestamp::now_secs(),
+                            status,
+                            free_busy: FreeBusy::from_rsvp_status(status),
+                            event_coordinate: coord.clone(),
+                            event_author: Some(author.clone()),
+                            note: String::new(),
+                        });
+                        let attending = {
+                            let mut map = rsvp_by_pubkey.write();
+                            map.insert(my_pk, optimistic);
+                            map.values()
+                                .filter(|r| r.status == RsvpStatus::Accepted)
+                                .count()
+                        };
+                        rsvp_count.set(attending);
+                    } else {
+                        let current = *rsvp_count.peek();
+                        match (
+                            prev_status == Some(RsvpStatus::Accepted),
+                            status == RsvpStatus::Accepted,
+                        ) {
+                            (false, true) => rsvp_count.set(current + 1),
+                            (true, false) => rsvp_count.set(current.saturating_sub(1)),
+                            _ => {}
+                        }
                     }
                 }
                 Err(e) => {
@@ -414,7 +471,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                             rsx! {
                                                 if is_own && is_calendar {
                                                     Link {
-                                                        to: Route::CalendarEventNew { edit_naddr: Some(naddr_val.clone()) },
+                                                        to: Route::CalendarEventNew { edit_naddr: Some(naddr_val.clone()), g:None },
                                                         class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm",
                                                         onclick: move |_| is_menu_open.set(false),
                                                         "Edit Event"

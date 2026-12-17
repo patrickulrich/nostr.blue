@@ -89,6 +89,20 @@ fn replaces(existing: &QueuedEvent, incoming: &QueuedEvent, is_addressable: bool
         && (!is_addressable || existing.d_tag == incoming.d_tag)
 }
 
+/// Resolve the active account's lowercase hex pubkey, falling back to
+/// `SIGNER_INFO` when `set_signer()` triggers `load_from_storage()` before
+/// `write_auth_state()` completes on multi-threaded native runtimes.
+fn active_account_pubkey() -> Option<String> {
+    crate::stores::auth_store::get_pubkey()
+        .or_else(|| {
+            crate::stores::signer::SIGNER_INFO
+                .peek()
+                .as_ref()
+                .map(|i| i.public_key.clone())
+        })
+        .map(|pk| pk.to_ascii_lowercase())
+}
+
 async fn enqueue_inner(
     event: nostr::event::Event,
     event_type: QueueEventType,
@@ -97,6 +111,7 @@ async fn enqueue_inner(
 ) -> EnqueueOutcome {
     let event_id = event.id.to_hex();
     let pubkey = event.pubkey.to_hex();
+    let owner_pubkey = active_account_pubkey();
     let event_json = serde_json::to_string(&event).unwrap_or_default();
     let id = uuid::Uuid::new_v4().to_string();
     let created_at = event.created_at.as_secs();
@@ -118,6 +133,8 @@ async fn enqueue_inner(
         metadata,
         kind: Some(event.kind),
         d_tag: d_tag.clone(),
+        owner_pubkey,
+        relay_outcomes: HashMap::new(),
     };
 
     let _enqueue = ENQUEUE_LOCK.lock().await;
@@ -238,7 +255,14 @@ pub async fn enqueue_builder(
     builder: nostr::event::EventBuilder,
     event_type: QueueEventType,
 ) -> StdResult<nostr::event::Event, String> {
-    let event = signing::sign_event_builder(builder).await?;
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
     enqueue(event.clone(), event_type, None, HashMap::new()).await;
     Ok(event)
 }
@@ -249,7 +273,14 @@ pub async fn enqueue_builder_tracked(
     builder: nostr::event::EventBuilder,
     event_type: QueueEventType,
 ) -> StdResult<(String, nostr::event::Event), String> {
-    let event = signing::sign_event_builder(builder).await?;
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
     let queue_id = enqueue(event.clone(), event_type, None, HashMap::new()).await;
     Ok((queue_id, event))
 }
@@ -358,6 +389,7 @@ pub async fn retry_all_failed() {
                     e.status,
                     QueueEventStatus::Failed { .. }
                         | QueueEventStatus::MaxRetriesExceeded { .. }
+                        | QueueEventStatus::PartialFailure
                 )
             })
             .map(|e| e.id.clone())
@@ -397,7 +429,9 @@ pub async fn clear_completed() {
             .filter(|e| {
                 matches!(
                     e.status,
-                    QueueEventStatus::Success | QueueEventStatus::Aborted
+                    QueueEventStatus::Success
+                        | QueueEventStatus::PartialFailure
+                        | QueueEventStatus::Aborted
                 )
             })
             .map(|e| e.id.clone())
@@ -408,6 +442,10 @@ pub async fn clear_completed() {
     }
 }
 
+/// Count of queued events requiring attention or still in flight.
+/// Intentionally excludes `Success`, `PartialFailure` (already accepted by at
+/// least one relay), and `Aborted` so partial relay rejections never pin an
+/// infinite header badge.
 pub fn get_pending_count() -> usize {
     let queue = PUBLISH_QUEUE.resolve();
     queue
@@ -486,10 +524,14 @@ pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
     }
 }
 
-/// Whether `event` was signed by `account` (a hex pubkey, any case). Signed
-/// out (`None`): by nobody.
-fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
-    account.is_some_and(|account| account.eq_ignore_ascii_case(&event.pubkey))
+/// Whether `event` belongs to `account` (a hex pubkey, any case). Checks
+/// `owner_pubkey` when present (preserving ephemeral-signed NIP-17 wraps,
+/// Marmot MLS events, and Mostro trade-key events) and falls back to the
+/// NIP-01 signing `pubkey` for pre-upgrade persisted entries. Signed out
+/// (`None`): owned by nobody.
+fn owned_by(account: Option<&str>, event: &QueuedEvent) -> bool {
+    let owner = event.owner_pubkey.as_deref().unwrap_or(&event.pubkey);
+    account.is_some_and(|account| account.eq_ignore_ascii_case(owner))
 }
 
 /// Empty the in-memory queue: the session that owned it has ended.
@@ -513,8 +555,8 @@ pub fn forget_in_memory() {
 /// undelivered events are never published from this session. They stay in
 /// the store for that account's next login. Signed out, nothing is loaded.
 pub async fn load_from_storage() {
-    let account = crate::stores::auth_store::get_pubkey()
-        .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.read());
+    let account = active_account_pubkey()
+        .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.peek());
     let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
@@ -527,13 +569,13 @@ pub async fn load_from_storage() {
                 .events()
                 .read()
                 .iter()
-                .filter(|event| signed_by(account, event))
+                .filter(|event| owned_by(account, event))
                 .cloned()
                 .collect();
 
             let mut loaded: Vec<QueuedEvent> = loaded
                 .into_iter()
-                .filter(|event| signed_by(account, event))
+                .filter(|event| owned_by(account, event))
                 .collect();
             for event in &mut loaded {
                 if matches!(event.status, QueueEventStatus::Publishing) {
@@ -696,7 +738,24 @@ mod tests {
             metadata: HashMap::new(),
             kind: None,
             d_tag: None,
+            owner_pubkey: None,
+            relay_outcomes: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn owned_by_preserves_ephemeral_signed_events_for_account() {
+        let mut ephemeral = queued("ephemeral_key_hex");
+        ephemeral.owner_pubkey = Some("account_a_hex".to_string());
+        assert!(owned_by(Some("account_a_hex"), &ephemeral));
+        assert!(owned_by(Some("ACCOUNT_A_HEX"), &ephemeral));
+        assert!(!owned_by(Some("account_b_hex"), &ephemeral));
+        assert!(!owned_by(None, &ephemeral));
+
+        // Legacy persisted entries without `owner_pubkey` fall back to `pubkey`.
+        let legacy = queued("account_a_hex");
+        assert!(owned_by(Some("account_a_hex"), &legacy));
+        assert!(!owned_by(Some("account_b_hex"), &legacy));
     }
 
     /// The in-memory queue is one account's. It used to survive logout, and
@@ -718,11 +777,11 @@ mod tests {
     }
 
     #[test]
-    fn signed_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
+    fn owned_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
         let event = queued(&"AA".repeat(32));
-        assert!(signed_by(Some(&"aa".repeat(32)), &event));
-        assert!(signed_by(Some(&"AA".repeat(32)), &event));
-        assert!(!signed_by(Some(&"bb".repeat(32)), &event));
-        assert!(!signed_by(None, &event));
+        assert!(owned_by(Some(&"aa".repeat(32)), &event));
+        assert!(owned_by(Some(&"AA".repeat(32)), &event));
+        assert!(!owned_by(Some(&"bb".repeat(32)), &event));
+        assert!(!owned_by(None, &event));
     }
 }

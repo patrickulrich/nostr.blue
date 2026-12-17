@@ -1,5 +1,5 @@
 use crate::components::{EmojiPicker, RichContent};
-use crate::hooks::use_relay_subscription_to;
+use crate::hooks::{use_relay_subscription, use_relay_subscription_to};
 use crate::routes::Route;
 use crate::stores::nostr_client::{
     fetch_events_aggregated, fetch_with_client, get_client, FetchProfile, FetchTarget, HAS_SIGNER,
@@ -113,6 +113,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
             "30312:{}:{}",
             props.room_author, props.room_d_tag
         );
+        let chat_since = crate::hooks::use_pinned_since(a_tag.clone());
         let chat_filter = if PublicKey::parse(&props.room_author).is_ok() {
             Some(
                 Filter::new()
@@ -121,25 +122,34 @@ pub fn NestChat(props: NestChatProps) -> Element {
                         SingleLetterTag::from_char('a').unwrap(),
                         a_tag.as_str(),
                     )
-                    .since(Timestamp::now())
+                    .since(chat_since)
                     .limit(0),
             )
         } else {
             None
         };
         let relays_for_chat = props.room_relays.clone();
-        // Always call use_relay_subscription_to (Dioxus rule: no
-        // conditional hooks). When `relays_for_chat` is empty, the hook
-        // internally falls back to `client.subscribe()` (global pool) per
-        // `use_relay_subscription.rs:110-114`.
+        let targeted_filter = if !relays_for_chat.is_empty() {
+            chat_filter.clone()
+        } else {
+            None
+        };
+        let pool_filter = if relays_for_chat.is_empty() {
+            chat_filter
+        } else {
+            None
+        };
         use_relay_subscription_to(
-            chat_filter,
+            targeted_filter,
             None,
             relays_for_chat,
             move |event: &nostr::event::Event| {
                 handle_chat_event(event, &mut messages);
             },
         );
+        use_relay_subscription(pool_filter, move |event: &nostr::event::Event| {
+            handle_chat_event(event, &mut messages);
+        });
     }
 
     #[allow(unused_variables)]

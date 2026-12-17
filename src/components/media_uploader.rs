@@ -73,11 +73,24 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                 let PickedFile {
                     bytes, mime_type, ..
                 } = file;
-                let result = if is_image {
-                    blossom_store::upload_image_with_meta(bytes, mime_type, quality_val, Some(server_url))
-                        .await
+                // Pass `None` when using the preferred primary server so
+                // uploads automatically fall back across configured BUD-03
+                // servers and respect opt-in BUD-04 backup mirroring.
+                let explicit_server = if server_url == blossom_store::get_primary_server() {
+                    None
                 } else {
-                    blossom_store::upload_file_with_meta(bytes, mime_type, Some(server_url)).await
+                    Some(server_url)
+                };
+                let result = if is_image {
+                    blossom_store::upload_image_with_meta(
+                        bytes,
+                        mime_type,
+                        quality_val,
+                        explicit_server,
+                    )
+                    .await
+                } else {
+                    blossom_store::upload_file_with_meta(bytes, mime_type, explicit_server).await
                 };
                 match result {
                     Ok(meta) => {

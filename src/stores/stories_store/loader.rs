@@ -61,19 +61,27 @@ fn story_filters(authors: &Option<Vec<String>>, since: u64) -> Vec<Filter> {
             .custom_tags(SingleLetterTag::UPPERCASE_L, labels)
             .since(Timestamp::from(since))
             .limit(GUEST_LIMIT)],
-        Some(authors) if authors.len() > 1 => authors
+        Some(authors) if !authors.is_empty() => authors
             .as_slice()
             .chunks(AUTHORS_PER_FILTER)
-            .map(|chunk| {
-                Filter::new()
-                    .kinds(kinds.clone())
-                    .authors(chunk.iter().filter_map(|a| PublicKey::parse(a).ok()))
-                    .custom_tags(SingleLetterTag::UPPERCASE_L, labels.clone())
-                    .since(Timestamp::from(since))
-                    .limit(LIMIT_PER_FILTER)
+            .filter_map(|chunk| {
+                let pks: Vec<PublicKey> = chunk
+                    .iter()
+                    .filter_map(|a| PublicKey::parse(a).ok())
+                    .collect();
+                if pks.is_empty() {
+                    return None;
+                }
+                Some(
+                    Filter::new()
+                        .kinds(kinds.clone())
+                        .authors(pks)
+                        .custom_tags(SingleLetterTag::UPPERCASE_L, labels.clone())
+                        .since(Timestamp::from(since))
+                        .limit(LIMIT_PER_FILTER),
+                )
             })
             .collect(),
-        // Only the account itself in the allowed set: nothing to fetch.
         Some(_) => Vec::new(),
     }
 }
@@ -107,8 +115,12 @@ pub async fn refresh_stories() {
 }
 
 async fn do_refresh() -> Result<(), String> {
+    let session_gen = super::session_generation();
     let since = now_secs().saturating_sub(wire::STORY_WINDOW_SECS);
     let authors = rail_authors().await;
+    if super::session_generation() != session_gen {
+        return Ok(());
+    }
     let filters = story_filters(&authors, since);
     if filters.is_empty() {
         return Ok(());
@@ -125,6 +137,10 @@ async fn do_refresh() -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    if super::session_generation() != session_gen {
+        log::debug!("Stories: discarding refresh result from previous session");
+        return Ok(());
+    }
     let now = now_secs();
     let posts: Vec<StoryPost> = events
         .iter()
@@ -143,4 +159,17 @@ async fn do_refresh() -> Result<(), String> {
     STORIES.with_mut(|groups| *groups = group_stories(posts));
     STORIES_LOADED.with_mut(|loaded| *loaded = true);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::Keys;
+
+    #[test]
+    fn story_filters_includes_single_author_for_zero_follow_accounts() {
+        let me = Keys::generate().public_key().to_hex();
+        let filters = story_filters(&Some(vec![me]), 1_700_000_000);
+        assert_eq!(filters.len(), 1);
+    }
 }

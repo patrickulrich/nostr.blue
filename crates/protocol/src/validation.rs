@@ -248,6 +248,42 @@ pub fn validate_public_outbound_url(raw: &str, allow_onion_http: bool) -> Result
     Ok(parsed)
 }
 
+/// Validate a remote media/feed download URL (podcast RSS feeds, chapters,
+/// transcripts, media enclosures) against SSRF and embedded credentials while
+/// permitting legitimate public clearnet `http://` podcast feeds & enclosures.
+///
+/// - Must parse cleanly as an absolute URL with no embedded userinfo.
+/// - Scheme must be `https` or `http` (`http://*.onion` requires `allow_onion_http`).
+/// - Host MUST satisfy [`is_public_host`] (blocks loopback, link-local/metadata,
+///   RFC 1918, CGNAT, IPv6 ULA/link-local/loopback, IPv4-mapped IPv6, `.local`,
+///   `.localhost`, `.internal`, `.lan`).
+pub fn validate_public_media_download_url(
+    raw: &str,
+    allow_onion_http: bool,
+) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in URL are not allowed".to_string());
+    }
+    let is_onion = parsed
+        .host_str()
+        .is_some_and(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase().ends_with(".onion"));
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_onion && !allow_onion_http => {
+            return Err("HTTP .onion URLs require an active Tor/SOCKS5 proxy".to_string());
+        }
+        "http" => {}
+        other => {
+            return Err(format!("Unsupported URL scheme '{other}': expected http or https"));
+        }
+    }
+    if !is_public_host(&parsed) {
+        return Err("Private or local addresses are not allowed".to_string());
+    }
+    Ok(parsed)
+}
+
 /// Validate a bare public hostname (such as the domain part of a NIP-05
 /// identifier or Lightning Address) before interpolating it into an HTTPS URL.
 ///
@@ -643,5 +679,17 @@ mod tests {
         assert!(validate_public_outbound_url("https://169.254.169.254/latest", false).is_err());
         assert!(validate_public_outbound_url("http://abcdef123456.onion/cb", false).is_err());
         assert!(validate_public_outbound_url("http://abcdef123456.onion/cb", true).is_ok());
+
+        // Public media/RSS download URLs permit clearnet http:// while still blocking SSRF.
+        assert!(validate_public_media_download_url("https://feeds.example.com/rss.xml", false).is_ok());
+        assert!(validate_public_media_download_url("http://dts.podtrac.com/ep.mp3", false).is_ok());
+        assert!(validate_public_media_download_url("http://127.0.0.1/ep.mp3", false).is_err());
+        assert!(validate_public_media_download_url("http://169.254.169.254/latest", false).is_err());
+        assert!(validate_public_media_download_url("http://10.0.0.1/feed.xml", false).is_err());
+        assert!(validate_public_media_download_url("http://[::ffff:127.0.0.1]/a", false).is_err());
+        assert!(validate_public_media_download_url("https://user:pass@feeds.example.com/a", false).is_err());
+        assert!(validate_public_media_download_url("file:///etc/passwd", false).is_err());
+        assert!(validate_public_media_download_url("http://abcdef123456.onion/rss", false).is_err());
+        assert!(validate_public_media_download_url("http://abcdef123456.onion/rss", true).is_ok());
     }
 }

@@ -39,9 +39,12 @@ pub struct Nip11RowInfo {
     /// `"query negate"`, `"query exact-phrase-match"`), parsed from the raw
     /// NIP-11 JSON `"nip50"` array.
     pub nip50_extensions: Vec<String>,
-    /// Relay's NIP-11 public key (lowercase hex), used e.g. to verify NIP-29
-    /// relay-signed group metadata/admin/member/role events (`39000`–`39003`).
+    /// Relay operator's NIP-11 public key (`"pubkey"`, lowercase hex).
     pub pubkey: Option<String>,
+    /// Relay's own NIP-11 signing public key (`"self"`, lowercase hex), used to
+    /// verify NIP-29 relay-authored group metadata/admin/member/role events
+    /// (`39000`–`39003`) before falling back to `pubkey`.
+    pub self_pubkey: Option<String>,
     /// Unix timestamp (seconds) when this document was fetched.
     pub fetched_at: u64,
 }
@@ -69,8 +72,15 @@ impl Nip11RowInfo {
             supported_nips: doc.supported_nips.clone(),
             nip50_extensions: Vec::new(),
             pubkey: doc.pubkey.as_ref().map(|pk| pk.to_hex()),
+            self_pubkey: doc.self_pubkey.as_ref().map(|pk| pk.to_hex()),
             fetched_at: now_secs_safe(),
         }
+    }
+
+    /// Relay signing pubkey for NIP-29 verification: prefers NIP-11 `"self"`,
+    /// falling back to `"pubkey"` for older relays.
+    pub fn signing_pubkey_hex(&self) -> Option<&str> {
+        self.self_pubkey.as_deref().or(self.pubkey.as_deref())
     }
 }
 
@@ -208,6 +218,11 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         .and_then(|v| v.as_str())
         .and_then(|s| nostr::key::PublicKey::parse(s).ok())
         .map(|pk| pk.to_hex());
+    let self_pubkey = obj
+        .get("self")
+        .and_then(|v| v.as_str())
+        .and_then(|s| nostr::key::PublicKey::parse(s).ok())
+        .map(|pk| pk.to_hex());
     let name = obj
         .get("name")
         .and_then(|v| v.as_str())
@@ -257,6 +272,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         name,
         icon,
         pubkey,
+        self_pubkey,
         paid,
         auth_required,
         max_subscriptions,
@@ -364,9 +380,52 @@ pub fn cached_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
         .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok())
 }
 
+/// Return the cached NIP-11 signing pubkey (`self` falling back to `pubkey`) for
+/// `relay_url`, used to verify NIP-29 relay-signed events (`39000`–`39003`).
+pub fn cached_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    let normalized = normalize_known_relay_url(relay_url);
+    let cache = NIP11_INFO.peek();
+    cache
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.signing_pubkey_hex())
+        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok())
+}
+
+/// Resolve `relay_url`'s NIP-11 signing pubkey (`self` falling back to `pubkey`),
+/// fetching and caching the NIP-11 document once on cache miss. Returns `None`
+/// if neither field is advertised or NIP-11 is unreachable (e.g. missing CORS
+/// headers on web).
+pub async fn fetch_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    let normalized = normalize_known_relay_url(relay_url);
+    if let Some(pk) = cached_relay_signing_pubkey(&normalized) {
+        return Some(pk);
+    }
+    let already_known_or_failed = {
+        let cache = NIP11_INFO.peek();
+        let now = now_secs_safe();
+        cache.docs.contains_key(&normalized)
+            || cache.failed.get(&normalized).is_some_and(|f| {
+                f.last_failed_at > 0 && now.saturating_sub(f.last_failed_at) < NEGATIVE_TTL_SECS
+            })
+    };
+    if already_known_or_failed {
+        return None;
+    }
+    let outcome = fetch_one(&normalized).await;
+    let pk = outcome
+        .as_ref()
+        .ok()
+        .and_then(|info| info.signing_pubkey_hex())
+        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
+    record_outcome(normalized, outcome);
+    pk
+}
+
 /// Resolve `relay_url`'s NIP-11 `pubkey`, fetching and caching the NIP-11
 /// document once on cache miss. Returns `None` if the relay does not advertise
 /// a pubkey or NIP-11 is unreachable (e.g. missing CORS headers on web).
+#[allow(dead_code)]
 pub async fn fetch_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
     let normalized = normalize_known_relay_url(relay_url);
     if let Some(pk) = cached_relay_pubkey(&normalized) {
@@ -582,5 +641,32 @@ mod tests {
         assert!(supports_wot_observer("wss://search.brainstorm.world"));
         assert!(supports_wot_observer("wss://search.brainstorm.world/"));
         assert!(!supports_wot_observer("wss://relay.ditto.pub"));
+    }
+
+    #[test]
+    fn row_info_prefers_nip11_self_over_pubkey_for_signing_verification() {
+        let operator = "11".repeat(32);
+        let relay_self = "22".repeat(32);
+        // Typed NIP-11 path with both `pubkey` and `self`.
+        let body = format!(
+            r#"{{ "name": "NIP-29 Relay", "pubkey": "{operator}", "self": "{relay_self}" }}"#
+        );
+        let info = parse_row_info(&body).expect("typed parse");
+        assert_eq!(info.pubkey.as_deref(), Some(operator.as_str()));
+        assert_eq!(info.self_pubkey.as_deref(), Some(relay_self.as_str()));
+        assert_eq!(info.signing_pubkey_hex(), Some(relay_self.as_str()));
+
+        // Tolerant fallback path (malformed icon forces JSON fallback).
+        let fallback_body = format!(
+            r#"{{ "name": "NIP-29 Relay", "icon": "bad", "pubkey": "{operator}", "self": "{relay_self}" }}"#
+        );
+        let fallback_info = parse_row_info(&fallback_body).expect("fallback parse");
+        assert_eq!(fallback_info.signing_pubkey_hex(), Some(relay_self.as_str()));
+
+        // Falls back to `pubkey` when `self` is absent.
+        let legacy_body = format!(r#"{{ "name": "Legacy Relay", "pubkey": "{operator}" }}"#);
+        let legacy_info = parse_row_info(&legacy_body).expect("legacy parse");
+        assert_eq!(legacy_info.self_pubkey, None);
+        assert_eq!(legacy_info.signing_pubkey_hex(), Some(operator.as_str()));
     }
 }

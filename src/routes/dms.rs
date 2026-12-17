@@ -97,6 +97,7 @@ pub fn DMs() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut loading = use_signal(|| false);
     let mut refreshing = use_signal(|| false);
+    let mut loading_older = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut selected_conversation = use_signal(|| None::<String>);
     let mut selected_mls_group = use_signal(|| None::<String>);
@@ -176,7 +177,7 @@ pub fn DMs() -> Element {
             loading.set(true);
             error.set(None);
             spawn(async move {
-                match dms::init_dms().await {
+                match dms::ensure_dms_synced().await {
                     Ok(_) => {
                         log::info!("DMs loaded successfully");
                         run_decrypt_if_idle(decrypting, previews).await;
@@ -446,6 +447,38 @@ pub fn DMs() -> Element {
                                                                         new_dm_mode.set(false);
                                                                     },
                                                                 }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if *dms::DM_HAS_MORE_HISTORY.read() {
+                                                    div { class: "p-3 border-t border-border",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "w-full py-2 px-3 rounded-lg bg-muted hover:bg-accent text-xs font-medium text-foreground transition disabled:opacity-50",
+                                                            disabled: *loading_older.read(),
+                                                            onclick: move |_| {
+                                                                if *loading_older.peek() {
+                                                                    return;
+                                                                }
+                                                                loading_older.set(true);
+                                                                spawn(async move {
+                                                                    match dms::load_older_dms().await {
+                                                                        Ok(added) if added > 0 => {
+                                                                            run_decrypt_if_idle(decrypting, previews).await;
+                                                                        }
+                                                                        Ok(_) => {}
+                                                                        Err(e) => {
+                                                                            log::warn!("Failed to load older DMs: {e}");
+                                                                        }
+                                                                    }
+                                                                    loading_older.set(false);
+                                                                });
+                                                            },
+                                                            if *loading_older.read() {
+                                                                "Loading older messages..."
+                                                            } else {
+                                                                "Load older messages"
                                                             }
                                                         }
                                                     }
@@ -1327,14 +1360,24 @@ fn DmDeliveryModal(record: dms::DmDeliveryRecord, on_close: EventHandler<()>) ->
             div { class: "p-4 space-y-3",
                 p { class: "text-xs text-muted-foreground",
                     match &record.status {
-                        dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps…".to_string(),
+                        dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps to inbox relays…".to_string(),
                         dms::DmDeliveryStatus::Sent { relay_count } => {
-                            format!("Status: Queued for delivery across {relay_count} inbox relay(s)")
+                            format!("Status: Confirmed by {relay_count} inbox relay(s)")
                         }
                         dms::DmDeliveryStatus::Partial { ok, total } => {
-                            format!("Status: Partial delivery ({ok}/{total} gift wraps queued)")
+                            format!("Status: Partial delivery ({ok}/{total} recipient wraps confirmed)")
                         }
                         dms::DmDeliveryStatus::Failed(err) => format!("Status: Failed — {err}"),
+                    }
+                }
+                if !record.accepted_relays.is_empty() {
+                    div { class: "space-y-1",
+                        p { class: "text-xs font-medium", "Confirmed Relays (OK)" }
+                        ul { class: "text-xs text-green-600 dark:text-green-400 space-y-0.5 max-h-32 overflow-y-auto",
+                            for r in record.accepted_relays.iter() {
+                                li { key: "{r}", class: "truncate", "✓ {r}" }
+                            }
+                        }
                     }
                 }
                 div { class: "space-y-1",
@@ -1617,7 +1660,7 @@ fn MessageBubble(
                                 button {
                                     r#type: "button",
                                     class: "text-xs text-blue-500 hover:underline",
-                                    title: "Queued to {relay_count} inbox relay(s) — click for details",
+                                    title: "Delivered to {relay_count} inbox relay(s) — click for details",
                                     onclick: move |_| {
                                         if let Some(h) = on_inspect_delivery {
                                             h.call(());

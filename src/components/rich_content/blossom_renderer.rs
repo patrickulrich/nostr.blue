@@ -213,9 +213,15 @@ async fn deep_resolve(uri: &BlossomUri, sha_hex: &str) -> DeepOutcome {
                     if let Some(proof) =
                         blossom_payment::wait_for_proof(&origin_of(url).unwrap_or_default(), sha_hex)
                             .await
-                        && let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await {
-                            return DeepOutcome::Resolved(data_url(&data, &uri.extension));
+                    {
+                        match fetch_with_proof(url, sha_hex, &proof).await {
+                            Ok(data) => return DeepOutcome::Resolved(data_url(&data, &uri.extension)),
+                            Err(e) => {
+                                log::warn!("Paid blossom fetch failed ({e}); attempting Cashu reclaim");
+                                blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                            }
                         }
+                    }
                     return DeepOutcome::Failed(
                         "payment did not complete — try another mirror".to_string(),
                     );
@@ -317,6 +323,14 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
             ProbeOutcome::Available { size_matches: false }
             | ProbeOutcome::NotFound => {}
             ProbeOutcome::PaymentRequired { requests, reason } => {
+                // Pre-check DATA_URL_MEDIA_CAP before prompting for payment so
+                // the user is never charged for media that exceeds the inline cap.
+                if uri.size.is_some_and(|s| s > DATA_URL_MEDIA_CAP) {
+                    return MediaOutcome::Failed(
+                        "paid media exceeds inline playback size limit; download directly instead"
+                            .to_string(),
+                    );
+                }
                 let server = origin_of(url).unwrap_or_else(|| url.clone());
                 let prompt = blossom_payment::PaymentPrompt {
                     server: server.clone(),
@@ -325,11 +339,23 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
                     reason,
                 };
                 if prompt_for_payment(prompt) {
-                    if let Some(proof) = blossom_payment::wait_for_proof(&server, sha_hex).await
-                        && let Ok(data) = fetch_with_proof(url, sha_hex, &proof).await
-                            && data.len() as u64 <= DATA_URL_MEDIA_CAP {
+                    if let Some(proof) = blossom_payment::wait_for_proof(&server, sha_hex).await {
+                        match fetch_with_proof(url, sha_hex, &proof).await {
+                            Ok(data) if data.len() as u64 <= DATA_URL_MEDIA_CAP => {
                                 return MediaOutcome::Ready(data_url(&data, &uri.extension));
                             }
+                            Ok(_) => {
+                                blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                                return MediaOutcome::Failed(
+                                    "paid media exceeds inline playback size limit".to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("Paid blossom media fetch failed ({e}); attempting Cashu reclaim");
+                                blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                            }
+                        }
+                    }
                     return MediaOutcome::Paywall;
                 }
             }
@@ -409,7 +435,13 @@ async fn resolve_and_download(uri: &BlossomUri) -> Result<(), String> {
             };
             if prompt_for_payment(prompt) {
                 if let Some(proof) = blossom_payment::wait_for_proof(&server, &sha_hex).await {
-                    let data = fetch_with_proof(url, sha_hex.as_str(), &proof).await?;
+                    let data = match fetch_with_proof(url, sha_hex.as_str(), &proof).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                            return Err(e);
+                        }
+                    };
                     return save_blob(&data, uri).await;
                 }
                 return Err("payment did not complete".to_string());

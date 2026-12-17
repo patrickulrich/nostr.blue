@@ -112,6 +112,7 @@ pub fn get_video_title(event: &Event) -> Option<String> {
 #[component]
 pub fn VideoCard(event: Event) -> Element {
     let videos = parse_video_imeta_tags(&event);
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let title = get_video_title(&event);
     let description = &event.content;
     let author_pubkey = event.pubkey.to_string();
@@ -139,7 +140,10 @@ pub fn VideoCard(event: Event) -> Element {
         };
     }
     let first_video = &videos[0];
+    let allowed_zap_recipients_for_counts =
+        crate::services::aggregation::allowed_zap_recipients(&event);
     use_effect(use_reactive(&event_id_counts, move |event_id_for_counts| {
+        let allowed_recipients = allowed_zap_recipients_for_counts.clone();
         spawn(async move {
             let client = match get_client() {
                 Some(c) => c,
@@ -192,7 +196,8 @@ pub fn VideoCard(event: Event) -> Element {
                 // its zap request, signed by the recipient's LNURL provider
                 // — see `utils::nips::nip57_verify`). Resolve the recipients'
                 // provider keys first so they verify in this pass.
-                crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
+                crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                    .await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -201,9 +206,10 @@ pub fn VideoCard(event: Event) -> Element {
                 let total_sats: u64 = zaps
                     .iter()
                     .filter_map(|zap_event| {
-                        crate::services::aggregation::verified_zap(
+                        crate::services::aggregation::verified_zap_for_recipients(
                             zap_event,
                             Some(&event_id_parsed),
+                            &allowed_recipients,
                         )
                     })
                     .map(|zap| {
@@ -291,6 +297,9 @@ pub fn VideoCard(event: Event) -> Element {
         .clone()
         .or_else(|| captured_poster.read().clone());
     let show_play_overlay = !has_thumbnail && captured_poster.read().is_none();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div { class: "border-b border-border hover:bg-accent/5 transition",
             div { class: "p-4 flex items-center gap-3",

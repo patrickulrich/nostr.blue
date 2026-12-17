@@ -15,6 +15,8 @@ use nostr::types::time::Timestamp;
 /// Wiki page card for feed display
 #[component]
 pub fn WikiCard(page: CachedWikiPage) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(page.event.clone());
     let nav = use_navigator();
     let author_hex = page.event.pubkey.to_hex();
     let author_profile = profiles::get_profile(&author_hex);
@@ -35,6 +37,9 @@ pub fn WikiCard(page: CachedWikiPage) -> Element {
     let author_hex_menu = author_hex.clone();
     let naddr = page.article.naddr.clone();
     let event_id = page.event.id.to_hex();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     rsx! {
         div {
             class: "relative bg-card border border-border rounded-lg p-4 hover:border-primary/50 transition-colors cursor-pointer",
@@ -95,7 +100,12 @@ pub fn WikiCard(page: CachedWikiPage) -> Element {
 /// Compact wiki card for lists
 #[component]
 pub fn WikiCardCompact(page: CachedWikiPage) -> Element {
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(page.event.clone());
     let nav = use_navigator();
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let identifier = page.article.identifier.clone();
     let author_npub = page.event.pubkey.to_bech32().unwrap_or_else(|_| page.article.pubkey.clone());
     let card_click = move |_| {

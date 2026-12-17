@@ -254,11 +254,13 @@ pub fn ArticleViewer(naddr: String) -> Element {
     }));
 
     {
-        let comment_filter = article.read().as_ref().map(|event| {
+        let article_id = article.read().as_ref().map(|e| e.id);
+        let comment_since = crate::hooks::use_pinned_since(article_id);
+        let comment_filter = article_id.map(|id| {
             Filter::new()
                 .kind(Kind::Comment)
-                .event(event.id)
-                .since(Timestamp::now())
+                .event(id)
+                .since(comment_since)
                 .limit(0)
         });
         use_relay_subscription(comment_filter, move |event: &nostr::event::Event| {

@@ -356,11 +356,8 @@ pub fn clear_relay_state() {
 /// IndexedDB delete is logged, not propagated — logout must not be
 /// blocked by it.
 pub async fn clear_local_credentials() {
-    #[cfg(feature = "native")]
-    {
-        if let Err(e) = crate::platform::secure_storage::delete_secret(STORAGE_KEY) {
-            log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
-        }
+    if let Err(e) = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY).await {
+        log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
     }
     if let Err(e) = storage::delete(STORAGE_KEY) {
         log::warn!("clear_local_credentials: failed to delete local cache: {e}");
@@ -576,13 +573,6 @@ mod web_db {
         Ok(migrate_legacy_state(stored.unwrap_or_default()))
     }
 
-    pub(super) async fn save_state(state: &AiProviderState) -> Result<(), String> {
-        ai_web_db::open("AI provider")
-            .await?
-            .put_json(ai_web_db::STORE_SETTINGS, STATE_KEY, state)
-            .await
-    }
-
     pub(super) async fn clear_state() -> Result<(), String> {
         ai_web_db::open("AI provider")
             .await?
@@ -591,34 +581,27 @@ mod web_db {
     }
 }
 
-/// Read the synchronously cached AI provider state from platform-appropriate
-/// storage (`secure_storage` on native, with one-time migration off plaintext
-/// `settings.json`; `platform::storage` on web).
+/// Read the synchronously cached AI provider state from encrypted
+/// `secure_storage` (OS keyring on desktop, Android Keystore on mobile,
+/// WebCrypto IndexedDB vault on Web WASM), with one-time migration off legacy
+/// plaintext `platform::storage`.
 pub(crate) fn load_cached_provider_state() -> Option<AiProviderState> {
-    #[cfg(feature = "native")]
+    if let Some(json) = crate::platform::secure_storage::get_secret(STORAGE_KEY)
+        && let Ok(parsed) = serde_json::from_str::<AiProviderState>(&json)
     {
-        if let Some(json) = crate::platform::secure_storage::get_secret(STORAGE_KEY)
-            && let Ok(parsed) = serde_json::from_str::<AiProviderState>(&json)
+        return Some(migrate_legacy_state(parsed));
+    }
+    if let Ok(legacy) = storage::get::<AiProviderState>(STORAGE_KEY) {
+        let migrated = migrate_legacy_state(legacy);
+        if let Ok(json) = serde_json::to_string(&migrated)
+            && crate::platform::secure_storage::set_secret(STORAGE_KEY, &json).is_ok()
+            && crate::platform::secure_storage::is_distinct_from_plain_storage()
         {
-            return Some(migrate_legacy_state(parsed));
+            let _ = storage::delete(STORAGE_KEY);
         }
-        if let Ok(legacy) = storage::get::<AiProviderState>(STORAGE_KEY) {
-            let migrated = migrate_legacy_state(legacy);
-            if let Ok(json) = serde_json::to_string(&migrated)
-                && crate::platform::secure_storage::set_secret(STORAGE_KEY, &json).is_ok()
-            {
-                let _ = storage::delete(STORAGE_KEY);
-            }
-            return Some(migrated);
-        }
-        None
+        return Some(migrated);
     }
-    #[cfg(not(feature = "native"))]
-    {
-        storage::get::<AiProviderState>(STORAGE_KEY)
-            .ok()
-            .map(migrate_legacy_state)
-    }
+    None
 }
 
 pub async fn load_provider_state() -> Result<AiProviderState, String> {
@@ -628,7 +611,18 @@ pub async fn load_provider_state() -> Result<AiProviderState, String> {
             if let Some(cached_state) = load_cached_provider_state() {
                 cached_state
             } else {
-                web_db::load_state().await?
+                // One-time migration from legacy unencrypted `ai_web_db` into
+                // the encrypted WebCrypto vault, purging the plaintext copy.
+                let legacy = web_db::load_state().await?;
+                if has_credentials(&legacy)
+                    && let Ok(json) = serde_json::to_string(&legacy)
+                    && crate::platform::secure_storage::set_secret_async(STORAGE_KEY, &json)
+                        .await
+                        .is_ok()
+                {
+                    let _ = web_db::clear_state().await;
+                }
+                legacy
             }
         }
 
@@ -652,30 +646,28 @@ pub async fn load_provider_state() -> Result<AiProviderState, String> {
 }
 
 pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> {
+    let json = serde_json::to_string(state)
+        .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
+    crate::platform::secure_storage::set_secret_async(STORAGE_KEY, &json).await?;
+    if crate::platform::secure_storage::is_distinct_from_plain_storage() {
+        let _ = storage::delete(STORAGE_KEY);
+    }
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        return web_db::save_state(state).await;
+        // Purge any legacy plaintext IndexedDB copy now that encrypted storage holds it.
+        let _ = web_db::clear_state().await;
     }
-
-    #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
-    {
-        cache_provider_state(state)
-    }
+    Ok(())
 }
 
 pub fn cache_provider_state(state: &AiProviderState) -> Result<(), String> {
-    #[cfg(feature = "native")]
-    {
-        let json = serde_json::to_string(state)
-            .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
-        crate::platform::secure_storage::set_secret(STORAGE_KEY, &json)?;
+    let json = serde_json::to_string(state)
+        .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
+    crate::platform::secure_storage::set_secret(STORAGE_KEY, &json)?;
+    if crate::platform::secure_storage::is_distinct_from_plain_storage() {
         let _ = storage::delete(STORAGE_KEY);
-        Ok(())
     }
-    #[cfg(not(feature = "native"))]
-    {
-        storage::set(STORAGE_KEY, state)
-    }
+    Ok(())
 }
 
 #[cfg(test)]

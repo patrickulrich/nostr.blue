@@ -625,23 +625,44 @@ pub(crate) fn update_token_event_id(pending_id: &str, real_event_id: &str) {
     }
     rebuild_proof_event_map();
 }
+/// Whether `event_id` is a published NIP-60 Nostr event ID (valid 64-char hex),
+/// as opposed to an empty string (`""`) or local placeholder (`pending_*`, `local-*`).
+pub(crate) fn is_published_nip60_event_id(id: &str) -> bool {
+    EventId::from_hex(id).is_ok()
+}
+
+/// Remove `new_token`'s proof secrets from any existing unpublished token
+/// entries (`!is_published_nip60_event_id`) for `normalized_mint`, drop emptied
+/// placeholder entries, and append `new_token` without double-counting balances.
+fn dedup_and_insert_published_orphan_token(
+    tokens: &mut Vec<TokenData>,
+    normalized_mint: &str,
+    new_token: TokenData,
+) {
+    let new_secrets: std::collections::HashSet<&str> = new_token
+        .proofs
+        .iter()
+        .map(|p| p.secret.as_str())
+        .collect();
+    for existing in tokens.iter_mut() {
+        if super::utils::mint_matches(&existing.mint, normalized_mint)
+            && !is_published_nip60_event_id(&existing.event_id)
+        {
+            existing
+                .proofs
+                .retain(|p| !new_secrets.contains(p.secret.as_str()));
+        }
+    }
+    tokens.retain(|t| !t.proofs.is_empty());
+    tokens.push(new_token);
+}
+
 /// Publish a token event for orphaned proofs discovered in CDK
 ///
-/// This follows the same pattern as publish_send_events but without deletion events.
-/// Used by `sync_orphaned_cdk_proofs_to_nostr()` to publish proofs that exist in CDK
-/// but are not in WALLET_TOKENS (e.g., from crashed send/melt operations).
-///
-/// CRASH SAFETY (CDK Saga Pattern): Persists state BEFORE external operations.
-/// 1. Generate pending_id BEFORE any network operation
-/// 2. Insert TokenData into WALLET_TOKENS first
-/// 3. Attempt publish
-/// 4. On success: update pending_id to real event_id
-/// 5. On failure: proofs remain accessible via pending_id for retry
-///
-/// # Arguments
-/// * `mint_url` - The mint URL for these proofs
-/// * `proofs` - The proof data to publish
-/// * `unit` - The unit for these proofs (CDK pattern: unit passed explicitly, not deduced from proofs)
+/// Signs the NIP-60 kind-`7375` event up front so its real 64-hex Nostr
+/// `event.id` is stored immediately, strips matching secrets from any existing
+/// unpublished (`""` / `pending_*`) placeholder entries for that mint to prevent
+/// double-counted balances, and queues delivery via the persistent publish queue.
 pub async fn publish_orphaned_proofs_event(
     mint_url: &str,
     proofs: &[ProofData],
@@ -651,24 +672,97 @@ pub async fn publish_orphaned_proofs_event(
         return Err("No proofs to publish".to_string());
     }
     let event = sign_token_event(mint_url, unit, proofs, vec![]).await?;
-    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+    let event_id = event.id.to_hex();
     let normalized_mint = normalize_mint_url(mint_url);
     let token_data = TokenData {
-        event_id: pending_id.clone(),
+        event_id: event_id.clone(),
         mint: normalized_mint.clone(),
         unit: unit.to_string(),
         proofs: proofs.to_vec(),
-        created_at: chrono::Utc::now().timestamp() as u64,
+        created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = super::signals::atomic_token_update(|tokens| {
-        tokens.push(token_data);
+        dedup_and_insert_published_orphan_token(tokens, &normalized_mint, token_data);
         Ok(())
     }) {
         log::warn!("Failed to pre-persist orphaned proofs token: {}", e);
     } else {
-        super::proofs::register_proofs_in_event_map(&pending_id, proofs);
+        super::proofs::register_proofs_in_event_map(&event_id, proofs);
+        super::signals::update_wallet_balances();
     }
-    enqueue_signed_cashu_event(event, Some(pending_id.clone()), Some(mint_url.to_string())).await;
-    log::info!("Queued orphaned proofs token event: {}", pending_id);
-    Ok(pending_id)
+    enqueue_signed_cashu_event(event, Some(event_id.clone()), Some(mint_url.to_string())).await;
+    log::info!("Queued orphaned proofs token event: {}", event_id);
+    Ok(event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proof(secret: &str, amount: u64) -> ProofData {
+        ProofData {
+            id: "00ad268c4d1f5826".to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: "02".to_string(),
+            witness: None,
+            dleq: None,
+            state: super::super::types::ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+            p2pk_e: None,
+        }
+    }
+
+    #[test]
+    fn published_nip60_event_id_distinguishes_real_hex_from_placeholders() {
+        let real_id = "aa".repeat(32);
+        assert!(is_published_nip60_event_id(&real_id));
+        assert!(!is_published_nip60_event_id(""));
+        assert!(!is_published_nip60_event_id("pending_1234"));
+        assert!(!is_published_nip60_event_id("local-1700000000"));
+        assert!(!is_published_nip60_event_id("not-hex"));
+    }
+
+    #[test]
+    fn dedup_orphan_token_strips_unpublished_placeholders_without_double_counting() {
+        let mint = "https://mint.example";
+        let real_id = "bb".repeat(32);
+        let mut tokens = vec![
+            TokenData {
+                event_id: String::new(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10), sample_proof("s2", 20)],
+                created_at: 1,
+            },
+            TokenData {
+                event_id: "pending_old".to_string(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10)],
+                created_at: 2,
+            },
+        ];
+        dedup_and_insert_published_orphan_token(
+            &mut tokens,
+            mint,
+            TokenData {
+                event_id: real_id.clone(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10)],
+                created_at: 3,
+            },
+        );
+        // `pending_old` was emptied and dropped; `""` keeps only `s2`; real_id holds `s1`.
+        assert_eq!(tokens.len(), 2);
+        let total: u64 = tokens
+            .iter()
+            .flat_map(|t| t.proofs.iter())
+            .map(|p| p.amount)
+            .sum();
+        assert_eq!(total, 30, "balance must not double-count s1");
+        assert!(tokens.iter().any(|t| t.event_id == real_id && t.proofs.len() == 1));
+    }
 }

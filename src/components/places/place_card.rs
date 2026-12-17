@@ -11,6 +11,15 @@ pub struct PlaceCardProps {
 #[component]
 pub fn PlaceCard(props: PlaceCardProps) -> Element {
     let p = &props.place;
+    let visibility = crate::stores::social::content_policy::use_metadata_visibility(
+        p.id.clone(),
+        p.pubkey.clone(),
+        p.created_at,
+        format!("{} {}", p.name, p.description.as_deref().unwrap_or("")),
+    );
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let dist = places::haversine_km(
         props.user_lat,
         props.user_lon,
@@ -21,8 +30,7 @@ pub fn PlaceCard(props: PlaceCardProps) -> Element {
 
     let amenity_label = p.amenity.as_deref().map(places::amenity_display_name);
 
-    let is_open = p.opening_hours.as_deref().and_then(places::is_place_open);
-
+    let is_open=places::open_now(p);
     let naddr = places::place_naddr(&p.pubkey, &p.d_tag);
 
     rsx! {

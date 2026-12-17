@@ -26,6 +26,10 @@ use std::time::Duration;
 use instant::Instant;
 
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_SEND_WAIT: Duration = Duration::from_secs(6);
+const NOTE_FETCH_CHUNK_SIZE: usize = 100;
+const FAILED_ID_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_FAILED_IDS: usize = 2_048;
 
 #[derive(Hash, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnknownId {
@@ -51,6 +55,9 @@ struct Core {
     event_queue: Vec<Event>,
     first_updated: Option<Instant>,
     last_updated: Option<Instant>,
+    /// Recently unfindable note IDs suppressed until `FAILED_ID_TTL` elapses
+    /// so deleted/orphan `e` tags are not re-fetched on every tick.
+    failed_note_ids: HashMap<[u8; 32], Instant>,
 }
 
 /// The process-wide core that `UNKNOWN_IDS` — and therefore every `Default`
@@ -106,7 +113,41 @@ impl UnknownIds {
         match (core.first_updated, core.last_updated) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(_), Some(last)) => Instant::now().duration_since(last) >= MIN_SEND_INTERVAL,
+            (Some(first), Some(last)) => {
+                let now = Instant::now();
+                now.duration_since(last) >= MIN_SEND_INTERVAL
+                    || now.duration_since(first) >= MAX_SEND_WAIT
+            }
+        }
+    }
+
+    fn is_failed_note_id(&self, note_id: &[u8; 32], now: Instant) -> bool {
+        let mut core = self.lock();
+        match core.failed_note_ids.get(note_id).copied() {
+            Some(recorded_at) if now.duration_since(recorded_at) < FAILED_ID_TTL => true,
+            Some(_) => {
+                core.failed_note_ids.remove(note_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_failed_note_ids(&self, ids: impl IntoIterator<Item = [u8; 32]>, now: Instant) {
+        let mut core = self.lock();
+        core.failed_note_ids
+            .retain(|_, recorded_at| now.duration_since(*recorded_at) < FAILED_ID_TTL);
+        for id in ids {
+            if !core.failed_note_ids.contains_key(&id) && core.failed_note_ids.len() >= MAX_FAILED_IDS
+                && let Some(oldest) = core
+                    .failed_note_ids
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| *k)
+            {
+                core.failed_note_ids.remove(&oldest);
+            }
+            core.failed_note_ids.insert(id, now);
         }
     }
 
@@ -204,6 +245,11 @@ impl UnknownIds {
         F: FnMut(UnknownId) -> Fut,
         Fut: Future<Output = bool>,
     {
+        if let UnknownId::NoteId(note_bytes) = id
+            && self.is_failed_note_id(&note_bytes, Instant::now())
+        {
+            return;
+        }
         // No lock is held across the lookup; each distinct id is resolved once.
         let known = match checked.entry(id) {
             Entry::Occupied(seen) => *seen.get(),
@@ -294,7 +340,7 @@ impl UnknownIds {
                     }
                     let relay_urls: Vec<String> = by_relay.keys().take(6).cloned().collect();
                     if !relay_urls.is_empty() {
-                        let ephemeral = crate::stores::relay::coverage::connect_ephemeral_relays(
+                        let ephemeral = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
                             &client,
                             &relay_urls,
                         )
@@ -316,10 +362,11 @@ impl UnknownIds {
                             if let (Ok(parsed), Some(ids)) =
                                 (nostr::types::url::RelayUrl::parse(url_str), by_relay.get(url_str))
                             {
-                                targets.push((
-                                    parsed,
-                                    vec![nostr::filter::Filter::new().ids(ids.clone())],
-                                ));
+                                let filters: Vec<nostr::filter::Filter> = ids
+                                    .chunks(NOTE_FETCH_CHUNK_SIZE)
+                                    .map(|chunk| nostr::filter::Filter::new().ids(chunk.to_vec()))
+                                    .collect();
+                                targets.push((parsed, filters));
                             }
                         }
                         if !targets.is_empty()
@@ -334,11 +381,7 @@ impl UnknownIds {
                                     fetched_ids.insert(ev.id.to_bytes());
                                 }
                             }
-                        crate::stores::relay::coverage::cleanup_ephemeral_relays(
-                            &client,
-                            &ephemeral.newly_added,
-                        )
-                        .await;
+                        drop(ephemeral);
                     }
                 }
 
@@ -350,17 +393,36 @@ impl UnknownIds {
                 .map(nostr::event::EventId::from_byte_array)
                 .collect();
             if !remaining.is_empty() {
-                let filter = nostr::filter::Filter::new().ids(remaining);
-                if let Err(e) = crate::stores::nostr_client::fetch(
-                    filter,
-                    crate::stores::nostr_client::FetchProfile::Fast,
-                )
-                .await
-                {
-                    log::debug!(
-                        "unknown-ids: backfill fetch for missing notes failed: {}",
-                        e
-                    );
+                let mut missing_after_ok: Vec<[u8; 32]> = Vec::new();
+                for chunk in remaining.chunks(NOTE_FETCH_CHUNK_SIZE) {
+                    let filter = nostr::filter::Filter::new().ids(chunk.to_vec());
+                    match crate::stores::nostr_client::fetch(
+                        filter,
+                        crate::stores::nostr_client::FetchProfile::Fast,
+                    )
+                    .await
+                    {
+                        Ok(events) => {
+                            for ev in events {
+                                fetched_ids.insert(ev.id.to_bytes());
+                            }
+                            for id in chunk {
+                                let raw = id.to_bytes();
+                                if !fetched_ids.contains(&raw) {
+                                    missing_after_ok.push(raw);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!(
+                                "unknown-ids: backfill fetch for missing notes failed: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+                if !missing_after_ok.is_empty() {
+                    self.record_failed_note_ids(missing_after_ok, Instant::now());
                 }
             }
         }
@@ -535,5 +597,53 @@ mod tests {
         std::mem::swap(&mut slot, &mut taken);
         assert!(slot.is_empty());
         assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn ready_to_send_respects_max_send_wait_under_continuous_arrivals() {
+        let ids = UnknownIds::isolated();
+        ids.queue_event(note(bytes(1), &[], &[], 1));
+        futures::executor::block_on(ids.drain_queue(|_| std::future::ready(false)));
+        assert!(!ids.ready_to_send());
+
+        // Simulate continuous arrivals resetting `last_updated` to now while
+        // `first_updated` has already exceeded `MAX_SEND_WAIT`.
+        {
+            let mut core = ids.lock();
+            let now = Instant::now();
+            core.first_updated = Some(now - MAX_SEND_WAIT - Duration::from_secs(1));
+            core.last_updated = Some(now);
+        }
+        assert!(
+            ids.ready_to_send(),
+            "MAX_SEND_WAIT ceiling must prevent starvation when arrivals keep resetting last_updated"
+        );
+    }
+
+    #[test]
+    fn failed_note_ids_are_suppressed_within_ttl() {
+        let ids = UnknownIds::isolated();
+        let dead = bytes(42);
+        let live = bytes(43);
+        let now = Instant::now();
+        ids.record_failed_note_ids([dead], now);
+
+        ids.queue_event(note(bytes(1), &[dead, live], &[], 1));
+        futures::executor::block_on(ids.drain_queue(|_| std::future::ready(false)));
+
+        let pending = ids.take_pending().expect("pending batch");
+        assert!(
+            !pending.note_ids.contains(&dead),
+            "recently failed note ID must stay suppressed during TTL"
+        );
+        assert!(pending.note_ids.contains(&live));
+
+        // After TTL expiry, the note ID becomes eligible again.
+        {
+            let mut core = ids.lock();
+            core.failed_note_ids
+                .insert(dead, now - FAILED_ID_TTL - Duration::from_secs(1));
+        }
+        assert!(!ids.is_failed_note_id(&dead, now));
     }
 }

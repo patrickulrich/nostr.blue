@@ -464,7 +464,7 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
 ///
 /// SAFETY: Deduplicates by Y value before adding to prevent phantom balance
 /// from proofs that may already exist in WALLET_TOKENS.
-pub(super) async fn recover_melt_change_deduplicated(
+pub(crate) async fn recover_melt_change_deduplicated(
     wallet: &cdk::Wallet,
     request: &InFlightMeltRequest,
 ) -> Result<u64, String> {
@@ -481,6 +481,7 @@ pub(super) async fn recover_melt_change_deduplicated(
         let tokens = data.read();
         tokens
             .iter()
+            .filter(|t| super::super::events::is_published_nip60_event_id(&t.event_id))
             .flat_map(|t| {
                 t.proofs.iter().filter_map(|p| {
                     hash_to_curve(p.secret.as_bytes())
@@ -769,11 +770,54 @@ pub async fn process_pending_mint_quotes() -> Result<(usize, usize, u64), String
     let multi_wallet_opt = cashu_cdk_bridge::MULTI_WALLET.peek().clone();
     let (paid, total_minted) = if let Some(multi_wallet) = multi_wallet_opt.as_ref()
     {
+        // Snapshot pre-mint secrets per wallet so any proofs minted by
+        // `check_all_mint_quotes` are published to NIP-60 immediately.
+        let wallets_before = multi_wallet.get_wallets().await;
+        let mut pre_secrets_by_mint: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        for w in &wallets_before {
+            let norm = super::super::utils::normalize_mint_url(&w.mint_url.to_string());
+            let secrets = w
+                .get_unspent_proofs()
+                .await
+                .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+                .unwrap_or_default();
+            pre_secrets_by_mint.insert(norm, secrets);
+        }
         let (minted, batch_mint_succeeded) = match multi_wallet.check_all_mint_quotes(None).await {
             Ok(amount) => {
                 let amt = u64::from(amount);
                 if amt > 0 {
                     log::info!("Recovered {} sats from paid mint quotes", amt);
+                    for w in &wallets_before {
+                        let norm = super::super::utils::normalize_mint_url(&w.mint_url.to_string());
+                        let pre = pre_secrets_by_mint.get(&norm);
+                        if let Ok(post_proofs) = w.get_unspent_proofs().await {
+                            let newly_minted: Vec<super::super::types::ProofData> = post_proofs
+                                .iter()
+                                .filter(|p| {
+                                    pre.is_none_or(|s| !s.contains(&p.secret.to_string()))
+                                })
+                                .map(super::super::proofs::cdk_proof_to_proof_data)
+                                .collect();
+                            if !newly_minted.is_empty()
+                                && let Err(e) = super::super::events::publish_orphaned_proofs_event(
+                                    &norm,
+                                    &newly_minted,
+                                    &w.unit.to_string(),
+                                )
+                                .await
+                            {
+                                log::warn!(
+                                    "Failed to publish NIP-60 event for newly minted quote proofs at {}: {}",
+                                    norm,
+                                    e
+                                );
+                            }
+                        }
+                    }
                 }
                 (amt, true)
             }
@@ -933,6 +977,14 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
     let mut wallets_checked = 0;
     let mut total_minted_sats: u64 = 0;
     for wallet in &wallets {
+        let mint_url_norm = super::super::utils::normalize_mint_url(&wallet.mint_url.to_string());
+        let Some(_lock_guard) = try_acquire_mint_lock(&mint_url_norm) else {
+            log::debug!(
+                "Skipping pending mint quotes for {} - operation in progress",
+                mint_url_norm
+            );
+            continue;
+        };
         let pre_secrets: std::collections::HashSet<String> = wallet
             .get_unspent_proofs()
             .await
@@ -953,37 +1005,19 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
                             .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
                             .map(super::super::proofs::cdk_proof_to_proof_data)
                             .collect();
-                        if !newly_minted.is_empty() {
-                            let mint_url_norm = super::super::utils::normalize_mint_url(&wallet.mint_url.to_string());
-                            match super::super::events::publish_token_event(
+                        if !newly_minted.is_empty()
+                            && let Err(e) = super::super::events::publish_orphaned_proofs_event(
                                 &mint_url_norm,
-                                &wallet.unit.to_string(),
                                 &newly_minted,
-                                vec![],
-                                None,
+                                &wallet.unit.to_string(),
                             )
                             .await
-                            {
-                                Ok(event_id) => {
-                                    let store = super::super::signals::WALLET_TOKENS.resolve();
-                                    let mut data = store.data();
-                                    data.write().push(super::super::types::TokenData {
-                                        event_id: event_id.clone(),
-                                        mint: mint_url_norm,
-                                        unit: wallet.unit.to_string(),
-                                        proofs: newly_minted.clone(),
-                                        created_at: crate::platform::timestamp::now_secs(),
-                                    });
-                                    super::super::proofs::register_proofs_in_event_map(&event_id, &newly_minted);
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
-                                        wallet.mint_url,
-                                        e
-                                    );
-                                }
-                            }
+                        {
+                            log::warn!(
+                                "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
+                                wallet.mint_url,
+                                e
+                            );
                         }
                     }
                 }

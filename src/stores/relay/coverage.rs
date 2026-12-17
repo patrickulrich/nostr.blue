@@ -216,6 +216,35 @@ fn evict_if_at_cap<V>(map: &mut std::collections::HashMap<String, V>, key: &str)
 pub static RELAY_COVERAGE: GlobalSignal<RelayCoverageMap> =
     Signal::global(RelayCoverageMap::default);
 
+/// Reactive outbox plan for the signed-in user's followed authors (`A1`).
+///
+/// Maps each selected relay (prioritizing already-connected `READ` relays, then
+/// bounded `GOSSIP` relays via greedy set-cover) to the exact subset of
+/// followed authors assigned to it, plus any `uncovered_authors` folded onto
+/// the user's connected `READ` relays on cold boot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowOutboxPlan {
+    pub relay_authors: Vec<(RelayUrl, Vec<PublicKey>)>,
+    pub uncovered_authors: Vec<PublicKey>,
+    pub version: u64,
+}
+
+pub static FOLLOW_OUTBOX_PLAN: GlobalSignal<FollowOutboxPlan> =
+    Signal::global(FollowOutboxPlan::default);
+
+/// Platform-appropriate cap on total outbox relays kept warm for Home
+/// following feeds (leaves plenty of headroom under WASM's `max_relays(100)`).
+pub const FOLLOW_OUTBOX_MAX_RELAYS: usize = {
+    #[cfg(target_arch = "wasm32")]
+    {
+        25
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        35
+    }
+};
+
 impl RelayCoverageMap {
     /// Rank relay URLs by how many of `authors` they cover, descending.
     ///
@@ -395,6 +424,184 @@ impl RelayCoverageMap {
         }
 
         plan
+    }
+
+    /// Full reactive outbox planner (`A1`) incorporating:
+    /// 1. E2E single-relay collapse (`e2e_relay`),
+    /// 2. Blocked & refused relay subtraction,
+    /// 3. Preference for already-connected `READ` relays (zero extra sockets),
+    /// 4. Greedy set-cover up to `max_relays` (`<=25` WASM / `<=35` native),
+    /// 5. Fallback folding of uncovered authors onto `connected_read_relays`
+    ///    so cold boots never drop authors lacking NIP-65 records yet.
+    pub fn compute_follow_outbox_plan(
+        &self,
+        authors: &[PublicKey],
+        connected_read_relays: &[RelayUrl],
+        blocked_relays: &std::collections::HashSet<String>,
+        e2e_relay: Option<&RelayUrl>,
+        relays_per_author: usize,
+        max_relays: usize,
+    ) -> FollowOutboxPlan {
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+        if authors.is_empty() || relays_per_author == 0 || max_relays == 0 {
+            return FollowOutboxPlan::default();
+        }
+        let unique_authors: Vec<PublicKey> = {
+            let set: BTreeSet<PublicKey> = authors.iter().copied().collect();
+            set.into_iter().collect()
+        };
+
+        // E2E mode: collapse the entire follow set onto the single test relay.
+        if let Some(e2e) = e2e_relay {
+            return FollowOutboxPlan {
+                relay_authors: vec![(e2e.clone(), unique_authors)],
+                uncovered_authors: Vec::new(),
+                version: 0,
+            };
+        }
+
+        let blocked_keys: HashSet<String> = blocked_relays
+            .iter()
+            .map(|u| crate::services::admission_policy::relay_key(u))
+            .collect();
+        let is_allowed = |url: &RelayUrl| -> bool {
+            let key = crate::services::admission_policy::relay_key(url.as_str());
+            !blocked_keys.contains(&key)
+                && !crate::stores::relay::refusal::is_recently_refused(url)
+                && is_connectable_relay_url(url.as_str())
+        };
+
+        let connected_read_set: HashSet<RelayUrl> = connected_read_relays
+            .iter()
+            .filter(|u| is_allowed(u))
+            .cloned()
+            .collect();
+
+        // Pass 1: invert author -> allowed candidate write relays.
+        let mut relay_to_authors: BTreeMap<RelayUrl, BTreeSet<PublicKey>> = BTreeMap::new();
+        for pk in &unique_authors {
+            let hex = pk.to_hex();
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(entry) = self.user_relays.get(&hex) {
+                let slice = if !entry.write.is_empty() {
+                    &entry.write
+                } else {
+                    &entry.read
+                };
+                for url in slice {
+                    candidates.push(url.as_str());
+                }
+            }
+            if candidates.is_empty() {
+                if let Some(prov) = self.provenance.get(&hex) {
+                    for url in prov {
+                        candidates.push(url.as_str());
+                    }
+                }
+                if let Some(hints) = self.hints.get(&hex) {
+                    for url in hints {
+                        candidates.push(url.as_str());
+                    }
+                }
+            }
+            for raw_url in candidates {
+                let canon = canonical_relay_url(raw_url);
+                if let Ok(parsed) = RelayUrl::parse(&canon)
+                    && is_allowed(&parsed)
+                {
+                    relay_to_authors.entry(parsed).or_default().insert(*pk);
+                }
+            }
+        }
+
+        let mut coverage_count: HashMap<PublicKey, usize> =
+            unique_authors.iter().map(|pk| (*pk, 0usize)).collect();
+        let mut selected: BTreeMap<RelayUrl, BTreeSet<PublicKey>> = BTreeMap::new();
+        let mut remaining = relay_to_authors;
+
+        // Pass 2a: prefer already-connected READ relays that cover >= 1 author
+        // (zero additional WebSocket connections).
+        let mut connected_candidates: Vec<RelayUrl> = remaining
+            .keys()
+            .filter(|u| connected_read_set.contains(*u))
+            .cloned()
+            .collect();
+        connected_candidates.sort();
+        for url in connected_candidates {
+            if selected.len() >= max_relays {
+                break;
+            }
+            if let Some(covered) = remaining.remove(&url) {
+                for pk in &covered {
+                    if let Some(c) = coverage_count.get_mut(pk) {
+                        *c += 1;
+                    }
+                }
+                selected.insert(url, covered);
+            }
+        }
+
+        // Pass 2b: greedy set-cover over remaining outbox relays up to `max_relays`.
+        while selected.len() < max_relays && !remaining.is_empty() {
+            let best = remaining
+                .iter()
+                .map(|(url, pks)| {
+                    let gain = pks
+                        .iter()
+                        .filter(|pk| coverage_count.get(pk).copied().unwrap_or(0) < relays_per_author)
+                        .count();
+                    (url, gain)
+                })
+                .filter(|(_, gain)| *gain > 0)
+                .max_by(|(url_a, gain_a), (url_b, gain_b)| {
+                    gain_a.cmp(gain_b).then_with(|| url_b.cmp(url_a))
+                })
+                .map(|(url, _)| url.clone());
+            let Some(chosen) = best else {
+                break;
+            };
+            let Some(covered) = remaining.remove(&chosen) else {
+                break;
+            };
+            for pk in &covered {
+                if let Some(c) = coverage_count.get_mut(pk) {
+                    *c += 1;
+                }
+            }
+            selected.insert(chosen, covered);
+        }
+
+        // Pass 3: fold any uncovered authors onto connected READ relays so cold
+        // start / missing kind-10002 never drops followed authors. Connected
+        // READ relays already have open sockets (zero extra connections), so
+        // never drop uncovered authors just because Pass 2b filled `max_relays`.
+        let uncovered_authors: Vec<PublicKey> = unique_authors
+            .iter()
+            .copied()
+            .filter(|pk| coverage_count.get(pk).copied().unwrap_or(0) == 0)
+            .collect();
+        if !uncovered_authors.is_empty() && !connected_read_set.is_empty() {
+            let mut fallback_reads: Vec<RelayUrl> = connected_read_set.into_iter().collect();
+            fallback_reads.sort();
+            for read_url in fallback_reads {
+                selected
+                    .entry(read_url)
+                    .or_default()
+                    .extend(uncovered_authors.iter().copied());
+            }
+        }
+
+        let relay_authors = selected
+            .into_iter()
+            .filter(|(_, set)| !set.is_empty())
+            .map(|(url, set)| (url, set.into_iter().collect()))
+            .collect();
+        FollowOutboxPlan {
+            relay_authors,
+            uncovered_authors,
+            version: 0,
+        }
     }
 }
 
@@ -690,13 +897,162 @@ pub fn compute_outbox_plan(
         .compute_outbox_plan(authors, relays_per_author, max_relays)
 }
 
-/// Clear the coverage map (the logout registry,
+/// Clear the coverage map and reactive follow outbox plan (called by
 /// `stores::account_reset::reset_account_signals`).
 pub fn clear_coverage() {
     let mut coverage = RELAY_COVERAGE.write();
     coverage.user_relays.clear();
     coverage.provenance.clear();
     coverage.hints.clear();
+    *FOLLOW_OUTBOX_PLAN.write() = FollowOutboxPlan::default();
+}
+
+/// Compute and connect the reactive follow outbox plan for `authors`, adding
+/// any newly needed outbox relays strictly with `RelayCapabilities::GOSSIP`
+/// (never promoting them to `READ | WRITE`), recording their purpose as
+/// `Outbox`, updating `FOLLOW_OUTBOX_PLAN`, and returning the plan filtered to
+/// relays present in the pool.
+pub async fn plan_and_connect_follow_outbox(
+    client: &Client,
+    authors: &[PublicKey],
+) -> FollowOutboxPlan {
+    plan_and_connect_outbox_relays(client, authors, true).await
+}
+
+/// Compute and connect a bounded outbox relay plan for an arbitrary `authors`
+/// set. Pass `update_global_plan = true` only for the primary signed-in
+/// following feed so ad-hoc queries (people lists, author profiles, streaming)
+/// never clobber `FOLLOW_OUTBOX_PLAN`.
+pub async fn plan_and_connect_outbox_relays(
+    client: &Client,
+    authors: &[PublicKey],
+    update_global_plan: bool,
+) -> FollowOutboxPlan {
+    if authors.is_empty() {
+        return FollowOutboxPlan::default();
+    }
+    let read_relays_map = client
+        .relays()
+        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+        .await;
+    let connected_read_relays: Vec<RelayUrl> = read_relays_map
+        .iter()
+        .filter(|(_, r)| r.status().is_connected())
+        .map(|(u, _)| u.clone())
+        .collect();
+    let fallback_read_relays: Vec<RelayUrl> = if !connected_read_relays.is_empty() {
+        connected_read_relays.clone()
+    } else {
+        read_relays_map.into_keys().collect()
+    };
+    let blocked: std::collections::HashSet<String> = crate::stores::relay::nip65::BLOCKED_RELAYS
+        .peek()
+        .iter()
+        .cloned()
+        .collect();
+    let e2e = crate::stores::relay::e2e_override::active_e2e_relay()
+        .and_then(|u| RelayUrl::parse(&u).ok());
+
+    let mut plan = {
+        let coverage = RELAY_COVERAGE.peek();
+        coverage.compute_follow_outbox_plan(
+            authors,
+            &connected_read_relays,
+            &blocked,
+            e2e.as_ref(),
+            2,
+            FOLLOW_OUTBOX_MAX_RELAYS,
+        )
+    };
+
+    // Ensure every planned non-READ relay is added with `GOSSIP` only and
+    // wake/connect newly-added or disconnected relays in parallel (bounded at
+    // 1.2s total) so targeted fetches/subscriptions don't fire before the
+    // WebSocket handshake completes.
+    let existing = client.relays().all().await;
+    let mut active_map: std::collections::BTreeMap<RelayUrl, std::collections::BTreeSet<PublicKey>> =
+        std::collections::BTreeMap::new();
+    let mut to_connect: Vec<RelayUrl> = Vec::new();
+    let mut failed_authors: std::collections::BTreeSet<PublicKey> =
+        plan.uncovered_authors.iter().copied().collect();
+
+    for (url, assigned) in plan.relay_authors {
+        if let Some(relay) = existing.get(&url) {
+            if !relay.status().is_connected() {
+                to_connect.push(url.clone());
+            }
+            active_map.entry(url).or_default().extend(assigned);
+            continue;
+        }
+        crate::services::admission_policy::record_relay_purpose(
+            url.as_str(),
+            crate::services::admission_policy::AuthRelayPurpose::Outbox,
+        );
+        match client
+            .add_relay(url.clone())
+            .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+            .await
+        {
+            Ok(_) => {
+                to_connect.push(url.clone());
+                active_map.entry(url).or_default().extend(assigned);
+            }
+            Err(e) => {
+                log::debug!("Outbox planner: skipping relay {url}: {e}");
+                failed_authors.extend(assigned);
+            }
+        }
+    }
+
+    // Any author whose planned outbox relay failed `add_relay` (or who had no
+    // connected READ relays during Pass 3) is folded onto available READ relays
+    // if no other active relay already covers them.
+    if !failed_authors.is_empty() && !fallback_read_relays.is_empty() {
+        let covered_elsewhere: std::collections::HashSet<PublicKey> = active_map
+            .values()
+            .flat_map(|set| set.iter().copied())
+            .collect();
+        let still_uncovered: Vec<PublicKey> = failed_authors
+            .into_iter()
+            .filter(|pk| !covered_elsewhere.contains(pk))
+            .collect();
+        if !still_uncovered.is_empty() {
+            for read_url in &fallback_read_relays {
+                if existing.get(read_url).is_some_and(|r| !r.status().is_connected())
+                    && !to_connect.contains(read_url)
+                {
+                    to_connect.push(read_url.clone());
+                }
+                active_map
+                    .entry(read_url.clone())
+                    .or_default()
+                    .extend(still_uncovered.iter().copied());
+            }
+        }
+    }
+
+    if !to_connect.is_empty() {
+        futures::future::join_all(to_connect.into_iter().map(|url| async move {
+            let _ = client
+                .try_connect_relay(url, std::time::Duration::from_millis(1_200))
+                .await;
+        }))
+        .await;
+    }
+
+    plan.relay_authors = active_map
+        .into_iter()
+        .filter(|(_, set)| !set.is_empty())
+        .map(|(url, set)| (url, set.into_iter().collect()))
+        .collect();
+    if update_global_plan {
+        let next_ver = FOLLOW_OUTBOX_PLAN.peek().version.wrapping_add(1);
+        plan.version = next_ver;
+        if dioxus_core::Runtime::try_current().is_some() {
+            *FOLLOW_OUTBOX_PLAN.write() = plan.clone();
+        }
+    }
+    plan
 }
 
 /// Number of users tracked in the coverage map.
@@ -922,7 +1278,7 @@ impl Drop for InFlightConnectGuard {
         }
         if !to_force_remove.is_empty() && !std::thread::panicking() {
             let client = self.client.clone();
-            crate::platform::spawn::spawn_forever_catch_unwind(
+            crate::platform::spawn::spawn_cleanup_catch_unwind(
                 "ephemeral_connect_cancel",
                 async move {
                     for url in to_force_remove {
@@ -941,11 +1297,12 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     // matters here (a member must never be claimed and later force-removed),
     // and the default READ|WRITE snapshot hides GOSSIP-only members.
     let relays = client.relays().all().await;
-    let members: std::collections::HashSet<String> = relays
-        .keys()
-        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
+    let members_map: std::collections::HashMap<String, nostr_sdk::relay::Relay> = relays
+        .into_iter()
+        .map(|(u, r)| (crate::utils::relay::normalize_known_relay_url(u.as_str()), r))
         .collect();
     let mut already_connected: Vec<String> = Vec::new();
+    let mut pre_existing_to_wake: Vec<(String, nostr_sdk::relay::Relay)> = Vec::new();
     let mut settled_claims: Vec<(String, String)> = Vec::new();
     let mut awaiting_in_flight: Vec<(
         String,
@@ -961,8 +1318,9 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     //   result rather than returning an unconnected relay as `already_connected`.
     // - If another caller already holds a settled ephemeral claim (`in_use`),
     //   bump its refcount and include it in `newly_added` for cleanup.
-    // - Pre-existing persistent pool members (`members` and neither `in_use` nor
-    //   `connecting`) are returned in `connected` only and never evicted.
+    // - Pre-existing persistent pool members (`members_map` and neither `in_use` nor
+    //   `connecting`) are checked for live connectivity; sleeping/disconnected
+    //   members are woken before being returned in `connected` and never evicted.
     {
         let mut state = lock_ephemeral_state();
         for raw_url in urls {
@@ -987,10 +1345,20 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
                 awaiting_in_flight.push((url, normalized, attempt_id, rx));
             } else if let Some(count) = state.in_use.get_mut(&normalized) {
                 *count = count.saturating_add(1);
-                already_connected.push(url.clone());
+                if let Some(relay) = members_map.get(&normalized)
+                    && !relay.status().is_connected()
+                {
+                    pre_existing_to_wake.push((url.clone(), relay.clone()));
+                } else {
+                    already_connected.push(url.clone());
+                }
                 settled_claims.push((url, normalized));
-            } else if members.contains(&normalized) {
-                already_connected.push(url);
+            } else if let Some(relay) = members_map.get(&normalized) {
+                if relay.status().is_connected() {
+                    already_connected.push(url);
+                } else {
+                    pre_existing_to_wake.push((url, relay.clone()));
+                }
             } else {
                 state.next_attempt_id = state.next_attempt_id.wrapping_add(1);
                 let attempt_id = state.next_attempt_id;
@@ -1007,6 +1375,38 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
             }
         }
     } // lock released — before any .await
+
+    // Wake sleeping/disconnected pre-existing pool members before claiming them
+    // as connected. Note SDK 0.45.4 `try_connect_relay` returns Ok(()) immediately
+    // for Pending/Connecting/Disconnected (`can_connect() == false`), so those
+    // statuses must await `relay.wait_for_connection(...)`.
+    if !pre_existing_to_wake.is_empty() {
+        let wake_futs = pre_existing_to_wake.into_iter().map(|(url, relay)| {
+            let client = client.clone();
+            async move {
+                use nostr_sdk::relay::RelayStatus;
+                let timeout = Duration::from_secs(3);
+                match relay.status() {
+                    RelayStatus::Connected => return Some(url),
+                    RelayStatus::Initialized | RelayStatus::Terminated | RelayStatus::Sleeping => {
+                        let _ = client.try_connect_relay(relay.url().clone(), timeout).await;
+                    }
+                    RelayStatus::Pending | RelayStatus::Connecting | RelayStatus::Disconnected => {
+                        relay.wait_for_connection(timeout).await;
+                    }
+                    RelayStatus::Banned | RelayStatus::Shutdown => return None,
+                }
+                if relay.status().is_connected() {
+                    Some(url)
+                } else {
+                    None
+                }
+            }
+        });
+        for url in futures::future::join_all(wake_futs).await.into_iter().flatten() {
+            already_connected.push(url);
+        }
+    }
 
     // Arm cancellation guard BEFORE any `.await` so mid-connect cancellation
     // never leaks refcounts, pool slots, or hung concurrent waiters.
@@ -1148,19 +1548,101 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     }
 }
 
-/// RAII guard for ephemeral relays connected via [`connect_ephemeral_relays_guarded`].
+static EPHEMERAL_WRITE_GRANTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Synchronous-Drop RAII guard granting temporary `RelayCapabilities::GOSSIP`
+/// write permission on pre-existing `READ`-only or `DISCOVERY`-only pool relays
+/// during targeted `send_event().to(...)` calls.
+///
+/// Refcounted across concurrent callers so overlapping targeted writes never
+/// strip each other's `GOSSIP` bit, and releasing in `Drop` is 100% synchronous
+/// (no task spawn or Dioxus runtime required).
+#[derive(Default)]
+pub struct TemporaryWriteGrant {
+    grants: Vec<(String, nostr_sdk::relay::Relay)>,
+}
+
+impl Drop for TemporaryWriteGrant {
+    fn drop(&mut self) {
+        if self.grants.is_empty() {
+            return;
+        }
+        let mut map = EPHEMERAL_WRITE_GRANTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (normalized, relay) in self.grants.drain(..) {
+            match map.get_mut(&normalized) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                }
+                Some(_) => {
+                    map.remove(&normalized);
+                    relay
+                        .capabilities()
+                        .remove(nostr_sdk::relay::RelayCapabilities::GOSSIP);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Acquire refcounted temporary `GOSSIP` write grants on any pool member in
+/// `urls` that currently lacks `can_write()` (e.g. `READ`-only or `DISCOVERY`-only
+/// indexers) or already holds an active temporary write grant.
+pub async fn acquire_temporary_write_grants(
+    client: &Client,
+    urls: &[String],
+) -> TemporaryWriteGrant {
+    let mut grants = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in urls {
+        let normalized = crate::utils::relay::normalize_known_relay_url(raw);
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let Ok(parsed) = nostr::types::url::RelayUrl::parse(raw) else {
+            continue;
+        };
+        let Ok(Some(relay)) = client.relay(parsed).await else {
+            continue;
+        };
+        let mut map = EPHEMERAL_WRITE_GRANTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&normalized) {
+            *count = count.saturating_add(1);
+            grants.push((normalized, relay));
+        } else if !relay.capabilities().load().can_write() {
+            relay
+                .capabilities()
+                .add(nostr_sdk::relay::RelayCapabilities::GOSSIP);
+            map.insert(normalized.clone(), 1);
+            grants.push((normalized, relay));
+        }
+    }
+    TemporaryWriteGrant { grants }
+}
+
+/// RAII guard for ephemeral relays connected via [`connect_ephemeral_relays_guarded`]
+/// or [`connect_ephemeral_relays_for_write_guarded`].
 /// Dropping the guard without calling [`cleanup`](Self::cleanup) automatically
-/// schedules cleanup on the root scope so cancelled futures never leak pool slots
-/// or `EPHEMERAL_STATE` refcounts.
+/// releases temporary write grants synchronously and schedules ephemeral pool
+/// cleanup safely so cancelled futures never leak pool slots or refcounts.
 pub struct EphemeralGuard {
     client: Client,
     pub connected: Vec<String>,
     newly_added: Vec<String>,
+    _write_grants: TemporaryWriteGrant,
 }
 
 impl EphemeralGuard {
     pub async fn cleanup(mut self) {
         let to_clean = std::mem::take(&mut self.newly_added);
+        // Drop write grants before removing newly_added relays.
+        self._write_grants = TemporaryWriteGrant::default();
         if !to_clean.is_empty() {
             cleanup_ephemeral_relays(&self.client, &to_clean).await;
         }
@@ -1174,7 +1656,7 @@ impl Drop for EphemeralGuard {
         }
         let client = self.client.clone();
         let to_clean = std::mem::take(&mut self.newly_added);
-        crate::platform::spawn::spawn_forever_catch_unwind("ephemeral_guard_drop", async move {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("ephemeral_guard_drop", async move {
             cleanup_ephemeral_relays(&client, &to_clean).await;
         });
     }
@@ -1183,12 +1665,134 @@ impl Drop for EphemeralGuard {
 /// Connect ephemeral relays and return an RAII [`EphemeralGuard`] ensuring
 /// refcounts and pool slots are always released on completion, error, or cancel.
 pub async fn connect_ephemeral_relays_guarded(client: &Client, urls: &[String]) -> EphemeralGuard {
+    for u in urls {
+        crate::services::admission_policy::record_relay_purpose(
+            u,
+            crate::services::admission_policy::AuthRelayPurpose::Ephemeral,
+        );
+    }
     let eph = connect_ephemeral_relays(client, urls).await;
     EphemeralGuard {
         client: client.clone(),
         connected: eph.connected,
         newly_added: eph.newly_added,
+        _write_grants: TemporaryWriteGrant::default(),
     }
+}
+
+/// Connect ephemeral relays for a targeted write (`send_event().to(...)`) and
+/// grant refcounted temporary `GOSSIP` write permission on any pre-existing
+/// `READ`-only or `DISCOVERY`-only pool relay in `connected`.
+pub async fn connect_ephemeral_relays_for_write_guarded(
+    client: &Client,
+    urls: &[String],
+) -> EphemeralGuard {
+    for u in urls {
+        crate::services::admission_policy::record_relay_purpose(
+            u,
+            crate::services::admission_policy::AuthRelayPurpose::Ephemeral,
+        );
+    }
+    let eph = connect_ephemeral_relays(client, urls).await;
+    let write_grants = acquire_temporary_write_grants(client, &eph.connected).await;
+    EphemeralGuard {
+        client: client.clone(),
+        connected: eph.connected,
+        newly_added: eph.newly_added,
+        _write_grants: write_grants,
+    }
+}
+
+/// Ensure session-persistent `GOSSIP`-capability relays are present in the pool
+/// and connected (used by Marmot MLS group `0x8004` relays, DVM relays, etc.).
+///
+/// Honors `active_e2e_relay()`, filters blocked/invalid/unconnectable `.onion`
+/// URLs, adds missing relays with `RelayCapabilities::GOSSIP` + `reconnect(true)`
+/// (never promoting to `READ | WRITE`), wakes sleeping/disconnected pool members,
+/// and returns only canonical pool-verified `RelayUrl`s.
+pub async fn ensure_gossip_relays_connected(
+    client: &Client,
+    urls: &[String],
+) -> Vec<nostr::types::url::RelayUrl> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return nostr::types::url::RelayUrl::parse(&e2e_url)
+            .into_iter()
+            .collect();
+    }
+    let mut parsed_urls: Vec<nostr::types::url::RelayUrl> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in urls {
+        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(raw);
+        let Ok(url) = nostr::types::url::RelayUrl::parse(&upgraded) else {
+            continue;
+        };
+        if url.as_str().contains(".onion")
+            && !crate::stores::nostr_client::is_native_proxy_configured()
+        {
+            continue;
+        }
+        if crate::stores::relay::is_relay_blocked(url.as_str()) {
+            continue;
+        }
+        if seen.insert(url.clone()) {
+            parsed_urls.push(url);
+        }
+    }
+    if parsed_urls.is_empty() {
+        return Vec::new();
+    }
+    let existing = client.relays().all().await;
+    let mut to_connect = Vec::new();
+    for url in &parsed_urls {
+        if let Some(relay) = existing.get(url) {
+            if !relay.status().is_connected() {
+                to_connect.push((url.clone(), Some(relay.clone())));
+            }
+        } else {
+            let add_res = client
+                .add_relay(url.clone())
+                .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+                .reconnect(true)
+                .await;
+            if add_res.is_ok() {
+                to_connect.push((url.clone(), None));
+            }
+        }
+    }
+    if !to_connect.is_empty() {
+        let futs = to_connect.into_iter().map(|(url, maybe_relay)| {
+            let client = client.clone();
+            async move {
+                use nostr_sdk::relay::RelayStatus;
+                let timeout = Duration::from_secs(3);
+                match maybe_relay {
+                    Some(relay) => match relay.status() {
+                        RelayStatus::Connected => {}
+                        RelayStatus::Initialized
+                        | RelayStatus::Terminated
+                        | RelayStatus::Sleeping => {
+                            let _ = client.try_connect_relay(url, timeout).await;
+                        }
+                        RelayStatus::Pending
+                        | RelayStatus::Connecting
+                        | RelayStatus::Disconnected => {
+                            relay.wait_for_connection(timeout).await;
+                        }
+                        RelayStatus::Banned | RelayStatus::Shutdown => {}
+                    },
+                    None => {
+                        let _ = client.try_connect_relay(url, timeout).await;
+                    }
+                }
+            }
+        });
+        futures::future::join_all(futs).await;
+    }
+    let current = client.relays().all().await;
+    parsed_urls
+        .into_iter()
+        .filter(|u| current.contains_key(u))
+        .collect()
 }
 
 /// Release one refcount per URL in `urls`, force-removing a relay from the pool
@@ -1768,5 +2372,76 @@ mod bound_tests {
             );
             clear_coverage();
         });
+    }
+
+    #[test]
+    fn compute_follow_outbox_plan_handles_read_preference_blocks_fallback_and_e2e() {
+        let a1 = Keys::generate().public_key();
+        let a2 = Keys::generate().public_key();
+        let a3 = Keys::generate().public_key(); // no NIP-65 record -> uncovered -> READ fallback
+
+        let mut map = RelayCoverageMap::default();
+        map.user_relays.insert(
+            a1.to_hex(),
+            UserRelayEntry {
+                read: vec![],
+                write: vec![
+                    "wss://read-connected.example.com".to_string(),
+                    "wss://blocked.example.com".to_string(),
+                ],
+                created_at: 100,
+            },
+        );
+        map.user_relays.insert(
+            a2.to_hex(),
+            UserRelayEntry {
+                read: vec![],
+                write: vec!["wss://outbox-only.example.com".to_string()],
+                created_at: 100,
+            },
+        );
+
+        let read_relay = RelayUrl::parse("wss://read-connected.example.com").unwrap();
+        let blocked = std::collections::HashSet::from(["wss://blocked.example.com".to_string()]);
+
+        let plan = map.compute_follow_outbox_plan(
+            &[a1, a2, a3],
+            std::slice::from_ref(&read_relay),
+            &blocked,
+            None,
+            2,
+            25,
+        );
+        assert_eq!(plan.uncovered_authors, vec![a3]);
+        assert!(
+            !plan
+                .relay_authors
+                .iter()
+                .any(|(u, _)| u.as_str().contains("blocked.example.com")),
+            "blocked relay must be subtracted"
+        );
+        let read_assigned = plan
+            .relay_authors
+            .iter()
+            .find(|(u, _)| u == &read_relay)
+            .map(|(_, pks)| pks)
+            .expect("connected READ relay chosen first and gets uncovered fallback");
+        assert!(read_assigned.contains(&a1));
+        assert!(read_assigned.contains(&a3));
+
+        // E2E mode collapses all authors onto the single E2E relay.
+        let e2e = RelayUrl::parse("ws://127.0.0.1:8080").unwrap();
+        let e2e_plan = map.compute_follow_outbox_plan(
+            &[a1, a2, a3],
+            &[read_relay],
+            &blocked,
+            Some(&e2e),
+            2,
+            25,
+        );
+        assert_eq!(e2e_plan.relay_authors.len(), 1);
+        assert_eq!(e2e_plan.relay_authors[0].0, e2e);
+        assert_eq!(e2e_plan.relay_authors[0].1.len(), 3);
+        assert!(e2e_plan.uncovered_authors.is_empty());
     }
 }

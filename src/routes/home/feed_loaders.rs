@@ -422,16 +422,7 @@ pub async fn load_following_feed(
         "Fetching events from {} followed accounts",
         filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
     );
-    let fetch_result = {
-        #[cfg(feature = "native")]
-        {
-            nostr_client::fetch_events_ndb_first(filter, Duration::from_secs(10)).await
-        }
-        #[cfg(not(feature = "native"))]
-        {
-            nostr_client::fetch_events_from_connected_relays(filter, Duration::from_secs(10)).await
-        }
-    };
+    let fetch_result = fetch_following_via_outbox(&authors, &filter).await;
     match fetch_result {
         Ok(events) => {
             let raw_count = events.len();
@@ -448,13 +439,13 @@ pub async fn load_following_feed(
             );
             if page.items.is_empty() {
                 log::info!("No posts from followed users, trying favorite relays");
-                match try_feed_from_favorite_relays(&authors, until).await {
+                match try_feed_from_favorite_relays(&authors, until, FeedRules::FOLLOWING).await {
                     Ok(fallback) if !fallback.items.is_empty() => {
                         log::info!("Got {} items from favorite relays", fallback.items.len());
                         return Ok((fallback, false));
                     }
                     _ => {
-                        return Ok((FeedPage::default(), false));
+                        return Ok((page, false));
                     }
                 }
             }
@@ -465,7 +456,7 @@ pub async fn load_following_feed(
                 "Failed to fetch following feed: {}, trying favorite relays before global fallback",
                 e
             );
-            match try_feed_from_favorite_relays(&authors, until).await {
+            match try_feed_from_favorite_relays(&authors, until, FeedRules::FOLLOWING).await {
                 Ok(fallback) if !fallback.items.is_empty() => {
                     log::info!("Got {} items from favorite relays", fallback.items.len());
                     Ok((fallback, false))
@@ -478,9 +469,77 @@ pub async fn load_following_feed(
         }
     }
 }
+/// Fetch following-feed events using the reactive outbox planner (`A1`),
+/// sending per-relay targeted author filters so every followed author's write
+/// relays are queried without hitting the SDK gossip `HashMap::extend` bug.
+/// On native platforms, merges instant local DB rows with the targeted relay fetch.
+async fn fetch_following_via_outbox(
+    authors: &[PublicKey],
+    base_filter: &Filter,
+) -> Result<Vec<nostr::event::Event>, NostrBlueError> {
+    if let Some(client) = nostr_client::get_client() {
+        let plan =
+            crate::stores::relay::coverage::plan_and_connect_follow_outbox(&client, authors).await;
+        if !plan.relay_authors.is_empty() {
+            let mut merged: Vec<nostr::event::Event> = Vec::new();
+            let mut seen = HashSet::new();
+            #[cfg(feature = "native")]
+            if let Ok(db_events) = client.database().query(base_filter.clone()).await {
+                for ev in db_events {
+                    if seen.insert(ev.id) {
+                        merged.push(ev);
+                    }
+                }
+            }
+            let targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = plan
+                .relay_authors
+                .into_iter()
+                .map(|(url, assigned)| {
+                    let mut f = base_filter.clone();
+                    f.authors = Some(assigned.into_iter().collect());
+                    (url, vec![f])
+                })
+                .collect();
+            match nostr_client::fetch_events_quorum_targeted(
+                &client,
+                targets,
+                Duration::from_secs(10),
+                2_000,
+                Duration::from_millis(800),
+            )
+            .await
+            {
+                Ok(relay_events) => {
+                    for ev in relay_events {
+                        if seen.insert(ev.id) {
+                            merged.push(ev);
+                        }
+                    }
+                    return Ok(merged);
+                }
+                Err(_) if !merged.is_empty() => return Ok(merged),
+                Err(e) => return Err(NostrBlueError::Other(e)),
+            }
+        }
+    }
+    #[cfg(feature = "native")]
+    {
+        nostr_client::fetch_events_ndb_first(base_filter.clone(), Duration::from_secs(10))
+            .await
+            .map_err(NostrBlueError::Other)
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        nostr_client::fetch_events_from_connected_relays(base_filter.clone(), Duration::from_secs(10))
+            .await
+            .map_err(NostrBlueError::Other)
+    }
+}
+
 async fn try_feed_from_favorite_relays(
     authors: &[PublicKey],
     until: Option<u64>,
+    rules: FeedRules,
 ) -> Result<FeedPage, NostrBlueError> {
     let favorite_urls = {
         use dioxus::prelude::ReadableExt;
@@ -514,7 +573,7 @@ async fn try_feed_from_favorite_relays(
     )
     .await
     {
-        Ok(events) => Ok(feed_page_with_hydration(events, FeedRules::FOLLOWING).await),
+        Ok(events) => Ok(feed_page_with_hydration(events, rules).await),
         Err(e) => {
             log::warn!("Favorite relay feed fetch failed: {}", e);
             Ok(FeedPage::default())
@@ -1008,16 +1067,7 @@ pub async fn load_following_with_replies(
         "Fetching all events (including replies and reposts) from {} followed accounts",
         filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
     );
-    let fetch_result = {
-        #[cfg(feature = "native")]
-        {
-            nostr_client::fetch_events_ndb_first(filter, Duration::from_secs(10)).await
-        }
-        #[cfg(not(feature = "native"))]
-        {
-            nostr_client::fetch_events_from_connected_relays(filter, Duration::from_secs(10)).await
-        }
-    };
+    let fetch_result = fetch_following_via_outbox(&authors, &filter).await;
     match fetch_result {
         Ok(events) => {
             let raw_count = events.len();
@@ -1037,13 +1087,19 @@ pub async fn load_following_with_replies(
                 log::info!(
                     "No events from followed users (incl replies), trying favorite relays"
                 );
-                match try_feed_from_favorite_relays(&authors, until).await {
+                match try_feed_from_favorite_relays(
+                    &authors,
+                    until,
+                    FeedRules::FOLLOWING_WITH_REPLIES,
+                )
+                .await
+                {
                     Ok(fallback) if !fallback.items.is_empty() => {
                         log::info!("Got {} items from favorite relays", fallback.items.len());
                         return Ok((fallback, false));
                     }
                     _ => {
-                        return Ok((FeedPage::default(), false));
+                        return Ok((page, false));
                     }
                 }
             }
@@ -1054,7 +1110,13 @@ pub async fn load_following_with_replies(
                 "Failed to fetch following feed with replies: {}, trying favorite relays before global fallback",
                 e
             );
-            match try_feed_from_favorite_relays(&authors, until).await {
+            match try_feed_from_favorite_relays(
+                &authors,
+                until,
+                FeedRules::FOLLOWING_WITH_REPLIES,
+            )
+            .await
+            {
                 Ok(fallback) if !fallback.items.is_empty() => {
                     log::info!("Got {} items from favorite relays", fallback.items.len());
                     Ok((fallback, false))
@@ -1081,20 +1143,24 @@ pub async fn load_global_feed(until: Option<u64>, cached_cursor: Option<u64>, _c
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             log::info!("Loaded {} events", events.len());
-            let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
+            let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
             let filtered: Vec<_> = events
                 .into_iter()
                 .filter(|ev| {
                     let pk = ev.pubkey.to_hex();
                     let trusted = nostr_client::is_following_cached(&pk)
                         || crate::stores::social::wot_store::is_known_or_trusted(&pk);
-                    nostrblue_protocol::anti_spam::classify_spam(ev, trusted, &mut spam_window)
+                    crate::stores::social::content_policy::check_broadcast_spam(ev, trusted)
                         == nostrblue_protocol::anti_spam::SpamVerdict::Clean
                 })
                 .collect();
             // Broadcast rules: global keeps kind-1 replies (no thread
             // context to drop them from); comments only as topic posts.
-            Ok(feed_page_with_hydration(filtered, FeedRules::BROADCAST).await)
+            let mut page = feed_page_with_hydration(filtered, FeedRules::BROADCAST).await;
+            if raw_floor.is_some() {
+                page.raw_floor = raw_floor;
+            }
+            Ok(page)
         }
         Err(e) => {
             log::error!("Failed to fetch events: {}", e);
@@ -1284,18 +1350,22 @@ pub async fn load_relay_feed(
     match fetched {
         Ok(events) => {
             log::info!("Relay feed: received {} events", events.len());
-            let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
+            let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
             let filtered: Vec<_> = events
                 .into_iter()
                 .filter(|ev| {
                     let pk = ev.pubkey.to_hex();
                     let trusted = nostr_client::is_following_cached(&pk)
                         || crate::stores::social::wot_store::is_known_or_trusted(&pk);
-                    nostrblue_protocol::anti_spam::classify_spam(ev, trusted, &mut spam_window)
+                    crate::stores::social::content_policy::check_broadcast_spam(ev, trusted)
                         == nostrblue_protocol::anti_spam::SpamVerdict::Clean
                 })
                 .collect();
-            Ok(feed_page_with_hydration(filtered, FeedRules::BROADCAST).await)
+            let mut page = feed_page_with_hydration(filtered, FeedRules::BROADCAST).await;
+            if raw_floor.is_some() {
+                page.raw_floor = raw_floor;
+            }
+            Ok(page)
         }
         Err(e) => {
             log::error!("Failed to fetch relay feed: {}", e);
