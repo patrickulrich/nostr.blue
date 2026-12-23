@@ -8,7 +8,6 @@ use dioxus::prelude::*;
 use crate::components::icons::LayersIcon;
 use crate::components::{ClientInitializing, PackCard, PackCardSkeleton};
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::routes::Route;
 use crate::stores::packs_store::StarterPack;
 use crate::stores::{auth_store, nostr_client, packs_store, profiles};
 
@@ -146,14 +145,6 @@ pub fn PacksHome() -> Element {
             div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
                 div { class: "flex items-center justify-between px-4 py-3",
                     h1 { class: "text-xl font-bold", "Packs" }
-                    if is_authenticated {
-                        Link {
-                            to: Route::PackNew {},
-                            class: "flex items-center gap-2 px-3 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition text-sm font-medium",
-                            crate::components::icons::PlusSignAlt2Icon { class: "w-4 h-4".to_string() }
-                            "Create"
-                        }
-                    }
                 }
                 // Search
                 div { class: "px-4 pb-3",

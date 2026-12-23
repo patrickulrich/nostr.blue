@@ -38,6 +38,17 @@ pub fn Lists() -> Element {
     let mut list_to_delete = use_signal(|| None::<ParsedList>);
     let mut deleting = use_signal(|| false);
 
+    // Consume one-shot `+ → List` launcher modal intent.
+    use_effect(move || {
+        use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};
+        if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::List) {
+            let _ = PENDING_CREATE_MODAL.write().take();
+            if *HAS_SIGNER.peek() {
+                show_create_modal.set(true);
+            }
+        }
+    });
+
     // Safety tab: Subscribable Mute Sets (`30029` / `10026`)
     let mut mute_set_input = use_signal(String::new);
     let mut subscribing_mute_set = use_signal(|| false);
@@ -283,16 +294,6 @@ pub fn Lists() -> Element {
                                     title: "Refresh lists",
                                     onclick: move |_| refresh_trigger.with_mut(|v| *v = v.wrapping_add(1)),
                                     RefreshIcon { class: "w-4 h-4".to_string() }
-                                }
-                                if *HAS_SIGNER.read() {
-                                    button {
-                                        r#type: "button",
-                                        class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
-                                        onclick: move |_| show_create_modal.set(true),
-                                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                        span { class: "hidden sm:inline", "New List" }
-                                        span { class: "sm:hidden", "New" }
-                                    }
                                 }
                             }
                         }

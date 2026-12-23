@@ -16,7 +16,6 @@ use crate::components::calendar::embed_cards::CalendarEventEmbedCard;
 use crate::components::calendar::event_map::event_query;
 use crate::components::icons::{
     CalendarDaysIcon, ChevronLeftAlt2Icon, ChevronRightAltIcon, DownloadArrowIcon, LockIcon,
-    PlusSignAltIcon,
 };
 use crate::components::modal::ModalSize;
 use crate::components::{
@@ -1079,20 +1078,6 @@ pub fn Calendar() -> Element {
                                 title: "Calendar preferences (Week start, 12h/24h, Reminders)",
                                 onclick: move |_| show_settings_modal.set(true),
                                 "⚙"
-                            }
-                            if is_logged_in {
-                                Link {
-                                    to: Route::CalendarEventNew {
-                                        edit_naddr: None,
-                                        g: None,
-                                        date: None,
-                                        time: None,
-                                        duplicate: None,
-                                    },
-                                    class: "flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    PlusSignAltIcon { class: "w-4 h-4".to_string() }
-                                    span { class: "hidden sm:inline", "Create" }
-                                }
                             }
                             // View Switcher (Day / Week / Month / Agenda)
                             div { class: "flex items-center bg-muted rounded-lg p-0.5",

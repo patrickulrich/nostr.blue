@@ -106,10 +106,21 @@ pub fn AboutDonate() -> Element {
                             onclick: copy_address,
                             "Copy address"
                         }
-                        a {
-                            href: "lightning:{PROJECT_DONATION_LUD16}",
-                            class: "rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent",
-                            "Open in wallet"
+                        {
+                            #[cfg(feature = "external_payment_uris")]
+                            {
+                                rsx! {
+                                    a {
+                                        href: "lightning:{PROJECT_DONATION_LUD16}",
+                                        class: "rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent",
+                                        "Open in wallet"
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "external_payment_uris"))]
+                            {
+                                rsx! {}
+                            }
                         }
                     }
                 }

@@ -6,8 +6,8 @@
 //! - Library toolbar (`All · Favorites · Archived`, search, clickable tag chips, Sort, Grid / Compact List)
 //! - Strict owner gating on `WebBookmarkCard`, WoT filtering + `NoteFollowReportBanner` on `Global`
 use crate::components::icons::{
-    AlertTriangleIcon, BookmarkIcon, GridIcon, LinkIcon, ListIcon, PlusIcon, RefreshIcon,
-    SearchIcon, StarIcon, XIcon,
+    AlertTriangleIcon, BookmarkIcon, GridIcon, LinkIcon, ListIcon, RefreshIcon, SearchIcon,
+    StarIcon, XIcon,
 };
 use crate::components::{
     BookmarkModalMode, ClientInitializing, LoginModal, PublishQueueIndicator, WebBookmarkCard,
@@ -85,6 +85,18 @@ pub fn WebBookmarks() -> Element {
     let mut show_add_modal = use_signal(|| false);
     let mut editing_event = use_signal(|| None::<Event>);
     let mut show_login_modal = use_signal(|| false);
+
+    // Consume one-shot `+ → Web Link` launcher modal intent.
+    use_effect(move || {
+        use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};
+        if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::WebBookmark) {
+            let _ = PENDING_CREATE_MODAL.write().take();
+            if *nostr_client::HAS_SIGNER.peek() {
+                editing_event.set(None);
+                show_add_modal.set(true);
+            }
+        }
+    });
 
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
     let has_signer = *nostr_client::HAS_SIGNER.read();
@@ -458,15 +470,6 @@ pub fn WebBookmarks() -> Element {
                                     } else {
                                         "w-4 h-4".to_string()
                                     },
-                                }
-                            }
-                            if has_signer {
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 hover:opacity-95 transition cursor-pointer",
-                                    onclick: move |_| show_add_modal.set(true),
-                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                    span { class: "hidden sm:inline", "Add Link" }
                                 }
                             }
                             div { class: "lg:hidden",

@@ -297,14 +297,6 @@ pub fn RecipesHome() -> Element {
                             onclick: move |_| show_kitchen_tools.set(true),
                             TimerIcon { class: "w-4 h-4".to_string() }
                         }
-                        if has_signer {
-                            Link {
-                                to: Route::RecipeNew {},
-                                class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition",
-                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                span { class: "hidden sm:inline", "New Recipe" }
-                            }
-                        }
                         PublishQueueIndicator {}
                     }
                 }

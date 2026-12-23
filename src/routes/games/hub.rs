@@ -157,13 +157,6 @@ pub fn GamesHub() -> Element {
                             RefreshIcon { class: "w-4 h-4".to_string() }
                         }
                     }
-
-                    Link {
-                        to: Route::GameSubmit {},
-                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition shrink-0",
-                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                        span { class: "hidden sm:inline", "Submit Game" }
-                    }
                 }
             }
 

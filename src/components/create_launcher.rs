@@ -5,7 +5,7 @@ use crate::components::icons::*;
 use crate::routes::Route;
 use crate::stores::back_navigation::{
     self, CreateLauncherAnchor, CreateLauncherPhase, CREATE_LAUNCHER_ANCHOR, CREATE_LAUNCHER_PHASE,
-    CREATE_MENU_CUSTOMIZER_OPEN,
+    CREATE_MENU_CUSTOMIZER_OPEN, PENDING_CREATE_MODAL,
 };
 use crate::stores::create_menu_store::{
     resolve_effective_menu, CreateAction, CREATE_MENU_PREFS, DEFAULT_PRIMARY_ACTIONS,
@@ -56,6 +56,8 @@ pub fn render_create_action_icon(action: CreateAction, class: &str) -> Element {
         CreateAction::Highlight => rsx! { HighlighterIcon { class: cls } },
         CreateAction::Group => rsx! { UsersIcon { class: cls } },
         CreateAction::Site => rsx! { GlobeIcon { class: cls } },
+        CreateAction::WebBookmark => rsx! { LinkIcon { class: cls } },
+        CreateAction::DirectMessage => rsx! { MailIcon { class: cls } },
     }
 }
 
@@ -104,6 +106,42 @@ pub fn CreateLauncherOverlay() -> Element {
     let is_more = phase == CreateLauncherPhase::More;
     let coords = coords_for_anchor(anchor);
 
+    let mut more_search = use_signal(String::new);
+    let mut show_all_creators = use_signal(|| false);
+
+    // Reset transient `More` search & disclosure state whenever the panel closes.
+    use_effect(use_reactive(&is_more, move |open| {
+        if !open {
+            if !more_search.peek().is_empty() {
+                more_search.set(String::new());
+            }
+            if *show_all_creators.peek() {
+                show_all_creators.set(false);
+            }
+        }
+    }));
+
+    let all_available = CreateAction::available();
+    let remaining_creators: Vec<CreateAction> = all_available
+        .iter()
+        .copied()
+        .filter(|a| !effective.primary.contains(a) && !effective.more.contains(a))
+        .collect();
+    let search_q = more_search.read().trim().to_ascii_lowercase();
+    let search_matches: Vec<CreateAction> = if search_q.is_empty() {
+        Vec::new()
+    } else {
+        all_available
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.label().to_ascii_lowercase().contains(&search_q)
+                    || a.aria_label().to_ascii_lowercase().contains(&search_q)
+                    || a.id().contains(&search_q)
+            })
+            .collect()
+    };
+
     let root_classes = format!(
         "fixed top-0 left-0 w-0 h-0 z-[45] pointer-events-none {} {} {}",
         if is_open { "nb-launcher-active" } else { "" },
@@ -140,8 +178,30 @@ pub fn CreateLauncherOverlay() -> Element {
         CreateLauncherAnchor::DesktopSidebar => "w-[332px]",
     };
 
+    let active_modal_hub: Option<back_navigation::CreateModalIntent> = [
+        back_navigation::CreateModalIntent::List,
+        back_navigation::CreateModalIntent::Place,
+        back_navigation::CreateModalIntent::Attestation,
+        back_navigation::CreateModalIntent::WebBookmark,
+        back_navigation::CreateModalIntent::DirectMessage,
+    ]
+    .into_iter()
+    .find(|intent| intent.matches_route(&current_route));
+
     let launch_action = move |action: CreateAction| {
         back_navigation::close_create_launcher();
+        if let Some(intent) = action.modal_intent() {
+            let has_signer = *crate::stores::nostr_client::HAS_SIGNER.peek();
+            if has_signer {
+                *PENDING_CREATE_MODAL.write() = Some(intent);
+            }
+            if active_modal_hub != Some(intent)
+                && let Some(route) = action.target_route()
+            {
+                navigator.push(route);
+            }
+            return;
+        }
         if let Some(route) = action.target_route() {
             navigator.push(route);
         }
@@ -330,39 +390,147 @@ pub fn CreateLauncherOverlay() -> Element {
                     }
                 }
 
-                if effective.more.is_empty() {
-                    div { class: "p-6 text-center space-y-2",
-                        p { class: "text-xs text-muted-foreground",
-                            "No secondary post kinds selected."
+                // Compact frosted creator filter
+                div { class: "px-3.5 py-2.5 border-b border-border/60",
+                    div { class: "relative flex items-center",
+                        SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-3 pointer-events-none".to_string() }
+                        input {
+                            r#type: "text",
+                            tabindex: if is_more { "0" } else { "-1" },
+                            aria_label: "Search creators",
+                            placeholder: "Search creators…",
+                            value: "{more_search}",
+                            class: "w-full pl-8 pr-7 py-1.5 rounded-full bg-muted/60 border border-border/70 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                            oninput: move |e| more_search.set(e.value()),
                         }
-                        button {
-                            r#type: "button",
-                            class: "text-xs font-semibold text-blue-500 hover:underline cursor-pointer",
-                            onclick: move |_| {
-                                back_navigation::close_create_launcher();
-                                *CREATE_MENU_CUSTOMIZER_OPEN.write() = true;
-                            },
-                            "Customize your menu →"
-                        }
-                    }
-                } else {
-                    div { class: "p-4 grid grid-cols-3 gap-x-3 gap-y-4 max-h-[300px] overflow-y-auto scrollbar-styled",
-                        for action in effective.more.iter().copied() {
+                        if !more_search.read().is_empty() {
                             button {
-                                key: "more-{action.id()}",
                                 r#type: "button",
                                 tabindex: if is_more { "0" } else { "-1" },
-                                aria_label: "{action.aria_label()}",
-                                title: "{action.aria_label()}",
-                                class: "group flex flex-col items-center gap-1.5 cursor-pointer focus:outline-hidden",
-                                onclick: move |_| launch_action(action),
-                                span {
-                                    class: "w-12 h-12 rounded-full nb-orb-surface {action.accent_class()} flex items-center justify-center group-hover:scale-110 group-hover:border-blue-500/60 group-focus-visible:ring-2 group-focus-visible:ring-blue-500 transition-transform",
-                                    {render_create_action_icon(action, "w-5 h-5")}
+                                aria_label: "Clear creator search",
+                                class: "absolute right-2 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| more_search.set(String::new()),
+                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "max-h-[340px] overflow-y-auto scrollbar-styled",
+                    if !search_q.is_empty() {
+                        if search_matches.is_empty() {
+                            div { class: "p-6 text-center space-y-1.5",
+                                p { class: "text-xs font-medium text-foreground",
+                                    "No matching creators"
                                 }
-                                span {
-                                    class: "text-xs font-medium text-foreground truncate max-w-full",
-                                    "{action.label()}"
+                                p { class: "text-[11px] text-muted-foreground",
+                                    "Try another term like note, recipe, list, or message."
+                                }
+                            }
+                        } else {
+                            div { class: "p-4 grid grid-cols-3 gap-x-3 gap-y-4",
+                                for action in search_matches.iter().copied() {
+                                    button {
+                                        key: "more-search-{action.id()}",
+                                        r#type: "button",
+                                        tabindex: if is_more { "0" } else { "-1" },
+                                        aria_label: "{action.aria_label()}",
+                                        title: "{action.aria_label()}",
+                                        class: "group flex flex-col items-center gap-1.5 cursor-pointer focus:outline-hidden",
+                                        onclick: move |_| launch_action(action),
+                                        span {
+                                            class: "w-12 h-12 rounded-full nb-orb-surface {action.accent_class()} flex items-center justify-center group-hover:scale-110 group-hover:border-blue-500/60 group-focus-visible:ring-2 group-focus-visible:ring-blue-500 transition-transform",
+                                            {render_create_action_icon(action, "w-5 h-5")}
+                                        }
+                                        span {
+                                            class: "text-xs font-medium text-foreground truncate max-w-full",
+                                            "{action.label()}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if effective.more.is_empty() {
+                            div { class: "px-5 py-4 text-center space-y-1.5",
+                                p { class: "text-xs text-muted-foreground",
+                                    "No secondary post kinds pinned."
+                                }
+                                button {
+                                    r#type: "button",
+                                    tabindex: if is_more { "0" } else { "-1" },
+                                    class: "text-xs font-semibold text-blue-500 hover:underline cursor-pointer",
+                                    onclick: move |_| {
+                                        back_navigation::close_create_launcher();
+                                        *CREATE_MENU_CUSTOMIZER_OPEN.write() = true;
+                                    },
+                                    "Customize your menu →"
+                                }
+                            }
+                        } else {
+                            div { class: "p-4 grid grid-cols-3 gap-x-3 gap-y-4",
+                                for action in effective.more.iter().copied() {
+                                    button {
+                                        key: "more-{action.id()}",
+                                        r#type: "button",
+                                        tabindex: if is_more { "0" } else { "-1" },
+                                        aria_label: "{action.aria_label()}",
+                                        title: "{action.aria_label()}",
+                                        class: "group flex flex-col items-center gap-1.5 cursor-pointer focus:outline-hidden",
+                                        onclick: move |_| launch_action(action),
+                                        span {
+                                            class: "w-12 h-12 rounded-full nb-orb-surface {action.accent_class()} flex items-center justify-center group-hover:scale-110 group-hover:border-blue-500/60 group-focus-visible:ring-2 group-focus-visible:ring-blue-500 transition-transform",
+                                            {render_create_action_icon(action, "w-5 h-5")}
+                                        }
+                                        span {
+                                            class: "text-xs font-medium text-foreground truncate max-w-full",
+                                            "{action.label()}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !remaining_creators.is_empty() {
+                            div { class: "border-t border-border/60",
+                                button {
+                                    r#type: "button",
+                                    tabindex: if is_more { "0" } else { "-1" },
+                                    aria_expanded: "{*show_all_creators.read()}",
+                                    class: "w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-muted-foreground hover:text-foreground hover:bg-accent/50 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let next = !*show_all_creators.peek();
+                                        show_all_creators.set(next);
+                                    },
+                                    span { "All Creators ({remaining_creators.len()})" }
+                                    if *show_all_creators.read() {
+                                        ChevronUpIcon { class: "w-4 h-4".to_string() }
+                                    } else {
+                                        ChevronDownIcon { class: "w-4 h-4".to_string() }
+                                    }
+                                }
+                                if *show_all_creators.read() {
+                                    div { class: "px-4 pb-4 pt-1 grid grid-cols-3 gap-x-3 gap-y-4",
+                                        for action in remaining_creators.iter().copied() {
+                                            button {
+                                                key: "more-all-{action.id()}",
+                                                r#type: "button",
+                                                tabindex: if is_more { "0" } else { "-1" },
+                                                aria_label: "{action.aria_label()}",
+                                                title: "{action.aria_label()}",
+                                                class: "group flex flex-col items-center gap-1.5 cursor-pointer focus:outline-hidden",
+                                                onclick: move |_| launch_action(action),
+                                                span {
+                                                    class: "w-12 h-12 rounded-full nb-orb-surface {action.accent_class()} flex items-center justify-center group-hover:scale-110 group-hover:border-blue-500/60 group-focus-visible:ring-2 group-focus-visible:ring-blue-500 transition-transform",
+                                                    {render_create_action_icon(action, "w-5 h-5")}
+                                                }
+                                                span {
+                                                    class: "text-xs font-medium text-foreground truncate max-w-full",
+                                                    "{action.label()}"
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

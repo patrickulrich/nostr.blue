@@ -176,14 +176,6 @@ pub fn SitesHome() -> Element {
                                 rsx! {}
                             }
                         }
-                        if is_authenticated {
-                            Link {
-                                to: Route::SiteNew {},
-                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold transition",
-                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                span { "Publish Site" }
-                            }
-                        }
                     }
                 }
             }

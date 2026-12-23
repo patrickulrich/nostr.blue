@@ -8,7 +8,7 @@ use crate::components::{
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::stores::auth_store;
-use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::nostr_client;
 use crate::stores::pin_boards_store::{self, Pin, PinMetadata, Pinboard};
 use dioxus::prelude::*;
 use std::collections::HashMap;
@@ -184,14 +184,6 @@ pub fn UserPins() -> Element {
 
                         div { class: "flex items-center gap-2 shrink-0",
                             PublishQueueIndicator {}
-                            if *HAS_SIGNER.read() {
-                                Link {
-                                    to: Route::PinNew {},
-                                    class: "inline-flex items-center gap-1 px-3 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-full text-xs font-semibold transition",
-                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "New Pin"
-                                }
-                            }
                         }
                     }
 

@@ -1086,6 +1086,70 @@ impl Route {
         }
     }
 
+    /// Whether this route renders a dedicated composer screen (using
+    /// `ComposerShell` or its own frosted sticky back-header) that owns the
+    /// mobile top bar. Used by `Layout` to suppress the redundant shell header.
+    pub fn is_composer(&self) -> bool {
+        match self {
+            Route::NoteNew { .. }
+            | Route::ArticleNew { .. }
+            | Route::PhotoNew {}
+            | Route::StoryNew {}
+            | Route::VideoNewLandscape {}
+            | Route::VideoNewPortrait {}
+            | Route::LiveStreamNew {}
+            | Route::VoiceMessageNew {}
+            | Route::PollNew {}
+            | Route::WorkoutNew {}
+            | Route::HighlightNew { .. }
+            | Route::ZapGoalsNew {}
+            | Route::MusicTrackNew {}
+            | Route::MusicPlaylistNew {}
+            | Route::RadioStationNew { .. }
+            | Route::NipNew { .. }
+            | Route::BadgeNew { .. }
+            | Route::PackNew {}
+            | Route::ChatNew {}
+            | Route::CommunityNew { .. }
+            | Route::GroupNew { .. }
+            | Route::TopicNewPost {}
+            | Route::TopicCreate {}
+            | Route::RecipeNew {}
+            | Route::RecipeFork { .. }
+            | Route::PinBoardNew {}
+            | Route::PinBoardEdit { .. }
+            | Route::PinNew {}
+            | Route::WikiNew { .. }
+            | Route::PublicationNew { .. }
+            | Route::CalendarEventNew { .. }
+            | Route::SiteNew {}
+            | Route::GameSubmit {} => true,
+            #[cfg(feature = "podcasts")]
+            Route::PodcastEpisodeNew {} => true,
+            #[cfg(feature = "nests")]
+            Route::NestCreate { .. } => true,
+            #[cfg(feature = "code_hosting")]
+            Route::CodeNew {}
+            | Route::CodeSnippetNew {}
+            | Route::CodeImport {}
+            | Route::CodeIssueNew { .. }
+            | Route::CodePullNew { .. }
+            | Route::CodeDiscussionNew { .. }
+            | Route::CodeRepoNewFile { .. }
+            | Route::CodeRepoEditFile { .. } => true,
+            #[cfg(feature = "mostro")]
+            Route::MostroCreateOrder {} => true,
+            #[cfg(feature = "marketplace")]
+            Route::ShopProductNew {}
+            | Route::ShopProductEdit { .. }
+            | Route::ShopCollectionNew {}
+            | Route::ShopShippingNew {} => true,
+            #[cfg(feature = "chess")]
+            Route::ChessGameNew {} => true,
+            _ => false,
+        }
+    }
+
     /// Whether the page takes the full width of the layout. Every wide
     /// section does, and so does a composer, whatever section it is opened
     /// from.

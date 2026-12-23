@@ -622,14 +622,6 @@ pub fn PinBoardsHome() -> Element {
                                 class: "px-3 py-1.5 text-xs font-medium rounded-full border border-border hover:bg-accent transition",
                                 "All My Pins"
                             }
-                            if *HAS_SIGNER.read() {
-                                Link {
-                                    to: Route::PinBoardNew {},
-                                    class: "inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition",
-                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "New Board"
-                                }
-                            }
                         }
                     }
                     if *my_boards_loading.read() {
@@ -670,14 +662,6 @@ pub fn PinBoardsHome() -> Element {
                             h2 { class: "text-sm font-semibold text-foreground", "Pin Inbox" }
                             p { class: "text-xs text-muted-foreground",
                                 "Quick-saved pins without a board yet. Open any item to file it onto a board."
-                            }
-                        }
-                        if *HAS_SIGNER.read() {
-                            Link {
-                                to: Route::PinNew {},
-                                class: "inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition shrink-0",
-                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                "New Pin"
                             }
                         }
                     }

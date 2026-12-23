@@ -24,7 +24,9 @@ use crate::components::icons::{
     AlertTriangleIcon, CheckCircleIcon, ClockIcon, CloudIcon, DownloadIcon, FlowerIcon, GridIcon,
     LayersIcon, ListIcon, RefreshIcon, SearchIcon, TrashIcon, UploadIcon, XIcon,
 };
+use crate::components::PublishQueueIndicator;
 use crate::hooks::{use_stale_guard, PickedFile};
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::stores::media::blossom_store::{
     self, BlossomSort, BlossomSyncJobStatus, BlossomSyncQueueStoreStoreExt, BlossomViewMode,
     BlossomZoomDensity, LocalCacheStatus, MediaFilter, MediaItem, BLOSSOM_PREFS,
@@ -54,9 +56,19 @@ pub fn BlossomPage() -> Element {
     if !is_authenticated {
         return rsx! {
             div { class: "min-h-screen bg-background",
-                div { class: "sticky top-0 z-20 h-[52px] px-4 bg-background/85 backdrop-blur-md border-b border-border flex items-center gap-2.5",
-                    FlowerIcon { class: "w-5 h-5 text-primary".to_string() }
-                    h1 { class: "text-base font-bold text-foreground", "Blossom" }
+                header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                    div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2.5",
+                        div { class: "flex items-center gap-2.5 min-w-0",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
+                            FlowerIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
+                            h1 { class: "text-base font-bold text-foreground truncate", "Blossom" }
+                        }
+                        div { class: "lg:hidden shrink-0",
+                            PublishQueueIndicator {}
+                        }
+                    }
                 }
                 div { class: "flex flex-col items-center justify-center min-h-[60vh] p-8 text-center space-y-3",
                     div { class: "w-16 h-16 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary",
@@ -314,66 +326,74 @@ pub fn BlossomPage() -> Element {
             },
 
             // Unified 52px frosted sticky header
-            header { class: "sticky top-0 z-20 h-[52px] px-4 bg-background/85 backdrop-blur-md border-b border-border flex items-center justify-between gap-3",
-                div { class: "flex items-center gap-2.5 min-w-0",
-                    FlowerIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
-                    h1 { class: "text-base font-bold text-foreground truncate", "Blossom" }
-                    div { class: "hidden sm:inline-flex items-center p-0.5 rounded-lg bg-muted/70 border border-border ml-2",
-                        button {
-                            r#type: "button",
-                            class: if *section.read() == PageSection::Library {
-                                "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
-                            } else {
-                                "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
-                            },
-                            onclick: move |_| section.set(PageSection::Library),
-                            "Library"
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2.5",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        div { class: "lg:hidden shrink-0",
+                            MobileMenuAvatarTrigger {}
                         }
-                        button {
-                            r#type: "button",
-                            class: if *section.read() == PageSection::Servers {
-                                "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
-                            } else {
-                                "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
-                            },
-                            onclick: move |_| section.set(PageSection::Servers),
-                            "Servers ({total_servers})"
+                        FlowerIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
+                        h1 { class: "text-base font-bold text-foreground truncate", "Blossom" }
+                        div { class: "hidden sm:inline-flex items-center p-0.5 rounded-lg bg-muted/70 border border-border ml-2",
+                            button {
+                                r#type: "button",
+                                class: if *section.read() == PageSection::Library {
+                                    "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
+                                } else {
+                                    "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
+                                },
+                                onclick: move |_| section.set(PageSection::Library),
+                                "Library"
+                            }
+                            button {
+                                r#type: "button",
+                                class: if *section.read() == PageSection::Servers {
+                                    "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
+                                } else {
+                                    "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
+                                },
+                                onclick: move |_| section.set(PageSection::Servers),
+                                "Servers ({total_servers})"
+                            }
                         }
                     }
-                }
 
-                div { class: "flex items-center gap-1.5 shrink-0",
-                    button {
-                        r#type: "button",
-                        title: "Import BUD-10 URI or external server",
-                        class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
-                        onclick: move |_| show_import_sheet.set(true),
-                        DownloadIcon { class: "w-3.5 h-3.5".to_string() }
-                        span { class: "hidden sm:inline", "Import" }
-                    }
-                    button {
-                        r#type: "button",
-                        title: "Refresh media inventory",
-                        disabled: loading,
-                        class: "p-2 rounded-xl border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
-                        onclick: handle_refresh,
-                        RefreshIcon {
-                            class: if loading {
-                                "w-4 h-4 animate-spin".to_string()
-                            } else {
-                                "w-4 h-4".to_string()
-                            },
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        button {
+                            r#type: "button",
+                            title: "Import BUD-10 URI or external server",
+                            class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                            onclick: move |_| show_import_sheet.set(true),
+                            DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "Import" }
                         }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
-                        onclick: move |_| {
-                            dropped_files.set(Vec::new());
-                            show_upload_sheet.set(true);
-                        },
-                        UploadIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Upload"
+                        button {
+                            r#type: "button",
+                            title: "Refresh media inventory",
+                            disabled: loading,
+                            class: "p-2 rounded-xl border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                            onclick: handle_refresh,
+                            RefreshIcon {
+                                class: if loading {
+                                    "w-4 h-4 animate-spin".to_string()
+                                } else {
+                                    "w-4 h-4".to_string()
+                                },
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                            onclick: move |_| {
+                                dropped_files.set(Vec::new());
+                                show_upload_sheet.set(true);
+                            },
+                            UploadIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "Upload" }
+                        }
+                        div { class: "lg:hidden shrink-0",
+                            PublishQueueIndicator {}
+                        }
                     }
                 }
             }

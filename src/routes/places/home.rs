@@ -5,6 +5,7 @@ use crate::components::icons::{
     XIcon,
 };
 use crate::components::places::amenity_filter::AmenityFilter;
+use crate::components::places::editor::PlaceEditorModal;
 use crate::components::places::location_prompt::{LocationResult, PlacesLocationSearch};
 use crate::components::places::place_card::PlaceCard;
 use crate::components::{DomainBoardsRail, PublishQueueIndicator};
@@ -73,6 +74,20 @@ pub fn PlacesHome() -> Element {
     });
     let mut picker = use_signal(|| location.peek().is_none());
     let mut tab = use_signal(|| "Nearby");
+    let mut show_place_editor = use_signal(|| false);
+    let nav = use_navigator();
+
+    // Consume one-shot `+ → Place` launcher modal intent.
+    use_effect(move || {
+        use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};
+        if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::Place) {
+            let _ = PENDING_CREATE_MODAL.write().take();
+            if *nostr_client::HAS_SIGNER.peek() {
+                picker.set(false);
+                show_place_editor.set(true);
+            }
+        }
+    });
 
     let area_label = location()
         .map(|l| l.display_name)
@@ -192,6 +207,26 @@ pub fn PlacesHome() -> Element {
                         picker.set(false);
                         tab.set("Nearby");
                     },
+                }
+            }
+
+            if show_place_editor() {
+                {
+                    let (lat, lng) = location()
+                        .map(|l| (l.lat, l.lon))
+                        .or_else(|| map_store::last_view().map(|v| (v.center.lat, v.center.lon)))
+                        .unwrap_or((37.7749, -122.4194));
+                    rsx! {
+                        PlaceEditorModal {
+                            lat,
+                            lng,
+                            on_close: move |_| show_place_editor.set(false),
+                            on_created: move |created: Place| {
+                                show_place_editor.set(false);
+                                nav.push(super::place_route(&created));
+                            },
+                        }
+                    }
                 }
             }
         }
@@ -678,12 +713,6 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                             for s in ["Nearest", "Top rated", "Most reviewed", "WoT best"] {
                                 option { value: s, "{s}" }
                             }
-                        }
-                        Link {
-                            class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary/10 text-primary font-semibold hover:bg-primary/15 transition",
-                            to: full_map(center(), true),
-                            PlusIcon { class: "w-3 h-3".to_string() }
-                            "Add"
                         }
                     }
                 }

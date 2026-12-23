@@ -19,7 +19,7 @@ use crate::components::calendar::{
     EventMap,
 };
 use crate::components::icons::{
-    CalendarDaysIcon, PlusSignAltIcon, SearchCircleIcon, XMarkAlt2Icon,
+    CalendarDaysIcon, SearchCircleIcon, XMarkAlt2Icon,
 };
 use crate::components::load_more_notice::LoadMoreNotice;
 use crate::components::{ClientInitializing, NewItemsNotice};
@@ -669,20 +669,6 @@ pub fn Events() -> Element {
                                             "{mode.label()}"
                                         }
                                     }
-                                }
-                            }
-                            if is_logged_in {
-                                Link {
-                                    to: Route::CalendarEventNew {
-                                        edit_naddr: None,
-                                        g: None,
-                                        date: None,
-                                        time: None,
-                                        duplicate: None,
-                                    },
-                                    class: "flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    PlusSignAltIcon { class: "w-4 h-4".to_string() }
-                                    span { class: "hidden sm:inline", "Create Event" }
                                 }
                             }
                         }

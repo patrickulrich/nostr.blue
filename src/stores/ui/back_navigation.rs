@@ -27,6 +27,34 @@ pub enum CreateLauncherAnchor {
     DesktopSidebar,
 }
 
+/// One-shot creation intent dispatched by the global `+` launcher when a
+/// [`crate::stores::create_menu_store::CreateAction`] opens an in-hub modal or
+/// composer panel instead of navigating to a dedicated composer route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateModalIntent {
+    List,
+    Place,
+    Attestation,
+    WebBookmark,
+    DirectMessage,
+}
+
+impl CreateModalIntent {
+    /// Whether `route` is the owning hub that consumes this modal intent.
+    pub fn matches_route(self, route: &crate::routes::Route) -> bool {
+        match self {
+            Self::List => matches!(route, crate::routes::Route::Lists {}),
+            #[cfg(feature = "places")]
+            Self::Place => matches!(route, crate::routes::Route::PlacesHome {}),
+            #[cfg(not(feature = "places"))]
+            Self::Place => false,
+            Self::Attestation => matches!(route, crate::routes::Route::Attestations { .. }),
+            Self::WebBookmark => matches!(route, crate::routes::Route::WebBookmarks {}),
+            Self::DirectMessage => matches!(route, crate::routes::Route::DMs {}),
+        }
+    }
+}
+
 pub static MOBILE_SIDEBAR_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static MOBILE_SIDEBAR_PAGE: GlobalSignal<usize> = Signal::global(|| 0);
 pub static ALL_APPS_OPEN: GlobalSignal<bool> = Signal::global(|| false);
@@ -34,6 +62,7 @@ pub static CREATE_LAUNCHER_PHASE: GlobalSignal<CreateLauncherPhase> =
     Signal::global(CreateLauncherPhase::default);
 pub static CREATE_LAUNCHER_ANCHOR: GlobalSignal<CreateLauncherAnchor> =
     Signal::global(CreateLauncherAnchor::default);
+pub static PENDING_CREATE_MODAL: GlobalSignal<Option<CreateModalIntent>> = Signal::global(|| None);
 pub static CREATE_MENU_CUSTOMIZER_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static SIDEBAR_CUSTOMIZER_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static MOBILE_SEARCH_OPEN: GlobalSignal<bool> = Signal::global(|| false);

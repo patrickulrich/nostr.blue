@@ -168,24 +168,12 @@ pub fn AddressViewer(address: String) -> Element {
         use crate::stores::ui::back_navigation::{
             ADDRESS_CUSTOM_HEADER_ACTIVE, ADDRESS_FULL_VIEWPORT_MODE, ADDRESS_WIDE_MODE,
         };
+        if is_sync_profile {
+            return;
+        }
         let cur_state = state.read();
         *ADDRESS_FULL_VIEWPORT_MODE.write() = matches!(&*cur_state, AddressState::LiveStream { .. });
-        *ADDRESS_CUSTOM_HEADER_ACTIVE.write() = match &*cur_state {
-            AddressState::CustomNip { .. }
-            | AddressState::Wiki { .. }
-            | AddressState::Publication { .. }
-            | AddressState::PublicationSection { .. }
-            | AddressState::Directory { .. }
-            | AddressState::Citation { .. }
-            | AddressState::Community { .. }
-            | AddressState::Pinboard { .. }
-            | AddressState::Recipe { .. } => true,
-            #[cfg(feature = "nests")]
-            AddressState::Nest { .. } => true,
-            #[cfg(feature = "places")]
-            AddressState::Place { .. } => true,
-            _ => false,
-        };
+        *ADDRESS_CUSTOM_HEADER_ACTIVE.write() = !matches!(&*cur_state, AddressState::Redirect(_));
         *ADDRESS_WIDE_MODE.write() = match &*cur_state {
             AddressState::Article { .. }
             | AddressState::Video { .. }
@@ -242,19 +230,27 @@ pub fn AddressViewer(address: String) -> Element {
 
     let client_initialized = *CLIENT_INITIALIZED.read();
     if !client_initialized {
-        return rsx! { ClientInitializing {} };
+        return rsx! {
+            div { class: "min-h-screen",
+                ViewerHeader { back_to: None, title: "Loading".to_string() }
+                ClientInitializing {}
+            }
+        };
     }
 
     let current_state = state.cloned();
     match current_state {
         AddressState::Loading => rsx! {
-            div { class: "min-h-screen flex items-center justify-center p-4",
-                div { class: "text-center space-y-3",
-                    div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
-                        SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+            div { class: "min-h-screen flex flex-col",
+                ViewerHeader { back_to: None, title: "Loading".to_string() }
+                div { class: "flex-1 flex items-center justify-center p-4",
+                    div { class: "text-center space-y-3",
+                        div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                            SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+                        }
+                        h2 { class: "text-lg font-semibold", "Loading..." }
+                        p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
                     }
-                    h2 { class: "text-lg font-semibold", "Loading..." }
-                    p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
                 }
             }
         },
@@ -262,36 +258,39 @@ pub fn AddressViewer(address: String) -> Element {
             let retry_nonce_sig = retry_nonce;
             let attempt = retry_nonce.current();
             rsx! {
-                div { class: "min-h-screen flex items-center justify-center p-4",
-                    div { class: "text-center max-w-md space-y-4",
-                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-destructive",
-                            AlertTriangleIcon { class: "w-7 h-7".to_string() }
-                        }
-                        h2 { class: "text-2xl font-bold", "Not Found" }
-                        p { class: "text-muted-foreground text-sm", "{msg}" }
-                        div { class: "p-3 bg-muted rounded-xl",
-                            p { class: "text-xs font-mono break-all", "{address}" }
-                        }
-                        if attempt > 0 {
-                            p { class: "text-xs text-muted-foreground", "Attempt {attempt + 1}" }
-                        }
-                        div { class: "flex items-center justify-center gap-3 pt-2",
-                            button {
-                                r#type: "button",
-                                class: "inline-flex items-center gap-2 px-5 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-full text-sm font-medium transition",
-                                onclick: move |_| {
-                                    retry_nonce_sig.bump();
-                                },
-                                aria_label: "Retry",
-                                title: "Retry resolving from relays",
-                                RefreshIcon { class: "w-4 h-4".to_string() }
-                                span { "Retry" }
+                div { class: "min-h-screen flex flex-col",
+                    ViewerHeader { back_to: None, title: "Not Found".to_string() }
+                    div { class: "flex-1 flex items-center justify-center p-4",
+                        div { class: "text-center max-w-md space-y-4",
+                            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-destructive",
+                                AlertTriangleIcon { class: "w-7 h-7".to_string() }
                             }
-                            Link {
-                                to: Route::Home { list: String::new() },
-                                class: "inline-flex items-center gap-2 px-5 py-2.5 border border-border hover:bg-accent rounded-full text-sm font-medium transition",
-                                ArrowLeftIcon { class: "w-4 h-4".to_string() }
-                                span { "Go Home" }
+                            h2 { class: "text-2xl font-bold", "Not Found" }
+                            p { class: "text-muted-foreground text-sm", "{msg}" }
+                            div { class: "p-3 bg-muted rounded-xl",
+                                p { class: "text-xs font-mono break-all", "{address}" }
+                            }
+                            if attempt > 0 {
+                                p { class: "text-xs text-muted-foreground", "Attempt {attempt + 1}" }
+                            }
+                            div { class: "flex items-center justify-center gap-3 pt-2",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-2 px-5 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-full text-sm font-medium transition cursor-pointer",
+                                    onclick: move |_| {
+                                        retry_nonce_sig.bump();
+                                    },
+                                    aria_label: "Retry",
+                                    title: "Retry resolving from relays",
+                                    RefreshIcon { class: "w-4 h-4".to_string() }
+                                    span { "Retry" }
+                                }
+                                Link {
+                                    to: Route::Home { list: String::new() },
+                                    class: "inline-flex items-center gap-2 px-5 py-2.5 border border-border hover:bg-accent rounded-full text-sm font-medium transition",
+                                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                                    span { "Go Home" }
+                                }
                             }
                         }
                     }
@@ -472,22 +471,32 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { EntityRatingAddressView { key: "{address}", naddr } }
         }
         AddressState::Nsite { address: site_addr } => rsx! {
-            div { class: "max-w-2xl mx-auto px-4 py-6",
-                crate::components::NsiteAddressCard {
-                    key: "{site_addr}",
-                    address: site_addr,
-                    show_files_preview: true,
+            div { class: "min-h-screen",
+                ViewerHeader {
+                    back_to: Some(Route::SitesHome {}),
+                    back_label: "Sites".to_string(),
+                    title: "Site".to_string(),
+                }
+                div { class: "max-w-2xl mx-auto px-4 py-6",
+                    crate::components::NsiteAddressCard {
+                        key: "{site_addr}",
+                        address: site_addr,
+                        show_files_preview: true,
+                    }
                 }
             }
         },
         AddressState::FetchingEvent => rsx! {
-            div { class: "min-h-screen flex items-center justify-center p-4",
-                div { class: "text-center space-y-3",
-                    div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
-                        SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+            div { class: "min-h-screen flex flex-col",
+                ViewerHeader { back_to: None, title: "Resolving".to_string() }
+                div { class: "flex-1 flex items-center justify-center p-4",
+                    div { class: "text-center space-y-3",
+                        div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                            SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+                        }
+                        h2 { class: "text-lg font-semibold", "Resolving content type..." }
+                        p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
                     }
-                    h2 { class: "text-lg font-semibold", "Resolving content type..." }
-                    p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
                 }
             }
         },
@@ -567,13 +576,16 @@ fn LongFormResolver(naddr: String) -> Element {
         }
         Some(_) => rsx! { ArticleViewer { naddr } },
         None => rsx! {
-            div { class: "min-h-dynamic-screen flex items-center justify-center p-4",
-                div { class: "text-center space-y-3",
-                    div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
-                        SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+            div { class: "min-h-dynamic-screen flex flex-col",
+                ViewerHeader { back_to: None, title: "Resolving".to_string() }
+                div { class: "flex-1 flex items-center justify-center p-4",
+                    div { class: "text-center space-y-3",
+                        div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                            SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+                        }
+                        h2 { class: "text-lg font-semibold", "Resolving content type..." }
+                        p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{naddr}" }
                     }
-                    h2 { class: "text-lg font-semibold", "Resolving content type..." }
-                    p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{naddr}" }
                 }
             }
         },
@@ -1474,26 +1486,34 @@ fn EntityRatingAddressView(naddr: String) -> Element {
     }));
 
     rsx! {
-        div { class: "max-w-2xl mx-auto px-4 py-6 space-y-4",
-            if *loading.read() {
-                div { class: "py-12 flex justify-center",
-                    div { class: "w-7 h-7 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                }
-            } else if let Some(ref rec) = *record.read() {
-                h1 { class: "text-lg font-bold", "Entity Rating ({rec.mark.as_str()})" }
-                crate::components::EntityRatingCard { rating: rec.clone() }
-                if let Ok(_) = nostr::nips::nip01::Coordinate::parse(&rec.target_key) {
-                    crate::components::attestations::AttestationTargetPreview {
-                        assertion_ref: nostrblue_protocol::attestations::AssertionRef::Address(rec.target_key.clone()),
+        div { class: "min-h-screen",
+            ViewerHeader {
+                back_to: None,
+                title: "Entity Rating".to_string(),
+            }
+            div { class: "max-w-2xl mx-auto px-4 py-6 space-y-4",
+                if *loading.read() {
+                    div { class: "py-12 flex justify-center",
+                        div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                            SpinnerIcon { class: "w-5 h-5 animate-spin".to_string() }
+                        }
                     }
-                } else if rec.target_key.len() == 64 && rec.target_key.chars().all(|c| c.is_ascii_hexdigit()) {
-                    crate::components::attestations::AttestationTargetPreview {
-                        assertion_ref: nostrblue_protocol::attestations::AssertionRef::EventId(rec.target_key.clone()),
+                } else if let Some(ref rec) = *record.read() {
+                    h1 { class: "text-lg font-bold", "Entity Rating ({rec.mark.as_str()})" }
+                    crate::components::EntityRatingCard { rating: rec.clone() }
+                    if let Ok(_) = nostr::nips::nip01::Coordinate::parse(&rec.target_key) {
+                        crate::components::attestations::AttestationTargetPreview {
+                            assertion_ref: nostrblue_protocol::attestations::AssertionRef::Address(rec.target_key.clone()),
+                        }
+                    } else if rec.target_key.len() == 64 && rec.target_key.chars().all(|c| c.is_ascii_hexdigit()) {
+                        crate::components::attestations::AttestationTargetPreview {
+                            assertion_ref: nostrblue_protocol::attestations::AssertionRef::EventId(rec.target_key.clone()),
+                        }
                     }
-                }
-            } else {
-                div { class: "py-12 text-center text-sm text-muted-foreground",
-                    "Rating not found on connected relays."
+                } else {
+                    div { class: "py-12 text-center text-sm text-muted-foreground",
+                        "Rating not found on connected relays."
+                    }
                 }
             }
         }

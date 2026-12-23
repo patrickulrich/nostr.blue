@@ -108,13 +108,19 @@ pub fn Layout() -> Element {
     let mut previous_route_key: Signal<Option<String>> = use_signal(|| None);
 
     let current_route_key = format!("{:?}", current_route);
+    let route_for_intent_check = current_route.clone();
     use_effect(use_reactive(
-        &current_route_key,
-        move |route_key: String| {
+        (&current_route_key, &route_for_intent_check),
+        move |(route_key, active_route): (String, Route)| {
             // Dismiss transient navigation / create overlays on route transitions.
             back_navigation::close_create_launcher();
             if *back_navigation::ALL_APPS_OPEN.peek() {
                 *back_navigation::ALL_APPS_OPEN.write() = false;
+            }
+            if let Some(intent) = *back_navigation::PENDING_CREATE_MODAL.peek()
+                && !intent.matches_route(&active_route)
+            {
+                *back_navigation::PENDING_CREATE_MODAL.write() = None;
             }
             let prev_key = (*previous_route_key.peek()).clone();
             previous_route_key.set(Some(route_key.clone()));
@@ -349,7 +355,8 @@ pub fn Layout() -> Element {
             | Route::GamesHub {}
             | Route::GameDetail { .. }
             | Route::GameSubmit {}
-    ) || section == Section::Settings
+    ) || current_route.is_composer()
+        || section == Section::Settings
         || is_weather_custom_header
         || is_ai_chat_custom_header
         || is_nests_custom_header

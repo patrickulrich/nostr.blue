@@ -70,6 +70,8 @@ pub enum CreateAction {
     Highlight,
     Group,
     Site,
+    WebBookmark,
+    DirectMessage,
 }
 
 impl CreateAction {
@@ -115,6 +117,8 @@ impl CreateAction {
         Self::Highlight,
         Self::Group,
         Self::Site,
+        Self::WebBookmark,
+        Self::DirectMessage,
     ];
 
     /// Stable wire/storage identifier (snake_case).
@@ -160,6 +164,8 @@ impl CreateAction {
             Self::Highlight => "highlight",
             Self::Group => "group",
             Self::Site => "site",
+            Self::WebBookmark => "web_bookmark",
+            Self::DirectMessage => "direct_message",
         }
     }
 
@@ -206,6 +212,8 @@ impl CreateAction {
             "highlight" => Some(Self::Highlight),
             "group" => Some(Self::Group),
             "site" | "nsite" | "napplet" => Some(Self::Site),
+            "web_bookmark" | "webbookmark" => Some(Self::WebBookmark),
+            "direct_message" | "dm" | "message" => Some(Self::DirectMessage),
             _ => None,
         }
     }
@@ -253,6 +261,8 @@ impl CreateAction {
             Self::Highlight => "Highlight",
             Self::Group => "Group",
             Self::Site => "Site",
+            Self::WebBookmark => "Web Link",
+            Self::DirectMessage => "Message",
         }
     }
 
@@ -299,6 +309,8 @@ impl CreateAction {
             Self::Highlight => "Create Highlight",
             Self::Group => "Create Group",
             Self::Site => "Publish Site or Napplet",
+            Self::WebBookmark => "Save Web Bookmark",
+            Self::DirectMessage => "New Direct Message",
         }
     }
 
@@ -345,6 +357,8 @@ impl CreateAction {
             Self::Highlight => "text-amber-500",
             Self::Group => "text-indigo-500",
             Self::Site => "text-cyan-500",
+            Self::WebBookmark => "text-cyan-500",
+            Self::DirectMessage => "text-blue-500",
         }
     }
 
@@ -391,6 +405,8 @@ impl CreateAction {
             Self::Highlight => "bg-amber-500/12",
             Self::Group => "bg-indigo-500/12",
             Self::Site => "bg-cyan-500/12",
+            Self::WebBookmark => "bg-cyan-500/12",
+            Self::DirectMessage => "bg-blue-500/12",
         }
     }
 
@@ -505,6 +521,24 @@ impl CreateAction {
                 parent: None,
             }),
             Self::Site => Some(Route::SiteNew {}),
+            Self::WebBookmark => Some(Route::WebBookmarks {}),
+            Self::DirectMessage => Some(Route::DMs {}),
+        }
+    }
+
+    /// Optional one-shot modal/panel intent for actions hosted inside a hub
+    /// route rather than a dedicated composer route.
+    pub const fn modal_intent(
+        self,
+    ) -> Option<crate::stores::ui::back_navigation::CreateModalIntent> {
+        use crate::stores::ui::back_navigation::CreateModalIntent;
+        match self {
+            Self::List => Some(CreateModalIntent::List),
+            Self::Place => Some(CreateModalIntent::Place),
+            Self::Attestation => Some(CreateModalIntent::Attestation),
+            Self::WebBookmark => Some(CreateModalIntent::WebBookmark),
+            Self::DirectMessage => Some(CreateModalIntent::DirectMessage),
+            _ => None,
         }
     }
 }
@@ -709,7 +743,10 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
         Route::CodeSnippets {} | Route::CodeSnippetDetail { .. } | Route::CodeSnippetNew {} => {
             Some(CreateAction::CodeSnippet)
         }
-        Route::PinBoardsHome {} | Route::PinBoardDetail { .. } | Route::PinBoardNew {} => {
+        Route::PinBoardsHome {} | Route::PinBoardNew {} | Route::PinBoardEdit { .. } => {
+            Some(CreateAction::PinBoard)
+        }
+        Route::UserPins {} | Route::PinBoardDetail { .. } | Route::PinNew {} => {
             Some(CreateAction::Pin)
         }
         _ => match route.section() {
@@ -747,6 +784,8 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
             Section::Places => Some(CreateAction::Place),
             Section::Highlights => Some(CreateAction::Highlight),
             Section::Sites => Some(CreateAction::Site),
+            Section::WebBookmarks => Some(CreateAction::WebBookmark),
+            Section::DMs => Some(CreateAction::DirectMessage),
             Section::Home
             | Section::Explore
             | Section::Maps
@@ -754,10 +793,8 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
             | Section::Citations
             | Section::Standalone
             | Section::Bookmarks
-            | Section::WebBookmarks
             | Section::Dvm
             | Section::AIChat
-            | Section::DMs
             | Section::Wallet
             | Section::Blossom
             | Section::Faith
@@ -855,11 +892,25 @@ mod tests {
             );
             assert_eq!(CreateAction::from_id(action.id()), Some(action));
             if action.is_available() {
-                assert!(
-                    action.target_route().is_some(),
-                    "available action {:?} must resolve to a Route",
-                    action
-                );
+                let route = action
+                    .target_route()
+                    .unwrap_or_else(|| panic!("available action {:?} must resolve to a Route", action));
+                if let Some(intent) = action.modal_intent() {
+                    assert!(
+                        intent.matches_route(&route),
+                        "modal intent {:?} for action {:?} must match its target route {:?}",
+                        intent,
+                        action,
+                        route
+                    );
+                } else {
+                    assert!(
+                        route.is_composer(),
+                        "available action {:?} without a modal_intent() must target a composer route (got {:?})",
+                        action,
+                        route
+                    );
+                }
             }
         }
     }

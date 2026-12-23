@@ -2,7 +2,10 @@
 //! viewed — or, until it is there, the spinner; or, when it could not be
 //! fetched, what went wrong and the way back.
 
-use crate::components::ClientInitializing;
+use crate::components::icons::{
+    AlertTriangleIcon, ArrowLeftIcon, RefreshIcon, SearchIcon, SpinnerIcon,
+};
+use crate::components::{ClientInitializing, PublishQueueIndicator};
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
@@ -42,27 +45,27 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
     let has_title_icon = props.title_icon.is_some();
     let has_title_row = !props.title.is_empty() || props.title_badge.is_some();
     rsx! {
-        div { class: "sticky top-0 {props.z_index} bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "px-4 py-3 flex items-center gap-4",
+        div { class: "sticky top-0 {props.z_index} bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+            div { class: "min-h-[52px] px-3 sm:px-4 py-2 flex items-center gap-3",
                 if let Some(back_to) = props.back_to.clone() {
                     Link {
                         to: back_to,
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition shrink-0",
+                        class: "inline-flex items-center gap-1.5 px-2 py-1.5 -ml-1.5 rounded-full text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
                         aria_label: if props.back_label.is_empty() { Some("Go back") } else { None },
-                        crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
+                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         if !props.back_label.is_empty() {
-                            "{props.back_label}"
+                            span { class: "hidden sm:inline", "{props.back_label}" }
                         }
                     }
                 } else {
                     button {
                         r#type: "button",
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition shrink-0",
+                        class: "inline-flex items-center gap-1.5 px-2 py-1.5 -ml-1.5 rounded-full text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0 cursor-pointer",
                         aria_label: if props.back_label.is_empty() { Some("Go back") } else { None },
                         onclick: move |_| nav.go_back(),
-                        crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
+                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         if !props.back_label.is_empty() {
-                            "{props.back_label}"
+                            span { class: "hidden sm:inline", "{props.back_label}" }
                         }
                     }
                 }
@@ -72,7 +75,7 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
                             div { class: "flex items-center gap-2 min-w-0",
                                 if !props.title.is_empty() {
                                     h1 {
-                                        class: if has_title_icon { "text-xl font-bold flex items-center gap-2 truncate" } else { "text-xl font-bold truncate" },
+                                        class: if has_title_icon { "text-base sm:text-lg font-bold tracking-tight flex items-center gap-2 truncate" } else { "text-base sm:text-lg font-bold tracking-tight truncate" },
                                         {props.title_icon}
                                         "{props.title}"
                                     }
@@ -87,9 +90,12 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
                         }
                     }
                 }
-                if let Some(actions) = props.actions {
-                    div { class: "ml-auto flex items-center gap-2 shrink-0",
+                div { class: "ml-auto flex items-center gap-1.5 shrink-0",
+                    if let Some(actions) = props.actions {
                         {actions}
+                    }
+                    div { class: "lg:hidden shrink-0",
+                        PublishQueueIndicator {}
                     }
                 }
             }
@@ -101,10 +107,12 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
 #[component]
 pub fn ViewerLoading(what: String) -> Element {
     rsx! {
-        div { class: "flex items-center justify-center py-12",
+        div { class: "flex items-center justify-center py-16 px-4",
             div { class: "flex flex-col items-center gap-3 text-muted-foreground",
-                span { class: "inline-block w-8 h-8 border-4 border-current border-t-transparent rounded-full animate-spin" }
-                "Loading {what}..."
+                div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                    SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
+                }
+                span { class: "text-sm font-medium", "Loading {what}..." }
             }
         }
     }
@@ -120,16 +128,19 @@ pub fn ViewerError(
 ) -> Element {
     let nav = use_navigator();
     rsx! {
-        div { class: "text-center py-12 px-4",
-            div { class: "text-6xl mb-4", "\u{26A0}\u{FE0F}" }
-            h3 { class: "text-xl font-semibold mb-2", "Error" }
-            p { class: "text-muted-foreground mb-4", "{message}" }
-            div { class: "flex items-center justify-center gap-3",
+        div { class: "text-center py-14 px-4 max-w-md mx-auto space-y-4",
+            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-destructive",
+                AlertTriangleIcon { class: "w-7 h-7".to_string() }
+            }
+            h3 { class: "text-xl font-bold tracking-tight text-foreground", "Couldn't load content" }
+            p { class: "text-sm text-muted-foreground", "{message}" }
+            div { class: "flex items-center justify-center gap-2.5 pt-1 flex-wrap",
                 if let Some(retry) = on_retry {
                     button {
                         r#type: "button",
-                        class: "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                        class: "inline-flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground rounded-full text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| retry.call(()),
+                        RefreshIcon { class: "w-4 h-4".to_string() }
                         "Try Again"
                     }
                 }
@@ -137,21 +148,23 @@ pub fn ViewerError(
                     Link {
                         to: route,
                         class: if on_retry.is_some() {
-                            "inline-block px-6 py-2 border border-border rounded-lg hover:bg-accent transition"
+                            "inline-flex items-center gap-1.5 px-5 py-2 border border-border rounded-full text-sm font-medium hover:bg-accent transition"
                         } else {
-                            "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition"
+                            "inline-flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground rounded-full text-sm font-semibold hover:bg-primary/90 transition"
                         },
+                        ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         if back_label.is_empty() { "Go Back" } else { "{back_label}" }
                     }
                 } else {
                     button {
                         r#type: "button",
                         class: if on_retry.is_some() {
-                            "inline-block px-6 py-2 border border-border rounded-lg hover:bg-accent transition"
+                            "inline-flex items-center gap-1.5 px-5 py-2 border border-border rounded-full text-sm font-medium hover:bg-accent transition cursor-pointer"
                         } else {
-                            "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition"
+                            "inline-flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground rounded-full text-sm font-semibold hover:bg-primary/90 transition cursor-pointer"
                         },
                         onclick: move |_| nav.go_back(),
+                        ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         if back_label.is_empty() { "Go Back" } else { "{back_label}" }
                     }
                 }
@@ -175,28 +188,33 @@ fn capitalized(what: &str) -> String {
 #[component]
 pub fn ViewerNotFound(
     what: String,
+    /// Kept for caller compatibility; raw emoji glyph strings are replaced by a
+    /// semantic `.nb-orb-surface` SVG icon.
+    #[allow(unused_variables)]
     picture: String,
     #[props(into)] back_to: Option<Route>,
     back_label: String,
 ) -> Element {
     let nav = use_navigator();
     rsx! {
-        div { class: "text-center py-12 px-4",
-            if !picture.is_empty() {
-                div { class: "text-6xl mb-4", "{picture}" }
+        div { class: "text-center py-14 px-4 max-w-md mx-auto space-y-4",
+            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-muted-foreground",
+                SearchIcon { class: "w-7 h-7".to_string() }
             }
-            h3 { class: "text-xl font-semibold mb-2", "{what} not found" }
+            h3 { class: "text-xl font-bold tracking-tight text-foreground", "{what} not found" }
             if let Some(route) = back_to {
                 Link {
                     to: route,
-                    class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                    class: "inline-flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground rounded-full text-sm font-semibold hover:bg-primary/90 transition",
+                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
                     if back_label.is_empty() { "Go Back" } else { "{back_label}" }
                 }
             } else {
                 button {
                     r#type: "button",
-                    class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                    class: "inline-flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground rounded-full text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
                     onclick: move |_| nav.go_back(),
+                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
                     if back_label.is_empty() { "Go Back" } else { "{back_label}" }
                 }
             }
@@ -240,8 +258,8 @@ pub struct ViewerShellProps {
     /// What the page views, named in "Loading {what}..." and
     /// "{What} not found".
     pub what: String,
-    /// The picture above "{What} not found".
-    #[props(default = "\u{2753}".to_string())]
+    /// Legacy optional icon label (ignored in favor of semantic SVG orb).
+    #[props(default)]
     pub not_found_picture: String,
     /// Optional custom loading skeleton rendered instead of the default spinner.
     #[props(default)]

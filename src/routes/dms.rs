@@ -114,6 +114,19 @@ pub fn DMs() -> Element {
         }
     });
 
+    // Consume one-shot `+ → Message` launcher intent.
+    use_effect(move || {
+        use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};
+        if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::DirectMessage) {
+            let _ = PENDING_CREATE_MODAL.write().take();
+            if *nostr_client::HAS_SIGNER.peek() {
+                selected_conversation.set(None);
+                selected_mls_group.set(None);
+                new_dm_mode.set(true);
+            }
+        }
+    });
+
     // Keep global active conversation & active MLS group trackers in sync so
     // always-on background watchers mark active-thread arrivals read immediately.
     use_effect(move || {

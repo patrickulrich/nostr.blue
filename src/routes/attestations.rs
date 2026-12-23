@@ -67,6 +67,18 @@ const COMMON_ASSERTION_KINDS: &[(u16, &str)] = &[
 #[component]
 pub fn Attestations(author: Option<String>) -> Element {
     let mut active_tab = use_signal(|| AttestationsTab::Feed);
+    let mut attest_prompt_active = use_signal(|| false);
+
+    // Consume one-shot `+ → Attest` launcher intent before any early return so
+    // the intent is never stranded during initial client boot.
+    use_effect(move || {
+        use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};
+        if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::Attestation) {
+            let _ = PENDING_CREATE_MODAL.write().take();
+            active_tab.set(AttestationsTab::Verify);
+            attest_prompt_active.set(true);
+        }
+    });
 
     if !*CLIENT_INITIALIZED.read() {
         return rsx! { ClientInitializing {} };
@@ -123,7 +135,12 @@ pub fn Attestations(author: Option<String>) -> Element {
                 match *active_tab.read() {
                     AttestationsTab::Feed => rsx! { AttestationsFeedTab { author_filter } },
                     AttestationsTab::Requests => rsx! { AttestationsRequestsTab {} },
-                    AttestationsTab::Verify => rsx! { AttestationsVerifyTab {} },
+                    AttestationsTab::Verify => rsx! {
+                        AttestationsVerifyTab {
+                            highlight_attest_prompt: *attest_prompt_active.read(),
+                            on_dismiss_prompt: move |_| attest_prompt_active.set(false),
+                        }
+                    },
                     AttestationsTab::Trust => rsx! {
                         div { class: "space-y-6",
                             AgentAuthPanel {}
@@ -1010,7 +1027,10 @@ fn AttestationsTrustTab() -> Element {
 /// Paste any `nevent1...`, `note1...`, `naddr1...`, `npub1...`, or hex ID to inspect
 /// live target metadata, NIP-03 Bitcoin OTS proofs, `kind 31871` attestations, and `kind 34259` star ratings.
 #[component]
-fn AttestationsVerifyTab() -> Element {
+fn AttestationsVerifyTab(
+    #[props(default = false)] highlight_attest_prompt: bool,
+    #[props(default)] on_dismiss_prompt: Option<EventHandler<()>>,
+) -> Element {
     let mut query = use_signal(String::new);
     let mut active_ref = use_signal(|| None::<AssertionRef>);
     let mut active_event_id_for_ots = use_signal(|| None::<String>);
@@ -1129,6 +1149,31 @@ fn AttestationsVerifyTab() -> Element {
 
     rsx! {
         div { class: "space-y-5",
+            if highlight_attest_prompt {
+                div { class: "p-3.5 rounded-2xl border border-primary/40 bg-primary/8 flex items-center justify-between gap-3",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        div { class: "w-8 h-8 rounded-full nb-orb-surface text-primary flex items-center justify-center shrink-0",
+                            ShieldIcon { class: "w-4 h-4".to_string() }
+                        }
+                        div { class: "min-w-0",
+                            p { class: "text-xs font-semibold text-foreground",
+                                "Create an Attestation"
+                            }
+                            p { class: "text-xs text-muted-foreground",
+                                "Paste any Nostr address or event ID below, click Inspect Proofs, then choose Attest Target."
+                            }
+                        }
+                    }
+                    if let Some(dismiss) = on_dismiss_prompt {
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0",
+                            onclick: move |_| dismiss.call(()),
+                            "Got it"
+                        }
+                    }
+                }
+            }
             div { class: "p-4 sm:p-5 rounded-2xl border border-border bg-card space-y-3",
                 div {
                     h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",

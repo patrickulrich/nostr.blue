@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{EventId, Filter, Kind, PublicKey};
 
 use crate::components::chess::{ChallengeCard, ChessCard};
-use crate::components::icons::{ArrowLeftIcon, CrownIcon, PlusIcon, RefreshIcon, SpinnerIcon};
+use crate::components::icons::{ArrowLeftIcon, CrownIcon, RefreshIcon, SpinnerIcon};
 use crate::components::WotTogglePill;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_pinned_since, use_relay_subscription_to};
@@ -516,13 +516,6 @@ pub fn ChessHome() -> Element {
                         } else {
                             RefreshIcon { class: "w-4 h-4".to_string() }
                         }
-                    }
-
-                    Link {
-                        to: Route::ChessGameNew {},
-                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary text-primary-foreground rounded-full text-xs font-semibold hover:bg-primary/90 transition shrink-0",
-                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                        "New Game"
                     }
                 }
             }

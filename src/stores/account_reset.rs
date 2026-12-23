@@ -349,6 +349,7 @@ fn reset_caches() {
 fn reset_platform_and_prompt_state() {
     *crate::stores::auth_store::PASSWORD_PROMPT.write() =
         crate::stores::auth_store::PasswordPromptState::default();
+    *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
     #[cfg(feature = "ai_chat")]
     {
         *crate::stores::ui::ai_chat_seed_store::ACTIVE_QUICK_AI_CONTEXT.write() = None;
@@ -754,6 +755,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/stories_store/receipts.rs", "STORY_VIEWS_REVISION", "stores/stories_store/receipts.rs"),
     ("stores/ui/ai_chat_seed_store.rs", "ACTIVE_QUICK_AI_CONTEXT", "stores/account_reset.rs"),
     ("stores/ui/ai_chat_seed_store.rs", "PENDING_AI_CHAT_PROMOTION", "stores/account_reset.rs"),
+    ("stores/ui/back_navigation.rs", "PENDING_CREATE_MODAL", "stores/account_reset.rs"),
     ("stores/ui/ai_provider_store.rs", "AI_PROVIDER_STATE", "stores/ui/ai_provider_store.rs"),
     ("stores/ui/emoji_store.rs", "CUSTOM_EMOJIS", "stores/ui/emoji_store.rs"),
     ("stores/ui/emoji_store.rs", "EMOJI_FETCH_TIME", "stores/ui/emoji_store.rs"),
