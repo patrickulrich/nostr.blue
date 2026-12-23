@@ -4,7 +4,11 @@ use nostr::event::Event as NostrEvent;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::components::{ClientInitializing, EditProposalCard, NoteCard, ThreadedComment, VoiceMessageCard};
+use crate::components::icons::{ArrowLeftIcon, SpinnerIcon};
+use crate::components::{
+    ClientInitializing, EditProposalCard, NoteCard, PublishQueueIndicator, ThreadedComment,
+    VoiceMessageCard,
+};
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::Route;
 use crate::services::aggregation::{
@@ -359,7 +363,7 @@ pub fn NoteViewer(
                     // it. Without the partition an interaction delivered by
                     // BOTH the sweep fetch and the stream subscription
                     // would be counted twice (+1 increment vs set-recount).
-                    let partition = Timestamp::now();
+                    let partition = Timestamp::from(crate::platform::timestamp::now_secs());
                     let backfill_until = partition - 1u64;
 
                     // R4 review: delta-ledger recorder — generation-gated so
@@ -711,32 +715,27 @@ pub fn NoteViewer(
                 let nav = use_navigator();
                 let fallback_route = back_route.clone();
                 rsx! {
-                    div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                        div { class: "flex items-center gap-4 p-4",
-                            button {
-                                class: "hover:bg-accent rounded-full p-2 transition",
-                                onclick: move |_| {
-                                    if nav.can_go_back() {
-                                        nav.go_back();
-                                    } else {
-                                        nav.push(fallback_route.clone());
-                                    }
-                                },
-                                svg {
-                                    "aria-hidden": "true",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "20",
-                                    height: "20",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "m15 18-6-6 6-6" }
+                    div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                        div { class: "min-h-[52px] px-3 sm:px-4 py-2 flex items-center justify-between gap-3",
+                            div { class: "flex items-center gap-2.5 min-w-0",
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Go back",
+                                    class: "p-1.5 -ml-1 hover:bg-accent rounded-full transition text-muted-foreground hover:text-foreground shrink-0 cursor-pointer",
+                                    onclick: move |_| {
+                                        if nav.can_go_back() {
+                                            nav.go_back();
+                                        } else {
+                                            nav.push(fallback_route.clone());
+                                        }
+                                    },
+                                    ArrowLeftIcon { class: "w-5 h-5".to_string() }
                                 }
+                                h1 { class: "text-base sm:text-lg font-bold tracking-tight truncate", "{title}" }
                             }
-                            h1 { class: "text-xl font-bold", "{title}" }
+                            div { class: "lg:hidden shrink-0",
+                                PublishQueueIndicator {}
+                            }
                         }
                     }
                 }
@@ -747,7 +746,7 @@ pub fn NoteViewer(
                 ClientInitializing {}
             } else if let Some(err) = error.read().as_ref() {
                 div { class: "p-6",
-                    div { class: "p-4 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg border border-red-200 dark:border-red-800",
+                    div { class: "p-4 bg-destructive/10 text-destructive rounded-xl border border-destructive/25 text-sm",
                         "{err}"
                     }
                 }
@@ -809,9 +808,11 @@ pub fn NoteViewer(
                 div { class: "border-b border-border" }
                 if *loading_replies.read() && parent_events.read().is_empty() && replies.read().is_empty() {
                     div { class: "flex items-center justify-center py-10",
-                        div { class: "text-center",
-                            div { class: "animate-spin text-4xl mb-2", "⚡" }
-                            p { class: "text-muted-foreground", "Loading..." }
+                        div { class: "flex flex-col items-center gap-2.5 text-center",
+                            div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                                SpinnerIcon { class: "w-5 h-5 animate-spin".to_string() }
+                            }
+                            p { class: "text-sm text-muted-foreground", "Loading replies..." }
                         }
                     }
                 } else {{

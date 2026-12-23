@@ -74,7 +74,7 @@ pub fn LeaderboardTable(
                             let rel = format_relative_time_or(row.best_score.created_at, "just now");
                             let rank_badge = match row.rank {
                                 1 => "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/35",
-                                2 => "bg-slate-400/15 text-slate-600 dark:text-slate-300 border-slate-400/35",
+                                2 => "bg-muted text-muted-foreground border-border",
                                 3 => "bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/35",
                                 _ => "bg-muted/70 text-muted-foreground border-border/60",
                             };

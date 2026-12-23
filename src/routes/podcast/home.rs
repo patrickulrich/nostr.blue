@@ -7,8 +7,9 @@
 //! - NIP-51 subscription management
 use crate::components::{
     icons, DisplayEpisode, OpmlModal, PodcastAddFeedModal, PodcastEpisodeCard,
-    PodcastEpisodeCardSkeleton, PodcastShow,
+    PodcastEpisodeCardSkeleton, PodcastShow, PublishQueueIndicator, WotTogglePill,
 };
+use crate::routes::MobileMenuAvatarTrigger;
 use crate::routes::podcast::discovery::{
     BoostedEpisodesRail, BoostedShowsRail, FollowsBoostsRail, LanguageRails, NewValueFeedsRail,
     NostrShowsRail, TopBoostersRail, TrendingRail,
@@ -36,8 +37,10 @@ pub fn PodcastHome() -> Element {
     let mut submitted_query = use_signal(String::new);
     let mut active_tab = use_signal(|| PodcastTab::Discover);
     let mut selected_platform = use_signal(|| String::from("all"));
+    let mut wot_only = use_signal(|| false);
     let mut show_add_feed_modal = use_signal(|| false);
     let mut show_opml_modal = use_signal(|| false);
+    let wot_active = crate::stores::social::wot_store::is_wot_active();
     use_effect(move || {
         let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *nostr_client::HAS_SIGNER.read();
@@ -52,11 +55,16 @@ pub fn PodcastHome() -> Element {
     });
     rsx! {
         div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
-            div { class: "sticky top-0 z-20 nb-audio-header border-b border-border",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 nb-audio-header border-b border-border",
                 div { class: "max-w-6xl mx-auto px-4 pt-3 pb-2 space-y-2.5",
                     div { class: "flex items-center justify-between gap-3",
-                        h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
-                            "Podcasts"
+                        div { class: "flex items-center gap-2.5 shrink-0",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
+                            h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
+                                "Podcasts"
+                            }
                         }
                         div { class: "flex-1 max-w-md relative hidden sm:block",
                             input {
@@ -89,23 +97,24 @@ pub fn PodcastHome() -> Element {
                                 }
                             }
                         }
-                        if *selected_platform.read() != "nostr" {
-                            div { class: "flex items-center gap-1.5 shrink-0",
+                        div { class: "flex items-center gap-1.5 shrink-0",
+                            if *selected_platform.read() != "nostr" {
                                 button {
                                     r#type: "button",
-                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/80 text-muted-foreground hover:text-foreground hover:bg-accent transition inline-flex items-center gap-1.5",
+                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/80 text-muted-foreground hover:text-foreground hover:bg-accent transition inline-flex items-center gap-1.5 cursor-pointer",
                                     onclick: move |_| show_opml_modal.set(true),
                                     icons::DownloadIcon { class: "w-3.5 h-3.5" }
                                     "OPML"
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition inline-flex items-center gap-1.5",
+                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition inline-flex items-center gap-1.5 cursor-pointer",
                                     onclick: move |_| show_add_feed_modal.set(true),
                                     icons::PlusIcon { class: "w-3.5 h-3.5" }
                                     "Add Feed"
                                 }
                             }
+                            PublishQueueIndicator {}
                         }
                     }
                     // Mobile search pill
@@ -155,6 +164,13 @@ pub fn PodcastHome() -> Element {
                                 }
                             }
                         }
+                        if wot_active && *selected_platform.read() != "rss" {
+                            WotTogglePill {
+                                active: *wot_only.read(),
+                                compact: true,
+                                on_toggle: move |_| wot_only.toggle(),
+                            }
+                        }
                     }
                 }
                 div { class: "max-w-6xl mx-auto px-4 flex border-t border-border/50",
@@ -191,7 +207,10 @@ pub fn PodcastHome() -> Element {
                 } else {
                     match *active_tab.read() {
                         PodcastTab::Discover => rsx! {
-                            DiscoverTab { platform: selected_platform.read().clone() }
+                            DiscoverTab {
+                                platform: selected_platform.read().clone(),
+                                wot_only: wot_active && *wot_only.read(),
+                            }
                         },
                         PodcastTab::Recent => rsx! {
                             RecentFromSubscriptions { platform: selected_platform.read().clone() }
@@ -259,6 +278,8 @@ fn TabButton(props: TabButtonProps) -> Element {
 #[derive(Props, Clone, PartialEq)]
 struct DiscoverTabProps {
     platform: String,
+    #[props(default = false)]
+    wot_only: bool,
 }
 #[component]
 fn DiscoverTab(props: DiscoverTabProps) -> Element {
@@ -399,7 +420,7 @@ fn DiscoverTab(props: DiscoverTabProps) -> Element {
             // Podcast Index); boosters close the page.
             if show_nostr {
                 FollowsBoostsRail {}
-                NostrShowsRail {}
+                NostrShowsRail { wot_only: props.wot_only }
                 TopBoostersRail {}
             }
         }
@@ -1314,17 +1335,23 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
         let has_guid = props.subscription.podcast_guid.is_some();
         let has_signer = nostr_client::has_signer();
         let needs_auth = has_guid && !has_signer;
-        let (icon, message) = if needs_auth {
-            ("🔐", "Sign in to load podcast")
+        let message = if needs_auth {
+            "Sign in to load podcast"
         } else if has_guid && is_loading {
-            ("⏳", "Loading podcast...")
+            "Loading podcast..."
         } else {
-            ("?", "Invalid subscription")
+            "Invalid subscription"
         };
         rsx! {
-            div { class: "flex items-center gap-3 p-2 rounded-lg opacity-50",
-                div { class: "w-12 h-12 rounded bg-muted flex items-center justify-center text-muted-foreground",
-                    "{icon}"
+            div { class: "flex items-center gap-3 p-2 rounded-lg opacity-60",
+                div { class: "w-12 h-12 rounded bg-muted flex items-center justify-center text-muted-foreground shrink-0",
+                    if needs_auth {
+                        icons::LockIcon { class: "w-5 h-5".to_string() }
+                    } else if has_guid && is_loading {
+                        icons::ClockIcon { class: "w-5 h-5 animate-pulse".to_string() }
+                    } else {
+                        icons::AlertTriangleIcon { class: "w-5 h-5".to_string() }
+                    }
                 }
                 div { class: "flex-1 min-w-0",
                     div { class: "font-medium truncate", "{message}" }

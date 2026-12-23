@@ -1,9 +1,13 @@
 //! Fork/Edit Recipe Page
 //! Form for forking (copying) or editing an existing recipe
-use crate::components::{ClientInitializing, RecipeDetailViewSkeleton, RecipeForm, RecipeFormData};
+use crate::components::icons::{GitBranchIcon, UtensilsIcon};
+use crate::components::{
+    ComposerShell, ComposerWidth, RecipeDetailViewSkeleton, RecipeForm, RecipeFormData,
+};
 use crate::routes::Route;
 use crate::stores::auth_store;
-use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client;
 use crate::stores::recipe_store::{self, CachedRecipe};
 use dioxus::prelude::*;
 #[component]
@@ -115,77 +119,60 @@ pub fn RecipeFork(naddr: String) -> Element {
             .as_ref()
             .map(RecipeFormData::from_cached_recipe)
     });
+    let title = if *is_owner.read() {
+        "Edit Recipe".to_string()
+    } else {
+        "Fork Recipe".to_string()
+    };
+    let subtitle = if *is_owner.read() {
+        Some("Update your published recipe".to_string())
+    } else {
+        Some("Create your own remix from this recipe".to_string())
+    };
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
-                    Link {
-                        to: Route::RecipeDetail {
-                            naddr: naddr.clone(),
-                        },
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        if *is_owner.read() {
-                            span { class: "text-2xl", "✏️" }
-                            "Edit Recipe"
-                        } else {
-                            span { class: "text-2xl", "🍴" }
-                            "Fork Recipe"
-                        }
-                    }
-                }
-            }
-            if !*nostr_client::CLIENT_INITIALIZED.read() {
-                ClientInitializing {}
-            } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🔐" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to fork or edit a recipe"
-                        }
-                    }
-                }
-            } else if *loading.read() {
-                div { class: "p-4", RecipeDetailViewSkeleton {} }
+        ComposerShell {
+            action: Some(CreateAction::Recipe),
+            title,
+            subtitle,
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::RecipeDetail { naddr: naddr.clone() }),
+            if *loading.read() {
+                RecipeDetailViewSkeleton {}
             } else if let Some(err) = error.read().as_ref() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🍽️" }
-                        h2 { class: "text-xl font-semibold mb-2", "Recipe Not Found" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        Link {
-                            to: Route::RecipesHome {},
-                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition",
-                            "Browse Recipes"
-                        }
+                div { class: "flex flex-col items-center justify-center py-12 text-center",
+                    div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center mb-4",
+                        UtensilsIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
+                    }
+                    h2 { class: "text-xl font-semibold mb-2", "Recipe Not Found" }
+                    p { class: "text-muted-foreground mb-4", "{err}" }
+                    Link {
+                        to: Route::RecipesHome {},
+                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition",
+                        "Browse Recipes"
                     }
                 }
             } else if let Some(data) = initial_data.read().clone() {
-                div { class: "p-4 max-w-2xl mx-auto",
-                    if !*is_owner.read() {
-                        div { class: "mb-6 p-4 bg-muted/50 rounded-lg",
-                            div { class: "flex items-start gap-3",
-                                span { class: "text-2xl", "🍴" }
-                                div {
-                                    h3 { class: "font-medium mb-1", "Forking Recipe" }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "You're creating your own copy of this recipe. Make any changes you like - the original will remain unchanged."
-                                    }
+                if !*is_owner.read() {
+                    div { class: "mb-6 p-4 bg-muted/50 border border-border rounded-xl",
+                        div { class: "flex items-start gap-3",
+                            div { class: "w-9 h-9 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-primary",
+                                GitBranchIcon { class: "w-4 h-4".to_string() }
+                            }
+                            div {
+                                h3 { class: "font-medium mb-1", "Forking Recipe" }
+                                p { class: "text-sm text-muted-foreground",
+                                    "You're creating your own copy of this recipe. Make any changes you like — the original will remain unchanged."
                                 }
                             }
                         }
                     }
-                    RecipeForm {
-                        initial_data: Some(data),
-                        submit_text: if *is_owner.read() { "Save Changes".to_string() } else { "Publish Fork".to_string() },
-                        on_submit: handle_submit,
-                        is_submitting: *is_submitting.read(),
-                        errors: form_errors.read().clone(),
-                    }
+                }
+                RecipeForm {
+                    initial_data: Some(data),
+                    submit_text: if *is_owner.read() { "Save Changes".to_string() } else { "Publish Fork".to_string() },
+                    on_submit: handle_submit,
+                    is_submitting: *is_submitting.read(),
+                    errors: form_errors.read().clone(),
                 }
             }
         }

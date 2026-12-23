@@ -15,10 +15,11 @@ use nostrblue_protocol::games::{
 };
 
 use crate::components::blossom_library_picker::BlossomLibraryPicker;
-use crate::components::icons::{ArrowLeftIcon, GamepadIcon, PlusIcon, SparklesIcon};
+use crate::components::icons::{PlusIcon, SparklesIcon};
+use crate::components::{ComposerShell, ComposerWidth};
 use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::games::fetch_games_catalog;
-use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox;
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::relay::specialty::urls::GAMES_GAMESTR;
@@ -48,7 +49,6 @@ enum PickerTarget {
 pub fn GameSubmit() -> Element {
     let nav = navigator();
     let toast = consume_toast();
-    let has_signer = *HAS_SIGNER.read();
 
     let mut name = use_signal(String::new);
     let mut slug = use_signal(String::new);
@@ -142,39 +142,17 @@ pub fn GameSubmit() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24 lg:pb-12",
-            header { class: "sticky top-0 z-30 h-[52px] bg-background/85 backdrop-blur-md border-b border-border/60",
-                div { class: "max-w-3xl mx-auto h-full px-3 sm:px-4 flex items-center gap-2.5",
-                    Link {
-                        to: Route::GamesHub {},
-                        class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0",
-                        ArrowLeftIcon { class: "w-4 h-4".to_string() }
-                    }
-                    GamepadIcon { class: "w-4 h-4 text-violet-500 shrink-0".to_string() }
-                    h1 { class: "text-sm sm:text-base font-bold text-foreground truncate",
-                        "Submit Game to Directory"
-                    }
-                }
-            }
-
-            main { class: "max-w-3xl mx-auto px-3 sm:px-4 pt-6",
-                if !has_signer {
-                    div { class: "rounded-2xl border border-border bg-card p-6 text-center space-y-2",
-                        p { class: "text-sm font-semibold text-foreground", "Sign in required" }
-                        p { class: "text-xs text-muted-foreground",
-                            "Connect a Nostr signer to publish a NIP-89 (kind 31990) game listing."
-                        }
-                    }
-                } else {
-                    form {
-                        onsubmit: handle_submit,
-                        class: "rounded-2xl border border-border bg-card p-5 sm:p-6 space-y-5",
-
-                        if let Some(ref err) = *error_msg.read() {
-                            div { class: "p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-xs text-destructive",
-                                "{err}"
-                            }
-                        }
+        ComposerShell {
+            action: Some(CreateAction::GameListing),
+            title: "Submit Game to Directory".to_string(),
+            subtitle: Some("NIP-89 · kind 31990".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::GamesHub {}),
+            error: error_msg.read().clone(),
+            on_dismiss_error: move |_| error_msg.set(None),
+            form {
+                onsubmit: handle_submit,
+                class: "rounded-2xl border border-border bg-card p-5 sm:p-6 space-y-5",
 
                         div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
                             label { class: "block space-y-1.5",
@@ -414,8 +392,6 @@ pub fn GameSubmit() -> Element {
                                 if *publishing.read() { "Publishing..." } else { "Publish Game Listing" }
                             }
                         }
-                    }
-                }
             }
         }
     }

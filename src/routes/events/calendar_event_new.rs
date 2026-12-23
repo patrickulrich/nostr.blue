@@ -5,7 +5,10 @@
 //! encrypted Marmot MLS group.
 
 use crate::components::composer::{ComposerDraftBadge, ComposerShell, ComposerWidth};
-use crate::components::icons::{CalendarIcon, ChevronDownIcon, ChevronUpIcon, XIcon};
+use crate::components::icons::{
+    CalendarIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, GlobeIcon, LockIcon, MapPinIcon,
+    UsersIcon, XIcon,
+};
 use crate::components::map::MapCanvas;
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{DraftDiscardModal, MediaUploader, Modal};
@@ -1595,7 +1598,7 @@ pub fn CalendarEventNew(
                                     XIcon { class: "w-4 h-4".to_string() }
                                 }
                             }
-                            div { class: "p-4 overflow-y-auto max-h-[60vh] space-y-2",
+                            div { class: "p-4 overflow-y-auto scrollbar-styled max-h-[60vh] space-y-2",
                                 for (idx, evt) in ics_events.read().iter().enumerate() {
                                     {
                                         let evt_clone = evt.clone();
@@ -1613,7 +1616,10 @@ pub fn CalendarEventNew(
                                                     }
                                                 }
                                                 if !evt.location.is_empty() {
-                                                    div { class: "text-xs text-muted-foreground", "📍 {evt.location}" }
+                                                    div { class: "text-xs text-muted-foreground flex items-center gap-1 mt-0.5",
+                                                        MapPinIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                        span { "{evt.location}" }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1636,7 +1642,10 @@ pub fn CalendarEventNew(
                                         "px-3 py-2 text-xs font-medium rounded-lg bg-muted hover:bg-accent text-left transition"
                                     },
                                     onclick: move |_| destination.set(PublishDestination::Public),
-                                    div { "🌐 Public Relays" }
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        GlobeIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "Public Relays"
+                                    }
                                     div { class: "text-[11px] opacity-80 font-normal", "Discoverable on Nostr" }
                                 }
                                 button {
@@ -1655,7 +1664,10 @@ pub fn CalendarEventNew(
                                             });
                                         }
                                     },
-                                    div { "👥 NIP-29 Group" }
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        UsersIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "NIP-29 Group"
+                                    }
                                     div { class: "text-[11px] opacity-80 font-normal",
                                         if my_nip29_groups.read().is_empty() {
                                             "No joined groups"
@@ -1679,7 +1691,10 @@ pub fn CalendarEventNew(
                                             });
                                         }
                                     },
-                                    div { "🔒 Marmot MLS Group" }
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        LockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "Marmot MLS Group"
+                                    }
                                     div { class: "text-[11px] opacity-80 font-normal",
                                         if marmot_groups.is_empty() {
                                             "No MLS groups yet"
@@ -1738,7 +1753,7 @@ pub fn CalendarEventNew(
                                             option {
                                                 key: "{grp.mls_group_id_hex}",
                                                 value: "{grp.mls_group_id_hex}",
-                                                "🔒 {grp.name} ({grp.members.len()} members)"
+                                                "[Encrypted] {grp.name} ({grp.members.len()} members)"
                                             }
                                         }
                                     }
@@ -1896,7 +1911,7 @@ pub fn CalendarEventNew(
                                         },
                                     }
                                     if *show_tz_dropdown.read() && !tz_matches.is_empty() {
-                                        div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto",
+                                        div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto scrollbar-styled",
                                             for tz_name in tz_matches {
                                                 button {
                                                     key: "tz-{tz_name}",
@@ -1937,7 +1952,7 @@ pub fn CalendarEventNew(
                                             },
                                         }
                                         if *show_end_tz_dropdown.read() && !end_tz_matches.is_empty() {
-                                            div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto",
+                                            div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto scrollbar-styled",
                                                 for tz_name in end_tz_matches {
                                                     button {
                                                         key: "etz-{tz_name}",
@@ -2016,7 +2031,10 @@ pub fn CalendarEventNew(
                                 } else if selected_point.read().is_some() {
                                     "Edit Map Pin"
                                 } else {
-                                    "📍 Pin on Map"
+                                    span { class: "inline-flex items-center gap-1",
+                                        MapPinIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Pin on Map"
+                                    }
                                 }
                             }
                         }
@@ -2073,7 +2091,7 @@ pub fn CalendarEventNew(
                                 }
                             }
                             if *show_location_dropdown.read() && !location_suggestions.read().is_empty() {
-                                div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                                div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto scrollbar-styled",
                                     for (idx, suggestion) in location_suggestions.read().iter().enumerate() {
                                         {
                                             let display = suggestion.display_name.clone();
@@ -2126,8 +2144,9 @@ pub fn CalendarEventNew(
                         // Selected coordinate badge & quick actions
                         if let Some(pt) = *selected_point.read() {
                             div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                                span { class: "px-2 py-0.5 rounded bg-muted font-mono",
-                                    "📍 {pt.lat:.5}, {pt.lon:.5}"
+                                span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-muted font-mono",
+                                    MapPinIcon { class: "w-3 h-3 text-primary".to_string() }
+                                    "{pt.lat:.5}, {pt.lon:.5}"
                                 }
                                 if !crate::platform::http::is_full_proxy_active() {
                                     button {
@@ -2299,7 +2318,7 @@ pub fn CalendarEventNew(
                                     }
                                 }
                                 if *show_participant_dropdown.read() && !participant_results.is_empty() {
-                                    div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                                    div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto scrollbar-styled",
                                         for result in participant_results.iter() {
                                             {
                                                 let pubkey_hex = result.pubkey.to_hex();
@@ -2396,12 +2415,13 @@ pub fn CalendarEventNew(
                                             }
                                             button {
                                                 r#type: "button",
-                                                class: "p-1 text-red-500 hover:text-red-600",
+                                                class: "p-1 text-red-500 hover:text-red-600 inline-flex items-center justify-center",
+                                                aria_label: "Remove participant",
                                                 onclick: {
                                                     let pubkey_for_remove = pubkey.clone();
                                                     move |_| remove_participant(pubkey_for_remove.clone())
                                                 },
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
                                     }
@@ -2448,7 +2468,14 @@ pub fn CalendarEventNew(
                                                         }
                                                         selected_calendar_d_tags.set(cur);
                                                     },
-                                                    if checked { "✓ {cal.title}" } else { "+ {cal.title}" }
+                                                    if checked {
+                                                        span { class: "inline-flex items-center gap-1",
+                                                            CheckIcon { class: "w-3 h-3".to_string() }
+                                                            "{cal.title}"
+                                                        }
+                                                    } else {
+                                                        "+ {cal.title}"
+                                                    }
                                                 }
                                             }
                                         }
@@ -2563,7 +2590,10 @@ pub fn CalendarEventNew(
                                                                                 }
                                                                                 selected_point.set(Some(pt));
                                                                             },
-                                                                            "📍 {pl.name}"
+                                                                            span { class: "inline-flex items-center gap-1",
+                                                                                MapPinIcon { class: "w-3 h-3 text-primary".to_string() }
+                                                                                "{pl.name}"
+                                                                            }
                                                                         }
                                                                     }
                                                                 }

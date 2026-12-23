@@ -58,7 +58,7 @@ pub fn ActiveGameCard(props: ActiveGameCardProps) -> Element {
                         span { class: "text-sm text-foreground truncate max-w-[120px]", {white} }
                     }
                     div { class: "flex items-center gap-2",
-                        div { class: "w-2.5 h-2.5 rounded-full bg-gray-800 border border-border" }
+                        div { class: "w-2.5 h-2.5 rounded-full bg-foreground/90 border border-border" }
                         span { class: "text-sm text-foreground truncate max-w-[120px]", {black} }
                     }
                 }
@@ -90,9 +90,9 @@ pub fn CompletedGameCard(props: CompletedGameCardProps) -> Element {
         .map(|pk| crate::utils::format::truncate_pubkey(&pk.to_hex()))
         .unwrap_or_else(|| "Unknown".to_string());
     let result_badge = match props.game.result.as_str() {
-        "1-0" => ("White won", "bg-white/20 text-foreground"),
-        "0-1" => ("Black won", "bg-gray-800/20 text-foreground"),
-        _ => ("Draw", "bg-yellow-500/20 text-yellow-500"),
+        "1-0" => ("White won", "bg-muted/80 text-foreground border border-border"),
+        "0-1" => ("Black won", "bg-muted text-foreground border border-border"),
+        _ => ("Draw", "bg-amber-500/15 text-amber-600 dark:text-amber-400"),
     };
 
     rsx! {
@@ -104,7 +104,7 @@ pub fn CompletedGameCard(props: CompletedGameCardProps) -> Element {
                         span { class: "text-sm text-foreground truncate max-w-[100px]", {white} }
                     }
                     div { class: "flex items-center gap-2",
-                        div { class: "w-2.5 h-2.5 rounded-full bg-gray-800 border border-border" }
+                        div { class: "w-2.5 h-2.5 rounded-full bg-foreground/90 border border-border" }
                         span { class: "text-sm text-foreground truncate max-w-[100px]", {black} }
                     }
                 }

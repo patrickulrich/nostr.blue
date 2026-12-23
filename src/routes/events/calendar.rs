@@ -15,16 +15,17 @@
 use crate::components::calendar::embed_cards::CalendarEventEmbedCard;
 use crate::components::calendar::event_map::event_query;
 use crate::components::icons::{
-    CalendarDaysIcon, ChevronLeftAlt2Icon, ChevronRightAltIcon, DownloadArrowIcon, LockIcon,
+    AlertTriangleIcon, CalendarDaysIcon, ChevronLeftAlt2Icon, ChevronRightAltIcon,
+    DownloadArrowIcon, LockIcon, SettingsIcon, ZapIcon,
 };
 use crate::components::modal::ModalSize;
 use crate::components::{
     CalendarView, CalendarViewMode, CalendarViewSkeleton, ClientInitializing, MiniCalendar, Modal,
-    Sheet, SheetContent, SheetSide,
+    PublishQueueIndicator, Sheet, SheetContent, SheetSide,
 };
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_file_picker, FilePicked, FileSpec};
-use crate::routes::Route;
+use crate::routes::{MobileMenuAvatarTrigger, Route};
 use crate::stores::bookmarks;
 use crate::stores::calendar_store::{
     self, AvailabilityBlock, AvailabilityTemplate, Calendar as Nip52Calendar, CalendarEvent,
@@ -403,11 +404,11 @@ pub fn Calendar() -> Element {
                         event_type: nostrblue_protocol::nip52::CalendarEventType::TimeBased,
                         created_at: blk.created_at,
                         title: format!(
-                            "🚫 {}",
+                            "Busy: {}",
                             blk.title
                                 .as_deref()
                                 .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("Busy")
+                                .unwrap_or("Unavailable")
                         ),
                         start: calendar_store::EventTime::Timestamp(blk.start),
                         end: Some(calendar_store::EventTime::Timestamp(blk.end)),
@@ -600,8 +601,9 @@ pub fn Calendar() -> Element {
                                                 onclick: move |_| inspected_event.set(Some(inv_click.clone())),
                                                 p { class: "text-xs font-semibold text-foreground truncate", "{inv.title()}" }
                                                 if let Some(c) = conflicts.first() {
-                                                    p { class: "text-[10px] text-amber-600 dark:text-amber-400 truncate",
-                                                        "⚠ Conflicts with {c.title()}"
+                                                    p { class: "text-[10px] text-amber-600 dark:text-amber-400 flex items-center gap-1 min-w-0",
+                                                        AlertTriangleIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                        span { class: "truncate", "Conflicts with {c.title()}" }
                                                     }
                                                 }
                                             }
@@ -816,8 +818,9 @@ pub fn Calendar() -> Element {
                             },
                         }
                         LayerToggleRow {
-                            label: "🔒 Marmot MLS Groups",
+                            label: "Marmot MLS Groups",
                             color: "#059669",
+                            locked: true,
                             checked: vis.marmot_groups,
                             count: if vis.marmot_groups { Some(marmot_collected.read().0.len()) } else { None },
                             on_change: move |v| {
@@ -953,7 +956,7 @@ pub fn Calendar() -> Element {
             },
 
             // Desktop Sidebar
-            div { class: "hidden lg:block w-80 shrink-0 border-r border-border bg-background overflow-y-auto",
+            div { class: "hidden lg:block w-80 shrink-0 border-r border-border bg-background overflow-y-auto scrollbar-minimal",
                 {render_sidebar_body()}
             }
 
@@ -963,7 +966,7 @@ pub fn Calendar() -> Element {
                 on_open_change: move |open| mobile_sidebar_open.set(open),
                 SheetContent {
                     side: SheetSide::Left,
-                    class: "p-0 overflow-y-auto bg-background border-r border-border".to_string(),
+                    class: "p-0 overflow-y-auto scrollbar-minimal bg-background border-r border-border".to_string(),
                     style: "width: min(21rem, 90vw);",
                     {render_sidebar_body()}
                 }
@@ -981,9 +984,12 @@ pub fn Calendar() -> Element {
             // Main Calendar Area
             div { class: "flex-1 flex flex-col min-w-0",
                 // Sticky Header Toolbar
-                div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur border-b border-border",
+                div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/95 backdrop-blur border-b border-border",
                     div { class: "px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap",
                         div { class: "flex items-center gap-1.5 sm:gap-2",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
                             button {
                                 r#type: "button",
                                 class: "lg:hidden p-2 border border-border rounded-lg hover:bg-accent transition",
@@ -1072,12 +1078,14 @@ pub fn Calendar() -> Element {
                                     "Export"
                                 }
                             }
+                            PublishQueueIndicator {}
                             button {
                                 r#type: "button",
-                                class: "px-2.5 py-1.5 text-xs font-medium border border-border rounded-lg hover:bg-accent transition",
+                                class: "p-2 text-xs font-medium border border-border rounded-lg hover:bg-accent transition inline-flex items-center justify-center",
                                 title: "Calendar preferences (Week start, 12h/24h, Reminders)",
+                                aria_label: "Calendar preferences",
                                 onclick: move |_| show_settings_modal.set(true),
-                                "⚙"
+                                SettingsIcon { class: "w-4 h-4".to_string() }
                             }
                             // View Switcher (Day / Week / Month / Agenda)
                             div { class: "flex items-center bg-muted rounded-lg p-0.5",
@@ -1231,6 +1239,7 @@ pub fn Calendar() -> Element {
 fn LayerToggleRow(
     label: &'static str,
     color: &'static str,
+    #[props(default = false)] locked: bool,
     checked: bool,
     count: Option<usize>,
     on_change: EventHandler<bool>,
@@ -1246,6 +1255,9 @@ fn LayerToggleRow(
                 span {
                     class: "w-2.5 h-2.5 rounded-full shrink-0",
                     style: "background-color: {color};",
+                }
+                if locked {
+                    LockIcon { class: "w-3 h-3 text-emerald-500 shrink-0".to_string() }
                 }
                 span { class: "truncate text-foreground", "{label}" }
             }
@@ -1714,7 +1726,7 @@ fn BlockTimeModal(
                 }
 
                 if !blocks.is_empty() {
-                    div { class: "space-y-1.5 max-h-56 overflow-y-auto",
+                    div { class: "space-y-1.5 max-h-56 overflow-y-auto scrollbar-styled",
                         h4 { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
                             "Active Busy Blocks"
                         }
@@ -1811,7 +1823,7 @@ fn BookingLinksModal(
             title: "Bookable Hours & Booking Links (Kind 31926)".to_string(),
             size: ModalSize::Lg,
             on_close: move |_| on_close.call(()),
-            div { class: "space-y-4 max-h-[75vh] overflow-y-auto pr-1",
+            div { class: "space-y-4 max-h-[75vh] overflow-y-auto scrollbar-styled pr-1",
                 // Existing templates list
                 if !templates.is_empty() {
                     div { class: "space-y-2",
@@ -1836,10 +1848,14 @@ fn BookingLinksModal(
                                             div { class: "font-semibold text-foreground",
                                                 if tpl.title.trim().is_empty() { "Bookable Hours" } else { "{tpl.title}" }
                                             }
-                                            div { class: "text-[11px] text-muted-foreground",
-                                                "{tpl.duration_minutes}m · {tpl.timezone.as_deref().unwrap_or(\"UTC\")}"
+                                            div { class: "text-[11px] text-muted-foreground flex items-center gap-1 flex-wrap",
+                                                span { "{tpl.duration_minutes}m · {tpl.timezone.as_deref().unwrap_or(\"UTC\")}" }
                                                 if let Some(sats) = tpl.amount_sats.filter(|&a| a > 0) {
-                                                    " · ⚡ {sats} sats"
+                                                    span { class: "inline-flex items-center gap-0.5 text-amber-500 font-medium",
+                                                        "·"
+                                                        ZapIcon { class: "w-3 h-3".to_string() }
+                                                        "{sats} sats"
+                                                    }
                                                 }
                                             }
                                         }

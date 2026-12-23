@@ -1,6 +1,8 @@
 use crate::components::icons;
 use crate::hooks::{use_nostr_resource, NostrResourceState};
-use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
+use crate::components::{
+    podcast_index_auth_required, PodcastIndexInitializingState, PublishQueueIndicator,
+};
 use crate::routes::Route;
 use crate::services::podcast_index;
 use crate::stores::podcast_subscription;
@@ -24,15 +26,19 @@ pub fn PodcastTrending() -> Element {
     });
     let podcasts_state = podcasts.state();
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-4",
-                    Link {
-                        to: Route::PodcastHome {},
-                        class: "p-2 hover:bg-muted rounded-full transition",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 nb-audio-header border-b border-border",
+                div { class: "max-w-6xl mx-auto px-4 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::PodcastHome {},
+                            aria_label: "Back to Podcasts",
+                            class: "p-2 -ml-1 hover:bg-accent rounded-full text-muted-foreground hover:text-foreground transition shrink-0",
+                            icons::ArrowLeftIcon { class: "w-5 h-5" }
+                        }
+                        h1 { class: "text-base sm:text-lg font-bold nb-font-editorial text-foreground truncate", "Trending Podcasts" }
                     }
-                    h1 { class: "text-xl font-bold", "Trending Podcasts" }
+                    PublishQueueIndicator {}
                 }
             }
             match &*podcasts_state.read() {

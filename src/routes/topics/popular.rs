@@ -1,6 +1,7 @@
-use crate::components::topic::PopularSidebar;
+use crate::components::topic::{PopularSidebar, TopicTrustFilter, TopicsHeader};
 use crate::components::TopicPostCard;
 use crate::hooks::use_stale_guard;
+use crate::platform::timestamp::now_secs;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::CLIENT_INITIALIZED;
 use crate::stores::profiles::prefetch_profiles;
@@ -19,6 +20,7 @@ pub fn TopicsPopular() -> Element {
     let mut loading = use_signal(|| true);
     let mut loading_new = use_signal(|| false);
     let mut time_range = use_signal(TimeRange::default);
+    let mut trust_filter = use_signal(|| TopicTrustFilter::All);
     let stale = use_stale_guard();
 
     use_effect(use_reactive!(|(time_range,)| {
@@ -56,7 +58,7 @@ pub fn TopicsPopular() -> Element {
                 let db_votes = query_votes_from_db(event_ids, user_pk).await;
                 vote_counts.write().extend(db_votes.clone());
 
-                let now = Timestamp::now().as_secs();
+                let now = now_secs();
                 let mut scored: Vec<ScoredPost> = db_posts
                     .into_iter()
                     .filter(|p| p.is_root)
@@ -98,7 +100,7 @@ pub fn TopicsPopular() -> Element {
                     .unwrap_or_default();
                 vote_counts.write().extend(votes.clone());
 
-                let now = Timestamp::now().as_secs();
+                let now = now_secs();
                 let mut scored: Vec<ScoredPost> = posts
                     .into_iter()
                     .filter(|p| p.is_root)
@@ -126,85 +128,110 @@ pub fn TopicsPopular() -> Element {
     }));
 
     let ranges = [TimeRange::Day, TimeRange::Week, TimeRange::All];
+    let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
+    let active_trust = *trust_filter.read();
+    let visible_posts: Vec<ScoredPost> = scored_posts
+        .read()
+        .iter()
+        .filter(|s| active_trust.allows(&s.post.pubkey, s.post.pow_bits))
+        .cloned()
+        .collect();
 
     rsx! {
-        div {
-            class: "w-full max-w-6xl mx-auto px-4 py-4",
-            h1 { class: "text-2xl font-bold text-foreground mb-4", "Popular" }
+        div { class: "min-h-screen",
+            TopicsHeader { trust_filter: Some(trust_filter) }
             div {
-                class: "inline-flex items-center rounded-lg bg-muted p-1 mb-4",
-                for range in ranges {
-                    {
-                        let current = *time_range.read();
-                        let class = if current == range {
-                            "px-3 py-1.5 text-sm font-medium rounded-md bg-background text-foreground shadow-sm transition".to_string()
-                        } else {
-                            "px-3 py-1.5 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground transition".to_string()
-                        };
-                        let r = range;
-                        rsx! {
-                            button {
-                                key: "{r.label()}",
-                                class: "{class}",
-                                onclick: move |_| time_range.set(r),
-                                "{r.label()}"
+                class: "w-full max-w-6xl mx-auto px-4 py-4",
+                h1 { class: "text-2xl font-bold text-foreground mb-4", "Popular" }
+                div {
+                    class: "inline-flex items-center rounded-lg bg-muted p-1 mb-4",
+                    for range in ranges {
+                        {
+                            let current = *time_range.read();
+                            let class = if current == range {
+                                "px-3 py-1.5 text-sm font-medium rounded-md bg-background text-foreground shadow-sm transition".to_string()
+                            } else {
+                                "px-3 py-1.5 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground transition".to_string()
+                            };
+                            let r = range;
+                            rsx! {
+                                button {
+                                    key: "{r.label()}",
+                                    class: "{class}",
+                                    onclick: move |_| time_range.set(r),
+                                    "{r.label()}"
+                                }
                             }
                         }
                     }
                 }
-            }
-            div {
-                class: "flex gap-6",
                 div {
-                    class: "flex-1 min-w-0",
-                    if *loading.read() && scored_posts.read().is_empty() {
-                        div {
-                            class: "flex justify-center py-12",
-                            span { class: "inline-block w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                        }
-                    } else if *loading_new.read() && !scored_posts.read().is_empty() {
-                        div {
-                            class: "flex flex-col gap-2",
+                    class: "flex gap-6",
+                    div {
+                        class: "flex-1 min-w-0",
+                        if *loading.read() && scored_posts.read().is_empty() {
                             div {
-                                class: "sticky top-[57px] z-20 border-b border-border bg-muted/80 backdrop-blur-sm",
-                                div { class: "px-4 py-2 text-center",
-                                    span { class: "inline-flex items-center gap-2 text-sm text-muted-foreground",
-                                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                                        "Loading new posts..."
+                                class: "flex justify-center py-12",
+                                span { class: "inline-block w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" }
+                            }
+                        } else if *loading_new.read() && !visible_posts.is_empty() {
+                            div {
+                                class: "flex flex-col gap-2",
+                                div {
+                                    class: "sticky top-[57px] z-20 border-b border-border bg-muted/80 backdrop-blur-sm",
+                                    div { class: "px-4 py-2 text-center",
+                                        span { class: "inline-flex items-center gap-2 text-sm text-muted-foreground",
+                                            span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                            "Loading new posts..."
+                                        }
+                                    }
+                                }
+                                for scored in visible_posts.iter() {
+                                    TopicPostCard {
+                                        key: "{scored.post.id}",
+                                        post: scored.post.clone(),
+                                        vote_counts: vote_counts.read().get(&scored.post.id).cloned(),
+                                        show_topic_badge: true,
                                     }
                                 }
                             }
-                            for scored in scored_posts.read().iter() {
-                                TopicPostCard {
-                                    key: "{scored.post.id}",
-                                    post: scored.post.clone(),
-                                    vote_counts: vote_counts.read().get(&scored.post.id).cloned(),
-                                    show_topic_badge: true,
+                        } else if visible_posts.is_empty() {
+                            div {
+                                class: "text-center py-12 space-y-3 text-muted-foreground",
+                                p {
+                                    if active_trust != TopicTrustFilter::All && !scored_posts.read().is_empty() {
+                                        "No popular posts from your Web of Trust in this time range."
+                                    } else {
+                                        "No popular posts found for this time range."
+                                    }
+                                }
+                                if active_trust != TopicTrustFilter::All {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-1.5 rounded-full text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                        onclick: move |_| trust_filter.set(TopicTrustFilter::All),
+                                        "Show all posts"
+                                    }
                                 }
                             }
-                        }
-                    } else if scored_posts.read().is_empty() {
-                        div {
-                            class: "text-center py-12 text-muted-foreground",
-                            "No popular posts found for this time range."
-                        }
-                    } else {
-                        div {
-                            class: "flex flex-col gap-2",
-                            for scored in scored_posts.read().iter() {
-                                TopicPostCard {
-                                    key: "{scored.post.id}",
-                                    post: scored.post.clone(),
-                                    vote_counts: vote_counts.read().get(&scored.post.id).cloned(),
-                                    show_topic_badge: true,
+                        } else {
+                            div {
+                                class: "flex flex-col gap-2",
+                                for scored in visible_posts.iter() {
+                                    TopicPostCard {
+                                        key: "{scored.post.id}",
+                                        post: scored.post.clone(),
+                                        vote_counts: vote_counts.read().get(&scored.post.id).cloned(),
+                                        show_topic_badge: true,
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                div {
-                    class: "hidden lg:block w-72 shrink-0",
-                    PopularSidebar { posts: scored_posts.read().clone() }
+                    div {
+                        class: "hidden lg:block w-72 shrink-0",
+                        PopularSidebar { posts: visible_posts }
+                    }
                 }
             }
         }

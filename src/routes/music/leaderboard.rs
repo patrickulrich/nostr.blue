@@ -1,4 +1,5 @@
-use crate::components::icons;
+use crate::components::icons::{self, ArrowLeftIcon, StarFilledIcon};
+use crate::components::PublishQueueIndicator;
 use crate::hooks::{use_nostr_resource_public, NostrResourceState};
 use crate::routes::Route;
 use crate::services::podcast_index;
@@ -46,64 +47,74 @@ pub fn MusicLeaderboard() -> Element {
     let leaderboard = use_nostr_resource_public(move || async move { fetch_leaderboard_data().await });
     let leaderboard_state = leaderboard.state();
     rsx! {
-        div { class: "max-w-4xl mx-auto p-4 space-y-6",
-            div { class: "flex items-center justify-between",
-                h1 { class: "text-3xl font-bold", "Music Leaderboard" }
-                Link {
-                    to: Route::MusicHome {},
-                    class: "px-4 py-2 bg-muted hover:bg-muted/80 rounded-full transition",
-                    "Back to Music"
-                }
-            }
-            div { class: "bg-card p-6 rounded-lg border border-border",
-                p { class: "text-muted-foreground",
-                    "Top 10 most voted songs of the week from the community."
-                }
-                p { class: "text-sm text-muted-foreground mt-2",
-                    "One vote per person. Voting for a new song replaces your previous vote."
-                }
-            }
-            match &*leaderboard_state.read() {
-                NostrResourceState::Error(e) => rsx! {
-                    div { class: "bg-destructive/10 border border-destructive text-destructive p-4 rounded-lg",
-                        "Failed to load leaderboard: {e}"
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 nb-audio-header border-b border-border",
+                div { class: "max-w-4xl mx-auto px-4 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::MusicHome {},
+                            aria_label: "Back to Music",
+                            class: "p-2 -ml-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                        }
+                        h1 { class: "text-base sm:text-lg font-bold nb-font-editorial text-foreground truncate", "Music Leaderboard" }
                     }
-                },
-                NostrResourceState::Loading | NostrResourceState::Initializing => rsx! {
-                    div { class: "space-y-4",
-                        for i in 0..10 {
-                            div {
-                                key: "{i}",
-                                class: "bg-card p-4 rounded-lg border border-border animate-pulse",
-                                div { class: "flex items-center gap-4",
-                                    div { class: "w-8 h-8 bg-muted rounded-full" }
-                                    div { class: "w-14 h-14 bg-muted rounded-lg" }
-                                    div { class: "flex-1 space-y-2",
-                                        div { class: "h-4 bg-muted rounded w-48" }
-                                        div { class: "h-3 bg-muted rounded w-32" }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "max-w-4xl mx-auto p-4 space-y-6",
+                div { class: "bg-card p-5 rounded-2xl border border-border",
+                    p { class: "text-muted-foreground text-sm",
+                        "Top 10 most voted songs of the week from the community."
+                    }
+                    p { class: "text-xs text-muted-foreground mt-1.5",
+                        "One vote per person. Voting for a new song replaces your previous vote."
+                    }
+                }
+                match &*leaderboard_state.read() {
+                    NostrResourceState::Error(e) => rsx! {
+                        div { class: "bg-destructive/10 border border-destructive/25 text-destructive p-4 rounded-xl text-sm",
+                            "Failed to load leaderboard: {e}"
+                        }
+                    },
+                    NostrResourceState::Loading | NostrResourceState::Initializing => rsx! {
+                        div { class: "space-y-4",
+                            for i in 0..10 {
+                                div {
+                                    key: "{i}",
+                                    class: "bg-card p-4 rounded-2xl border border-border animate-pulse",
+                                    div { class: "flex items-center gap-4",
+                                        div { class: "w-8 h-8 bg-muted rounded-full" }
+                                        div { class: "w-14 h-14 bg-muted rounded-lg" }
+                                        div { class: "flex-1 space-y-2",
+                                            div { class: "h-4 bg-muted rounded w-48" }
+                                            div { class: "h-3 bg-muted rounded w-32" }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                },
-                NostrResourceState::Loaded(data) if !data.is_empty() => rsx! {
-                    div { class: "space-y-3",
-                        for entry in data.iter() {
-                            LeaderboardCard { key: "{entry.rank}", entry: entry.clone() }
+                    },
+                    NostrResourceState::Loaded(data) if !data.is_empty() => rsx! {
+                        div { class: "space-y-3",
+                            for entry in data.iter() {
+                                LeaderboardCard { key: "{entry.rank}", entry: entry.clone() }
+                            }
                         }
-                    }
-                },
-                NostrResourceState::Loaded(_) => rsx! {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "🏆" }
-                        h3 { class: "text-xl font-semibold mb-2", "No Votes Yet" }
-                        p { class: "text-muted-foreground",
-                            "Be the first to vote for your favorite songs!"
+                    },
+                    NostrResourceState::Loaded(_) => rsx! {
+                        div { class: "flex flex-col items-center justify-center py-14 text-center gap-3",
+                            div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-amber-500",
+                                StarFilledIcon { class: "w-7 h-7".to_string() }
+                            }
+                            h3 { class: "text-lg font-semibold", "No Votes Yet" }
+                            p { class: "text-sm text-muted-foreground",
+                                "Be the first to vote for your favorite songs!"
+                            }
                         }
-                    }
-                },
-                NostrResourceState::AuthRequired => rsx! {},
+                    },
+                    NostrResourceState::AuthRequired => rsx! {},
+                }
             }
         }
     }
@@ -113,13 +124,13 @@ pub fn MusicLeaderboard() -> Element {
 fn LeaderboardCard(entry: LeaderboardEntry) -> Element {
     let rank_class = match entry.rank {
         1 => {
-            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-yellow-500 text-yellow-900 shrink-0"
+            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/30 shrink-0"
         }
         2 => {
-            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-gray-400 text-gray-900 shrink-0"
+            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-muted text-foreground border border-border shrink-0"
         }
         3 => {
-            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-amber-600 text-amber-100 shrink-0"
+            "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/25 shrink-0"
         }
         _ => {
             "w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold bg-primary/10 text-primary shrink-0"

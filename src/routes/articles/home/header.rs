@@ -3,8 +3,8 @@ use crate::components::icons::{
     BookOpenIcon, ChefHatIcon, FilterIcon, GridIcon, HighlighterIcon, ListIcon, PenSquareIcon,
     RefreshIcon, SearchIcon, XIcon,
 };
-use crate::components::{PopoverBackdrop, WotTogglePill};
-use crate::routes::Route;
+use crate::components::{PopoverBackdrop, PublishQueueIndicator, WotTogglePill};
+use crate::routes::{MobileMenuAvatarTrigger, Route};
 use crate::stores::settings_store::ArticlesViewMode;
 use dioxus::prelude::*;
 
@@ -14,8 +14,15 @@ use dioxus::prelude::*;
 #[component]
 pub fn ArticlesMasthead(drafts_count: usize) -> Element {
     rsx! {
-        header { class: "px-4 sm:px-6 lg:px-8 pt-6 pb-4 border-b border-border/80 bg-background",
+        header { class: "px-4 sm:px-6 lg:px-8 pt-safe-top lg:pt-6 pb-4 border-b border-border/80 bg-background",
             div { class: "max-w-[1280px] mx-auto space-y-3",
+                div { class: "lg:hidden flex items-center justify-between h-[52px] -mx-1 border-b border-border/60 mb-2",
+                    div { class: "flex items-center gap-2.5",
+                        MobileMenuAvatarTrigger {}
+                        span { class: "text-base font-bold nb-font-editorial text-foreground", "Articles" }
+                    }
+                    PublishQueueIndicator {}
+                }
                 div { class: "flex flex-col sm:flex-row sm:items-end justify-between gap-3",
                     div { class: "space-y-1",
                         div { class: "text-[11px] font-semibold uppercase tracking-[0.18em] text-blue-500",

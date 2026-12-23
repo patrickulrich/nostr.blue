@@ -19,16 +19,16 @@ use crate::components::calendar::{
     EventMap,
 };
 use crate::components::icons::{
-    CalendarDaysIcon, SearchCircleIcon, XMarkAlt2Icon,
+    CalendarDaysIcon, MapPinIcon, SearchCircleIcon, StarFilledIcon, XMarkAlt2Icon,
 };
 use crate::components::load_more_notice::LoadMoreNotice;
-use crate::components::{ClientInitializing, NewItemsNotice};
+use crate::components::{ClientInitializing, NewItemsNotice, PublishQueueIndicator, WotTogglePill};
 use crate::hooks::use_new_feed_items::{use_new_feed_items_typed, LiveSubscriptionFilter};
 use crate::hooks::use_paginated_feed::{
     use_paginated_feed_with_local_cache, FeedPage, PagingMode, Paint,
 };
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::routes::Route;
+use crate::routes::{MobileMenuAvatarTrigger, Route};
 use crate::services::geocoding::geocode;
 use crate::stores::auth_store;
 use crate::stores::calendar_store::{
@@ -578,8 +578,11 @@ pub fn Events() -> Element {
         };
 
         if cur_lens == DiscoveryLens::Discover && trusted_only {
+            let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
             base_events.retain(|e| {
-                is_following_cached(e.pubkey()) || wot_score(e.pubkey()) > 0
+                is_following_cached(e.pubkey())
+                    || crate::stores::social::wot_store::is_known_or_trusted(e.pubkey())
+                    || wot_score(e.pubkey()) > 0
             });
         }
         if interests_only && !my_interests.is_empty() {
@@ -612,11 +615,14 @@ pub fn Events() -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Sticky Header & Discovery Controls
-            div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur border-b border-border",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/95 backdrop-blur border-b border-border",
                 div { class: "px-4 py-3 space-y-2.5",
-                    // Top Row: Title + View Mode + Calendar link + Create CTA
+                    // Top Row: Title + View Mode + Calendar link + PublishQueue
                     div { class: "flex items-center justify-between gap-2 flex-wrap",
                         div { class: "flex items-center gap-2.5",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
                             h1 { class: "text-xl font-bold text-foreground", "Discover Events" }
                             Link {
                                 to: Route::Calendar {},
@@ -626,6 +632,7 @@ pub fn Events() -> Element {
                             }
                         }
                         div { class: "flex items-center gap-2",
+                            PublishQueueIndicator {}
                             // Relay Source quick button
                             button {
                                 r#type: "button",
@@ -802,7 +809,14 @@ pub fn Events() -> Element {
                                         locating_near_me.set(false);
                                     });
                                 },
-                                if *locating_near_me.read() { "Locating…" } else { "📍 Use my location" }
+                                if *locating_near_me.read() {
+                                    "Locating…"
+                                } else {
+                                    span { class: "inline-flex items-center gap-1",
+                                        MapPinIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Use my location"
+                                    }
+                                }
                             }
                             form {
                                 class: "flex items-center gap-1.5 flex-1 min-w-[180px]",
@@ -929,19 +943,16 @@ pub fn Events() -> Element {
                                 option { value: "friends", "Sort: Friends Going" }
                                 option { value: "newest", "Sort: Recently Added" }
                             }
-                            if active_lens == DiscoveryLens::Discover && is_logged_in {
-                                button {
-                                    r#type: "button",
-                                    class: if *wot_trusted_only.read() {
-                                        "px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white"
-                                    } else {
-                                        "px-2.5 py-1.5 rounded-lg text-xs font-medium bg-muted text-muted-foreground hover:bg-accent"
-                                    },
-                                    onclick: move |_| {
+                            if active_lens == DiscoveryLens::Discover
+                                && (is_logged_in || crate::stores::social::wot_store::is_wot_active())
+                            {
+                                WotTogglePill {
+                                    active: *wot_trusted_only.read(),
+                                    compact: true,
+                                    on_toggle: move |_| {
                                         let cur = *wot_trusted_only.peek();
                                         wot_trusted_only.set(!cur);
                                     },
-                                    "WoT Trusted"
                                 }
                             }
                             button {
@@ -996,7 +1007,10 @@ pub fn Events() -> Element {
                                             let cur = *only_my_interests.peek();
                                             only_my_interests.set(!cur);
                                         },
-                                        "★ My Interests"
+                                        span { class: "inline-flex items-center gap-1",
+                                            StarFilledIcon { class: "w-3 h-3".to_string() }
+                                            "My Interests"
+                                        }
                                     }
                                 }
                                 for (tag, count) in top_hashtags.read().iter() {
@@ -1181,7 +1195,9 @@ pub fn Events() -> Element {
                 }
             } else if active_lens == DiscoveryLens::NearMe && near_me_point.read().is_none() {
                 div { class: "p-12 text-center space-y-3 max-w-md mx-auto",
-                    div { class: "text-4xl", "📍" }
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center",
+                        MapPinIcon { class: "w-6 h-6 text-primary".to_string() }
+                    }
                     h3 { class: "text-lg font-semibold", "Find events near you" }
                     p { class: "text-sm text-muted-foreground",
                         "Tap \"Use my location\" or type any city above to discover geohash-tagged meetups and conferences nearby."
@@ -1189,12 +1205,24 @@ pub fn Events() -> Element {
                 }
             } else if filtered_events.read().is_empty() {
                 div { class: "p-12 text-center space-y-3",
-                    div { class: "w-14 h-14 mx-auto rounded-full bg-muted flex items-center justify-center",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center",
                         CalendarDaysIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
                     }
                     h3 { class: "text-lg font-semibold", "No matching events" }
                     p { class: "text-sm text-muted-foreground",
-                        "Try broadening your time window, toggling the community event relay, or clearing active filters."
+                        if *wot_trusted_only.read() {
+                            "No events from your Web of Trust match these filters yet."
+                        } else {
+                            "Try broadening your time window, toggling the community event relay, or clearing active filters."
+                        }
+                    }
+                    if *wot_trusted_only.read() {
+                        button {
+                            r#type: "button",
+                            class: "mt-1 px-4 py-2 rounded-full bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 transition",
+                            onclick: move |_| wot_trusted_only.set(false),
+                            "Show all events"
+                        }
                     }
                 }
             } else {

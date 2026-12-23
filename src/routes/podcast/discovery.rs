@@ -107,7 +107,7 @@ async fn boosted_show_tiles(only_boosters: Option<&[String]>) -> Result<Vec<Rail
                 route: Some(Route::PodcastRssFeedDetail {
                     podcast_id: feed.id.to_string(),
                 }),
-                glyph: "⚡",
+                glyph: "zap",
             })
         })
         .collect();
@@ -264,7 +264,7 @@ pub fn BoostedEpisodesRail() -> Element {
                             podcast_id,
                             episode_id: episode.id.to_string(),
                         }),
-                        glyph: "⚡",
+                        glyph: "zap",
                     })
                 })
                 .collect();
@@ -340,7 +340,7 @@ pub fn TopBoostersRail() -> Element {
                         route: Some(Route::Profile {
                             pubkey: rollup.pubkey,
                         }),
-                        glyph: "👤",
+                        glyph: "user",
                     }
                 })
                 .collect();
@@ -477,9 +477,15 @@ pub fn NewValueFeedsRail() -> Element {
     }
 }
 
+#[derive(Props, Clone, PartialEq)]
+pub struct NostrShowsRailProps {
+    #[props(default = false)]
+    pub wot_only: bool,
+}
+
 /// Native nostr podcast shows. Works signed-out.
 #[component]
-pub fn NostrShowsRail() -> Element {
+pub fn NostrShowsRail(props: NostrShowsRailProps) -> Element {
     let mut shows = use_resource(move || {
         let ready = *nostr_client::CLIENT_INITIALIZED.read();
         async move {
@@ -489,12 +495,24 @@ pub fn NostrShowsRail() -> Element {
             fetch_nostr_podcast_shows().await
         }
     });
+    let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
     let state = shows.read();
     let (tiles, error) = match state.as_ref() {
         Some(Ok(shows)) => (
             Some(
                 shows
                     .iter()
+                    .filter(|show| {
+                        if !props.wot_only {
+                            return true;
+                        }
+                        match &show.source {
+                            crate::utils::podcast::PodcastSource::Nostr { pubkey, .. } => {
+                                crate::stores::social::wot_store::is_known_or_trusted(pubkey)
+                            }
+                            _ => true,
+                        }
+                    })
                     .take(RAIL_SIZE)
                     .map(|show| RailTileData {
                         key: format!("nostr-{}", show.id),
@@ -506,7 +524,7 @@ pub fn NostrShowsRail() -> Element {
                         badge: Some(RailBadge::Nostr),
                         person: false,
                         route: Some(get_show_route(show)),
-                        glyph: "🎙",
+                        glyph: "podcast",
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -525,7 +543,11 @@ pub fn NostrShowsRail() -> Element {
             tiles,
             error,
             on_retry: move |_| shows.restart(),
-            empty_message: "No native nostr podcasts found.".to_string(),
+            empty_message: if props.wot_only {
+                "No native Nostr podcasts from your Web of Trust yet. Toggle WoT off above to browse all.".to_string()
+            } else {
+                "No native nostr podcasts found.".to_string()
+            },
         }
     }
 }

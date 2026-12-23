@@ -1,8 +1,8 @@
 use crate::components::icons;
-use crate::components::{RadioCard, RadioCardSkeleton};
+use crate::components::{PublishQueueIndicator, RadioCard, RadioCardSkeleton, WotTogglePill};
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
-use crate::routes::Route;
+use crate::routes::{MobileMenuAvatarTrigger, Route};
 use crate::stores::audio::radio_cache;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::radio::{
@@ -353,6 +353,7 @@ pub fn RadioHome() -> Element {
     let mut selected_country = use_signal(String::new);
     let mut selected_language = use_signal(String::new);
     let mut https_only = use_signal(|| false);
+    let mut wot_only = use_signal(|| false);
 
     // Phase 3 discovery state (Featured Collections + Signal Charts + NIP-45 COUNT)
     let mut featured_lists = use_signal(Vec::<FeaturedStationList>::new);
@@ -715,10 +716,13 @@ pub fn RadioHome() -> Element {
     };
     rsx! {
         div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
-            div { class: "sticky top-0 z-30 nb-audio-header border-b border-border",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-30 nb-audio-header border-b border-border",
                 div { class: "max-w-6xl mx-auto px-4 py-3 space-y-2.5",
                     div { class: "flex items-center justify-between gap-3",
-                        div { class: "flex items-center gap-3 min-w-0",
+                        div { class: "flex items-center gap-2.5 min-w-0",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
                             div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0",
                                 icons::RadioIcon { class: "w-5 h-5 text-red-500" }
                             }
@@ -742,6 +746,7 @@ pub fn RadioHome() -> Element {
                                 icons::MusicIcon { class: "w-3.5 h-3.5 text-blue-500" }
                                 span { class: "hidden sm:inline", "Music" }
                             }
+                            PublishQueueIndicator {}
                         }
                     }
                     form { class: "flex gap-2", onsubmit: on_search_submit,
@@ -925,7 +930,7 @@ pub fn RadioHome() -> Element {
                 } else if let Some(err) = error.read().as_ref() {
                     div { class: "flex flex-col items-center justify-center py-12 text-center",
                         div { class: "w-16 h-16 rounded-full bg-destructive/10 flex items-center justify-center mb-4",
-                            span { class: "text-destructive text-2xl", "!" }
+                            icons::AlertTriangleIcon { class: "w-7 h-7 text-destructive" }
                         }
                         p { class: "text-lg font-medium text-destructive", "Failed to load stations" }
                         p { class: "text-sm text-muted-foreground mt-1", "{err}" }
@@ -982,6 +987,9 @@ pub fn RadioHome() -> Element {
                         let country_filter = selected_country.read().clone();
                         let lang_filter = selected_language.read().clone();
                         let require_https = *https_only.read();
+                        let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
+                        let wot_active = crate::stores::social::wot_store::is_wot_active();
+                        let wot_filter = wot_active && *wot_only.read();
                         let filtered_stations: Vec<RadioStationData> = all_loaded
                             .into_iter()
                             .filter(|s| {
@@ -991,10 +999,12 @@ pub fn RadioHome() -> Element {
                                         || s.languages.iter().any(|l| l == &lang_filter))
                                     && (!require_https
                                         || s.streams.iter().any(|st| st.url.starts_with("https://")))
+                                    && (!wot_filter
+                                        || crate::stores::social::wot_store::is_known_or_trusted(&s.pubkey))
                             })
                             .collect();
                         let browse_queue = std::sync::Arc::new(filtered_stations.clone());
-                        let has_filters = !country_filter.is_empty() || !lang_filter.is_empty() || require_https;
+                        let has_filters = !country_filter.is_empty() || !lang_filter.is_empty() || require_https || wot_filter;
                         let fav_lists = if *selected_genre.read() == FAVORITES_GENRE {
                             crate::stores::audio::radio_favorites::RADIO_FAVORITES.read().lists.clone()
                         } else {
@@ -1065,6 +1075,13 @@ pub fn RadioHome() -> Element {
                                         onclick: move |_| https_only.toggle(),
                                         "HTTPS only"
                                     }
+                                    if wot_active {
+                                        WotTogglePill {
+                                            active: *wot_only.read(),
+                                            compact: true,
+                                            on_toggle: move |_| wot_only.toggle(),
+                                        }
+                                    }
                                     if has_filters {
                                         button {
                                             r#type: "button",
@@ -1073,14 +1090,29 @@ pub fn RadioHome() -> Element {
                                                 selected_country.set(String::new());
                                                 selected_language.set(String::new());
                                                 https_only.set(false);
+                                                wot_only.set(false);
                                             },
                                             "Clear filters"
                                         }
                                     }
                                 }
                                 if filtered_stations.is_empty() {
-                                    div { class: "py-10 text-center text-sm text-muted-foreground",
-                                        "No loaded stations match the selected filters."
+                                    div { class: "py-10 text-center space-y-3",
+                                        p { class: "text-sm text-muted-foreground",
+                                            if wot_filter {
+                                                "No loaded stations from your Web of Trust match the selected filters."
+                                            } else {
+                                                "No loaded stations match the selected filters."
+                                            }
+                                        }
+                                        if wot_filter {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-1.5 rounded-full text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                                onclick: move |_| wot_only.set(false),
+                                                "Show all stations"
+                                            }
+                                        }
                                     }
                                 } else {
                                     div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",

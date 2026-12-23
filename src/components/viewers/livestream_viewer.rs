@@ -9,9 +9,11 @@
 //!   status/recording transition, pin message, raid another stream, announce to feed).
 
 use crate::components::icons::{
-    ArrowLeftIcon, CheckCircleSolidIcon, MiniStreamCardIcon, RefreshIcon, ShareIcon,
-    WarningTriangleAltIcon, ZapIcon,
+    ArrowLeftIcon, CalendarIcon, CheckCircleSolidIcon, FilmIcon, FlameIcon, MiniStreamCardIcon,
+    RadioIcon, RefreshIcon, SendIcon, ShareIcon, SparklesIcon, WarningTriangleAltIcon, ZapIcon,
 };
+#[cfg(feature = "marketplace")]
+use crate::components::icons::ShoppingBagIcon;
 use crate::components::live::chat::LiveZapContribution;
 use crate::components::live::stream_card::{format_stream_duration, format_stream_subtitle};
 use crate::components::live::{LiveClipCard, LiveRaidCard};
@@ -667,9 +669,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                             }
                             button {
                                 r#type: "button",
-                                class: "hidden sm:inline-flex px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold transition",
+                                class: "hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold transition",
                                 onclick: move |_| show_raid_modal.set(true),
-                                "🚀 Raid"
+                                SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Raid"
                             }
                         }
                         button {
@@ -887,7 +890,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                         rsx! {
                                                             button {
                                                                 r#type: "button",
-                                                                class: "hidden sm:inline-flex px-3 py-1.5 rounded-full bg-accent hover:bg-accent/80 text-xs font-semibold transition",
+                                                                class: "hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-accent hover:bg-accent/80 text-xs font-semibold transition",
                                                                 title: "Publish a kind-1 note announcing this live stream to your followers",
                                                                 onclick: move |_| {
                                                                     let n = naddr_ann.clone();
@@ -912,7 +915,8 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                                         }
                                                                     });
                                                                 },
-                                                                "📢 Announce"
+                                                                SendIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                "Announce"
                                                             }
                                                         }
                                                     }
@@ -934,7 +938,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                     div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2",
                                                         div { class: "flex items-center justify-between gap-2 text-xs",
                                                             div { class: "font-semibold truncate flex items-center gap-1.5",
-                                                                span { "🎯" }
+                                                                FlameIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
                                                                 span { class: "truncate", "{goal.title}" }
                                                             }
                                                             div { class: "flex items-center gap-2 shrink-0",
@@ -944,9 +948,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                                 if has_signer() {
                                                                     button {
                                                                         r#type: "button",
-                                                                        class: "px-2.5 py-1 rounded-full bg-amber-500 hover:bg-amber-600 text-black font-bold text-[11px] transition",
+                                                                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500 hover:bg-amber-600 text-black font-bold text-[11px] transition",
                                                                         onclick: move |_| show_goal_zap_modal.set(true),
-                                                                        "⚡ Zap Goal"
+                                                                        ZapIcon { class: "w-3 h-3".to_string() }
+                                                                        "Zap Goal"
                                                                     }
                                                                 }
                                                             }
@@ -966,7 +971,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                 rsx! {
                                                     div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-1.5",
                                                         div { class: "flex items-center justify-between text-xs",
-                                                            span { class: "font-semibold", "⚡ ZapRaiser Goal" }
+                                                            span { class: "inline-flex items-center gap-1 font-semibold",
+                                                                ZapIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
+                                                                "ZapRaiser Goal"
+                                                            }
                                                             span { class: "font-bold text-amber-600 dark:text-amber-400 tabular-nums",
                                                                 "{format_sats_compact(total_stream_zaps)} / {format_sats_compact(target_sats)} sats ({pct:.0}%)"
                                                             }
@@ -1019,12 +1027,13 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                 button {
                                                     r#type: "button",
                                                     class: if active_tab == ViewerInfoTab::Clips {
-                                                        "px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold"
+                                                        "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold"
                                                     } else {
-                                                        "px-3 py-1 rounded-full bg-muted hover:bg-accent text-xs font-medium transition"
+                                                        "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-muted hover:bg-accent text-xs font-medium transition"
                                                     },
                                                     onclick: move |_| info_tab.set(ViewerInfoTab::Clips),
-                                                    "🎬 Clips ({clips_list.len()})"
+                                                    FilmIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    "Clips ({clips_list.len()})"
                                                 }
                                                 if linked_recipe_coord.is_some() {
                                                     button {
@@ -1046,12 +1055,13 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                                 button {
                                                                     r#type: "button",
                                                                     class: if active_tab == ViewerInfoTab::Shop {
-                                                                        "px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold"
+                                                                        "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold"
                                                                     } else {
-                                                                        "px-3 py-1 rounded-full bg-muted hover:bg-accent text-xs font-medium transition"
+                                                                        "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-muted hover:bg-accent text-xs font-medium transition"
                                                                     },
                                                                     onclick: move |_| info_tab.set(ViewerInfoTab::Shop),
-                                                                    "🛍 Live Shop ({shop_list.len()})"
+                                                                    ShoppingBagIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                    "Live Shop ({shop_list.len()})"
                                                                 }
                                                             }
                                                         } else {
@@ -1314,7 +1324,10 @@ fn TopZapperPill(rank: usize, entry: TopZapperEntry) -> Element {
         rsx! {
             div { class: "shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs {ring}",
                 span { class: "font-medium", "{name}" }
-                span { class: "font-bold text-amber-500", "⚡ {format_sats_compact(entry.total_sats)}" }
+                span { class: "inline-flex items-center gap-0.5 font-bold text-amber-500",
+                    ZapIcon { class: "w-3 h-3".to_string() }
+                    "{format_sats_compact(entry.total_sats)}"
+                }
             }
         }
     } else {
@@ -1330,7 +1343,10 @@ fn TopZapperPill(rank: usize, entry: TopZapperEntry) -> Element {
                     class: "w-5 h-5 rounded-full".to_string(),
                 }
                 span { class: "font-medium max-w-[90px] truncate", "{name}" }
-                span { class: "font-bold text-amber-500", "⚡ {format_sats_compact(entry.total_sats)}" }
+                span { class: "inline-flex items-center gap-0.5 font-bold text-amber-500",
+                    ZapIcon { class: "w-3 h-3".to_string() }
+                    "{format_sats_compact(entry.total_sats)}"
+                }
             }
         }
     }
@@ -1591,7 +1607,12 @@ fn HostRaidModal(
                 }
             })),
             div { class: "space-y-4",
-                DialogTitle { "🚀 Launch Live Raid" }
+                DialogTitle {
+                    span { class: "inline-flex items-center gap-2",
+                        SparklesIcon { class: "w-4 h-4 text-purple-500".to_string() }
+                        "Launch Live Raid"
+                    }
+                }
                 p { class: "text-xs text-muted-foreground",
                     "Send viewers to another live stream with a Kind 1312 raid banner."
                 }
@@ -1741,23 +1762,23 @@ fn render_no_stream_placeholder(
     cover_url: Option<&str>,
     now_secs: u64,
 ) -> Element {
-    let (message, sub, icon) = match status {
+    let (message, sub, icon_kind) = match status {
         StreamStatus::Planned => {
             let sub = starts
                 .filter(|&s| s > now_secs)
                 .map(|s| format!("Starts in {}", format_stream_duration(s - now_secs)))
                 .unwrap_or_else(|| "Stay tuned — the page will update automatically when live".to_string());
-            ("Stream has not started yet", sub, "📅")
+            ("Stream has not started yet", sub, "planned")
         }
         StreamStatus::Ended => (
             "This broadcast has ended",
             "No replay recording was attached to this stream".to_string(),
-            "🎬",
+            "ended",
         ),
         StreamStatus::Live => (
             "Stream URL unavailable",
             "Waiting for host to publish a playable HLS/video URL".to_string(),
-            "📡",
+            "live",
         ),
     };
     rsx! {
@@ -1769,8 +1790,14 @@ fn render_no_stream_placeholder(
                     alt: "Stream cover",
                 }
             }
-            div { class: "relative z-10 text-center p-6 max-w-md",
-                div { class: "text-5xl mb-3", "{icon}" }
+            div { class: "relative z-10 text-center p-6 max-w-md flex flex-col items-center",
+                div { class: "w-14 h-14 rounded-full bg-white/10 backdrop-blur-sm border border-white/15 flex items-center justify-center mb-3 text-white",
+                    match icon_kind {
+                        "planned" => rsx! { CalendarIcon { class: "w-7 h-7".to_string() } },
+                        "ended" => rsx! { FilmIcon { class: "w-7 h-7".to_string() } },
+                        _ => rsx! { RadioIcon { class: "w-7 h-7".to_string() } },
+                    }
+                }
                 p { class: "text-white text-lg font-bold", "{message}" }
                 p { class: "text-zinc-300 text-xs mt-1.5", "{sub}" }
             }

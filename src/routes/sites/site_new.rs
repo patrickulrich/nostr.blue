@@ -13,12 +13,14 @@ use nostrblue_protocol::nsite::{
 };
 
 use crate::components::icons::{
-    ArrowLeftIcon, CheckCircleIcon, FileTextIcon, FolderIcon, GlobeIcon, ShieldIcon, SparklesIcon,
-    SpinnerIcon, TrashIcon, UploadIcon,
+    CheckCircleIcon, FileTextIcon, FolderIcon, GlobeIcon, ShieldIcon, SparklesIcon, SpinnerIcon,
+    TrashIcon, UploadIcon,
 };
+use crate::components::{ComposerShell, ComposerWidth};
 use crate::hooks::use_file_picker::{use_file_picker, FilePicked, FileSpec};
 use crate::routes::Route;
 use crate::stores::auth_store;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::media::blossom_store::{
     self, upload_file_with_options, BlossomOptimizationMode,
 };
@@ -268,35 +270,15 @@ pub fn SiteNew() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-16",
-            header { class: "sticky top-0 z-30 bg-background/90 backdrop-blur-md border-b border-border pt-safe-top",
-                div { class: "h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2 max-w-4xl mx-auto",
-                    div { class: "flex items-center gap-2 min-w-0",
-                        Link {
-                            to: Route::SitesHome {},
-                            aria_label: "Back to Sites",
-                            class: "p-2 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition",
-                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
-                        }
-                        h1 { class: "text-sm sm:text-base font-bold text-foreground truncate",
-                            "Publish Site or Napplet"
-                        }
-                    }
-                    span { class: "text-xs font-mono px-2 py-0.5 rounded-full bg-muted text-muted-foreground",
-                        "kind {selected_kind}"
-                    }
-                }
-            }
-
-            div { class: "max-w-4xl mx-auto px-3 sm:px-5 py-6 space-y-5",
-                if !is_authenticated {
-                    div { class: "rounded-2xl border border-border bg-card p-6 text-center space-y-2",
-                        p { class: "text-sm font-semibold text-foreground", "Sign in required" }
-                        p { class: "text-xs text-muted-foreground",
-                            "Sign in with your Nostr account to upload blobs to Blossom and publish NIP-5A/5D manifests."
-                        }
-                    }
-                } else {
+        ComposerShell {
+            action: Some(CreateAction::Site),
+            title: "Publish Site or Napplet".to_string(),
+            subtitle: Some(format!("kind {selected_kind}")),
+            width: ComposerWidth::Studio,
+            back_route: Some(Route::SitesHome {}),
+            error: error_msg.read().clone(),
+            on_dismiss_error: move |_| error_msg.set(None),
+            div { class: "space-y-5",
                     // 1. Format & Addressing mode
                     div { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
                         div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
@@ -578,12 +560,6 @@ pub fn SiteNew() -> Element {
                         }
                     }
 
-                    if let Some(ref err) = *error_msg.read() {
-                        div { class: "p-3.5 rounded-xl border border-destructive/40 bg-destructive/10 text-xs text-destructive",
-                            "{err}"
-                        }
-                    }
-
                     if let Some(ref st) = *status_msg.read() {
                         div { class: "p-3.5 rounded-xl border border-primary/30 bg-primary/10 text-xs text-primary flex items-center gap-2",
                             SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
@@ -611,7 +587,6 @@ pub fn SiteNew() -> Element {
                             }
                         }
                     }
-                }
             }
         }
     }

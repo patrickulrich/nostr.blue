@@ -309,6 +309,13 @@ pub fn Layout() -> Element {
     );
     #[cfg(not(feature = "scripture"))]
     let is_faith_custom_header = false;
+    #[cfg(feature = "podcasts")]
+    let is_podcast_custom_header = matches!(
+        current_route,
+        Route::PodcastHome {} | Route::PodcastTrending {}
+    );
+    #[cfg(not(feature = "podcasts"))]
+    let is_podcast_custom_header = false;
     let is_address_full_viewport_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_FULL_VIEWPORT_MODE.read();
     let is_address_custom_header_page = matches!(current_route, Route::AddressViewer { .. })
@@ -361,9 +368,23 @@ pub fn Layout() -> Element {
             | Route::RecipeCookMode { .. }
             | Route::RecipeChef { .. }
             | Route::RecipeDetail { .. }
+            | Route::RecipesByTag { .. }
+            | Route::RecipesAll {}
+            | Route::Articles {}
+            | Route::Events {}
+            | Route::Calendar {}
+            | Route::MusicHome {}
+            | Route::MusicAlbums {}
+            | Route::MusicArtists {}
+            | Route::MusicLeaderboard {}
+            | Route::RadioHome {}
             | Route::TopicsHome {}
             | Route::TopicFeed { .. }
             | Route::TopicPostDetail { .. }
+            | Route::TopicsPopular {}
+            | Route::TopicsBrowse {}
+            | Route::TopicDiscover {}
+            | Route::TopicSearch {}
             | Route::Lists {}
             | Route::ListsQuietFollows {}
             | Route::ListDetail { .. }
@@ -388,6 +409,7 @@ pub fn Layout() -> Element {
         || matches!(section, Section::Settings | Section::Relays)
         || is_cashu_custom_header
         || is_faith_custom_header
+        || is_podcast_custom_header
         || is_weather_custom_header
         || is_ai_chat_custom_header
         || is_nests_custom_header

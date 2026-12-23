@@ -1,3 +1,4 @@
+use crate::components::topic::TopicsHeader;
 use crate::components::TopicBadge;
 use crate::hooks::use_stale_guard;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
@@ -42,9 +43,11 @@ pub fn TopicDiscover() -> Element {
     });
 
     rsx! {
-        div {
-            class: "w-full max-w-6xl mx-auto px-4 py-4",
-            h1 { class: "text-2xl font-bold text-foreground mb-1", "Discover Topics" }
+        div { class: "min-h-screen",
+            TopicsHeader {}
+            div {
+                class: "w-full max-w-6xl mx-auto px-4 py-4",
+                h1 { class: "text-2xl font-bold text-foreground mb-1", "Discover Topics" }
             p { class: "text-sm text-muted-foreground mb-4", "Topics you haven't joined — sorted by activity in the last 7 days." }
 
             if *loading.read() {
@@ -68,6 +71,7 @@ pub fn TopicDiscover() -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }

@@ -1,12 +1,15 @@
 use crate::components::{
-    DiscoveryTab, DiscoveryTabs, LoginModal, TrackCard, TrackCardSkeleton,
+    DiscoveryTab, DiscoveryTabs, LoginModal, PublishQueueIndicator, TrackCard, TrackCardSkeleton,
+    WotTogglePill,
 };
 use super::{MusicExplore, MusicLibrarySection};
+use crate::routes::MobileMenuAvatarTrigger;
 use crate::services::podcast_index;
 use crate::services::wavlake::WavlakeAPI;
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nostr_client;
 use crate::stores::nostr_music::{self, MusicFeedFilter, TrackSource};
+use crate::stores::social::wot_store;
 use dioxus::prelude::*;
 use std::sync::Arc;
 #[component]
@@ -17,6 +20,7 @@ pub fn MusicHome() -> Element {
     let mut selected_genre = use_signal(|| String::from("all"));
     let mut selected_days = use_signal(|| 7u32);
     let mut selected_platform = use_signal(|| String::from("all"));
+    let mut wot_only = use_signal(|| false);
     let mut unified_tracks = use_signal(Vec::<MusicTrack>::new);
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
@@ -298,10 +302,15 @@ pub fn MusicHome() -> Element {
     rsx! {
         div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             // Shared 56px Calm Frosted Audio Hub Header
-            div { class: "sticky top-0 z-20 nb-audio-header border-b border-border",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 nb-audio-header border-b border-border",
                 div { class: "max-w-6xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3",
-                    h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
-                        "Music"
+                    div { class: "flex items-center gap-2.5 shrink-0",
+                        div { class: "lg:hidden shrink-0",
+                            MobileMenuAvatarTrigger {}
+                        }
+                        h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
+                            "Music"
+                        }
                     }
                     div { class: "flex-1 max-w-md relative hidden sm:block",
                         input {
@@ -330,11 +339,21 @@ pub fn MusicHome() -> Element {
                         }
                     }
                     div { class: "flex items-center gap-1.5 shrink-0",
+                        if current_tab == DiscoveryTab::Trending && *selected_platform.read() != "wavlake" {
+                            WotTogglePill {
+                                active: *wot_only.read(),
+                                compact: true,
+                                on_toggle: move |_| {
+                                    let cur = *wot_only.peek();
+                                    wot_only.set(!cur);
+                                },
+                            }
+                        }
                         Link {
                             to: crate::routes::Route::MusicRadio {},
                             class: "px-3 py-1.5 bg-muted/80 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition text-xs font-medium inline-flex items-center gap-1.5",
                             crate::components::icons::ShuffleIcon { class: "w-3.5 h-3.5" }
-                            "Auto Mix"
+                            span { class: "hidden sm:inline", "Auto Mix" }
                         }
                         Link {
                             to: crate::routes::Route::RadioHome {},
@@ -347,6 +366,7 @@ pub fn MusicHome() -> Element {
                             class: "px-3 py-1.5 bg-muted/80 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition text-xs font-medium",
                             "Charts"
                         }
+                        PublishQueueIndicator {}
                     }
                 }
                 // Mobile search pill row
@@ -529,7 +549,7 @@ pub fn MusicHome() -> Element {
                                         div { class: "flex items-center gap-2",
                                             div {
                                                 class: if rank <= 3 { "w-10 shrink-0 text-center font-bold text-lg" } else { "w-10 shrink-0 text-center font-semibold text-muted-foreground" },
-                                                class: if rank == 1 { " text-amber-400" } else if rank == 2 { " text-gray-400" } else if rank == 3 { " text-amber-700" },
+                                                class: if rank == 1 { " text-amber-400" } else if rank == 2 { " text-muted-foreground" } else if rank == 3 { " text-amber-700" },
                                                 "#{rank}"
                                             }
                                             div { class: "flex-1 min-w-0",
@@ -556,31 +576,70 @@ pub fn MusicHome() -> Element {
                         for i in 0..8 {
                             TrackCardSkeleton { key: "{i}" }
                         }
-                    } else if unified_tracks.read().is_empty() {
-                        div { class: "text-center py-16",
-                            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                                crate::components::icons::MusicNotesAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
-                            }
-                            p { class: "text-muted-foreground font-medium", "No tracks found" }
-                            p { class: "text-sm text-muted-foreground/70 mt-1",
-                                "Try a different filter or check back later"
-                            }
-                        }
                     } else {
-                        div { class: "py-2 text-sm text-muted-foreground",
-                            span { "{unified_tracks.read().len()} tracks" }
-                        }
-                        div { class: "divide-y divide-border/50",
-                            {
-                                let tracks = Arc::new(unified_tracks.read().clone());
+                        {
+                            let apply_wot = current_tab == DiscoveryTab::Trending
+                                && *wot_only.read()
+                                && wot_store::is_wot_active();
+                            let all_tracks = unified_tracks.read().clone();
+                            let visible_tracks: Vec<MusicTrack> = if apply_wot {
+                                all_tracks
+                                    .iter()
+                                    .filter(|t| match &t.source {
+                                        TrackSource::Nostr { pubkey, .. }
+                                        | TrackSource::NostrPodcast { pubkey, .. } => {
+                                            wot_store::is_known_or_trusted(pubkey)
+                                        }
+                                        _ => true,
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                all_tracks.clone()
+                            };
+                            let wot_hid_all = apply_wot && visible_tracks.is_empty() && !all_tracks.is_empty();
+                            if visible_tracks.is_empty() {
                                 rsx! {
-                                    for track in tracks.iter() {
-                                        TrackCard {
-                                            key: "{track.id}",
-                                            track: track.clone(),
-                                            show_album: true,
-                                            show_sats: true,
-                                            playlist: Some(tracks.clone()),
+                                    div { class: "text-center py-16 flex flex-col items-center gap-3",
+                                        div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center",
+                                            crate::components::icons::MusicNotesAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
+                                        }
+                                        p { class: "text-muted-foreground font-medium",
+                                            if wot_hid_all {
+                                                "No Nostr tracks from your Web of Trust match this filter"
+                                            } else {
+                                                "No tracks found"
+                                            }
+                                        }
+                                        if wot_hid_all {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-1.5 rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-xs font-semibold transition cursor-pointer",
+                                                onclick: move |_| wot_only.set(false),
+                                                "Show all tracks"
+                                            }
+                                        } else {
+                                            p { class: "text-sm text-muted-foreground/70",
+                                                "Try a different filter or check back later"
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let tracks = Arc::new(visible_tracks);
+                                rsx! {
+                                    div { class: "py-2 text-sm text-muted-foreground",
+                                        span { "{tracks.len()} tracks" }
+                                    }
+                                    div { class: "divide-y divide-border/50",
+                                        for track in tracks.iter() {
+                                            TrackCard {
+                                                key: "{track.id}",
+                                                track: track.clone(),
+                                                show_album: true,
+                                                show_sats: true,
+                                                playlist: Some(tracks.clone()),
+                                            }
                                         }
                                     }
                                 }

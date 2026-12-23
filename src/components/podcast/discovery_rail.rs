@@ -90,7 +90,7 @@ impl RailTileData {
             route: Some(Route::PodcastRssFeedDetail {
                 podcast_id: feed.id.to_string(),
             }),
-            glyph: "🎙",
+            glyph: "podcast",
         }
     }
 }
@@ -199,8 +199,12 @@ fn RailTile(props: RailTileProps) -> Element {
                 }
             } else {
                 div {
-                    class: "w-full h-full flex items-center justify-center text-2xl text-muted-foreground",
-                    "{tile.glyph}"
+                    class: "w-full h-full flex items-center justify-center text-muted-foreground",
+                    match tile.glyph {
+                        "zap" => rsx! { crate::components::icons::ZapIcon { class: "w-7 h-7 text-amber-500".to_string() } },
+                        "user" => rsx! { crate::components::icons::UserIcon { class: "w-7 h-7".to_string() } },
+                        _ => rsx! { crate::components::icons::PodcastIcon { class: "w-7 h-7".to_string() } },
+                    }
                 }
             }
             if let Some(rank) = tile.rank {

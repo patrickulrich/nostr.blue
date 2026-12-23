@@ -2,7 +2,7 @@
 //! Both are drawn from one state: whether the track is the one playing,
 //! who its artist is, where its links lead, and the library.
 
-use crate::components::icons;
+use crate::components::{icons, WotAuthorCue};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::music_library;
@@ -340,16 +340,19 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                         }
                     }
                 }
-                div { class: "text-xs text-muted-foreground truncate",
+                div { class: "flex items-center gap-1 min-w-0 text-xs text-muted-foreground",
                     if let Some(route) = artist_route.clone() {
                         Link {
                             to: route,
-                            class: "hover:text-foreground hover:underline",
+                            class: "hover:text-foreground hover:underline truncate",
                             onclick: move |e: Event<MouseData>| e.stop_propagation(),
                             "{artist_name}"
                         }
                     } else {
-                        span { "{artist_name}" }
+                        span { class: "truncate", "{artist_name}" }
+                    }
+                    if let TrackSource::Nostr { ref pubkey, .. } | TrackSource::NostrPodcast { ref pubkey, .. } = track.source {
+                        WotAuthorCue { author_pubkey: pubkey.clone() }
                     }
                 }
                 if props.show_album {

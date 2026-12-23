@@ -4,6 +4,7 @@
 use crate::components::attestations::{
     badges::format_validity_window, AttestModal, AttestationStatusBadge,
 };
+use crate::components::icons::{LinkIcon, ShieldIcon, ZapIcon};
 use crate::components::viewers::{CommentThreadSection, ViewerShell};
 use crate::components::{RichContent, UserAvatar};
 use crate::hooks::{use_comment_thread, use_stale_guard::use_stale_guard};
@@ -239,9 +240,10 @@ pub fn AttestationViewer(naddr: String) -> Element {
                             }
                             if !anchors.is_empty() {
                                 span {
-                                    class: "px-2 py-0.5 text-xs rounded-full border bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 font-medium",
+                                    class: "inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full border bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 font-medium",
                                     title: "OpenTimestamps proof attached (not yet verified against Bitcoin block headers)",
-                                    "⛓ OTS Proof ({anchors.len()})"
+                                    LinkIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                    "OTS Proof ({anchors.len()})"
                                 }
                             }
                         }
@@ -307,7 +309,8 @@ pub fn AttestationViewer(naddr: String) -> Element {
                                 div { class: "pt-2 border-t border-border space-y-2",
                                     div { class: "flex items-center justify-between gap-2 flex-wrap",
                                         span { class: "inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300",
-                                            "⚡ Cashu bounty token attached"
+                                            ZapIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                            "Cashu bounty token attached"
                                         }
                                         div { class: "flex items-center gap-2",
                                             button {
@@ -583,9 +586,10 @@ pub fn AttestationViewer(naddr: String) -> Element {
                             if req_assertion_ref.is_some() {
                                 button {
                                     r#type: "button",
-                                    class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition",
                                     onclick: move |_| show_attest_req_modal.set(true),
-                                    "🛡 Attest This Request"
+                                    ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Attest This Request"
                                 }
                             }
                         }
@@ -637,7 +641,7 @@ pub fn AttestationViewer(naddr: String) -> Element {
             title,
             max_width: "max-w-3xl",
             what: "attestation".to_string(),
-            not_found_picture: "🛡".to_string(),
+            not_found_picture: String::new(),
             loading: loading,
             error: error,
             content,
