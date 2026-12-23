@@ -18,18 +18,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SINCE_BUFFER_SECS: u64 = 120;
-const RELAY_FEED_LIMIT: usize = 33;
-pub const FEED_LIMIT: usize = 33;
-/// Per-relay page limit for backward pagination (`until`-bounded pages).
+const RELAY_FEED_LIMIT: usize = 25;
+pub const FEED_LIMIT: usize = 25;
+/// Per-relay page limit fallback for union/global/custom backward pagination
+/// (`until`-bounded pages). Outbox multi-relay paths further scale per-relay
+/// limits via [`adaptive_per_relay_limit`] so 25–35 relays do not pull
+/// thousands of events per scroll trigger.
+pub const PAGINATION_LIMIT: usize = 40;
+/// Local SDK DB pre-step limit: 2.5× lower than the old 200-item dump while
+/// still yielding ~16–25 visible root posts on 75%-reply Following feeds.
+const DB_FEED_LIMIT: usize = 80;
+
+/// Compute a bounded per-relay `Filter::limit` for multi-relay outbox queries
+/// so total raw fetched events stay flat as `relay_count` grows (1–35 relays).
 ///
-/// Larger than the initial-load `FEED_LIMIT` on purpose: a correctly
-/// cursored page walks into fresh territory, so a bigger page cuts the
-/// number of full-author REQs (and relay subscription pressure) ~3x.
-/// A common home REQ sizing is `min(authors * 10, 500)`; NIP-67 notes relays
-/// commonly cap around 500 events per filter regardless of the requested
-/// limit.
-pub const PAGINATION_LIMIT: usize = 100;
-const DB_FEED_LIMIT: usize = 200;
+/// - Initial load (`is_pagination = false`): `(100 / relay_count).clamp(8, 25)`
+///   (1–4 relays → 25; 10 relays → 10; 25 relays → 8).
+/// - Pagination (`is_pagination = true`): `(160 / relay_count).clamp(12, 35)`
+///   (1–4 relays → 35; 10 relays → 16; 25 relays → 12).
+pub fn adaptive_per_relay_limit(relay_count: usize, is_pagination: bool) -> usize {
+    let count = relay_count.max(1);
+    if is_pagination {
+        (160 / count).clamp(12, 35)
+    } else {
+        (100 / count).clamp(8, 25)
+    }
+}
 
 /// Read the active Home feed content-type settings (falls back to clean
 /// Kind-1 + Reposts defaults when called outside a Dioxus runtime in tests).
@@ -286,9 +300,18 @@ pub fn build_following_feed_filter(
 }
 
 /// Max relays for following-feed negentropy reconciliation. Bounds sync cost
-/// (one negentropy round per target) and keeps the operation clear of the
-/// SDK gossip breakdown (see `sync_following_feed_page`).
-const FOLLOWING_SYNC_TARGET_BUDGET: usize = 20;
+/// and keeps the operation clear of the SDK gossip breakdown.
+#[cfg(target_arch = "wasm32")]
+const FOLLOWING_SYNC_TARGET_BUDGET: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const FOLLOWING_SYNC_TARGET_BUDGET: usize = 12;
+
+/// Cap the initial background negentropy window so Page-1 reconciliation stays
+/// lightweight on WASM (6h) and native (12h).
+#[cfg(target_arch = "wasm32")]
+const FOLLOWING_SYNC_INITIAL_WINDOW_CAP_SECS: u64 = 6 * 3600;
+#[cfg(not(target_arch = "wasm32"))]
+const FOLLOWING_SYNC_INITIAL_WINDOW_CAP_SECS: u64 = 12 * 3600;
 
 /// Pick bounded, pool-member sync targets for the following feed: the user's
 /// NIP-65 read relays first (they hold propagated feed events), then the
@@ -377,16 +400,14 @@ pub async fn sync_following_feed_page(authors: Vec<PublicKey>, until: Option<u64
             Some(authors.len()),
         )));
     } else {
-        let window = adaptive_since_window(authors.len());
+        let window = adaptive_since_window(authors.len())
+            .min(FOLLOWING_SYNC_INITIAL_WINDOW_CAP_SECS);
         let since = crate::platform::timestamp::now_secs().saturating_sub(window);
         filter = filter.since(Timestamp::from(since));
     }
-    // Bounded explicit targets. An untargeted `client.sync(filter)` with
-    // hundreds of authors makes the SDK gossip-break-down every author's
-    // outbox and ADD+CONNECT each relay (client/gossip/updater.rs) until our
-    // `max_relays(100)` pool cap fails the whole operation with
-    // "too many relays" (observed live with 406 follows). `.with()` skips
-    // the breakdown and the pool mutation entirely.
+    // Bounded explicit targets using single-query `negentropy_items` +
+    // bounded concurrency (2 relays at a time) instead of `client.sync().with()`
+    // which repeats `database.negentropy_items()` once per target relay.
     let targets = resolve_following_sync_targets(&client, &authors).await;
     if targets.is_empty() {
         log::debug!("Following feed negentropy sync skipped: no usable targets");
@@ -395,26 +416,19 @@ pub async fn sync_following_feed_page(authors: Vec<PublicKey>, until: Option<u64
     let sync_opts = SyncOptions::default()
         .direction(SyncDirection::Down)
         .initial_timeout(Duration::from_secs(5));
-    match client.sync(filter).with(targets).opts(sync_opts).await {
-        Ok(output) => {
-            if !output.failed.is_empty() {
-                // The INFO line only carries counts; per-target failure
-                // reasons (timeout, unsupported, …) go to debug for digs.
-                log::debug!(
-                    "Following feed sync failed targets: {:?}",
-                    output
-                        .failed
-                        .iter()
-                        .map(|(url, e)| (url.to_string(), e.to_string()))
-                        .collect::<Vec<_>>()
-                );
+    match nostr_client::sync_filter_with_relays_deduped(&client, filter, targets, sync_opts, 2)
+        .await
+    {
+        Ok(report) => {
+            if !report.failed.is_empty() {
+                log::debug!("Following feed sync failed targets: {:?}", report.failed);
             }
             log::info!(
                 "Following feed negentropy sync complete: {} received, {} sent, {} relays succeeded, {} failed",
-                output.value.received.len(),
-                output.value.sent.len(),
-                output.success.len(),
-                output.failed.len()
+                report.received,
+                report.sent,
+                report.succeeded,
+                report.failed.len()
             );
         }
         Err(e) => {
@@ -554,6 +568,10 @@ async fn fetch_following_via_outbox(
                     }
                 }
             }
+            let is_pagination = base_filter.until.is_some();
+            let per_relay_lim =
+                adaptive_per_relay_limit(plan.relay_authors.len(), is_pagination);
+            let max_events = if is_pagination { 400 } else { 300 };
             let targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = plan
                 .relay_authors
                 .into_iter()
@@ -563,6 +581,7 @@ async fn fetch_following_via_outbox(
                         .map(|leg| {
                             let mut f = leg.clone();
                             f.authors = Some(assigned.iter().copied().collect());
+                            f.limit = Some(per_relay_lim);
                             f
                         })
                         .collect();
@@ -573,7 +592,7 @@ async fn fetch_following_via_outbox(
                 &client,
                 targets,
                 Duration::from_secs(10),
-                2_000,
+                max_events,
                 Duration::from_millis(800),
             )
             .await
@@ -704,7 +723,7 @@ async fn fetch_feed_page_per_relay(
                 &client,
                 extra_leg_targets,
                 Duration::from_secs(8),
-                1_000,
+                300,
                 Duration::from_millis(600),
             )
             .await
@@ -794,16 +813,13 @@ pub async fn load_following_feed_per_relay(
         "Per-relay following page: {} targeted outbox/read relays",
         per_relay_targets.len(),
     );
+    let relay_count = per_relay_targets.len();
     let now = Timestamp::from(crate::platform::timestamp::now_secs());
     fetch_feed_page_per_relay(FeedRules::FOLLOWING, per_relay_targets, |authors, until| {
         // Per-relay backward walks use `until` + `limit` WITHOUT a `since` floor
         // so `RelayCursorSet`'s empty-EOSE exhaustion rule is genuinely gap-proof
         // across quiet periods older than 24h.
-        let limit = if until.is_some() {
-            PAGINATION_LIMIT
-        } else {
-            FEED_LIMIT
-        };
+        let limit = adaptive_per_relay_limit(relay_count, until.is_some());
         let mut filter = Filter::new()
             .kinds(feed_kinds())
             .authors(authors.to_vec())
@@ -826,15 +842,12 @@ pub async fn load_following_feed_per_relay(
 pub async fn load_following_with_replies_per_relay(
     per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
 ) -> Result<PerRelayPage, NostrBlueError> {
+    let relay_count = per_relay_targets.len();
     fetch_feed_page_per_relay(
         FeedRules::FOLLOWING_WITH_REPLIES,
         per_relay_targets,
         |authors, until| {
-            let limit = if until.is_some() {
-                PAGINATION_LIMIT
-            } else {
-                FEED_LIMIT
-            };
+            let limit = adaptive_per_relay_limit(relay_count, until.is_some());
             let mut filter = Filter::new()
                 .kinds(feed_kinds())
                 .authors(authors.to_vec())
@@ -858,12 +871,9 @@ pub async fn load_following_with_replies_per_relay(
 pub async fn load_people_list_feed_per_relay(
     per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
 ) -> Result<PerRelayPage, NostrBlueError> {
+    let relay_count = per_relay_targets.len();
     fetch_feed_page_per_relay(FeedRules::BROADCAST, per_relay_targets, |authors, until| {
-        let limit = if until.is_some() {
-            PAGINATION_LIMIT
-        } else {
-            FEED_LIMIT
-        };
+        let limit = adaptive_per_relay_limit(relay_count, until.is_some());
         let mut filter = Filter::new()
             .kinds(feed_kinds())
             .authors(authors.to_vec())
@@ -1516,11 +1526,12 @@ pub async fn load_relay_feed(
         .into_iter()
         .map(|url| (url, legs.clone()))
         .collect();
+    let max_events = if until.is_some() { 400 } else { 300 };
     let fetched = nostr_client::fetch_events_quorum_targeted(
         &client,
         targets,
         Duration::from_secs(10),
-        2_000,
+        max_events,
         Duration::from_millis(800),
     )
     .await;
@@ -1752,5 +1763,24 @@ mod tests {
         assert_eq!(adaptive_since_window(150), 2 * 86400);
         assert_eq!(adaptive_since_window(151), 86400);
         assert_eq!(adaptive_since_window(1000), 86400);
+    }
+
+    #[test]
+    fn adaptive_per_relay_limit_bounds_outbox_fanout() {
+        // Initial load: (100 / relays).clamp(8, 25)
+        assert_eq!(adaptive_per_relay_limit(0, false), 25);
+        assert_eq!(adaptive_per_relay_limit(1, false), 25);
+        assert_eq!(adaptive_per_relay_limit(4, false), 25);
+        assert_eq!(adaptive_per_relay_limit(10, false), 10);
+        assert_eq!(adaptive_per_relay_limit(25, false), 8);
+        assert_eq!(adaptive_per_relay_limit(35, false), 8);
+
+        // Pagination: (160 / relays).clamp(12, 35)
+        assert_eq!(adaptive_per_relay_limit(0, true), 35);
+        assert_eq!(adaptive_per_relay_limit(1, true), 35);
+        assert_eq!(adaptive_per_relay_limit(4, true), 35);
+        assert_eq!(adaptive_per_relay_limit(10, true), 16);
+        assert_eq!(adaptive_per_relay_limit(25, true), 12);
+        assert_eq!(adaptive_per_relay_limit(35, true), 12);
     }
 }

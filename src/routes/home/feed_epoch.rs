@@ -25,6 +25,50 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+/// Initial visible card budget on a fresh Home boot (extra Page-1 arrivals are
+/// parked in `buffered_older` for 0ms infinite-scroll reveals instead of
+/// mounting 100–200 cards upfront).
+pub(super) const INITIAL_FEED_TARGET: usize = 25;
+
+/// Read live scroll offset (live DOM on WASM, passively tracked signal on
+/// native) without subscribing the calling scope to reactive updates.
+pub(super) fn current_scroll_y(scroll_y_sig: Signal<f64>) -> f64 {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_sys::window()
+            .and_then(|w| w.scroll_y().ok())
+            .unwrap_or_else(|| *scroll_y_sig.peek())
+    }
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    {
+        *scroll_y_sig.peek()
+    }
+}
+
+/// Split a sorted initial page into `(visible_head, buffered_overflow)`.
+///
+/// When `scrolled_past_top` is `true`, never trims `items` so an active reader
+/// cannot lose cards already below the initial target.
+pub(super) fn split_initial_visible_and_buffer(
+    mut items: Vec<FeedItem>,
+    visible_target: usize,
+    scrolled_past_top: bool,
+) -> (Vec<FeedItem>, Vec<FeedItem>) {
+    if scrolled_past_top || visible_target == 0 || items.len() <= visible_target {
+        return (items, Vec::new());
+    }
+    let overflow = items.split_off(visible_target);
+    (items, overflow)
+}
+
+fn visible_ids_match(current: &[FeedItem], next: &[FeedItem]) -> bool {
+    current.len() == next.len()
+        && current
+            .iter()
+            .zip(next.iter())
+            .all(|(a, b)| a.event().id == b.event().id)
+}
+
 /// Composite trigger key tracked by the Home epoch coordinator so in-place
 /// fallbacks (such as `Following -> Global` when the user has 0 contacts) can
 /// update the recorded feed type without triggering a duplicate network fetch.
@@ -50,6 +94,9 @@ pub(super) struct FeedPhaseCtx {
     pub(super) last_loaded_key: Signal<HomeEpochKey>,
     pub(super) feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     pub(super) pending_posts: Signal<Vec<FeedItem>>,
+    pub(super) buffered_older: Signal<Vec<FeedItem>>,
+    pub(super) scroll_y: Signal<f64>,
+    pub(super) initial_visible_target: usize,
     pub(super) feed_reset_generation: StaleGuard,
     pub(super) oldest_timestamp: Signal<Option<u64>>,
     pub(super) interactions_loaded: Signal<bool>,
@@ -187,17 +234,24 @@ fn buffer_pending_items(
     added
 }
 
-/// The full known feed state for the disk cache: rendered ∪ accumulated ∪
-/// buffered, honoring `sort_order`.
+/// The full known feed state for the disk cache: rendered ∪ buffered_older ∪
+/// accumulated ∪ pending, honoring `sort_order`. Including `buffered_older`
+/// preserves full cache depth (up to `MAX_INDEX_ENTRIES_PER_FEED`) for Back
+/// navigation and offline boots even while `feed_state` shows only 25 items.
 pub(super) fn cache_store_snapshot(
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     pending_posts: Signal<Vec<FeedItem>>,
+    buffered_older: Signal<Vec<FeedItem>>,
     accumulated: Vec<FeedItem>,
     sort_order: FeedSortOrder,
 ) -> Vec<FeedItem> {
-    let merged =
-        feed_cache::merge_feed_items_ordered(rendered_feed_snapshot(feed_state), accumulated, sort_order);
-    feed_cache::merge_feed_items_ordered(merged, pending_posts.read().clone(), sort_order)
+    let with_buffer = feed_cache::merge_feed_items_ordered(
+        rendered_feed_snapshot(feed_state),
+        buffered_older.peek().clone(),
+        sort_order,
+    );
+    let merged = feed_cache::merge_feed_items_ordered(with_buffer, accumulated, sort_order);
+    feed_cache::merge_feed_items_ordered(merged, pending_posts.peek().clone(), sort_order)
 }
 
 /// Versioned disk-cache key for a feed surface + viewer pubkey + active
@@ -310,13 +364,15 @@ pub(super) struct CachedFeed {
     pub(super) count: usize,
 }
 
-/// Read the feed's disk cache honoring `sort_order`. A store that cannot be read is no cache.
+/// Read the feed's disk cache honoring `sort_order` and `limit` (typically
+/// [`INITIAL_FEED_TARGET`] on fresh boot, lifted on Back-nav scroll restore).
 pub(super) async fn read_cached_feed(
     cache_key: &FeedCacheKey,
     sort_order: FeedSortOrder,
+    limit: usize,
 ) -> CachedFeed {
     CachedFeed {
-        items: feed_cache::load_cached_feed_ordered(cache_key, FEED_LIMIT, sort_order)
+        items: feed_cache::load_cached_feed_ordered(cache_key, limit.max(INITIAL_FEED_TARGET), sort_order)
             .await
             .unwrap_or_default(),
         cursor: feed_cache::load_feed_cursor(cache_key).await,
@@ -472,11 +528,15 @@ async fn fetch_feed_page(
         FeedType::Following => {
             let accumulated: Rc<RefCell<Vec<FeedItem>>> =
                 Rc::new(RefCell::new(rendered_feed_snapshot(ctx.feed_state)));
-            let collector = DebouncedCollector::<FeedItem>::new(50);
+            // 150ms debounce window eliminates 50ms streaming thrash while
+            // keeping progressive paint responsive.
+            let collector = DebouncedCollector::<FeedItem>::new(150);
             let cache_top = ctx.cache_top;
             let pending = ctx.pending_posts;
             let stale = ctx.stale;
             let token = ctx.token;
+            let visible_target = ctx.initial_visible_target;
+            let scroll_y_sig = ctx.scroll_y;
             let (page, fell_back) = load_following_feed_streaming(
                 None,
                 ctx.cached_cursor,
@@ -499,17 +559,45 @@ async fn fetch_feed_page(
                                 log::debug!("Discarding stale debounced streaming flush");
                                 return;
                             }
-                            let mut accumulated = accumulated.borrow_mut();
-                            *accumulated =
-                                feed_cache::merge_feed_items(accumulated.clone(), items);
-                            let rendered = match &*feed_state.peek() {
-                                DataState::Loaded(current) => feed_cache::merge_feed_items(
-                                    current.to_vec(),
-                                    accumulated.clone(),
-                                ),
-                                _ => accumulated.clone(),
+                            let scrolled_past_top = current_scroll_y(scroll_y_sig) > 120.0;
+                            if scrolled_past_top {
+                                // User already scrolled down during Page-1
+                                // stream: never insert above the viewport or
+                                // shrink `feed_state`. Route strictly-newer
+                                // arrivals to `pending_posts`; accumulate the
+                                // rest so finalize parks overflow in
+                                // `buffered_older`.
+                                let rendered_top = match &*feed_state.peek() {
+                                    DataState::Loaded(current) => {
+                                        current.first().map(|i| i.sort_timestamp().as_secs())
+                                    }
+                                    _ => None,
+                                };
+                                let (strictly_newer, older_or_equal) =
+                                    crate::feeds::list::partition_by_cache_top(items, rendered_top);
+                                if !strictly_newer.is_empty() {
+                                    buffer_pending_items(pending, feed_state, strictly_newer);
+                                }
+                                if !older_or_equal.is_empty() {
+                                    let mut acc = accumulated.borrow_mut();
+                                    *acc = feed_cache::merge_feed_items(acc.clone(), older_or_equal);
+                                }
+                                return;
+                            }
+                            let mut acc = accumulated.borrow_mut();
+                            *acc = feed_cache::merge_feed_items(acc.clone(), items);
+                            let cap = visible_target.max(INITIAL_FEED_TARGET);
+                            let next_visible: Vec<FeedItem> =
+                                acc.iter().take(cap).cloned().collect();
+                            let unchanged = match &*feed_state.peek() {
+                                DataState::Loaded(current) => {
+                                    visible_ids_match(current, &next_visible)
+                                }
+                                _ => false,
                             };
-                            feed_state.set(DataState::Loaded(Rc::new(rendered)));
+                            if !unchanged {
+                                feed_state.set(DataState::Loaded(Rc::new(next_visible)));
+                            }
                         }
                     });
                 },
@@ -702,6 +790,7 @@ async fn finalize_feed_network_phase(
         feed_type: mut feed_type_sig,
         last_loaded_key: mut last_loaded_key_sig,
         feed_state: mut feed_state_sig,
+        buffered_older: mut buffered_older_sig,
         oldest_timestamp: mut oldest_timestamp_sig,
         ..
     } = *ctx;
@@ -723,19 +812,60 @@ async fn finalize_feed_network_phase(
     } else {
         current_feed_type.sort_order()
     };
-    let delta_ids: Vec<EventId> = merged.iter().map(|i| i.event().id).collect();
-    let rendered_final = feed_cache::merge_feed_items_ordered(
-        rendered_feed_snapshot(ctx.feed_state),
-        merged.clone(),
-        sort_order,
-    );
-    let next = deepest_cursor(*oldest_timestamp_sig.read(), &rendered_final);
-    if next != *oldest_timestamp_sig.read() {
+    let rendered_before = rendered_feed_snapshot(ctx.feed_state);
+    let scrolled_past_top = current_scroll_y(ctx.scroll_y) > 120.0;
+    let (rendered_final, overflow) = if scrolled_past_top && !rendered_before.is_empty() {
+        // Never shrink `feed_state` or silently insert above the viewport when
+        // the user already started scrolling during Page 1. Route strictly
+        // newer items to the pending banner and park older overflow in
+        // `buffered_older`.
+        let rendered_top = rendered_before.first().map(|i| i.sort_timestamp().as_secs());
+        let (strictly_newer, older_or_equal) =
+            crate::feeds::list::partition_by_cache_top(merged.clone(), rendered_top);
+        if !strictly_newer.is_empty() {
+            buffer_pending_items(ctx.pending_posts, ctx.feed_state, strictly_newer);
+        }
+        let rendered_ids: HashSet<EventId> =
+            rendered_before.iter().map(|i| i.event().id).collect();
+        let unrendered_older: Vec<FeedItem> = older_or_equal
+            .into_iter()
+            .filter(|i| !rendered_ids.contains(&i.event().id))
+            .collect();
+        (rendered_before, unrendered_older)
+    } else {
+        let all_sorted = feed_cache::merge_feed_items_ordered(
+            rendered_before,
+            merged.clone(),
+            sort_order,
+        );
+        split_initial_visible_and_buffer(all_sorted, ctx.initial_visible_target, false)
+    };
+
+    // Merge overflow into `buffered_older` (deduping against `rendered_final`).
+    let rendered_ids: HashSet<EventId> = rendered_final.iter().map(|i| i.event().id).collect();
+    let existing_buffer = buffered_older_sig.peek().clone();
+    let combined_buffer: Vec<FeedItem> =
+        feed_cache::merge_feed_items_ordered(existing_buffer, overflow, sort_order)
+            .into_iter()
+            .filter(|i| !rendered_ids.contains(&i.event().id))
+            .collect();
+    buffered_older_sig.set(combined_buffer.clone());
+
+    // Advance `oldest_timestamp` across `rendered_final ∪ buffered_older` so
+    // the next network pagination page resumes strictly below everything
+    // already buffered (no duplicate re-fetch of `buffered_older`).
+    let mut all_known = Vec::with_capacity(rendered_final.len() + combined_buffer.len());
+    all_known.extend(rendered_final.iter().cloned());
+    all_known.extend(combined_buffer.iter().cloned());
+    let next = deepest_cursor(*oldest_timestamp_sig.peek(), &all_known);
+    if next != *oldest_timestamp_sig.peek() {
         oldest_timestamp_sig.set(next);
     }
+
+    let delta_ids: Vec<EventId> = rendered_final.iter().map(|i| i.event().id).collect();
     let with_pending = feed_cache::merge_feed_items_ordered(
         rendered_final.clone(),
-        ctx.pending_posts.read().clone(),
+        ctx.pending_posts.peek().clone(),
         sort_order,
     );
     // Paint immediately without blocking on profile metadata fetches — cards
@@ -743,17 +873,24 @@ async fn finalize_feed_network_phase(
     if is_stale() {
         return;
     }
-    set_loaded_with_probe(
-        &mut feed_state_sig,
-        ctx.feed_reset_generation,
-        rendered_final.clone(),
-    );
+    let already_matching = match &*feed_state_sig.peek() {
+        DataState::Loaded(current) => visible_ids_match(current, &rendered_final),
+        _ => false,
+    };
+    if !already_matching {
+        set_loaded_with_probe(
+            &mut feed_state_sig,
+            ctx.feed_reset_generation,
+            rendered_final.clone(),
+        );
+    }
     spawn(async move {
         prefetch_author_metadata(&with_pending).await;
     });
     if !is_stale() {
         let store_fs = ctx.feed_state;
         let store_pending = ctx.pending_posts;
+        let store_buffered = ctx.buffered_older;
         let store_stale = stale;
         let store_token = token;
         spawn(async move {
@@ -761,7 +898,13 @@ async fn finalize_feed_network_phase(
             if store_stale.is_stale(store_token) {
                 return;
             }
-            let snapshot = cache_store_snapshot(store_fs, store_pending, merged, sort_order);
+            let snapshot = cache_store_snapshot(
+                store_fs,
+                store_pending,
+                store_buffered,
+                merged,
+                sort_order,
+            );
             if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
                 log::warn!("Failed to store feed to cache: {}", e);
             }
@@ -789,7 +932,16 @@ async fn finalize_feed_network_phase(
     if !is_stale() && !fell_back && follows_authors {
         let pk_for_sync = auth_store::get_pubkey().unwrap_or_default();
         spawn(async move {
+            // Defer background negentropy sync so boot paint, profile
+            // hydration, and signature verification never contend.
+            crate::platform::timer::sleep_ms(8_000).await;
+            if stale.is_stale(token) {
+                return;
+            }
             if let Ok(contacts) = nostr_client::fetch_contacts(pk_for_sync).await {
+                if stale.is_stale(token) {
+                    return;
+                }
                 let authors: Vec<PublicKey> = contacts
                     .iter()
                     .filter_map(|c| PublicKey::parse(c).ok())

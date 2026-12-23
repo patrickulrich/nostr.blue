@@ -875,6 +875,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/media/lightbox_store.rs", "LIGHTBOX_STATE"),
     ("stores/media/nip96_store.rs", "CURRENT_UPLOAD_ID"),
     ("stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
+    ("stores/memory_trim.rs", "MEMORY_TRIM_GENERATION"),
     ("stores/mostro/deeplink.rs", "PENDING_DEEP_LINK"),
     ("stores/mostro/keys.rs", "MOSTRO_KEYS_VERSION"),
     ("stores/ndb/mod.rs", "NDB_LIVE_EVENTS"),

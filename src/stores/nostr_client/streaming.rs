@@ -314,6 +314,200 @@ where
     stream_events_immediate_with_origin(filter, timeout, move |_, event| on_event(event)).await
 }
 
+/// Scale a per-relay `limit` when fanning one author-scoped stream across
+/// multiple outbox relays so total streamed events stay bounded instead of
+/// multiplying `base_limit` by 25–35 relays.
+///
+/// For `base_limit = 25`: 1–4 relays keep `25`, 10 relays get `10`, 25 relays
+/// get `8` (leveraging `verify_subscriptions(true)`'s pre-verification limit
+/// enforcement on single-filter REQs).
+pub(crate) fn scale_outbox_stream_limit(base_limit: usize, relay_count: usize) -> usize {
+    if relay_count <= 1 || base_limit == 0 {
+        return base_limit;
+    }
+    let floor = 8.min(base_limit);
+    (base_limit.saturating_mul(4) / relay_count).clamp(floor, base_limit)
+}
+
+/// Fan out per-relay `Relay::stream_events` calls via `FuturesUnordered` with
+/// quorum-EOSE early exit instead of `pool::stream_events`'s double `join_all`
+/// (which stalls event #1 until every relay finishes subscribing and waits for
+/// ALL relays to EOSE or hit the full timeout).
+///
+/// Preserves per-relay origin delivery without cross-relay deduplication so
+/// origin-aware callers (e.g. notifications pagination) observe every relay's
+/// true page floor. Dropping unfinished per-relay streams triggers
+/// `SubscriptionActivityEventStream::Drop`, cancelling straggler REQs cleanly.
+async fn stream_targeted_relays_quorum<F>(
+    client: &Client,
+    targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)>,
+    timeout: std::time::Duration,
+    author_set: Option<&std::collections::HashSet<&nostr::key::PublicKey>>,
+    on_event: &mut F,
+) -> Option<usize>
+where
+    F: FnMut(&nostr::types::url::RelayUrl, nostr::event::Event),
+{
+    use futures::stream::{FuturesUnordered, StreamExt};
+    use nostr_sdk::relay::ReqExitPolicy;
+
+    let mut pool_relays = client.relays().all().await;
+    let mut resolved = Vec::with_capacity(targets.len());
+    for (url, filters) in targets {
+        if let Some(relay) = pool_relays.remove(&url) {
+            resolved.push((url, relay, filters));
+        }
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+
+    let total_targets = resolved.len();
+    let quorum = super::eose::fetch_quorum_threshold(total_targets);
+    let min_collect = std::time::Duration::from_secs(2);
+    let post_quorum_grace = std::time::Duration::from_millis(800);
+    let started_at = universal_time::Instant::now();
+
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<(nostr::types::url::RelayUrl, nostr::event::Event)>();
+    let mut tasks = FuturesUnordered::new();
+
+    for (url, relay, filters) in resolved {
+        let tx = tx.clone();
+        tasks.push(async move {
+            match relay
+                .stream_events(filters)
+                .timeout(timeout)
+                .policy(ReqExitPolicy::ExitOnEOSE)
+                .await
+            {
+                Ok(mut stream) => {
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(event) => {
+                                if tx.send((url.clone(), event)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                log::debug!("Per-relay stream item from {url} failed: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::debug!("Per-relay stream to {url} failed to open: {e}");
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let deadline = crate::platform::timer::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut grace_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    > = None;
+    let mut min_floor_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    > = None;
+
+    let mut count = 0usize;
+    let mut completed = 0usize;
+
+    loop {
+        if grace_fut.is_none() && completed >= quorum && completed < total_targets {
+            if count > 0 || started_at.elapsed() >= min_collect {
+                grace_fut = Some(Box::pin(crate::platform::timer::sleep_send(
+                    post_quorum_grace,
+                )));
+                min_floor_fut = None;
+            } else if min_floor_fut.is_none() {
+                let remaining = min_collect.saturating_sub(started_at.elapsed());
+                min_floor_fut = Some(Box::pin(crate::platform::timer::sleep_send(remaining)));
+            }
+        }
+
+        tokio::select! {
+            _ = &mut deadline => {
+                log::debug!(
+                    "Quorum immediate stream hit timeout after {completed}/{total_targets} relays, {count} events"
+                );
+                break;
+            }
+            _ = async {
+                if let Some(fut) = grace_fut.as_mut() {
+                    fut.await;
+                }
+            }, if grace_fut.is_some() => {
+                log::debug!(
+                    "Quorum immediate stream exited after grace tail ({completed}/{total_targets} relays, {count} events)"
+                );
+                break;
+            }
+            _ = async {
+                if let Some(fut) = min_floor_fut.as_mut() {
+                    fut.await;
+                }
+            }, if min_floor_fut.is_some() => {
+                min_floor_fut = None;
+                if completed >= quorum && completed < total_targets && grace_fut.is_none() {
+                    grace_fut = Some(Box::pin(crate::platform::timer::sleep_send(
+                        post_quorum_grace,
+                    )));
+                }
+            }
+            maybe_item = rx.recv() => {
+                match maybe_item {
+                    Some((url, event)) => {
+                        if let Some(authors) = author_set
+                            && !authors.contains(&event.pubkey)
+                        {
+                            continue;
+                        }
+                        on_event(&url, event);
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            next_done = tasks.next() => {
+                match next_done {
+                    Some(()) => {
+                        completed += 1;
+                    }
+                    None => {
+                        // Drain any remaining buffered items already sent before exit.
+                        while let Ok((url, event)) = rx.try_recv() {
+                            if let Some(authors) = author_set
+                                && !authors.contains(&event.pubkey)
+                            {
+                                continue;
+                            }
+                            on_event(&url, event);
+                            count += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain events already queued in `rx` before dropping unfinished tasks.
+    while let Ok((url, event)) = rx.try_recv() {
+        if let Some(authors) = author_set
+            && !authors.contains(&event.pubkey)
+        {
+            continue;
+        }
+        on_event(&url, event);
+        count += 1;
+    }
+    drop(tasks);
+    Some(count)
+}
+
 /// Origin-aware variant of [`stream_events_immediate`]: the per-event callback
 /// also receives the relay the event arrived from.
 ///
@@ -353,41 +547,19 @@ where
         .as_ref()
         .map(|authors| authors.iter().collect());
 
-    // Targeted streaming from connected relays, with recovery for the
-    // snapshot/removal race: the SDK's targeted subscribe resolves each
-    // snapshotted URL against the pool AFTER our `client.relays()` snapshot
-    // (an await point), and if ANY snapshotted relay was removed from the
-    // pool in that window (e.g. ephemeral-rescue cleanup force-removing its
-    // relays) the ENTIRE call fails with a "relay not found" error — one
-    // removed relay poisons all targets. On that error, retry once with a
-    // fresh snapshot (the surviving relays); if the retry fails or nothing
-    // is connected, fall back to the gossip stream instead of failing the
-    // page load. (Per-relay runtime failures are different: they arrive as
-    // in-stream Err items in 0.45 and don't need this retry.)
-    let mut stream = None;
-    for attempt in 1..=2 {
-        // READ-capability filter (the quorum-EOSE fetches rely on the same
-        // rule): DISCOVERY-only
-        // indexer relays are connected pool members but never serve
-        // subscribe/stream REQs — the SDK's targeted stream resolves purely
-        // by URL, so this filter is the sole gate.
-        let relays = client
-            .relays()
-            .with_capabilities(RelayCapabilities::READ)
-            .await;
-        let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
-            .iter()
-            .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
-            .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
-            .collect();
+    // READ-capability filter: DISCOVERY-only indexer relays are connected pool
+    // members but never serve subscribe/stream REQs.
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
+    let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
+        .iter()
+        .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
+        .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
+        .collect();
 
-        if connected_urls.is_empty() {
-            if attempt == 1 {
-                log::warn!("No connected relays for immediate stream, falling back to gossip stream");
-            }
-            break;
-        }
-
+    if !connected_urls.is_empty() {
         let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
         if let Some(ref authors) = filter_authors
             && !authors.is_empty()
@@ -400,9 +572,16 @@ where
             )
             .await;
             if !plan.relay_authors.is_empty() {
+                let relay_count = plan.relay_authors.len();
+                let scaled_limit = filter
+                    .limit
+                    .map(|lim| scale_outbox_stream_limit(lim, relay_count));
                 for (relay_url, assigned_authors) in plan.relay_authors {
                     let mut per_relay = filter.clone();
                     per_relay.authors = Some(assigned_authors.into_iter().collect());
+                    if let Some(lim) = scaled_limit {
+                        per_relay.limit = Some(lim);
+                    }
                     targets.push((relay_url, vec![per_relay]));
                 }
             }
@@ -415,66 +594,47 @@ where
         }
 
         log::info!(
-            "Immediate streaming from {} targeted relays",
+            "Immediate streaming from {} targeted relays (quorum-EOSE)",
             targets.len()
         );
-
-        match client.stream_events(targets).timeout(timeout).await {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(e) if is_relay_not_found(&e) && attempt == 1 => {
-                log::warn!(
-                    "Immediate stream raced a pool removal (RelayNotFound); retrying with surviving relays"
-                );
-            }
-            Err(e) if is_relay_not_found(&e) => {
-                log::warn!(
-                    "Immediate stream RelayNotFound persisted; falling back to gossip stream"
-                );
-                break;
-            }
-            Err(e) => return Err(e.into()),
+        if let Some(count) = stream_targeted_relays_quorum(
+            &client,
+            targets,
+            timeout,
+            author_set.as_ref(),
+            &mut on_event,
+        )
+        .await
+        {
+            log::info!("Immediate stream completed: {} events", count);
+            return Ok(count);
         }
+        log::warn!(
+            "Immediate stream targets unavailable in pool; falling back to gossip stream"
+        );
+    } else {
+        log::warn!("No connected relays for immediate stream, falling back to gossip stream");
     }
 
-    // Gossip fallback (or the won targeted stream).
-    let mut stream = match stream {
-        Some(s) => s,
-        None => client.stream_events(filter).timeout(timeout).await?,
-    };
+    // Gossip fallback when no connected/targeted relays were available.
+    let mut stream = client.stream_events(filter).timeout(timeout).await?;
 
     let mut count = 0;
-    // 0.45: items are `(RelayUrl, Result<Event, Error>)`; per-relay errors
-    // are skipped without aborting the stream.
     while let Some((url, result)) = stream.next().await {
         let Ok(event) = result else {
             continue;
         };
         if let Some(ref authors) = author_set
-            && !authors.contains(&event.pubkey) {
-                continue;
-            }
+            && !authors.contains(&event.pubkey)
+        {
+            continue;
+        }
         on_event(&url, event);
         count += 1;
     }
 
     log::info!("Immediate stream completed: {} events", count);
     Ok(count)
-}
-
-/// Whether a client error is the pool's "relay not found" — the signature of
-/// the snapshot/removal race in `stream_events_immediate` (a relay removed
-/// between the `client.relays()` snapshot and the SDK's internal lock
-/// re-acquisition). 0.45 replaced the typed `RelayPool::Error::RelayNotFound`
-/// variant with an opaque error, so match on the `NotFound` kind plus the
-/// message ("relay not found" / "relay '<url>' not found").
-fn is_relay_not_found(e: &nostr_sdk::error::Error) -> bool {
-    let msg = e.to_string().to_ascii_lowercase();
-    e.kind() == nostr_sdk::error::ErrorKind::NotFound
-        && (msg.contains("relay not found")
-            || (msg.contains("relay ") && msg.contains("not found")))
 }
 
 /// Stream profile events by merging multiple relay sources simultaneously.
@@ -743,4 +903,21 @@ where
     }
     log::info!("Video stream completed: {} unique events", accepted_count);
     Ok(accepted_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_outbox_stream_limit;
+
+    #[test]
+    fn scale_outbox_stream_limit_bounds_multi_relay_fanout() {
+        assert_eq!(scale_outbox_stream_limit(25, 0), 25);
+        assert_eq!(scale_outbox_stream_limit(25, 1), 25);
+        assert_eq!(scale_outbox_stream_limit(25, 4), 25);
+        assert_eq!(scale_outbox_stream_limit(25, 10), 10);
+        assert_eq!(scale_outbox_stream_limit(25, 25), 8);
+        assert_eq!(scale_outbox_stream_limit(25, 35), 8);
+        assert_eq!(scale_outbox_stream_limit(5, 25), 5);
+        assert_eq!(scale_outbox_stream_limit(0, 10), 0);
+    }
 }

@@ -586,19 +586,15 @@ fn InlineVideoPlayer(
     let mut expanded = use_signal(|| false);
     let mut metadata_loaded = use_signal(|| false);
 
-    // Pure-Rust BlurHash / ThumbHash placeholder background (zero-CLS, zero canvas timers).
-    let thumbhash_prop = imeta.as_ref().and_then(|m| m.thumbhash.clone());
-    let blurhash_prop = imeta.as_ref().and_then(|m| m.blurhash.clone());
-    let placeholder_bg = use_memo(use_reactive!(|thumbhash_prop, blurhash_prop| {
-        nostrblue_protocol::media_placeholder::media_placeholder_data_url(
-            thumbhash_prop.as_deref(),
-            blurhash_prop.as_deref(),
-            24,
-            24,
-        )
-    }));
+    // Pure-Rust BlurHash / ThumbHash placeholder background via synchronous
+    // thread-local LRU (zero `use_memo` task overhead, zero CLS).
+    let bg_url = crate::components::resilient_image::cached_placeholder_data_url(
+        imeta.as_ref().and_then(|m| m.thumbhash.as_deref()),
+        imeta.as_ref().and_then(|m| m.blurhash.as_deref()),
+    );
 
     let mut prev_url = use_signal(|| url.clone());
+    let vid_for_url_change = video_id.clone();
     // Reset state ONLY when reused for a different video URL in scrolling feeds.
     use_effect(use_reactive!(|url| {
         if *prev_url.peek() == url {
@@ -608,6 +604,7 @@ fn InlineVideoPlayer(
         expanded.set(false);
         metadata_loaded.set(false);
         is_tall.set(is_tall_from_imeta.unwrap_or(false));
+        media::register_inline_video(&vid_for_url_change);
     }));
 
     let vid_for_drop = video_id.clone();
@@ -615,25 +612,30 @@ fn InlineVideoPlayer(
         media::unregister_inline_video(&vid_for_drop);
     });
 
+    let has_exact_dim = effective_dim.is_some_and(|(w, h)| w > 0 && h > 0);
     let aspect_style = effective_dim
         .filter(|&(w, h)| w > 0 && h > 0)
         .map(|(w, h)| format!("aspect-ratio: {w} / {h};"))
         .unwrap_or_default();
+    let container_sizing_class = if *is_tall.read() && !*expanded.read() {
+        "relative max-h-[24em] overflow-hidden"
+    } else if has_exact_dim {
+        "relative"
+    } else {
+        // Reserve a stable fallback aspect box when NIP-92 `imeta` `dim` is
+        // absent so lazy `preload="none"` hydration never causes CLS.
+        "relative aspect-video min-h-[12rem]"
+    };
     let vid_for_mount = video_id.clone();
     #[cfg(feature = "web")]
     let url_for_meta = url.clone();
-    let bg_url = placeholder_bg();
 
     rsx! {
         div {
             class: "my-2 rounded-lg overflow-hidden border border-border relative bg-black",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             div {
-                class: if *is_tall.read() && !*expanded.read() {
-                    "relative max-h-[24em] overflow-hidden"
-                } else {
-                    "relative"
-                },
+                class: "{container_sizing_class}",
                 style: "{aspect_style}",
                 if let Some(ref bg) = bg_url {
                     if !*metadata_loaded.read() {
@@ -648,11 +650,11 @@ fn InlineVideoPlayer(
                 video {
                     id: "{video_id}",
                     "data-nb-inline-video": "true",
-                    src: "{video_src}",
+                    "data-nb-video-src": "{video_src}",
                     controls: true,
                     muted: true,
                     playsinline: true,
-                    preload: "metadata",
+                    preload: "none",
                     class: "relative w-full h-full max-w-full object-contain",
                     onmounted: move |_| {
                         media::register_inline_video(&vid_for_mount);

@@ -31,10 +31,9 @@ use crate::feeds::types::FeedItem;
 use nostr::event::EventId;
 use std::collections::HashSet;
 
-/// Default live-item cap for feed surfaces (the common feed cap is 500; we keep
-/// headroom because our pagination model refetches instead of rescanning a
-/// local store).
-pub const DEFAULT_FEED_CAP: usize = 1000;
+/// Default live-item cap for feed surfaces (bounded to 500 so top-accept and
+/// refresh trim aggressively while pagination refetches seamlessly on demand).
+pub const DEFAULT_FEED_CAP: usize = 500;
 
 /// An ordered, deduplicated view of feed items.
 #[derive(Debug, Clone, Default)]

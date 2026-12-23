@@ -131,7 +131,7 @@ const FEED_INDEX_PREFIX: &str = "nb_feed_idx_v1:";
 /// Storage key tracking the LRU manifest of stored feed index keys.
 const FEED_INDEX_MANIFEST_KEY: &str = "nb_feed_idx_v1_manifest";
 /// Maximum entries kept per feed index record (~8–12 KB JSON max).
-const MAX_INDEX_ENTRIES_PER_FEED: usize = 150;
+pub const MAX_INDEX_ENTRIES_PER_FEED: usize = 150;
 /// Maximum number of distinct feed indices retained in `platform::storage`.
 const MAX_STORED_FEED_INDICES: usize = 16;
 

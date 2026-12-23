@@ -6,6 +6,10 @@ pub struct ScrollAnchor {
     pub scroll_y: f64,
     pub feed_type_label: String,
     pub is_set: bool,
+    /// Number of items that were loaded in `feed_state` when leaving Home so
+    /// Back navigation can hydrate enough cached index entries to land on the
+    /// exact saved `scroll_y` without enlarging fresh-boot initial loads.
+    pub min_items_to_restore: usize,
 }
 
 pub static HOME_SCROLL_ANCHOR: GlobalSignal<ScrollAnchor> = Signal::global(ScrollAnchor::default);

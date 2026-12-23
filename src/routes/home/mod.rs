@@ -4,6 +4,7 @@ mod feed_epoch;
 mod feed_header;
 mod feed_list;
 mod feed_loaders;
+pub(crate) use feed_loaders::adaptive_per_relay_limit;
 mod live_session;
 mod pagination;
 mod progressive_paint;
@@ -23,18 +24,20 @@ use crate::feeds::classify::classify_event_dynamic;
 use crate::feeds::definition::{FeedDefinition, FeedSortOrder, HomeContentTypes};
 use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
 use crate::hooks::{
-    use_infinite_scroll_with_generation, use_mute_block_cache, use_stale_guard, use_user_lists,
+    use_infinite_scroll_gated, use_mute_block_cache, use_stale_guard, use_user_lists,
 };
 use crate::routes::home::feed_epoch::{
     cache_key_for_feed, cache_store_snapshot, paint_cached_feed, phase_with_settle,
-    read_cached_feed, waits_for_signer, Epoch, FeedPhaseCtx, HomeEpochKey,
+    read_cached_feed, waits_for_signer, Epoch, FeedPhaseCtx, HomeEpochKey, INITIAL_FEED_TARGET,
 };
 #[cfg(feature = "native")]
 use crate::routes::home::feed_epoch::buffer_new_item;
 use crate::routes::home::feed_header::HomeFeedHeader;
 use crate::routes::home::feed_list::FeedListBody;
 use crate::routes::home::live_session::{Keep, Live};
-use crate::routes::home::pagination::{spawn_count_flush_round, trigger_home_load_more};
+use crate::routes::home::pagination::{
+    spawn_count_flush_round, trigger_home_load_more, HomePaginationCtx,
+};
 use crate::routes::home::progressive_paint::{
     accept_join_for, paint_items_progressively, set_loaded_with_probe, PROGRESSIVE_MIN_BATCH,
 };
@@ -117,6 +120,13 @@ pub fn Home(list: String) -> Element {
     let mut feed_type = types::ACTIVE_HOME_FEED.signal();
     let mut open_feed_wot_only = types::HOME_OPEN_FEED_WOT_ONLY.signal();
     let mut has_more = use_signal(|| true);
+    let mut relays_exhausted = use_signal(|| false);
+    let mut buffered_older = use_signal(Vec::<FeedItem>::new);
+    let mut prefetch_in_flight = use_signal(|| false);
+    let mut pending_reveal_after_prefetch = use_signal(|| false);
+    let mut initial_epoch_ready = use_signal(|| false);
+    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
+    let mut scroll_y_sig = use_signal(|| 0.0f64);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut backward_cursor = use_signal(BackwardPageCursor::new);
     let mut relay_cursors = use_signal(RelayCursorSet::new);
@@ -423,6 +433,11 @@ pub fn Home(list: String) -> Element {
         relay_cursors.write().reset();
         pending_count_flush.write().clear();
         count_flush_failures.set(0);
+        buffered_older.write().clear();
+        relays_exhausted.set(false);
+        prefetch_in_flight.set(false);
+        pending_reveal_after_prefetch.set(false);
+        initial_epoch_ready.set(false);
         has_more.set(true);
         pagination_loading.set(false);
         pagination_error.set(None);
@@ -456,11 +471,24 @@ pub fn Home(list: String) -> Element {
                 }
             let buffer_new_items =
                 !refresh_changed && !content_types_changed && !open_wot_changed;
+            let restore_limit = {
+                let anchor = scroll_restore::HOME_SCROLL_ANCHOR.peek();
+                if anchor.is_set && anchor.feed_type_label == current_feed_type.label() {
+                    anchor
+                        .min_items_to_restore
+                        .clamp(INITIAL_FEED_TARGET, feed_cache::MAX_INDEX_ENTRIES_PER_FEED)
+                } else {
+                    INITIAL_FEED_TARGET
+                }
+            };
             let base_ctx = FeedPhaseCtx {
                 feed_type,
                 last_loaded_key,
                 feed_state,
                 pending_posts,
+                buffered_older,
+                scroll_y: scroll_y_sig,
+                initial_visible_target: restore_limit,
                 feed_reset_generation,
                 oldest_timestamp,
                 interactions_loaded,
@@ -484,7 +512,8 @@ pub fn Home(list: String) -> Element {
                 current_content_types,
                 current_open_wot,
             );
-            let cached = read_cached_feed(&cache_key, current_feed_type.sort_order()).await;
+            let cached =
+                read_cached_feed(&cache_key, current_feed_type.sort_order(), restore_limit).await;
             if stale.is_stale(token) {
                 return;
             }
@@ -497,6 +526,7 @@ pub fn Home(list: String) -> Element {
             let cache_top = paint_cached_feed(&current_feed_type, &base_ctx, &epoch, &cached);
             if (cache_only && waits_for_signer(&current_feed_type)) || waiting_for_relays {
                 has_more.set(false);
+                initial_epoch_ready.set(true);
                 return;
             }
             let phase_ctx = FeedPhaseCtx {
@@ -507,6 +537,7 @@ pub fn Home(list: String) -> Element {
             };
             phase_with_settle(&current_feed_type, &phase_ctx).await;
             if !stale.is_stale(token) {
+                initial_epoch_ready.set(true);
                 realtime_epoch.with_mut(|e| *e = e.wrapping_add(1));
             }
         });
@@ -619,11 +650,16 @@ pub fn Home(list: String) -> Element {
         let sy = Rc::clone(&last_scroll_y);
         use_effect(move || {
             if let Some(window) = web_sys::window() {
-                sy.set(window.scroll_y().unwrap_or(0.0));
+                let y0 = window.scroll_y().unwrap_or(0.0);
+                sy.set(y0);
+                scroll_y_sig.set(y0);
                 let win_clone = window.clone();
                 let sy_clone = Rc::clone(&sy);
+                let mut sy_sig_clone = scroll_y_sig;
                 let listener = EventListener::new(&window, "scroll", move |_| {
-                    sy_clone.set(win_clone.scroll_y().unwrap_or(0.0));
+                    let y = win_clone.scroll_y().unwrap_or(0.0);
+                    sy_clone.set(y);
+                    sy_sig_clone.set(y);
                 });
                 scroll_listener.set(Some(listener));
             }
@@ -634,13 +670,16 @@ pub fn Home(list: String) -> Element {
         let sy = Rc::clone(&last_scroll_y);
         use_future(move || {
             let sy = Rc::clone(&sy);
+            let mut sy_sig = scroll_y_sig;
             async move {
                 scroll_restore::setup_scroll_tracker().await;
                 let script = HOME_SCROLL_TRACKER_JS
                     .replace("__OBSERVER_ID__", &home_scroll_id.to_string());
                 let mut eval = document::eval(&script);
                 while let Ok(y) = eval.recv::<f64>().await {
-                    sy.set(y.max(0.0));
+                    let clamped = y.max(0.0);
+                    sy.set(clamped);
+                    sy_sig.set(clamped);
                 }
             }
         });
@@ -656,15 +695,25 @@ pub fn Home(list: String) -> Element {
         #[cfg(not(feature = "web"))]
         let scroll_y = scroll_y_for_drop.get();
         if scroll_y > 0.0 {
+            let loaded_len = match &*feed_state.peek() {
+                DataState::Loaded(items) => items.len(),
+                _ => 0,
+            };
             let mut anchor = scroll_restore::HOME_SCROLL_ANCHOR.write();
             anchor.scroll_y = scroll_y;
             anchor.is_set = true;
             anchor.feed_type_label = feed_type.peek().label();
-            log::debug!("Saved scroll position (sync): y={}", scroll_y);
+            anchor.min_items_to_restore = loaded_len;
+            log::debug!(
+                "Saved scroll position (sync): y={}, min_items={}",
+                scroll_y,
+                loaded_len
+            );
         } else {
             let mut anchor = scroll_restore::HOME_SCROLL_ANCHOR.write();
             anchor.scroll_y = 0.0;
             anchor.is_set = false;
+            anchor.min_items_to_restore = 0;
         }
         #[cfg(not(feature = "web"))]
         {
@@ -704,32 +753,91 @@ pub fn Home(list: String) -> Element {
             }
     });
 
+    let pagination_ctx = HomePaginationCtx {
+        feed_type,
+        open_feed_wot_only,
+        feed_state,
+        pending_posts,
+        buffered_older,
+        relays_exhausted,
+        prefetch_in_flight,
+        pending_reveal_after_prefetch,
+        initial_epoch_ready,
+        has_more,
+        oldest_timestamp,
+        backward_cursor,
+        relay_cursors,
+        pending_count_flush,
+        count_flush_nonce,
+        pagination_loading,
+        pagination_error,
+        stale,
+        page_guard,
+        relay_feed_ephemeral_urls,
+    };
     let load_more = move || {
-        trigger_home_load_more(
-            feed_type,
-            open_feed_wot_only,
-            feed_state,
-            has_more,
-            oldest_timestamp,
-            backward_cursor,
-            relay_cursors,
-            pending_count_flush,
-            count_flush_nonce,
-            pagination_loading,
-            pagination_error,
-            stale,
-            page_guard,
-            feed_reset_generation,
-            relay_feed_ephemeral_urls,
-        );
+        trigger_home_load_more(pagination_ctx);
     };
 
-    let sentinel_id = use_infinite_scroll_with_generation(
+    let sentinel_id = use_infinite_scroll_gated(
         load_more,
         has_more,
         pagination_loading,
+        initial_epoch_ready,
         feed_reset_generation,
     );
+
+    // React to platform memory-pressure trims (`MEMORY_TRIM_GENERATION`):
+    // cancel any in-flight pagination/prefetch, drop unrendered `buffered_older`,
+    // and when near the top (`scroll_y < 1500px`) trim `feed_state` to 60 items
+    // while resetting cursors cleanly so scrolling later refills seamlessly.
+    const HOME_MEMORY_TRIM_KEEP: usize = 60;
+    let mut last_trim_gen =
+        use_signal(|| *crate::stores::memory_trim::MEMORY_TRIM_GENERATION.peek());
+    use_effect(move || {
+        let trim_gen = *crate::stores::memory_trim::MEMORY_TRIM_GENERATION.read();
+        if trim_gen == *last_trim_gen.peek() {
+            return;
+        }
+        last_trim_gen.set(trim_gen);
+        let _ = page_guard.bump();
+        prefetch_in_flight.set(false);
+        pending_reveal_after_prefetch.set(false);
+        buffered_older.write().clear();
+        relays_exhausted.set(false);
+        has_more.set(true);
+        pagination_loading.set(false);
+        backward_cursor.write().reset();
+        relay_cursors.write().reset();
+
+        let scroll_y = feed_epoch::current_scroll_y(scroll_y_sig);
+        let current_items = match &*feed_state.peek() {
+            DataState::Loaded(items) => Some(items.clone()),
+            _ => None,
+        };
+        if let Some(items) = current_items {
+            if scroll_y < 1500.0 && items.len() > HOME_MEMORY_TRIM_KEEP {
+                let trimmed: Vec<FeedItem> =
+                    items.iter().take(HOME_MEMORY_TRIM_KEEP).cloned().collect();
+                let next_cursor = feed_epoch::deepest_cursor(None, &trimmed);
+                oldest_timestamp.set(next_cursor);
+                feed_state.set(DataState::Loaded(Rc::new(trimmed)));
+                log::info!(
+                    "Home memory trim: dropped buffered_older and trimmed feed_state {} -> {} items",
+                    items.len(),
+                    HOME_MEMORY_TRIM_KEEP
+                );
+            } else {
+                let next_cursor = feed_epoch::deepest_cursor(None, &items);
+                oldest_timestamp.set(next_cursor);
+                log::info!(
+                    "Home memory trim: cleared buffered_older (preserved {} rendered items at scroll_y={:.0})",
+                    items.len(),
+                    scroll_y
+                );
+            }
+        }
+    });
 
     // Track `count_flush_nonce` INSIDE the effect so bumps never re-render `Home`.
     let scroll_y_for_rerank = Rc::clone(&last_scroll_y);
@@ -879,6 +987,7 @@ pub fn Home(list: String) -> Element {
             let generation_at_accept = feed_reset_generation.current();
             let store_fs = feed_state;
             let store_pending = pending_posts;
+            let store_buffered = buffered_older;
             let generation_signal = feed_reset_generation;
             let feed_type_signal = feed_type;
             spawn(async move {
@@ -890,8 +999,13 @@ pub fn Home(list: String) -> Element {
                     log::debug!("Accept-store skipped: feed epoch or account changed");
                     return;
                 }
-                let snapshot =
-                    cache_store_snapshot(store_fs, store_pending, Vec::new(), sort_order);
+                let snapshot = cache_store_snapshot(
+                    store_fs,
+                    store_pending,
+                    store_buffered,
+                    Vec::new(),
+                    sort_order,
+                );
                 if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
                     log::warn!("Failed to store accepted posts to cache: {}", e);
                 }

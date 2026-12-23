@@ -1,4 +1,6 @@
 use crate::error::NostrBlueError;
+use crate::feeds::cache as feed_cache;
+use crate::feeds::definition::FeedSortOrder;
 use crate::hooks::use_stale_guard::StaleGuard;
 use crate::routes::home::feed_loaders::{
     following_authors, load_following_feed, load_following_feed_per_relay,
@@ -8,9 +10,8 @@ use crate::routes::home::feed_loaders::{
     PAGINATION_LIMIT,
 };
 use crate::routes::home::progressive_paint::{
-    enqueue_count_anchors, merge_join_for, paint_items_progressively, set_loaded_with_probe,
-    COUNT_FLUSH_DEBOUNCE_MS, COUNT_FLUSH_GATE, COUNT_FLUSH_MAX_ANCHORS,
-    COUNT_FLUSH_MAX_BACKOFF_MS, PROGRESSIVE_MIN_BATCH,
+    enqueue_count_anchors, paint_feed, COUNT_FLUSH_DEBOUNCE_MS, COUNT_FLUSH_GATE,
+    COUNT_FLUSH_MAX_ANCHORS, COUNT_FLUSH_MAX_BACKOFF_MS,
 };
 use crate::routes::home::types::FeedType;
 use crate::stores::nostr_client;
@@ -19,7 +20,50 @@ use crate::utils::pagination::{BackwardPageCursor, RelayCursorSet};
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{EventId, PublicKey};
+use std::collections::HashSet;
 use std::rc::Rc;
+
+/// Number of items revealed from `buffered_older` into `feed_state` per
+/// infinite-scroll trigger (small enough to paint smoothly in one frame).
+pub(super) const PAGE_REVEAL_SIZE: usize = 20;
+
+/// When `buffered_older` drops at or below this watermark, kick off a silent
+/// background prefetch so the next scroll reveal stays 0ms.
+pub(super) const PREFETCH_LOW_WATERMARK: usize = 20;
+
+/// Minimum revealed batch size considered sufficient to push the sentinel out
+/// of the infinite-scroll margin without immediately triggering a foreground
+/// follow-up network fetch.
+const STUB_REVEAL_THRESHOLD: usize = 10;
+
+/// Effective `has_more` invariant: pagination remains active while either
+/// relays are not yet exhausted OR `buffered_older` still holds unrevealed
+/// items (prevents stranding buffered items when background prefetch hits
+/// relay exhaustion).
+pub(super) fn compute_has_more(relays_exhausted: bool, buffered_len: usize) -> bool {
+    !relays_exhausted || buffered_len > 0
+}
+
+/// Merge `buffered` and `incoming` under `sort_order`, drop items already in
+/// `existing_ids`, and split into `(to_reveal_now, remaining_buffered)` where
+/// `to_reveal_now.len() <= reveal_size`.
+pub(super) fn split_reveal_batch(
+    buffered: Vec<FeedItem>,
+    incoming: Vec<FeedItem>,
+    existing_ids: &HashSet<EventId>,
+    reveal_size: usize,
+    sort_order: FeedSortOrder,
+) -> (Vec<FeedItem>, Vec<FeedItem>) {
+    let mut pool: Vec<FeedItem> = feed_cache::merge_feed_items_ordered(buffered, incoming, sort_order)
+        .into_iter()
+        .filter(|item| !existing_ids.contains(&item.event().id))
+        .collect();
+    if pool.len() <= reveal_size {
+        return (pool, Vec::new());
+    }
+    let remaining = pool.split_off(reveal_size);
+    (pool, remaining)
+}
 
 /// Phase-1 union page for any feed type: one global `until` for the
 /// whole relay union. Used for Global (DB-merge), RelayFeed, and Custom pages,
@@ -63,135 +107,175 @@ async fn union_page_for_feed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn trigger_home_load_more(
-    feed_type: Signal<FeedType>,
-    open_feed_wot_only: Signal<bool>,
-    mut feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
-    mut has_more: Signal<bool>,
-    mut oldest_timestamp: Signal<Option<u64>>,
-    mut backward_cursor: Signal<BackwardPageCursor>,
-    mut relay_cursors: Signal<RelayCursorSet>,
-    mut pending_count_flush: Signal<Vec<EventId>>,
-    count_flush_nonce: StaleGuard,
-    mut pagination_loading: Signal<bool>,
-    mut pagination_error: Signal<Option<String>>,
-    stale: StaleGuard,
-    page_guard: StaleGuard,
-    feed_reset_generation: StaleGuard,
-    mut relay_feed_ephemeral_urls: Signal<Vec<String>>,
-) {
-    log::info!(
-        "load_more called - pagination_loading: {}, has_more: {}",
-        *pagination_loading.peek(),
-        *has_more.peek()
+/// Shared signal bundle for Home pagination & background prefetching.
+#[derive(Clone, Copy)]
+pub(super) struct HomePaginationCtx {
+    pub(super) feed_type: Signal<FeedType>,
+    pub(super) open_feed_wot_only: Signal<bool>,
+    pub(super) feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    pub(super) pending_posts: Signal<Vec<FeedItem>>,
+    pub(super) buffered_older: Signal<Vec<FeedItem>>,
+    pub(super) relays_exhausted: Signal<bool>,
+    pub(super) prefetch_in_flight: Signal<bool>,
+    pub(super) pending_reveal_after_prefetch: Signal<bool>,
+    pub(super) initial_epoch_ready: Signal<bool>,
+    pub(super) has_more: Signal<bool>,
+    pub(super) oldest_timestamp: Signal<Option<u64>>,
+    pub(super) backward_cursor: Signal<BackwardPageCursor>,
+    pub(super) relay_cursors: Signal<RelayCursorSet>,
+    pub(super) pending_count_flush: Signal<Vec<EventId>>,
+    pub(super) count_flush_nonce: StaleGuard,
+    pub(super) pagination_loading: Signal<bool>,
+    pub(super) pagination_error: Signal<Option<String>>,
+    pub(super) stale: StaleGuard,
+    pub(super) page_guard: StaleGuard,
+    pub(super) relay_feed_ephemeral_urls: Signal<Vec<String>>,
+}
+
+/// Pop up to `PAGE_REVEAL_SIZE` items from `ctx.buffered_older`, merge-append
+/// them into `ctx.feed_state` in a single write (never inserting strictly-newer
+/// items above the top of a chronological feed), and kick off profile + count
+/// hydration strictly for the newly revealed items.
+///
+/// Returns `(revealed_count, remaining_buffer_len)`.
+fn reveal_from_buffer(mut ctx: HomePaginationCtx, sort_order: FeedSortOrder) -> (usize, usize) {
+    let buffered = std::mem::take(&mut *ctx.buffered_older.write());
+    if buffered.is_empty() {
+        return (0, 0);
+    }
+
+    let current_vec = match &*ctx.feed_state.peek() {
+        DataState::Loaded(current) => current.to_vec(),
+        _ => {
+            ctx.buffered_older.set(buffered);
+            return (0, ctx.buffered_older.peek().len());
+        }
+    };
+    let existing_ids: HashSet<EventId> = current_vec.iter().map(|i| i.event().id).collect();
+    let (revealed, remaining) = split_reveal_batch(
+        buffered,
+        Vec::new(),
+        &existing_ids,
+        PAGE_REVEAL_SIZE,
+        sort_order,
     );
-    if *pagination_loading.peek() || !*has_more.peek() {
-        log::info!("load_more blocked by guards");
+    let remaining_len = remaining.len();
+    ctx.buffered_older.set(remaining);
+
+    if revealed.is_empty() {
+        return (0, remaining_len);
+    }
+
+    // For chronological feeds, guard against a late sparse-relay item sorting
+    // strictly above the rendered top (route strictly-newer items to
+    // `pending_posts` instead of shifting the viewport).
+    let to_append = if sort_order == FeedSortOrder::Chronological {
+        let top_ts = current_vec.first().map(|i| i.sort_timestamp().as_secs());
+        let (strictly_newer, older_or_equal) =
+            crate::feeds::list::partition_by_cache_top(revealed, top_ts);
+        if !strictly_newer.is_empty() {
+            let existing_pending: HashSet<EventId> =
+                ctx.pending_posts.peek().iter().map(|i| i.event().id).collect();
+            let fresh_pending: Vec<FeedItem> = strictly_newer
+                .into_iter()
+                .filter(|i| !existing_pending.contains(&i.event().id))
+                .collect();
+            if !fresh_pending.is_empty() {
+                ctx.pending_posts.write().extend(fresh_pending);
+            }
+        }
+        older_or_equal
+    } else {
+        revealed
+    };
+
+    if to_append.is_empty() {
+        return (0, remaining_len);
+    }
+
+    let (updated, unique_items, existing_mutated, _merge_cursor) =
+        merge_paginated_feed_items_ordered(current_vec, to_append, sort_order);
+    let revealed_count = unique_items.len();
+
+    if revealed_count > 0 || existing_mutated {
+        paint_feed(&mut ctx.feed_state, updated);
+    }
+    if revealed_count > 0 {
+        let prefetch_items = unique_items.clone();
+        spawn(async move {
+            prefetch_author_metadata(&prefetch_items).await;
+        });
+        let count_ids: Vec<EventId> = unique_items.iter().map(|item| item.event().id).collect();
+        enqueue_count_anchors(&mut ctx.pending_count_flush, count_ids);
+        ctx.count_flush_nonce.bump();
+    }
+
+    (revealed_count, remaining_len)
+}
+
+/// Spawn one adaptive network pagination fetch into `buffered_older` (shared
+/// between foreground cold-path loads and silent background prefetches).
+///
+/// When `reveal_on_finish` is `false` (silent background prefetch), `feed_state`
+/// is NEVER mutated on completion unless the user caught up while the fetch was
+/// in flight (setting `pending_reveal_after_prefetch = true`).
+fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) {
+    if *ctx.prefetch_in_flight.peek() || *ctx.relays_exhausted.peek() {
         return;
     }
-    log::info!("load_more setting pagination_loading to true and spawning");
-    pagination_loading.set(true);
-    pagination_error.set(None);
-    let stale_guard = stale;
+    ctx.prefetch_in_flight.set(true);
+    if reveal_on_finish {
+        ctx.pagination_loading.set(true);
+        ctx.pagination_error.set(None);
+        ctx.pending_reveal_after_prefetch.set(true);
+    }
+
+    let stale_guard = ctx.stale;
     let token = stale_guard.current();
+    let page_guard = ctx.page_guard;
     let page_token = page_guard.bump();
+
     spawn(async move {
-        let mut watchdog_loading = pagination_loading;
-        let mut watchdog_error = pagination_error;
-        let stale_watchdog = stale_guard;
-        let page_watchdog = page_guard;
-        spawn(async move {
-            crate::platform::timer::sleep_ms(30_000).await;
-            if !stale_watchdog.is_stale(token)
-                && !page_watchdog.is_stale(page_token)
-                && *watchdog_loading.peek()
-            {
-                log::warn!("load_more timed out after 30s, retiring page token and resetting pagination_loading");
-                // Bump `page_guard` so the timed-out page cannot mutate cursors
-                // or overlap with the next triggered load when it eventually resolves.
-                page_watchdog.bump();
-                watchdog_error.set(Some("Loading older posts timed out.".to_string()));
-                watchdog_loading.set(false);
-            }
-        });
-        let until = *oldest_timestamp.read();
-        let current_feed_type = feed_type.read().clone();
-        let open_wot = *open_feed_wot_only.peek();
+        // Watchdog protects foreground loads (or background prefetches that a
+        // fast scroller subsequently joined) from hanging forever.
+        {
+            let mut watchdog_loading = ctx.pagination_loading;
+            let mut watchdog_prefetch = ctx.prefetch_in_flight;
+            let mut watchdog_pending_reveal = ctx.pending_reveal_after_prefetch;
+            let mut watchdog_error = ctx.pagination_error;
+            spawn(async move {
+                crate::platform::timer::sleep_ms(30_000).await;
+                if !stale_guard.is_stale(token)
+                    && !page_guard.is_stale(page_token)
+                    && (*watchdog_loading.peek() || *watchdog_prefetch.peek())
+                {
+                    log::warn!(
+                        "load_more timed out after 30s, retiring page token and resetting pagination flags"
+                    );
+                    page_guard.bump();
+                    let was_foreground =
+                        *watchdog_loading.peek() || *watchdog_pending_reveal.peek();
+                    watchdog_prefetch.set(false);
+                    watchdog_pending_reveal.set(false);
+                    if was_foreground {
+                        watchdog_error
+                            .set(Some("Loading older posts timed out.".to_string()));
+                        watchdog_loading.set(false);
+                    }
+                }
+            });
+        }
+
+        let until = *ctx.oldest_timestamp.peek();
+        let current_feed_type = ctx.feed_type.peek().clone();
+        let open_wot = *ctx.open_feed_wot_only.peek();
         let sort_order = current_feed_type.sort_order();
         log::info!(
-            "load_more spawn executing - until: {:?}, feed_type: {:?}",
+            "Home network page fetch executing - until: {:?}, feed_type: {:?}, foreground: {}",
             until,
-            current_feed_type
+            current_feed_type,
+            reveal_on_finish
         );
-
-        let mut merge_page_items = move |new_items: Vec<FeedItem>| {
-            if new_items.is_empty() {
-                return;
-            }
-            let fetched_count = new_items.len();
-            let current_state = feed_state.read().clone();
-            if let DataState::Loaded(current) = current_state {
-                let (updated, unique_items, existing_mutated, _merge_cursor) =
-                    merge_paginated_feed_items_ordered(current.to_vec(), new_items, sort_order);
-                log::info!(
-                    "Deduplication: {} total, {} unique items after filtering (existing_mutated: {})",
-                    fetched_count,
-                    unique_items.len(),
-                    existing_mutated,
-                );
-                if unique_items.is_empty() {
-                    if existing_mutated {
-                        set_loaded_with_probe(&mut feed_state, feed_reset_generation, updated);
-                    }
-                    return;
-                }
-                let prefetch_items = unique_items.clone();
-                spawn(async move {
-                    prefetch_author_metadata(&prefetch_items).await;
-                });
-                let count_ids: Vec<EventId> =
-                    unique_items.iter().map(|item| item.event().id).collect();
-                enqueue_count_anchors(&mut pending_count_flush, count_ids);
-                count_flush_nonce.bump();
-                if unique_items.len() < PROGRESSIVE_MIN_BATCH || existing_mutated {
-                    set_loaded_with_probe(&mut feed_state, feed_reset_generation, updated);
-                    return;
-                }
-                paint_items_progressively(
-                    &mut feed_state,
-                    feed_reset_generation,
-                    unique_items,
-                    merge_join_for(sort_order),
-                );
-            }
-        };
-
-        let mut finish_union_page = move |page: FeedPage, request_bound: Option<u64>| {
-            let advanced = backward_cursor
-                .write()
-                .fold_page(page.raw_floor, request_bound);
-            let next_until = backward_cursor.read().next_until();
-            if !advanced {
-                log::info!(
-                    "Pagination window settled (floor: {:?}, bound: {:?}, oldest reached: {:?}) — nothing strictly older; ending pagination",
-                    page.raw_floor,
-                    request_bound,
-                    backward_cursor.read().reached()
-                );
-                has_more.set(false);
-                pagination_loading.set(false);
-                return;
-            }
-            log::info!(
-                "Pagination advanced: floor {:?} -> next until {:?}",
-                page.raw_floor,
-                next_until
-            );
-            oldest_timestamp.set(next_until);
-            merge_page_items(page.items);
-            pagination_loading.set(false);
-        };
 
         enum PerRelayPlan {
             NotApplicable,
@@ -217,10 +301,6 @@ pub(super) fn trigger_home_load_more(
                         };
                         match authors_res {
                             Ok(authors) if !authors.is_empty() => {
-                                // Build reactive outbox plan (connected READ + active
-                                // GOSSIP outbox relays, each with its assigned author
-                                // subset) so page 2+ reaches every followed author's
-                                // write relays, not just the user's READ relays.
                                 let outbox =
                                     crate::stores::relay::coverage::plan_and_connect_outbox_relays(
                                         &client, &authors, is_primary,
@@ -244,7 +324,7 @@ pub(super) fn trigger_home_load_more(
                                 if relay_assignments.is_empty() {
                                     PerRelayPlan::NotApplicable
                                 } else {
-                                    let re_armed = relay_cursors.write().rearm_retired(
+                                    let re_armed = ctx.relay_cursors.write().rearm_retired(
                                         crate::platform::timestamp::now_secs(),
                                         crate::utils::pagination::STALL_RETIRE_COOLDOWN_SECS,
                                     );
@@ -253,7 +333,7 @@ pub(super) fn trigger_home_load_more(
                                             "Re-admitted {re_armed} strike-out retired relay(s) after cooldown"
                                         );
                                     }
-                                    let snapshot = relay_cursors.read().clone();
+                                    let snapshot = ctx.relay_cursors.peek().clone();
                                     let urls: Vec<nostr::types::url::RelayUrl> = relay_assignments
                                         .iter()
                                         .map(|(url, _)| url.clone())
@@ -328,36 +408,105 @@ pub(super) fn trigger_home_load_more(
                 }
             }
             log::debug!(
-                "Discarding stale pagination result (token {}, page_token {}); feed switched or page timed out",
+                "Discarding stale pagination result (token {}, page_token {})",
                 token,
                 page_token
             );
             return;
         }
+
+        let ingest_into_buffer = move |mut ctx: HomePaginationCtx,
+                                       incoming_items: Vec<FeedItem>,
+                                       now_exhausted: bool| {
+            if now_exhausted {
+                ctx.relays_exhausted.set(true);
+            }
+            if !incoming_items.is_empty() {
+                let existing_ids: HashSet<EventId> = match &*ctx.feed_state.peek() {
+                    DataState::Loaded(current) => current.iter().map(|i| i.event().id).collect(),
+                    _ => HashSet::new(),
+                };
+                let existing_buf = std::mem::take(&mut *ctx.buffered_older.write());
+                let combined: Vec<FeedItem> =
+                    feed_cache::merge_feed_items_ordered(existing_buf, incoming_items, sort_order)
+                        .into_iter()
+                        .filter(|i| !existing_ids.contains(&i.event().id))
+                        .collect();
+                ctx.buffered_older.set(combined);
+            }
+            ctx.prefetch_in_flight.set(false);
+            let should_reveal = *ctx.pending_reveal_after_prefetch.peek();
+            if should_reveal {
+                ctx.pending_reveal_after_prefetch.set(false);
+                let (_revealed, _remaining) = reveal_from_buffer(ctx, sort_order);
+                ctx.pagination_loading.set(false);
+            }
+            let remaining_len = ctx.buffered_older.peek().len();
+            let exhausted = *ctx.relays_exhausted.peek();
+            ctx.has_more.set(compute_has_more(exhausted, remaining_len));
+        };
+
+        let finish_union_page = move |mut ctx: HomePaginationCtx,
+                                      page: FeedPage,
+                                      request_bound: Option<u64>| {
+            let advanced = ctx
+                .backward_cursor
+                .write()
+                .fold_page(page.raw_floor, request_bound);
+            let next_until = ctx.backward_cursor.peek().next_until();
+            if !advanced {
+                log::info!(
+                    "Pagination window settled (floor: {:?}, bound: {:?}) — relays exhausted",
+                    page.raw_floor,
+                    request_bound,
+                );
+                ingest_into_buffer(ctx, page.items, true);
+                return;
+            }
+            log::info!(
+                "Pagination advanced: floor {:?} -> next until {:?}",
+                page.raw_floor,
+                next_until
+            );
+            ctx.oldest_timestamp.set(next_until);
+            ingest_into_buffer(ctx, page.items, false);
+        };
+
+        let finish_error = move |mut ctx: HomePaginationCtx, err_msg: String| {
+            ctx.prefetch_in_flight.set(false);
+            let was_foreground =
+                *ctx.pagination_loading.peek() || *ctx.pending_reveal_after_prefetch.peek();
+            ctx.pending_reveal_after_prefetch.set(false);
+            if was_foreground {
+                ctx.pagination_error.set(Some(err_msg));
+                ctx.pagination_loading.set(false);
+            } else {
+                log::debug!("Background prefetch failed silently: {}", err_msg);
+            }
+        };
+
         match fetch {
             PageFetch::PreSettled => {
                 log::info!(
                     "Per-relay pagination settled before page issue (all live relays done)"
                 );
-                has_more.set(false);
-                pagination_loading.set(false);
+                ingest_into_buffer(ctx, Vec::new(), true);
             }
             PageFetch::Union(result) => match result {
                 Ok(mut page) => {
                     if !page.added_relays.is_empty() {
-                        let mut tracked = relay_feed_ephemeral_urls.write();
+                        let mut tracked = ctx.relay_feed_ephemeral_urls.write();
                         for url in std::mem::take(&mut page.added_relays) {
                             if !tracked.contains(&url) {
                                 tracked.push(url);
                             }
                         }
                     }
-                    finish_union_page(page, until);
+                    finish_union_page(ctx, page, until);
                 }
                 Err(e) => {
                     log::error!("Failed to load more events: {}", e);
-                    pagination_error.set(Some(e.to_string()));
-                    pagination_loading.set(false);
+                    finish_error(ctx, e.to_string());
                 }
             },
             PageFetch::PerRelay(Ok(per_relay), urls, untils) => {
@@ -365,7 +514,7 @@ pub(super) fn trigger_home_load_more(
                     untils.into_iter().collect();
                 let mut any_advanced = false;
                 {
-                    let mut cursors = relay_cursors.write();
+                    let mut cursors = ctx.relay_cursors.write();
                     let mut live = urls.clone();
                     live.extend(crate::stores::relay::refusal::recently_refused_urls());
                     live.sort_unstable();
@@ -385,9 +534,9 @@ pub(super) fn trigger_home_load_more(
                         }
                     }
                 }
-                let deepest = relay_cursors.read().deepest_reached();
-                let exhausted = relay_cursors.read().exhausted(&urls);
-                let done_count = relay_cursors.read().done_count(&urls);
+                let deepest = ctx.relay_cursors.peek().deepest_reached();
+                let exhausted = ctx.relay_cursors.peek().exhausted(&urls);
+                let done_count = ctx.relay_cursors.peek().done_count(&urls);
                 log::info!(
                     "Per-relay page folded: advanced={}, done={}/{} relays, deepest reached: {:?}, exhausted: {}",
                     any_advanced,
@@ -397,19 +546,10 @@ pub(super) fn trigger_home_load_more(
                     exhausted
                 );
                 if deepest.is_some() {
-                    oldest_timestamp.set(deepest);
+                    ctx.oldest_timestamp.set(deepest);
                 }
-                if exhausted || per_relay.folds.is_empty() {
-                    log::info!(
-                        "Per-relay pagination window settled — every live relay answered empty or non-advancing"
-                    );
-                    merge_page_items(per_relay.page.items);
-                    has_more.set(false);
-                    pagination_loading.set(false);
-                } else {
-                    merge_page_items(per_relay.page.items);
-                    pagination_loading.set(false);
-                }
+                let now_exhausted = exhausted || per_relay.folds.is_empty();
+                ingest_into_buffer(ctx, per_relay.page.items, now_exhausted);
             }
             PageFetch::PerRelay(Err(e), _urls, _untils) => {
                 log::warn!(
@@ -426,35 +566,96 @@ pub(super) fn trigger_home_load_more(
                                     let _ = client.remove_relay(url.as_str()).force().await;
                                 }
                             }
-                            log::debug!(
-                                "Discarding stale pagination fallback (token {}, page_token {})",
-                                token,
-                                page_token
-                            );
                             return;
                         }
                         if !page.added_relays.is_empty() {
-                            let mut tracked = relay_feed_ephemeral_urls.write();
+                            let mut tracked = ctx.relay_feed_ephemeral_urls.write();
                             for url in std::mem::take(&mut page.added_relays) {
                                 if !tracked.contains(&url) {
                                     tracked.push(url);
                                 }
                             }
                         }
-                        finish_union_page(page, until);
+                        finish_union_page(ctx, page, until);
                     }
                     Err(e2) => {
                         if stale_guard.is_stale(token) || page_guard.is_stale(page_token) {
                             return;
                         }
                         log::error!("Failed to load more events: {}", e2);
-                        pagination_error.set(Some(e2.to_string()));
-                        pagination_loading.set(false);
+                        finish_error(ctx, e2.to_string());
                     }
                 }
             }
         }
     });
+}
+
+pub(super) fn trigger_home_load_more(mut ctx: HomePaginationCtx) {
+    if !*ctx.initial_epoch_ready.peek() {
+        log::debug!("load_more skipped: initial epoch still loading");
+        return;
+    }
+    if *ctx.pagination_loading.peek() || !*ctx.has_more.peek() {
+        log::debug!("load_more blocked by guards");
+        return;
+    }
+
+    let sort_order = ctx.feed_type.peek().sort_order();
+
+    // Fast path (0ms buffer hit): reveal up to `PAGE_REVEAL_SIZE` (20) items
+    // synchronously in one frame and silently refill `buffered_older` in the
+    // background whenever it drops to or below `PREFETCH_LOW_WATERMARK`.
+    if !ctx.buffered_older.peek().is_empty() {
+        let (revealed_count, remaining_len) = reveal_from_buffer(ctx, sort_order);
+        let exhausted = *ctx.relays_exhausted.peek();
+        ctx.has_more.set(compute_has_more(exhausted, remaining_len));
+        log::info!(
+            "Home buffer reveal: +{} items in 1 frame ({} remaining in buffer, exhausted={})",
+            revealed_count,
+            remaining_len,
+            exhausted
+        );
+
+        if remaining_len <= PREFETCH_LOW_WATERMARK && !exhausted {
+            if revealed_count >= STUB_REVEAL_THRESHOLD || remaining_len > 0 {
+                // Full reveal or buffer still warm — refill silently in background.
+                if !*ctx.prefetch_in_flight.peek() {
+                    spawn_network_page_fetch(ctx, false);
+                }
+                return;
+            }
+            // Tiny stub reveal emptied the buffer: join an in-flight prefetch
+            // or run a foreground fetch immediately so the sentinel cannot stall.
+            if *ctx.prefetch_in_flight.peek() {
+                ctx.pagination_loading.set(true);
+                ctx.pagination_error.set(None);
+                ctx.pending_reveal_after_prefetch.set(true);
+            } else {
+                spawn_network_page_fetch(ctx, true);
+            }
+            return;
+        }
+        return;
+    }
+
+    // Buffer empty while background prefetch is already running: join it so we
+    // never duplicate a relay REQ and reveal immediately when it lands.
+    if *ctx.prefetch_in_flight.peek() {
+        log::info!("load_more joining in-flight background prefetch");
+        ctx.pagination_loading.set(true);
+        ctx.pagination_error.set(None);
+        ctx.pending_reveal_after_prefetch.set(true);
+        return;
+    }
+
+    if *ctx.relays_exhausted.peek() {
+        ctx.has_more.set(false);
+        return;
+    }
+
+    // Cold path: fetch next adaptive network page and reveal first 20 items.
+    spawn_network_page_fetch(ctx, true);
 }
 
 /// Trailing-debounce flush for the idle-deferred pagination count queue.

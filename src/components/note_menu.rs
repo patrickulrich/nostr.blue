@@ -148,6 +148,53 @@ fn LazyFollowMenuItem(author_pubkey: String, is_open: Signal<bool>) -> Element {
     }
 }
 
+/// Single active modal state for [`NoteMenu`], replacing 10 mutually exclusive
+/// boolean signals + idle `inspect_records` signal per mounted card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NoteMenuModal {
+    #[default]
+    None,
+    Report,
+    Share,
+    AddToList,
+    PinToBoard,
+    Edit,
+    ProposeEdit,
+    Attest,
+    RequestAttestation,
+    InspectProofs,
+    DeleteConfirm,
+}
+
+/// Mounted lazily ONLY when `NoteMenuModal::InspectProofs` is open so closed
+/// cards never allocate `inspect_records` state.
+#[component]
+fn LazyInspectProofsModal(event: Arc<nostr::event::Event>, on_close: EventHandler<()>) -> Element {
+    let mut inspect_records =
+        use_signal(Vec::<crate::stores::social::attestation_store::AttestationRecord>::new);
+    let assertion_ref = nostrblue_protocol::attestations::assertion_ref_for_event(event.as_ref());
+    let assertion_kind = event.kind.as_u16();
+    let aref_for_fetch = assertion_ref.clone();
+    use_effect(move || {
+        let aref = aref_for_fetch.clone();
+        spawn(async move {
+            if let Ok(recs) =
+                crate::stores::social::attestation_store::fetch_attestations_for_ref(&aref).await
+            {
+                inspect_records.set(recs);
+            }
+        });
+    });
+    rsx! {
+        crate::components::attestations::AttestationDetailModal {
+            assertion_ref,
+            assertion_kind,
+            records: inspect_records.read().clone(),
+            on_close,
+        }
+    }
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct NoteMenuProps {
     /// Public key of the note author
@@ -161,20 +208,9 @@ pub struct NoteMenuProps {
 #[component]
 pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let mut is_open = use_signal(|| false);
-    let mut show_report_modal = use_signal(|| false);
-    let mut show_share_modal = use_signal(|| false);
-    let mut show_add_to_list_modal = use_signal(|| false);
-    let mut show_pin_to_board_modal = use_signal(|| false);
+    let mut active_modal = use_signal(NoteMenuModal::default);
     let mut is_updating_pin = use_signal(|| false);
     let mut is_broadcasting = use_signal(|| false);
-    let mut show_edit_modal = use_signal(|| false);
-    let mut show_propose_modal = use_signal(|| false);
-    let mut show_attest_modal = use_signal(|| false);
-    let mut show_request_attestation_modal = use_signal(|| false);
-    let mut show_inspect_proofs_modal = use_signal(|| false);
-    let mut inspect_records =
-        use_signal(Vec::<crate::stores::social::attestation_store::AttestationRecord>::new);
-    let mut show_delete_confirm = use_signal(|| false);
     let mut is_deleting = use_signal(|| false);
     let toast = consume_toast();
     let author_pubkey = props.author_pubkey.clone();
@@ -250,7 +286,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 log::info!("Add to list: {}", event_id_list);
-                                show_add_to_list_modal.set(true);
+                                active_modal.set(NoteMenuModal::AddToList);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Add to list" }
@@ -260,7 +296,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                show_pin_to_board_modal.set(true);
+                                active_modal.set(NoteMenuModal::PinToBoard);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Pin to Board" }
@@ -268,21 +304,10 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         button {
                             class: crate::components::action_menu::MENU_ITEM_CLASS,
                             "role": "menuitem",
-                            onclick: {
-                                let ev_ref = event_attest.clone();
-                                move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    is_open.set(false);
-                                    show_inspect_proofs_modal.set(true);
-                                    let aref = nostrblue_protocol::attestations::assertion_ref_for_event(ev_ref.as_ref());
-                                    spawn(async move {
-                                        if let Ok(recs) =
-                                            crate::stores::social::attestation_store::fetch_attestations_for_ref(&aref).await
-                                        {
-                                            inspect_records.set(recs);
-                                        }
-                                    });
-                                }
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                is_open.set(false);
+                                active_modal.set(NoteMenuModal::InspectProofs);
                             },
                             span { class: "text-sm", "Inspect Proofs…" }
                         }
@@ -291,7 +316,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                show_attest_modal.set(true);
+                                active_modal.set(NoteMenuModal::Attest);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Attest…" }
@@ -301,7 +326,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                show_request_attestation_modal.set(true);
+                                active_modal.set(NoteMenuModal::RequestAttestation);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Request Attestation…" }
@@ -498,7 +523,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
-                            show_share_modal.set(true);
+                            active_modal.set(NoteMenuModal::Share);
                             is_open.set(false);
                         },
                         span { class: "text-sm", "Share..." }
@@ -621,7 +646,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    show_edit_modal.set(true);
+                                    active_modal.set(NoteMenuModal::Edit);
                                     is_open.set(false);
                                 },
                                 span { class: "text-sm", "Edit Post" }
@@ -634,7 +659,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 disabled: *is_deleting.read(),
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    show_delete_confirm.set(true);
+                                    active_modal.set(NoteMenuModal::DeleteConfirm);
                                     is_open.set(false);
                                 },
                                 span { class: "text-sm",
@@ -648,7 +673,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    show_propose_modal.set(true);
+                                    active_modal.set(NoteMenuModal::ProposeEdit);
                                     is_open.set(false);
                                 },
                                 span { class: "text-sm", "Propose an Edit" }
@@ -736,7 +761,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 log::info!("Report post: {}", event_id_report);
-                                show_report_modal.set(true);
+                                active_modal.set(NoteMenuModal::Report);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Report post" }
@@ -747,166 +772,161 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                 }
             }
         }
-        if *show_report_modal.read() {
-            ReportModal {
-                event_id: event_id_modal_report.clone(),
-                author_pubkey: author_pubkey_modal.clone(),
-                blob_hashes: crate::stores::media::blossom_uri::extract_blob_hashes(&event_for_report),
-                on_close: move |_| {
-                    show_report_modal.set(false);
-                },
-            }
-        }
-        if *show_share_modal.read() {
-            ShareModal {
-                target: ShareTarget::event(&event_share, None),
-                on_close: move |_| show_share_modal.set(false),
-            }
-        }
-        if *show_add_to_list_modal.read() {
-            AddToListModal {
-                event_id: event_id_modal_list.clone(),
-                author_pubkey: author_pubkey_modal_list.clone(),
-                on_close: move |_| show_add_to_list_modal.set(false),
-            }
-        }
-        if *show_pin_to_board_modal.read() {
-            PinToBoardModal {
-                reference: PinReference::Event {
-                    id: event_id_pin_board.clone(),
-                    relay_hint: None,
-                },
-                content_type: PinContentType::Note,
-                on_close: move |_| show_pin_to_board_modal.set(false),
-            }
-        }
-        if *show_edit_modal.read() {
-            EditPostView {
-                original_event: (*event_edit).clone(),
-                on_close: move |_| show_edit_modal.set(false),
-                on_success: move |_| show_edit_modal.set(false),
-            }
-        }
-        if *show_propose_modal.read() {
-            EditPostView {
-                original_event: (*event_edit).clone(),
-                is_proposal: true,
-                on_close: move |_| show_propose_modal.set(false),
-                on_success: move |_| show_propose_modal.set(false),
-            }
-        }
-        if *show_delete_confirm.read() {
-            ConfirmModal {
-                title: "Delete Note?".to_string(),
-                message: "This will publish a deletion request to your relays. There is no guarantee that all relays will honor this request or that the note will be permanently removed.".to_string(),
-                confirm_text: Some("Delete".to_string()),
-                cancel_text: Some("Cancel".to_string()),
-                on_confirm: move |_| {
-                    show_delete_confirm.set(false);
-                    is_deleting.set(true);
-                    let event_id = event_id_delete.clone();
-                    let toast_api = toast;
-                    crate::platform::spawn::spawn_forever_catch_unwind(
-                        "note_menu_delete_note",
-                        async move {
-                            use nostr::nips::nip09::EventDeletionRequest;
-                            use nostr::prelude::Tag;
-                            let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
-                                .map(|parsed| parsed.event_id)
-                            {
-                                Some(id) => id,
-                                None => {
-                                    toast_api.error(
-                                        "Error".to_string(),
-                                        ToastOptions::new()
-                                            .description("Invalid event ID".to_string())
-                                            .duration(Duration::from_secs(3))
-                                            .permanent(false),
-                                    );
-                                    if let Ok(mut s) = is_deleting.try_write() {
-                                        *s = false;
+        match *active_modal.read() {
+            NoteMenuModal::None => rsx! {},
+            NoteMenuModal::Report => rsx! {
+                ReportModal {
+                    event_id: event_id_modal_report.clone(),
+                    author_pubkey: author_pubkey_modal.clone(),
+                    blob_hashes: crate::stores::media::blossom_uri::extract_blob_hashes(&event_for_report),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Share => rsx! {
+                ShareModal {
+                    target: ShareTarget::event(&event_share, None),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::AddToList => rsx! {
+                AddToListModal {
+                    event_id: event_id_modal_list.clone(),
+                    author_pubkey: author_pubkey_modal_list.clone(),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::PinToBoard => rsx! {
+                PinToBoardModal {
+                    reference: PinReference::Event {
+                        id: event_id_pin_board.clone(),
+                        relay_hint: None,
+                    },
+                    content_type: PinContentType::Note,
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Edit => rsx! {
+                EditPostView {
+                    original_event: (*event_edit).clone(),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::ProposeEdit => rsx! {
+                EditPostView {
+                    original_event: (*event_edit).clone(),
+                    is_proposal: true,
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::DeleteConfirm => rsx! {
+                ConfirmModal {
+                    title: "Delete Note?".to_string(),
+                    message: "This will publish a deletion request to your relays. There is no guarantee that all relays will honor this request or that the note will be permanently removed.".to_string(),
+                    confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    on_confirm: move |_| {
+                        active_modal.set(NoteMenuModal::None);
+                        is_deleting.set(true);
+                        let event_id = event_id_delete.clone();
+                        let toast_api = toast;
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "note_menu_delete_note",
+                            async move {
+                                use nostr::nips::nip09::EventDeletionRequest;
+                                use nostr::prelude::Tag;
+                                let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
+                                    .map(|parsed| parsed.event_id)
+                                {
+                                    Some(id) => id,
+                                    None => {
+                                        toast_api.error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description("Invalid event ID".to_string())
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                        if let Ok(mut s) = is_deleting.try_write() {
+                                            *s = false;
+                                        }
+                                        return;
                                     }
-                                    return;
+                                };
+                                let request = EventDeletionRequest::new().id(event_id_parsed);
+                                let builder = request.into_event_builder().tag(Tag::custom(
+                                    "k",
+                                    vec![event_kind_delete.to_string()],
+                                ));
+                                match crate::stores::publish_queue::signing::sign_event_builder(builder)
+                                    .await
+                                {
+                                    Ok(signed_event) => {
+                                        // Immediately tombstone locally so the note hides across mounted feeds.
+                                        crate::stores::event_cache::ingest_event(&signed_event);
+                                        let write_relays: Vec<String> =
+                                            crate::stores::relay::get_write_relays();
+                                        crate::stores::publish_queue::enqueue(
+                                            signed_event,
+                                            crate::stores::publish_queue::types::QueueEventType::Other(
+                                                "delete".to_string(),
+                                            ),
+                                            Some(write_relays),
+                                            std::collections::HashMap::new(),
+                                        )
+                                        .await;
+                                        toast_api.success(
+                                            "Deletion requested".to_string(),
+                                            ToastOptions::new()
+                                                .description(
+                                                    "A deletion request has been sent to your relays",
+                                                )
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        toast_api.error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description(format!("Failed to sign deletion: {e}"))
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                    }
                                 }
-                            };
-                            let request = EventDeletionRequest::new().id(event_id_parsed);
-                            let builder = request.into_event_builder().tag(Tag::custom(
-                                "k",
-                                vec![event_kind_delete.to_string()],
-                            ));
-                            match crate::stores::publish_queue::signing::sign_event_builder(builder)
-                                .await
-                            {
-                                Ok(signed_event) => {
-                                    // Immediately tombstone locally so the note hides across mounted feeds.
-                                    crate::stores::event_cache::ingest_event(&signed_event);
-                                    let write_relays: Vec<String> =
-                                        crate::stores::relay::get_write_relays();
-                                    crate::stores::publish_queue::enqueue(
-                                        signed_event,
-                                        crate::stores::publish_queue::types::QueueEventType::Other(
-                                            "delete".to_string(),
-                                        ),
-                                        Some(write_relays),
-                                        std::collections::HashMap::new(),
-                                    )
-                                    .await;
-                                    toast_api.success(
-                                        "Deletion requested".to_string(),
-                                        ToastOptions::new()
-                                            .description(
-                                                "A deletion request has been sent to your relays",
-                                            )
-                                            .duration(Duration::from_secs(3))
-                                            .permanent(false),
-                                    );
+                                if let Ok(mut s) = is_deleting.try_write() {
+                                    *s = false;
                                 }
-                                Err(e) => {
-                                    toast_api.error(
-                                        "Error".to_string(),
-                                        ToastOptions::new()
-                                            .description(format!("Failed to sign deletion: {e}"))
-                                            .duration(Duration::from_secs(3))
-                                            .permanent(false),
-                                    );
-                                }
-                            }
-                            if let Ok(mut s) = is_deleting.try_write() {
-                                *s = false;
-                            }
-                        },
-                    );
-                },
-                on_cancel: move |_| {
-                    show_delete_confirm.set(false);
-                },
-            }
-        }
-        if *show_attest_modal.read() {
-            crate::components::attestations::AttestModal {
-                assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
-                    event_attest.as_ref(),
-                ),
-                on_close: move |_| show_attest_modal.set(false),
-            }
-        }
-        if *show_request_attestation_modal.read() {
-            crate::components::attestations::RequestAttestationModal {
-                assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
-                    event_request_attest.as_ref(),
-                ),
-                on_close: move |_| show_request_attestation_modal.set(false),
-            }
-        }
-        if *show_inspect_proofs_modal.read() {
-            crate::components::attestations::AttestationDetailModal {
-                assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
-                    event_attest.as_ref(),
-                ),
-                assertion_kind: event_attest.kind.as_u16(),
-                records: inspect_records.read().clone(),
-                on_close: move |_| show_inspect_proofs_modal.set(false),
-            }
+                            },
+                        );
+                    },
+                    on_cancel: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Attest => rsx! {
+                crate::components::attestations::AttestModal {
+                    assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                        event_attest.as_ref(),
+                    ),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::RequestAttestation => rsx! {
+                crate::components::attestations::RequestAttestationModal {
+                    assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                        event_request_attest.as_ref(),
+                    ),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::InspectProofs => rsx! {
+                LazyInspectProofsModal {
+                    event: Arc::clone(&event_attest),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
         }
     }
 }

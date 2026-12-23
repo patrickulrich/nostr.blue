@@ -62,7 +62,7 @@ pub use use_global_interaction::{
     merge_global_interaction_max, merge_global_interactions_batch, peek_global_interaction,
     update_global_user_reaction, GlobalInteractionProcessor, UseGlobalInteraction,
 };
-pub use use_infinite_scroll::use_infinite_scroll_with_generation;
+pub use use_infinite_scroll::{use_infinite_scroll_gated, use_infinite_scroll_with_generation};
 #[allow(unused_imports)]
 pub use use_lists::{delete_list, use_user_lists, UserList};
 pub use payto_targets::use_payto_targets;
@@ -101,6 +101,7 @@ pub use use_passage_actions::{use_passage_actions, PassageActions};
 #[allow(unused_imports)]
 pub use use_windowed_list::{
     compute_chat_tail_window, use_windowed_list, use_windowed_list_anchored,
-    use_windowed_list_scoped, WindowConfig,
+    use_windowed_list_scoped, use_windowed_list_split, WindowConfig, WindowSlice,
+    WindowedListHandle,
 };
 

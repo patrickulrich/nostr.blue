@@ -16,13 +16,28 @@ test('long feed scroll keeps mounted virtual items bounded with zero errors', as
     page.getByText('Long feed item #000', { exact: false }).first(),
   ).toBeVisible({ timeout: 20_000 });
 
-  // Verify the sliding window caps live mounted .nb-virtual-item wrappers <= 120
-  const mountedCount = await page.locator('.nb-virtual-item').count();
-  expect(mountedCount).toBeGreaterThan(0);
-  expect(mountedCount).toBeLessThanOrEqual(120);
+  // Wait briefly after initial paint to verify no cold-boot cascade auto-loads
+  // the entire 220-item feed while sitting at scrollY == 0.
+  await page.waitForTimeout(500);
+  const initialMountedCount = await page.locator('.nb-virtual-item').count();
+  expect(initialMountedCount).toBeGreaterThan(0);
+  expect(initialMountedCount).toBeLessThanOrEqual(42);
 
-  // Scroll downward and verify zero panics/errors
-  await page.evaluate(() => window.scrollTo(0, 3000));
-  await page.waitForTimeout(300);
+  // Scroll downward in increments to trigger buffered/infinite-scroll reveals
+  // and verify mounted DOM items remain strictly bounded by HOME_FEED windowing.
+  for (const y of [3000, 7000, 12000]) {
+    await page.evaluate((pos) => window.scrollTo(0, pos), y);
+    await page.waitForTimeout(450);
+    const mounted = await page.locator('.nb-virtual-item').count();
+    expect(mounted).toBeGreaterThan(0);
+    expect(mounted).toBeLessThanOrEqual(42);
+  }
+
+  // Scroll back to top and verify top item restores cleanly with zero errors.
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(
+    page.getByText('Long feed item #000', { exact: false }).first(),
+  ).toBeVisible({ timeout: 10_000 });
+
   expect(fatalErrors).toEqual([]);
 });

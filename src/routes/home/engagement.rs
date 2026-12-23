@@ -8,6 +8,10 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// Maximum number of feed event anchors tracked by Home's live interaction
+/// subscription at once (keeps boot & pagination interaction REQs bounded).
+pub const MAX_LIVE_INTERACTION_ANCHORS: usize = 50;
+
 /// Cheap interactions path: paint local-DB counts instantly, then start
 /// the live interaction stream (and, only when
 /// [`COUNTS_FIRST_LOAD_BACKFILL`] is re-enabled, the bounded first-load
@@ -31,7 +35,11 @@ pub async fn fetch_and_stream_interactions(
     mut interactions_loaded: Signal<bool>,
     mut interaction_stream_handle: Signal<Option<InteractionStreamHandle>>,
 ) {
-    let event_ids: Vec<_> = feed_items.iter().map(|item| item.event().id).collect();
+    let event_ids: Vec<_> = feed_items
+        .iter()
+        .take(MAX_LIVE_INTERACTION_ANCHORS)
+        .map(|item| item.event().id)
+        .collect();
     if event_ids.is_empty() {
         interactions_loaded.set(true);
         return;
@@ -94,7 +102,7 @@ pub async fn rearm_interaction_stream_if_needed(
     }
     let desired_ids: Vec<_> = feed_items
         .iter()
-        .take(150)
+        .take(MAX_LIVE_INTERACTION_ANCHORS)
         .map(|item| item.event().id)
         .collect();
     let needs_rearm = {

@@ -7,12 +7,16 @@ use std::rc::Rc;
 
 /// Paint-large-batches-progressively: cards to render in the FIRST turn of
 /// a feed epoch. Full-feed first turns measured 1010-1212ms (phase 1); a
-/// prefix keeps the first paint interactive and the remainder lands on the
-/// next task turn.
-pub(super) const PROGRESSIVE_FIRST_PAINT_CARDS: usize = 15;
+/// 12-card prefix keeps the first paint interactive and subsequent chunks
+/// yield one animation frame (16ms) between writes.
+pub(super) const PROGRESSIVE_FIRST_PAINT_CARDS: usize = 12;
 
 /// Only split batches at least this large — smaller ones fit one frame.
-pub(super) const PROGRESSIVE_MIN_BATCH: usize = 30;
+pub(super) const PROGRESSIVE_MIN_BATCH: usize = 20;
+
+/// Frame-budget yield between progressive paint chunks so the browser can
+/// paint and process scroll/touch input between writes.
+const PROGRESSIVE_CHUNK_YIELD_MS: u32 = 16;
 
 /// Trailing-debounce window for the idle-deferred pagination count flush.
 pub(super) const COUNT_FLUSH_DEBOUNCE_MS: u32 = 1_500;
@@ -72,18 +76,6 @@ pub(super) fn merge_onto_feed(live: Vec<FeedItem>, chunk: Vec<FeedItem>) -> Vec<
     feed_cache::merge_feed_items(live, chunk)
 }
 
-/// Engagement-ordered variant of [`merge_onto_feed`].
-pub(super) fn merge_onto_feed_engagement(
-    live: Vec<FeedItem>,
-    chunk: Vec<FeedItem>,
-) -> Vec<FeedItem> {
-    feed_cache::merge_feed_items_ordered(
-        live,
-        chunk,
-        crate::feeds::definition::FeedSortOrder::Engagement,
-    )
-}
-
 /// A chunk of accepted banner posts inserted, and the list capped: the
 /// oldest tail is dropped only here (the user is at the top by definition
 /// of accepting the pill), never during pagination.
@@ -103,13 +95,6 @@ pub(super) fn accept_into_feed_engagement(
     list.insert_batch_with_sort(chunk, crate::feeds::definition::FeedSortOrder::Engagement);
     list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
     list.into_items()
-}
-
-pub(super) fn merge_join_for(sort_order: crate::feeds::definition::FeedSortOrder) -> Join {
-    match sort_order {
-        crate::feeds::definition::FeedSortOrder::Chronological => merge_onto_feed,
-        crate::feeds::definition::FeedSortOrder::Engagement => merge_onto_feed_engagement,
-    }
 }
 
 pub(super) fn accept_join_for(sort_order: crate::feeds::definition::FeedSortOrder) -> Join {
@@ -133,7 +118,7 @@ fn paint_chunks_later(
 ) {
     spawn(async move {
         while !remaining.is_empty() {
-            crate::platform::timer::sleep_ms(0).await;
+            crate::platform::timer::sleep_ms(PROGRESSIVE_CHUNK_YIELD_MS).await;
             if feed_reset_generation.current() != generation_at_write {
                 log::debug!("{aborted}");
                 return;
@@ -166,7 +151,7 @@ pub(super) fn set_loaded_with_probe(
             feed_reset_generation,
             generation_at_write,
             tail,
-            usize::MAX,
+            PROGRESSIVE_FIRST_PAINT_CARDS,
             merge_onto_feed,
             "Progressive paint tail skipped: feed epoch changed",
         );

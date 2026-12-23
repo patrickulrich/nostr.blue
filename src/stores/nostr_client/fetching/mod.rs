@@ -95,6 +95,95 @@ pub async fn query_db_multi(
     Ok(out)
 }
 
+/// Summary of a deduplicated multi-relay NIP-77 negentropy reconciliation.
+#[derive(Debug, Clone, Default)]
+pub struct DedupedSyncReport {
+    pub received: usize,
+    pub sent: usize,
+    pub succeeded: usize,
+    pub failed: Vec<(RelayUrl, String)>,
+}
+
+/// Reconcile a single `filter` against multiple target relays while querying
+/// `database().negentropy_items(filter)` **once** instead of once per relay.
+///
+/// `Client::sync(filter).with(targets)` calls `database.negentropy_items(...)`
+/// inside a loop per target relay (`nostr-sdk 0.45.4` `client/api/sync.rs`),
+/// which repeats full SQLite scans and tag JSON parsing N times on WASM and
+/// runs all relays concurrently. Precomputing `items` once and driving
+/// `Relay::sync(filter).items(items)` with bounded concurrency avoids the
+/// N× DB scan and smooths CPU/memory pressure.
+pub async fn sync_filter_with_relays_deduped(
+    client: &Client,
+    filter: Filter,
+    targets: Vec<RelayUrl>,
+    sync_opts: nostr_sdk::relay::SyncOptions,
+    max_concurrency: usize,
+) -> std::result::Result<DedupedSyncReport, String> {
+    use futures::stream::{self, StreamExt};
+    use std::collections::HashSet;
+
+    if targets.is_empty() {
+        return Ok(DedupedSyncReport::default());
+    }
+
+    let items = client
+        .database()
+        .negentropy_items(filter.clone())
+        .await
+        .map_err(|e| format!("negentropy_items failed: {e}"))?;
+
+    let mut pool_relays = client.relays().all().await;
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut report = DedupedSyncReport::default();
+
+    for url in targets {
+        if let Some(relay) = pool_relays.remove(&url) {
+            resolved.push((url, relay));
+        } else {
+            report
+                .failed
+                .push((url, "relay not found in pool".to_string()));
+        }
+    }
+
+    let concurrency = max_concurrency.max(1);
+    let results: Vec<(
+        RelayUrl,
+        std::result::Result<nostr_sdk::relay::SyncSummary, nostr_sdk::error::Error>,
+    )> = stream::iter(resolved)
+        .map(|(url, relay)| {
+            let filter = filter.clone();
+            let items = items.clone();
+            let opts = sync_opts.clone();
+            async move {
+                let res = relay.sync(filter).items(items).opts(opts).await;
+                (url, res)
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+
+    let mut received_ids: HashSet<EventId> = HashSet::new();
+    let mut sent_ids: HashSet<EventId> = HashSet::new();
+    for (url, res) in results {
+        match res {
+            Ok(summary) => {
+                report.succeeded += 1;
+                received_ids.extend(summary.received);
+                sent_ids.extend(summary.sent);
+            }
+            Err(e) => {
+                report.failed.push((url, e.to_string()));
+            }
+        }
+    }
+    report.received = received_ids.len();
+    report.sent = sent_ids.len();
+    Ok(report)
+}
+
 /// Fetch events using aggregated pattern: database first, then relays
 ///
 /// This function:

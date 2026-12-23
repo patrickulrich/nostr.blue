@@ -220,7 +220,7 @@ pub fn build_pool_leg_filters(
 ) -> Vec<Filter> {
     let legs = def.content_types.kind_legs();
     let per_leg_limit = if legs.len() > 1 {
-        limit.clamp(15, 60)
+        limit.clamp(12, 35)
     } else {
         limit
     };
@@ -371,7 +371,7 @@ pub async fn fetch_custom_feed_page(
             &client,
             targets,
             Duration::from_secs(10),
-            2_000,
+            400,
             Duration::from_millis(800),
         )
         .await
@@ -392,6 +392,11 @@ pub async fn fetch_custom_feed_page(
         )
         .await;
         let targets: Vec<(RelayUrl, Vec<Filter>)> = if !plan.relay_authors.is_empty() {
+            let relay_count = plan.relay_authors.len();
+            let per_relay_limit = crate::routes::home::adaptive_per_relay_limit(
+                relay_count,
+                until.is_some(),
+            );
             plan.relay_authors
                 .into_iter()
                 .map(|(url, assigned)| {
@@ -400,6 +405,7 @@ pub async fn fetch_custom_feed_page(
                         .map(|base| {
                             let mut f = base.clone();
                             f.authors = Some(assigned.iter().copied().collect());
+                            f.limit = Some(per_relay_limit);
                             f
                         })
                         .collect();
@@ -420,7 +426,7 @@ pub async fn fetch_custom_feed_page(
             &client,
             targets,
             Duration::from_secs(10),
-            2_000,
+            400,
             Duration::from_millis(800),
         )
         .await

@@ -122,7 +122,7 @@ pub use fetching::{
     fetch_radio_events, fetch_radio_events_multi, fetch_radio_events_targeted_only,
     fetch_radio_search_events, fetch_nest_events, fetch_topic_events,
     parse_metadata_content, query_db, query_db_multi, query_db_with_client, query_nest_db_cache,
-    RelayPageResult,
+    sync_filter_with_relays_deduped, DedupedSyncReport, RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
 #[cfg(feature = "native")]
@@ -1123,7 +1123,20 @@ fn base_client_builder(
         // (the SDK's match includes `since`, so stored-event delivery on
         // `since`-bearing live subs bans the relay terminally).
         .ban_relay_on_mismatch(false)
-        .notification_channel_size(NonZeroUsize::new(32_768).expect("non-zero"))
+        // `tokio::sync::broadcast` retains each sent `ClientNotification`
+        // (`Box<Event>` / `Box<RelayMessage>`) until overwritten on wraparound,
+        // and every new relay EVENT consumes 2 slots (`Message(Event)` +
+        // `Event`). Because `NotificationStream` silently skips `Lagged`,
+        // WASM uses 16_384 (8,192 distinct queued events — safe above bounded
+        // boot bursts while halving steady-state pinned ring RAM) and native
+        // retains 32_768 for heavier archive/DM syncs.
+        .notification_channel_size({
+            #[cfg(target_arch = "wasm32")]
+            const NOTIFICATION_CHANNEL_SIZE: usize = 16_384;
+            #[cfg(not(target_arch = "wasm32"))]
+            const NOTIFICATION_CHANNEL_SIZE: usize = 32_768;
+            NonZeroUsize::new(NOTIFICATION_CHANNEL_SIZE).expect("non-zero")
+        })
         .sleep_when_idle(SleepWhenIdle::Enabled {
             timeout: Duration::from_secs(90),
         })

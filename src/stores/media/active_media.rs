@@ -222,6 +222,9 @@ pub static ACTIVE_MEDIA: Global<Store<ActiveMediaState>, ActiveMediaState> =
 const VIDEO_COORDINATOR_JS: &str = r#"
 (function() {
   if (window.__nbVideoCoordinator) return;
+  // Map<id, { el: HTMLVideoElement, ratio: number }> — storing the DOM element
+  // reference directly ensures `unregister(id)` (invoked from Dioxus `use_drop`
+  // AFTER DOM node removal) can still release hardware video decoder buffers.
   const observed = new Map();
   let rafPending = false;
   let audioFocusTaken = false;
@@ -230,6 +233,25 @@ const VIDEO_COORDINATOR_JS: &str = r#"
     if (!el || el.paused) return;
     el.dataset.nbProgrammaticPause = "true";
     el.pause();
+  }
+
+  function hydrateVideo(el) {
+    if (!el) return;
+    const targetSrc = el.dataset.nbVideoSrc;
+    if (!targetSrc) return;
+    if (el.getAttribute("src") !== targetSrc) {
+      el.preload = "metadata";
+      el.src = targetSrc;
+    }
+  }
+
+  function releaseVideo(el) {
+    if (!el) return;
+    programmaticPause(el);
+    if (el.hasAttribute("src")) {
+      el.removeAttribute("src");
+      try { el.load(); } catch (_) {}
+    }
   }
 
   function pickCenterVideo() {
@@ -244,13 +266,23 @@ const VIDEO_COORDINATOR_JS: &str = r#"
     let bestDist = Infinity;
 
     for (const [id, entry] of observed.entries()) {
-      const el = document.getElementById(id);
-      if (!el || !document.body.contains(el)) {
+      const el = (entry && entry.el) || document.getElementById(id);
+      if (!el || !el.isConnected) {
+        if (el) releaseVideo(el);
         observed.delete(id);
         continue;
       }
-      if (entry.ratio < 0.5) continue;
       const rect = el.getBoundingClientRect();
+      // Release far-offscreen decoder buffers (> 2000px away from viewport)
+      // while keeping videos within the 1000px hydration runway ready.
+      if (rect.bottom < -2000 || rect.top > vh + 2000) {
+        releaseVideo(el);
+        continue;
+      }
+      if (rect.bottom >= -1000 && rect.top <= vh + 1000) {
+        hydrateVideo(el);
+      }
+      if (entry.ratio < 0.5) continue;
       if (rect.height <= 0 || rect.bottom <= 0 || rect.top >= vh) continue;
       const mid = rect.top + rect.height * 0.5;
       const dist = Math.abs(mid - center);
@@ -260,10 +292,11 @@ const VIDEO_COORDINATOR_JS: &str = r#"
       }
     }
 
-    for (const id of observed.keys()) {
-      const el = document.getElementById(id);
+    for (const [id, entry] of observed.entries()) {
+      const el = (entry && entry.el) || document.getElementById(id);
       if (!el) continue;
       if (el === bestEl) {
+        hydrateVideo(el);
         if (el.dataset.nbUserPaused === "true") continue;
         if (el.dataset.nbUserUnmuted !== "true") {
           el.muted = true;
@@ -286,8 +319,8 @@ const VIDEO_COORDINATOR_JS: &str = r#"
   }
 
   function pauseAll() {
-    for (const id of observed.keys()) {
-      const el = document.getElementById(id);
+    for (const [id, entry] of observed.entries()) {
+      const el = (entry && entry.el) || document.getElementById(id);
       if (el && !el.paused) {
         programmaticPause(el);
       }
@@ -298,11 +331,25 @@ const VIDEO_COORDINATOR_JS: &str = r#"
     ? new IntersectionObserver((entries) => {
         for (const e of entries) {
           if (e.target && e.target.id && observed.has(e.target.id)) {
-            observed.set(e.target.id, { ratio: e.intersectionRatio });
+            const prev = observed.get(e.target.id);
+            observed.set(e.target.id, { el: e.target, ratio: e.intersectionRatio });
           }
         }
         schedulePick();
       }, { threshold: [0, 0.25, 0.5, 0.75, 1.0] })
+    : null;
+
+  // Hydrate `<video>` `src` + `preload="metadata"` 1000px ahead of the viewport
+  // so first-frame `#t=0.1` paints before reaching screen without decoding
+  // offscreen videos far down the feed.
+  const hydrateObserver = typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting && e.target) {
+            hydrateVideo(e.target);
+          }
+        }
+      }, { rootMargin: "1000px 0px" })
     : null;
 
   document.addEventListener("visibilitychange", () => {
@@ -316,15 +363,18 @@ const VIDEO_COORDINATOR_JS: &str = r#"
       const el = document.getElementById(id);
       if (!el) return;
       if (!observed.has(id)) {
-        observed.set(id, { ratio: 0 });
+        observed.set(id, { el, ratio: 0 });
         if (observer) observer.observe(el);
+        if (hydrateObserver) hydrateObserver.observe(el);
+        else hydrateVideo(el);
         el.addEventListener("play", () => {
+          hydrateVideo(el);
           audioFocusTaken = false;
           delete el.dataset.nbUserPaused;
           delete el.dataset.nbProgrammaticPause;
-          for (const otherId of observed.keys()) {
+          for (const [otherId, otherEntry] of observed.entries()) {
             if (otherId !== id) {
-              const other = document.getElementById(otherId);
+              const other = (otherEntry && otherEntry.el) || document.getElementById(otherId);
               if (other && !other.paused) programmaticPause(other);
             }
           }
@@ -339,12 +389,25 @@ const VIDEO_COORDINATOR_JS: &str = r#"
         el.addEventListener("volumechange", () => {
           if (!el.muted) el.dataset.nbUserUnmuted = "true";
         });
+      } else {
+        const entry = observed.get(id);
+        entry.el = el;
+        const rect = el.getBoundingClientRect();
+        const vh = window.innerHeight || 800;
+        if (rect.bottom >= -1000 && rect.top <= vh + 1000) {
+          hydrateVideo(el);
+        }
       }
       schedulePick();
     },
     unregister(id) {
-      const el = document.getElementById(id);
-      if (el && observer) observer.unobserve(el);
+      const entry = observed.get(id);
+      const el = (entry && entry.el) || document.getElementById(id);
+      if (el) {
+        if (observer) observer.unobserve(el);
+        if (hydrateObserver) hydrateObserver.unobserve(el);
+        releaseVideo(el);
+      }
       observed.delete(id);
     },
     pauseAll(takenAudioFocus) {

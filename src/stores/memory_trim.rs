@@ -13,6 +13,12 @@
 //! builds compile cleanly.
 
 use crate::platform::memory_pressure::{TRIM_CRITICAL, TRIM_MODERATE};
+use dioxus::prelude::*;
+
+/// Monotonic generation bumped whenever [`trim_caches`] runs so active route
+/// surfaces (such as Home) can drop unrendered buffers and trim offscreen
+/// timeline tails when near the top of the feed.
+pub static MEMORY_TRIM_GENERATION: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// Severity of memory pressure triggering cache eviction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +91,10 @@ pub fn trim_caches(level: TrimLevel) {
                 profiles_evicted
             );
         }
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        let next = MEMORY_TRIM_GENERATION.peek().wrapping_add(1);
+        *MEMORY_TRIM_GENERATION.write() = next;
     }
 }
 

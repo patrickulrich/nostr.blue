@@ -315,9 +315,46 @@ impl ElementResizeObserver {
         })
     }
 
+    /// Create a new `ResizeObserver` invoking `on_batch` once per browser
+    /// ResizeObserver delivery with all `(element, height_px)` entries in the
+    /// batch (avoiding N reactive signal bumps per frame).
+    pub fn new_batched<F>(mut on_batch: F) -> Result<Self, String>
+    where
+        F: FnMut(Vec<(web_sys::Element, f64)>) + 'static,
+    {
+        use wasm_bindgen::JsCast;
+        let closure = wasm_bindgen::closure::Closure::<dyn FnMut(js_sys::Array)>::new(
+            move |entries: js_sys::Array| {
+                let mut batch = Vec::with_capacity(entries.length() as usize);
+                for val in entries.iter() {
+                    if let Ok(entry) = val.dyn_into::<web_sys::ResizeObserverEntry>() {
+                        let target = entry.target();
+                        let height = entry.content_rect().height();
+                        batch.push((target, height));
+                    }
+                }
+                if !batch.is_empty() {
+                    on_batch(batch);
+                }
+            },
+        );
+        let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref())
+            .map_err(|e| format!("Failed to construct ResizeObserver: {e:?}"))?;
+        Ok(Self {
+            observer,
+            _callback: closure,
+        })
+    }
+
     /// Begin observing `element` for size changes.
     pub fn observe(&self, element: &web_sys::Element) {
         self.observer.observe(element);
+    }
+
+    /// Stop observing `element`.
+    #[allow(dead_code)]
+    pub fn unobserve(&self, element: &web_sys::Element) {
+        self.observer.unobserve(element);
     }
 
     /// Disconnect from all currently observed elements.

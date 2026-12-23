@@ -184,36 +184,103 @@ pub(crate) fn extract_reply_target(event: &NostrEvent) -> Option<ReplyTarget> {
     })
 }
 
-#[component]
-pub fn NoteCard(
-    #[props(into)] event: Arc<NostrEvent>,
-    #[props(default = None)] repost_info: Option<(PublicKey, Timestamp)>,
-    #[props(default = 0)] repost_others_count: usize,
+fn opt_rc_ptr_eq<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Props, Clone)]
+pub struct NoteCardProps {
+    #[props(into)]
+    pub event: Arc<NostrEvent>,
+    #[props(default = None)]
+    pub repost_info: Option<(PublicKey, Timestamp)>,
+    #[props(default = 0)]
+    pub repost_others_count: usize,
     /// Batch-fetched interaction counts, passed as a prop (memoized). When
     /// supplied, the card copies counts into its local action signals via a
     /// card-scope effect.
-    #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
+    #[props(default = None)]
+    pub precomputed_counts: Option<InteractionCounts>,
     /// True when the parent feed owns interaction batching & live streaming
     /// into `INTERACTION_REGISTRY` (e.g. `Home` viewport engagement + local DB
     /// counts). Suppresses `UseGlobalInteraction`'s duplicate micro-batch REQ
     /// while subscribing O(1) per-event to `INTERACTION_REGISTRY` in a leaf.
-    #[props(default = false)] managed_counts: bool,
-    #[props(default = true)] collapsible: bool,
+    #[props(default = false)]
+    pub managed_counts: bool,
+    #[props(default = true)]
+    pub collapsible: bool,
     /// When `true` (reply-bearing feeds such as Following + Replies, Global,
     /// Relay feeds, Profile Replies, and custom feeds with replies enabled),
     /// renders the compact 3-zone `"Replying to @name"` context header above
     /// the post body.
-    #[props(default = false)] show_reply_context: bool,
+    #[props(default = false)]
+    pub show_reply_context: bool,
     /// When `true` (open feeds such as Global, Relay, and non-author Custom
     /// feeds), renders a compact O(1) WoT trust micro-cue next to non-followed
     /// trusted authors (2nd-hop or NIP-85).
-    #[props(default = false)] show_wot_cue: bool,
-    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] on_reply: Option<EventHandler<NostrEvent>>,
-    #[props(default = None)] root_event: Option<NostrEvent>,
-) -> Element {
+    #[props(default = false)]
+    pub show_wot_cue: bool,
+    #[props(default = None)]
+    pub cached_muted_posts: Option<Rc<HashSet<String>>>,
+    #[props(default = None)]
+    pub cached_blocked_users: Option<Rc<HashSet<String>>>,
+    #[props(default = None)]
+    pub cached_muted_words: Option<Rc<HashSet<String>>>,
+    #[props(default = None)]
+    pub on_reply: Option<EventHandler<NostrEvent>>,
+    #[props(default = None)]
+    pub root_event: Option<NostrEvent>,
+}
+
+// Hand-written O(1) prop equality: Nostr events are content-addressed by
+// `event.id` (so `Arc::ptr_eq || id == id` is exact for both Arc-sharing and
+// `event.clone()` callers), and mute/block sets come from `use_mute_block_cache`
+// immutable `Rc` snapshots (eliminating per-card deep `HashSet` comparisons on
+// every windowed feed shift across Home, Profile, Explore, Trending, Hashtag,
+// and Search).
+impl PartialEq for NoteCardProps {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.event, &other.event) || self.event.id == other.event.id)
+            && self.repost_info == other.repost_info
+            && self.repost_others_count == other.repost_others_count
+            && self.precomputed_counts == other.precomputed_counts
+            && self.managed_counts == other.managed_counts
+            && self.collapsible == other.collapsible
+            && self.show_reply_context == other.show_reply_context
+            && self.show_wot_cue == other.show_wot_cue
+            && opt_rc_ptr_eq(&self.cached_muted_posts, &other.cached_muted_posts)
+            && opt_rc_ptr_eq(&self.cached_blocked_users, &other.cached_blocked_users)
+            && opt_rc_ptr_eq(&self.cached_muted_words, &other.cached_muted_words)
+            && self.on_reply == other.on_reply
+            && match (&self.root_event, &other.root_event) {
+                (Some(a), Some(b)) => a.id == b.id,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[component]
+pub fn NoteCard(props: NoteCardProps) -> Element {
+    let NoteCardProps {
+        event,
+        repost_info,
+        repost_others_count,
+        precomputed_counts,
+        managed_counts,
+        collapsible,
+        show_reply_context,
+        show_wot_cue,
+        cached_muted_posts,
+        cached_blocked_users,
+        cached_muted_words,
+        on_reply,
+        root_event,
+    } = props;
     let author_pubkey = event.pubkey.to_string();
     let author_pubkey_like = author_pubkey.clone();
     let author_pubkey_for_fetch = author_pubkey.clone();

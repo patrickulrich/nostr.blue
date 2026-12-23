@@ -12,11 +12,61 @@ use crate::stores::media::{blossom_store, blossom_uri};
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
 use nostrblue_protocol::media_placeholder::media_placeholder_data_url;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
 #[cfg(not(feature = "web"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(feature = "web"))]
 static NEXT_IMG_DOM_ID: AtomicU64 = AtomicU64::new(1);
+
+type PlaceholderKey = (Option<String>, Option<String>);
+type PlaceholderCache = RefCell<lru::LruCache<PlaceholderKey, Option<String>>>;
+
+thread_local! {
+    /// Tiny synchronous LRU for decoded BlurHash/ThumbHash placeholder data
+    /// URLs. Avoids spawning a permanent `use_memo` async task + unbounded
+    /// channel per mounted avatar/image (`dioxus-signals 0.7.10`).
+    static PLACEHOLDER_LRU: PlaceholderCache =
+        RefCell::new(lru::LruCache::new(NonZeroUsize::new(128).expect("non-zero")));
+}
+
+/// Synchronously resolve a BlurHash/ThumbHash data URL with O(1) LRU caching
+/// and zero allocations/tasks when neither hash is present (all `UserAvatar`s).
+pub(crate) fn cached_placeholder_data_url(
+    thumbhash: Option<&str>,
+    blurhash: Option<&str>,
+) -> Option<String> {
+    if thumbhash.is_none() && blurhash.is_none() {
+        return None;
+    }
+    let key = (thumbhash.map(str::to_string), blurhash.map(str::to_string));
+    PLACEHOLDER_LRU.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        let decoded = media_placeholder_data_url(thumbhash, blurhash, 24, 24);
+        cache.put(key, decoded.clone());
+        decoded
+    })
+}
+
+fn build_phase1_failovers(
+    url: &str,
+    fallbacks: &[String],
+    sha: Option<&str>,
+) -> Vec<String> {
+    let sha_for_cache = sha
+        .filter(|s| is_hex_sha256(s))
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| extract_blossom_sha256_and_ext(url).map(|(h, _)| h));
+    let cached = sha_for_cache
+        .as_deref()
+        .and_then(blossom_uri::cached_url);
+    let servers = blossom_store::get_servers();
+    build_blossom_failover_urls(url, fallbacks, sha, cached.as_deref(), &servers)
+}
 
 #[derive(Props, Clone, PartialEq)]
 pub struct ResilientImageProps {
@@ -65,30 +115,11 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
         .map(|s| s.to_ascii_lowercase())
         .or_else(|| extract_blossom_sha256_and_ext(&url_prop).map(|(h, _)| h));
 
-    // Phase-1 failover chain builder (never subscribed from the reset effect so
-    // late `BLOSSOM_SERVERS` arrivals cannot reset already-loaded images).
-    let initial_failovers = use_memo(use_reactive!(|url_prop, fallbacks_prop, sha_prop| {
-        let sha_for_cache = sha_prop
-            .as_deref()
-            .filter(|s| is_hex_sha256(s))
-            .map(|s| s.to_ascii_lowercase())
-            .or_else(|| extract_blossom_sha256_and_ext(&url_prop).map(|(h, _)| h));
-        let cached = sha_for_cache
-            .as_deref()
-            .and_then(blossom_uri::cached_url);
-        let servers = blossom_store::get_servers();
-        build_blossom_failover_urls(
-            &url_prop,
-            &fallbacks_prop,
-            sha_prop.as_deref(),
-            cached.as_deref(),
-            &servers,
-        )
-    }));
-
     let mut prev_url = use_signal(|| url_prop.clone());
     let mut active_src = use_signal(|| url_prop.clone());
-    let mut failover_candidates = use_signal(move || initial_failovers.peek().clone());
+    // Computed lazily inside `onerror` (zero async `use_memo` tasks, zero
+    // Blossom reads, and zero allocations on the happy path).
+    let mut failover_candidates = use_signal(Vec::<String>::new);
     let mut next_candidate_idx = use_signal(|| 0usize);
     let mut author_servers_checked = use_signal(|| false);
     let mut loaded = use_signal(|| false);
@@ -98,9 +129,6 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
     let img_dom_id = use_hook(|| format!("ri-{}", NEXT_IMG_DOM_ID.fetch_add(1, Ordering::Relaxed)));
 
     // Reset state ONLY when the primary URL actually changes (component reuse in feeds).
-    // Never subscribe to `initial_failovers()` (`BLOSSOM_SERVERS`), which would
-    // reset `loaded` to `false` without changing `<img src>` and trap cached
-    // BlurHash images permanently at `opacity-0`.
     use_effect(use_reactive!(|url_prop| {
         if *prev_url.peek() == url_prop {
             return;
@@ -108,7 +136,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
         prev_url.set(url_prop.clone());
         let _ = stale.bump();
         active_src.set(url_prop.clone());
-        failover_candidates.set(initial_failovers.peek().clone());
+        failover_candidates.write().clear();
         next_candidate_idx.set(0);
         author_servers_checked.set(false);
         loaded.set(false);
@@ -118,15 +146,10 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
     // O(1) tracked aspect-ratio lookup when imeta `dim` is absent.
     let effective_dim = props.dim.or_else(|| get_cached_aspect_tracked(&url_prop));
 
-    // Synchronously decode ThumbHash / BlurHash placeholder in pure Rust (memoized).
-    let placeholder_url = use_memo(use_reactive!(|thumbhash_prop, blurhash_prop| {
-        media_placeholder_data_url(
-            thumbhash_prop.as_deref(),
-            blurhash_prop.as_deref(),
-            24,
-            24,
-        )
-    }));
+    // Synchronously decode ThumbHash / BlurHash placeholder via thread-local
+    // LRU (fast-paths to `None` with zero tasks for avatars without hashes).
+    let placeholder_bg =
+        cached_placeholder_data_url(thumbhash_prop.as_deref(), blurhash_prop.as_deref());
 
     let container_style = if props.reserve_aspect {
         if let Some((w, h)) = effective_dim {
@@ -145,7 +168,6 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
     let current_src = active_src.read().clone();
     let is_loaded = *loaded.read();
     let is_failed = *failed.read();
-    let placeholder_bg = placeholder_url();
 
     let url_for_load = url_prop.clone();
     let sha_for_load = resolved_sha.clone();
@@ -206,6 +228,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 alt: "{props.alt}",
                 class: "{props.class} transition-opacity duration-200 {img_opacity}",
                 loading: "{props.loading}",
+                decoding: "async",
                 onload: move |_evt: Event<ImageData>| {
                     loaded.set(true);
                     if let Some(ref sha) = sha_for_load
@@ -269,16 +292,16 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 },
                 onerror: move |_| {
                     let idx = *next_candidate_idx.peek();
-                    // On the first failure, refresh phase-1 candidates from the
-                    // latest Blossom server list without subscribing render/reset.
+                    // Lazily build phase-1 failover candidates on the first error
+                    // so healthy images never allocate or touch Blossom state.
                     let candidates = if idx == 0 {
-                        let fresh = initial_failovers.peek().clone();
-                        if !fresh.is_empty() {
-                            failover_candidates.set(fresh.clone());
-                            fresh
-                        } else {
-                            failover_candidates.peek().clone()
-                        }
+                        let fresh = build_phase1_failovers(
+                            &url_for_err,
+                            &fallbacks_for_err,
+                            sha_for_err.as_deref(),
+                        );
+                        failover_candidates.set(fresh.clone());
+                        fresh
                     } else {
                         failover_candidates.peek().clone()
                     };

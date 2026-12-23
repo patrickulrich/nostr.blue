@@ -338,3 +338,158 @@ fn cache_key_versions_by_wot_and_custom_definition() {
     let k2 = cache_key_for_feed(&FeedType::Custom(Box::new(def2)), "pk1", ht, false);
     assert_ne!(k1, k2, "editing custom feed rules must bust cached page");
 }
+
+#[test]
+fn split_initial_visible_and_buffer_caps_only_near_top() {
+    use super::feed_epoch::{split_initial_visible_and_buffer, INITIAL_FEED_TARGET};
+
+    let items: Vec<FeedItem> = (0..60)
+        .rev()
+        .map(|i| post_at(10_000 + i * 10, &format!("n{i}")))
+        .collect();
+
+    let (visible, overflow) =
+        split_initial_visible_and_buffer(items.clone(), INITIAL_FEED_TARGET, false);
+    assert_eq!(visible.len(), INITIAL_FEED_TARGET);
+    assert_eq!(overflow.len(), 60 - INITIAL_FEED_TARGET);
+    assert!(
+        visible.last().unwrap().sort_timestamp() > overflow.first().unwrap().sort_timestamp(),
+        "visible head must remain strictly newer than buffered overflow"
+    );
+
+    // When the user has already scrolled down, never shrink visible items.
+    let (all_visible, empty_overflow) =
+        split_initial_visible_and_buffer(items, INITIAL_FEED_TARGET, true);
+    assert_eq!(all_visible.len(), 60);
+    assert!(empty_overflow.is_empty());
+}
+
+#[test]
+fn split_reveal_batch_drains_buffer_without_loss_or_duplicates() {
+    use super::pagination::{compute_has_more, split_reveal_batch, PAGE_REVEAL_SIZE};
+    use crate::feeds::definition::FeedSortOrder;
+    use std::collections::HashSet;
+
+    let rendered = [post_at(5000, "rendered-1"), post_at(4990, "rendered-2")];
+    let existing_ids: HashSet<_> = rendered.iter().map(|i| i.event().id).collect();
+
+    let mut buffered: Vec<FeedItem> = (0..45)
+        .rev()
+        .map(|i| post_at(4000 + i * 10, &format!("buf-{i}")))
+        .collect();
+    // Inject a duplicate of an already-rendered item to verify dedup.
+    buffered.push(rendered[0].clone());
+
+    let (page1, rem1) = split_reveal_batch(
+        buffered,
+        Vec::new(),
+        &existing_ids,
+        PAGE_REVEAL_SIZE,
+        FeedSortOrder::Chronological,
+    );
+    assert_eq!(page1.len(), PAGE_REVEAL_SIZE);
+    assert_eq!(rem1.len(), 25);
+    assert!(compute_has_more(true, rem1.len()), "has_more must stay true while buffered_older is non-empty");
+
+    let mut seen = existing_ids;
+    seen.extend(page1.iter().map(|i| i.event().id));
+
+    let (page2, rem2) = split_reveal_batch(
+        rem1,
+        Vec::new(),
+        &seen,
+        PAGE_REVEAL_SIZE,
+        FeedSortOrder::Chronological,
+    );
+    assert_eq!(page2.len(), PAGE_REVEAL_SIZE);
+    assert_eq!(rem2.len(), 5);
+    seen.extend(page2.iter().map(|i| i.event().id));
+
+    let (page3, rem3) = split_reveal_batch(
+        rem2,
+        Vec::new(),
+        &seen,
+        PAGE_REVEAL_SIZE,
+        FeedSortOrder::Chronological,
+    );
+    assert_eq!(page3.len(), 5);
+    assert!(rem3.is_empty());
+    assert!(!compute_has_more(true, rem3.len()), "has_more becomes false only when relays exhausted AND buffer drained");
+    assert!(compute_has_more(false, 0), "has_more stays true while relays are not exhausted");
+}
+
+#[test]
+fn home_feed_row_and_note_card_props_use_o1_event_id_and_rc_ptr_eq() {
+    use super::feed_list::HomeFeedRowProps;
+    use crate::components::note_card::NoteCardProps;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let item = post_at(9000, "hello memo");
+    let ev1 = item.event_arc();
+    // Separate Arc holding a cloned identical Event (like non-Home routes pass).
+    let ev2 = Arc::new((*ev1).clone());
+    assert!(!Arc::ptr_eq(&ev1, &ev2));
+
+    let muted_a = Some(Rc::new(HashSet::from(["a".to_string()])));
+    let muted_a_clone = muted_a.clone();
+    let muted_b = Some(Rc::new(HashSet::from(["a".to_string()])));
+
+    let row1 = HomeFeedRowProps {
+        idx: 3,
+        event: Arc::clone(&ev1),
+        repost_info: None,
+        repost_others_count: 0,
+        cached_muted_posts: muted_a.clone(),
+        cached_blocked_users: None,
+        cached_muted_words: None,
+        show_reply_context: false,
+        show_wot_cue: false,
+    };
+    let row2 = HomeFeedRowProps {
+        event: Arc::clone(&ev2),
+        cached_muted_posts: muted_a_clone.clone(),
+        ..row1.clone()
+    };
+    assert!(
+        row1 == row2,
+        "equal EventId + same Rc mute cache must compare equal"
+    );
+
+    let row_swapped_rc = HomeFeedRowProps {
+        cached_muted_posts: muted_b.clone(),
+        ..row1.clone()
+    };
+    assert!(
+        row1 != row_swapped_rc,
+        "new Rc allocation from use_mute_block_cache must invalidate memoization in O(1)"
+    );
+
+    let card1 = NoteCardProps {
+        event: Arc::clone(&ev1),
+        repost_info: None,
+        repost_others_count: 0,
+        precomputed_counts: None,
+        managed_counts: true,
+        collapsible: true,
+        show_reply_context: false,
+        show_wot_cue: false,
+        cached_muted_posts: muted_a,
+        cached_blocked_users: None,
+        cached_muted_words: None,
+        on_reply: None,
+        root_event: None,
+    };
+    let card2 = NoteCardProps {
+        event: ev2,
+        cached_muted_posts: muted_a_clone,
+        ..card1.clone()
+    };
+    assert!(card1 == card2);
+    let card_swapped = NoteCardProps {
+        cached_muted_posts: muted_b,
+        ..card1
+    };
+    assert!(card2 != card_swapped);
+}
