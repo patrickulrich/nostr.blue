@@ -198,6 +198,11 @@ pub struct UserPrefsBlob {
     /// and offline blob cache settings (encrypted via NIP-44 to self).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nsite_prefs: Option<crate::stores::nsite::NsitePrefsData>,
+
+    /// DM preferences (250-room-capped monotonic `last_read`, pinned/muted/archived
+    /// rooms, accepted message requests, and media auto-decrypt setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_prefs: Option<crate::stores::dms::DmPrefsData>,
 }
 
 fn default_version() -> u32 {
@@ -242,6 +247,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("fitness_goals_present", &self.fitness_goals.is_some())
             .field("blossom_prefs_present", &self.blossom_prefs.is_some())
             .field("nsite_prefs_present", &self.nsite_prefs.is_some())
+            .field("dm_prefs_present", &self.dm_prefs.is_some())
             .finish()
     }
 }
@@ -271,6 +277,7 @@ impl Default for UserPrefsBlob {
             fitness_goals: None,
             blossom_prefs: None,
             nsite_prefs: None,
+            dm_prefs: None,
         }
     }
 }
@@ -329,6 +336,12 @@ impl UserPrefsBlob {
         if merged.nsite_prefs.is_none() {
             merged.nsite_prefs = local.nsite_prefs.clone();
         }
+        merged.dm_prefs = match (&local.dm_prefs, &remote.dm_prefs) {
+            (Some(l), Some(r)) => Some(crate::stores::dms::DmPrefsData::merge(l, r)),
+            (Some(l), None) => Some(l.clone()),
+            (None, Some(r)) => Some(r.clone()),
+            (None, None) => None,
+        };
         merged
     }
 }
@@ -416,6 +429,7 @@ impl PrefsBlob for UserPrefsBlob {
             fitness_goals: crate::stores::fitness_store::snapshot_fitness_goals(),
             blossom_prefs: crate::stores::media::blossom_store::snapshot_blossom_prefs(),
             nsite_prefs: crate::stores::nsite::snapshot_nsite_prefs(),
+            dm_prefs: crate::stores::dms::snapshot_dm_prefs(),
         }
     }
 
@@ -646,6 +660,11 @@ impl PrefsBlob for UserPrefsBlob {
         // NIP-5A / NIP-5D pinned sites, permissions, and cache preferences.
         if let Some(ref remote_nsite_prefs) = self.nsite_prefs {
             crate::stores::nsite::apply_nsite_prefs(remote_nsite_prefs.clone());
+        }
+
+        // DM preferences & monotonic read cursors.
+        if let Some(ref remote_dm_prefs) = self.dm_prefs {
+            crate::stores::dms::apply_dm_prefs(remote_dm_prefs);
         }
 
         log::debug!(

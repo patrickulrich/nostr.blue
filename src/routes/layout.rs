@@ -307,6 +307,7 @@ pub fn Layout() -> Element {
             | Route::VideosVerts {}
             | Route::VideosLive {}
             | Route::Bookmarks {}
+            | Route::DMs {}
             | Route::Highlights { .. }
             | Route::Chats {}
             | Route::ChatDetail { .. }

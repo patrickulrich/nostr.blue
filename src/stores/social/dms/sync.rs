@@ -188,7 +188,7 @@ pub async fn handle_live_dm_event(
             }
             upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
         }
-    } else if is_inbound {
+    } else if is_inbound && !is_room_muted_peek(&partner) && !is_room_archived_peek(&partner) {
         let sender_hex = upserted_msg.sender().to_hex();
         crate::stores::ui::notifications::dispatch_category_os_alert(
             nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
@@ -215,7 +215,8 @@ pub async fn handle_live_dm_event(
     // completed (`> 0`). Flipping `LAST_DM_SYNC` from 0 on a live event would
     // make `has_synced()` true before `init_dms()` ever ran, truncating history.
     if LAST_DM_SYNC.resolve().data().peek().as_secs() > 0 {
-        *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
+        *LAST_DM_SYNC.resolve().data().write() =
+            Timestamp::from(crate::platform::timestamp::now_secs());
     }
 }
 
@@ -237,12 +238,77 @@ pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: Stri
 static INIT_DMS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Protocol tracked by per-relay backward history cursors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DmHistoryProtocol {
+    Nip17,
+    Nip04Inbox,
+    Nip04Outbox,
+}
+
+impl DmHistoryProtocol {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nip17 => "NIP-17 Gift Wrap",
+            Self::Nip04Inbox => "NIP-04 Inbox",
+            Self::Nip04Outbox => "NIP-04 Outbox",
+        }
+    }
+}
+
+/// Independent backward-pagination cursor for a single `(relay_url, protocol)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmRelayHistoryCursor {
+    pub relay_url: String,
+    pub protocol: DmHistoryProtocol,
+    pub requested_until: Option<u64>,
+    pub reached_until: Option<u64>,
+    pub done: bool,
+    pub stalled: bool,
+    pub last_error: Option<String>,
+    pub events_fetched: usize,
+}
+
+/// Aggregate summary powering the honest DM history boundary card.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DmHistorySummary {
+    pub all_done: bool,
+    pub stalled_count: usize,
+    pub healthy_count: usize,
+    pub oldest_reached_ts: Option<u64>,
+    pub relays: Vec<DmRelayHistoryCursor>,
+}
+
+/// Per-relay backward pagination cursors (cleared on logout).
+pub static DM_RELAY_HISTORY: GlobalSignal<Vec<DmRelayHistoryCursor>> = Signal::global(Vec::new);
+
+/// Snapshot the current per-relay history state for UI boundary cards & inspection.
+pub fn dm_history_summary() -> DmHistorySummary {
+    let relays = DM_RELAY_HISTORY.read().clone();
+    if relays.is_empty() {
+        return DmHistorySummary::default();
+    }
+    let stalled_count = relays.iter().filter(|r| r.stalled).count();
+    let healthy_count = relays.iter().filter(|r| !r.stalled).count();
+    let all_done = relays.iter().all(|r| r.done || r.stalled) && stalled_count == 0;
+    let oldest_reached_ts = relays.iter().filter_map(|r| r.reached_until).min();
+    DmHistorySummary {
+        all_done,
+        stalled_count,
+        healthy_count,
+        oldest_reached_ts,
+        relays,
+    }
+}
+
 /// Oldest kind-1059 gift-wrap `created_at` seen so far in this session,
 /// anchoring explicit on-demand backward pagination (`A6`).
 pub static DM_OLDEST_WRAP_TS: GlobalSignal<Option<u64>> = Signal::global(|| None);
 
-/// Whether older NIP-17 gift-wrap history may still exist on DM inbox relays.
+/// Whether older NIP-17 gift-wrap or NIP-04 history may still exist on healthy relays.
 pub static DM_HAS_MORE_HISTORY: GlobalSignal<bool> = Signal::global(|| false);
+
+const DM_REMOTE_SIGNER_DB_UNWRAP_CAP: usize = 25;
 
 /// Seen DM event IDs (NIP-17 kind-1059 wraps and NIP-04 kind-4 messages) for
 /// deduplicating backward pagination pages across NIP-59's 48-hour timestamp
@@ -302,11 +368,179 @@ pub async fn init_dms() -> Result<(), String> {
     init_dms_inner().await
 }
 
+/// Collect own NIP-65 write/outbox relay URLs for scoped NIP-04 `authors: [me]`
+/// queries (falling back to DM relays when no NIP-65 write list exists).
+fn nip04_outbox_relay_urls(dm_relays: &[String]) -> Vec<String> {
+    let mut urls: Vec<String> = crate::stores::relay::nip65::USER_RELAY_METADATA
+        .peek()
+        .as_ref()
+        .map(|meta| {
+            meta.relays
+                .iter()
+                .filter(|r| r.write)
+                .map(|r| r.url.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if urls.is_empty() {
+        urls = dm_relays.to_vec();
+    }
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+fn upsert_relay_cursor(
+    cursors: &mut Vec<DmRelayHistoryCursor>,
+    relay_url: &str,
+    protocol: DmHistoryProtocol,
+    requested_until: Option<u64>,
+    page_events: usize,
+    page_oldest_ts: Option<u64>,
+    page_limit: usize,
+    outcome: &nostr_client::fetching::RelayPageOutcome,
+) {
+    let existing = cursors
+        .iter_mut()
+        .find(|c| c.relay_url.eq_ignore_ascii_case(relay_url) && c.protocol == protocol);
+    let cursor = if let Some(c) = existing {
+        c
+    } else {
+        cursors.push(DmRelayHistoryCursor {
+            relay_url: relay_url.to_string(),
+            protocol,
+            requested_until: None,
+            reached_until: None,
+            done: false,
+            stalled: false,
+            last_error: None,
+            events_fetched: 0,
+        });
+        cursors.last_mut().unwrap()
+    };
+
+    cursor.requested_until = requested_until;
+    cursor.events_fetched = cursor.events_fetched.saturating_add(page_events);
+    match outcome {
+        nostr_client::fetching::RelayPageOutcome::Eose => {
+            cursor.stalled = false;
+            cursor.last_error = None;
+            if let Some(ts) = page_oldest_ts {
+                cursor.reached_until = Some(cursor.reached_until.map_or(ts, |prev| prev.min(ts)));
+            }
+            if page_events == 0 {
+                cursor.done = true;
+            } else if requested_until.is_some() && page_events < page_limit / 4 {
+                // Sparse backward page with clean EOSE — still allow one further step
+                // only if timestamps moved strictly earlier; otherwise mark reached.
+                if let (Some(req_ts), Some(got_ts)) = (requested_until, page_oldest_ts)
+                    && got_ts >= req_ts
+                {
+                    cursor.done = true;
+                }
+            }
+        }
+        nostr_client::fetching::RelayPageOutcome::Closed(msg) => {
+            cursor.stalled = true;
+            cursor.last_error = Some(msg.clone());
+        }
+        nostr_client::fetching::RelayPageOutcome::Timeout => {
+            cursor.stalled = true;
+            cursor.last_error = Some("Timed out waiting for EOSE".to_string());
+        }
+        nostr_client::fetching::RelayPageOutcome::Disconnected => {
+            cursor.stalled = true;
+            cursor.last_error = Some("Relay disconnected".to_string());
+        }
+    }
+}
+
+/// Frame-0 local DB hydration so cached NIP-17 / NIP-04 conversations paint
+/// instantaneously before network fetches complete. Bounds uncached gift-wrap
+/// unwraps on remote signers (NIP-07/46/55) to avoid approval popup storms.
+async fn hydrate_dms_from_local_db(
+    client: &nostr_sdk::client::Client,
+    pubkey: PublicKey,
+    our_hex: &str,
+    session_gen: u64,
+) {
+    let db_nip17 = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey).limit(200);
+    let db_nip04_in = Filter::new()
+        .kind(Kind::EncryptedDirectMessage)
+        .pubkey(pubkey)
+        .limit(100);
+    let db_nip04_out = Filter::new()
+        .kind(Kind::EncryptedDirectMessage)
+        .author(pubkey)
+        .limit(100);
+    let (r17, r04_in, r04_out) = tokio::join!(
+        nostr_client::query_db_with_client(client, db_nip17),
+        nostr_client::query_db_with_client(client, db_nip04_in),
+        nostr_client::query_db_with_client(client, db_nip04_out),
+    );
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+
+    let is_local_signer = crate::stores::signer::is_active_signer_local();
+    let mut wraps: Vec<Event> = r17.unwrap_or_default();
+    wraps.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    if !is_local_signer && wraps.len() > DM_REMOTE_SIGNER_DB_UNWRAP_CAP {
+        let owner = active_cache_owner();
+        let cache = get_gift_wrap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut uncached_budget = DM_REMOTE_SIGNER_DB_UNWRAP_CAP;
+        wraps.retain(|ev| {
+            if cache.peek(&(owner.clone(), ev.id)).is_some() {
+                true
+            } else if uncached_budget > 0 {
+                uncached_budget -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    let mut local_events = wraps;
+    if let Ok(evs) = r04_in {
+        local_events.extend(evs);
+    }
+    if let Ok(evs) = r04_out {
+        local_events.extend(evs);
+    }
+    if !local_events.is_empty() {
+        let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in &local_events {
+            seen.insert(ev.id);
+        }
+        drop(seen);
+        let _ = ingest_dm_events_batch(local_events, our_hex, session_gen).await;
+    }
+}
+
 async fn init_dms_inner() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Loading DMs for {}", pubkey_str);
+    let our_hex = pubkey.to_hex();
+
+    if read_state_is_empty() {
+        load_read_state(&pubkey_str);
+    }
+
+    // Frame-0 local DB hydration BEFORE waiting on slow network relays.
+    if let Some(early_client) = nostr_client::get_client()
+        && *LAST_DM_SYNC.resolve().data().peek() == Timestamp::from(0)
+    {
+        hydrate_dms_from_local_db(&early_client, pubkey, &our_hex, session_gen).await;
+        if !auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+    }
+
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
         "init_dms",
@@ -318,10 +552,9 @@ async fn init_dms_inner() -> Result<(), String> {
     // Resolve `NOSTR_CLIENT` AFTER `wait_for_user_relays` so login client
     // rebuilds are already swapped in before querying DM relays.
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if DM_LAST_READ.peek().is_empty() {
+    if read_state_is_empty() {
         load_read_state(&pubkey_str);
     }
-    let our_hex = pubkey.to_hex();
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
     if !auth_store::session_current(session_gen) {
         return Ok(());
@@ -336,18 +569,21 @@ async fn init_dms_inner() -> Result<(), String> {
     );
     // Capture the sync start watermark BEFORE issuing relay fetches so messages
     // arriving during slow NIP-59 unwrapping are never skipped by the next sync.
-    let sync_started_at = Timestamp::now();
+    let sync_started_at = Timestamp::from(crate::platform::timestamp::now_secs());
     let last_sync = *LAST_DM_SYNC.resolve().data().peek();
-    let dm_relay_set: std::collections::HashSet<nostr::types::url::RelayUrl> = dm_relays
+    let dm_relay_urls: Vec<nostr::types::url::RelayUrl> = dm_relays
         .iter()
         .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
         .collect();
+    let dm_relay_set: std::collections::HashSet<nostr::types::url::RelayUrl> =
+        dm_relay_urls.iter().cloned().collect();
     let live_cursor = if last_sync.as_secs() > 0 {
         crate::stores::subscription_coordinator::holder_since_for_relays("dms:live", &dm_relay_set)
     } else {
         None
     };
     let since = compute_dm_sync_since(last_sync, live_cursor);
+
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)
@@ -363,90 +599,139 @@ async fn init_dms_inner() -> Result<(), String> {
         .pubkey(pubkey)
         .since(since)
         .limit(300);
-    let (received_nip04_result, sent_nip04_result, nip17_all_result) = tokio::join!(
-        relay::connection::fetch_events_from_relays(
+
+    // Scoped NIP-04 targeting: `#p: [me]` on DM inbox relays, `authors: [me]` on
+    // own write/outbox relays (avoiding redundant queries on every relay).
+    let outbox_urls: Vec<nostr::types::url::RelayUrl> = nip04_outbox_relay_urls(&dm_relays)
+        .iter()
+        .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+        .collect();
+
+    let nip17_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = dm_relay_urls
+        .iter()
+        .map(|u| (u.clone(), vec![nip17_all.clone()]))
+        .collect();
+    let nip04_in_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = dm_relay_urls
+        .iter()
+        .map(|u| (u.clone(), vec![received_nip04.clone()]))
+        .collect();
+    let nip04_out_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = outbox_urls
+        .iter()
+        .map(|u| (u.clone(), vec![sent_nip04.clone()]))
+        .collect();
+
+    let (nip04_in_report, nip04_out_report, nip17_report) = tokio::join!(
+        nostr_client::fetching::fetch_events_per_relay_report(
             &client,
-            received_nip04,
-            dm_relays.clone(),
-            Duration::from_secs(10)
+            nip04_in_targets,
+            Duration::from_secs(10),
         ),
-        relay::connection::fetch_events_from_relays(
+        nostr_client::fetching::fetch_events_per_relay_report(
             &client,
-            sent_nip04,
-            dm_relays.clone(),
-            Duration::from_secs(10)
+            nip04_out_targets,
+            Duration::from_secs(10),
         ),
-        relay::connection::fetch_events_from_relays(
+        nostr_client::fetching::fetch_events_per_relay_report(
             &client,
-            nip17_all,
-            dm_relays.clone(),
-            Duration::from_secs(10)
-        )
+            nip17_targets,
+            Duration::from_secs(10),
+        ),
     );
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
+
+    let mut cursors = DM_RELAY_HISTORY.peek().clone();
+    for r in &nip17_report.relays {
+        upsert_relay_cursor(
+            &mut cursors,
+            r.relay_url.as_str(),
+            DmHistoryProtocol::Nip17,
+            None,
+            r.events.len(),
+            r.oldest_ts,
+            300,
+            &r.outcome,
+        );
+    }
+    for r in &nip04_in_report.relays {
+        upsert_relay_cursor(
+            &mut cursors,
+            r.relay_url.as_str(),
+            DmHistoryProtocol::Nip04Inbox,
+            None,
+            r.events.len(),
+            r.oldest_ts,
+            200,
+            &r.outcome,
+        );
+    }
+    for r in &nip04_out_report.relays {
+        upsert_relay_cursor(
+            &mut cursors,
+            r.relay_url.as_str(),
+            DmHistoryProtocol::Nip04Outbox,
+            None,
+            r.events.len(),
+            r.oldest_ts,
+            200,
+            &r.outcome,
+        );
+    }
+    *DM_RELAY_HISTORY.write() = cursors.clone();
+
     let mut all_messages = Vec::new();
     let mut nip04_min_ts: Option<u64> = None;
-    if let Ok(events) = received_nip04_result {
-        log::info!("Fetched {} received NIP-04 DMs", events.len());
-        {
-            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in &events {
-                seen.insert(ev.id);
-                let ts = ev.created_at.as_secs();
-                nip04_min_ts = Some(nip04_min_ts.map_or(ts, |m| m.min(ts)));
-            }
+    let nip04_events = {
+        let mut combined = nip04_in_report.all_events_deduped();
+        combined.extend(nip04_out_report.all_events_deduped());
+        combined
+    };
+    if !nip04_events.is_empty() {
+        log::info!("Fetched {} NIP-04 DMs", nip04_events.len());
+        let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in &nip04_events {
+            seen.insert(ev.id);
+            let ts = ev.created_at.as_secs();
+            nip04_min_ts = Some(nip04_min_ts.map_or(ts, |m| m.min(ts)));
         }
-        all_messages.extend(events);
-    } else if let Err(e) = received_nip04_result {
-        log::error!("Failed to fetch received NIP-04 DMs: {}", e);
-    }
-    if let Ok(events) = sent_nip04_result {
-        log::info!("Fetched {} sent NIP-04 DMs", events.len());
-        {
-            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in &events {
-                seen.insert(ev.id);
-                let ts = ev.created_at.as_secs();
-                nip04_min_ts = Some(nip04_min_ts.map_or(ts, |m| m.min(ts)));
-            }
-        }
-        all_messages.extend(events);
-    } else if let Err(e) = sent_nip04_result {
-        log::error!("Failed to fetch sent NIP-04 DMs: {}", e);
+        all_messages.extend(nip04_events);
     }
     if let Some(ts) = nip04_min_ts {
         let mut oldest = OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner());
         *oldest = Some(oldest.map_or(ts, |existing| existing.min(ts)));
     }
-    let nip17_ok = match nip17_all_result {
-        Ok(events) => {
-            log::info!(
-                "Fetched {} NIP-17 DMs (gift wraps - both received and sent)",
-                events.len()
-            );
-            let min_wrap_ts = events.iter().map(|e| e.created_at.as_secs()).min();
-            {
-                let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-                for ev in &events {
-                    seen.insert(ev.id);
-                }
+
+    let nip17_events = nip17_report.all_events_deduped();
+    let nip17_ok = nip17_report.any_eose() || !nip17_events.is_empty();
+    if nip17_ok {
+        log::info!(
+            "Fetched {} NIP-17 DMs (gift wraps - both received and sent)",
+            nip17_events.len()
+        );
+        let min_wrap_ts = nip17_events.iter().map(|e| e.created_at.as_secs()).min();
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in &nip17_events {
+                seen.insert(ev.id);
             }
-            if let Some(ts) = min_wrap_ts {
-                let merged_oldest = DM_OLDEST_WRAP_TS
-                    .peek()
-                    .map_or(ts, |existing| existing.min(ts));
-                *DM_OLDEST_WRAP_TS.write() = Some(merged_oldest);
-            }
-            if last_sync.as_secs() == 0 {
-                *DM_HAS_MORE_HISTORY.write() = !events.is_empty() || nip04_min_ts.is_some();
-            }
-            all_messages.extend(events);
-            true
         }
-        Err(e) => {
-            log::error!("Failed to fetch NIP-17 DMs: {}", e);
-            false
+        if let Some(ts) = min_wrap_ts {
+            let merged_oldest = DM_OLDEST_WRAP_TS
+                .peek()
+                .map_or(ts, |existing| existing.min(ts));
+            *DM_OLDEST_WRAP_TS.write() = Some(merged_oldest);
         }
-    };
+        let any_can_page = cursors.iter().any(|c| !c.done && !c.stalled && c.reached_until.is_some());
+        if last_sync.as_secs() == 0 {
+            *DM_HAS_MORE_HISTORY.write() =
+                any_can_page || !nip17_events.is_empty() || nip04_min_ts.is_some();
+        }
+        all_messages.extend(nip17_events);
+    } else {
+        log::error!("Failed to fetch NIP-17 DMs from any inbox relay");
+    }
+
     log::info!("Loaded {} total DM events", all_messages.len());
     if !auth_store::session_current(session_gen) {
         return Ok(());
@@ -455,9 +740,8 @@ async fn init_dms_inner() -> Result<(), String> {
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
-    // Only advance `LAST_DM_SYNC` when the NIP-17 inbox fetch actually
-    // succeeded — advancing on a failed fetch would permanently skip history
-    // behind `dm_fetch_since(sync_started_at)` on subsequent syncs.
+    // Only advance `LAST_DM_SYNC` when at least one NIP-17 inbox relay responded
+    // cleanly — advancing on total failure would skip history on subsequent syncs.
     if nip17_ok {
         *LAST_DM_SYNC.resolve().data().write() = sync_started_at;
     } else if last_sync.as_secs() == 0 {
@@ -466,25 +750,15 @@ async fn init_dms_inner() -> Result<(), String> {
     Ok(())
 }
 
-/// Explicitly fetch an older page of NIP-17 kind-1059 gift wraps (and legacy
-/// NIP-04 kind-4 messages when present) using `.until(...)` (user-initiated on
-/// demand so remote signers are never flooded during cold boot). Deduplicates
-/// across NIP-59's 48-hour randomized timestamp window by `EventId`, returning
-/// the number of newly discovered messages added to conversations.
+/// Explicitly fetch an older page of NIP-17 kind-1059 gift wraps and legacy
+/// NIP-04 messages using per-relay backward cursors (`until` per relay so one
+/// slow or auth-walled relay never stalls paging on healthy relays).
 pub async fn load_older_dms() -> Result<usize, String> {
     let _guard = INIT_DMS_LOCK.lock().await;
     let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let our_hex = pubkey.to_hex();
-
-    let oldest_wrap_ts = (*DM_OLDEST_WRAP_TS.peek()).filter(|&ts| ts > 0);
-    let oldest_nip04_ts = (*OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()))
-        .filter(|&ts| ts > 0);
-    if oldest_wrap_ts.is_none() && oldest_nip04_ts.is_none() {
-        *DM_HAS_MORE_HISTORY.write() = false;
-        return Ok(0);
-    }
 
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
@@ -495,118 +769,205 @@ pub async fn load_older_dms() -> Result<usize, String> {
         return Err("No DM relays could be connected".to_string());
     }
 
-    let mut unseen_events: Vec<Event> = Vec::new();
-    let mut more_nip17 = false;
-    let mut more_nip04 = false;
+    let mut cursors = DM_RELAY_HISTORY.peek().clone();
+    let global_oldest_wrap = (*DM_OLDEST_WRAP_TS.peek()).filter(|&ts| ts > 0);
+    let global_oldest_nip04 = (*OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()))
+        .filter(|&ts| ts > 0);
 
-    if let Some(oldest_ts) = oldest_wrap_ts {
-        let filter = Filter::new()
-            .kind(Kind::GiftWrap)
-            .pubkey(pubkey)
-            .until(Timestamp::from(oldest_ts))
-            .limit(DM_OLDER_PAGE_LIMIT);
+    let mut nip17_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+    let mut nip17_req_until: HashMap<String, u64> = HashMap::new();
+    let mut nip04_in_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+    let mut nip04_in_req_until: HashMap<String, u64> = HashMap::new();
+    let mut nip04_out_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+    let mut nip04_out_req_until: HashMap<String, u64> = HashMap::new();
 
-        let events = relay::connection::fetch_events_from_relays(
+    for c in &cursors {
+        if c.done {
+            continue;
+        }
+        let Ok(url) = nostr::types::url::RelayUrl::parse(&c.relay_url) else {
+            continue;
+        };
+        match c.protocol {
+            DmHistoryProtocol::Nip17 => {
+                if let Some(until_ts) = c.reached_until.or(global_oldest_wrap).filter(|&t| t > 0) {
+                    nip17_req_until.insert(c.relay_url.clone(), until_ts);
+                    nip17_targets.push((
+                        url,
+                        vec![
+                            Filter::new()
+                                .kind(Kind::GiftWrap)
+                                .pubkey(pubkey)
+                                .until(Timestamp::from(until_ts))
+                                .limit(DM_OLDER_PAGE_LIMIT),
+                        ],
+                    ));
+                }
+            }
+            DmHistoryProtocol::Nip04Inbox => {
+                if let Some(until_ts) = c.reached_until.or(global_oldest_nip04).filter(|&t| t > 0) {
+                    nip04_in_req_until.insert(c.relay_url.clone(), until_ts);
+                    nip04_in_targets.push((
+                        url,
+                        vec![
+                            Filter::new()
+                                .kind(Kind::EncryptedDirectMessage)
+                                .pubkey(pubkey)
+                                .until(Timestamp::from(until_ts))
+                                .limit(100),
+                        ],
+                    ));
+                }
+            }
+            DmHistoryProtocol::Nip04Outbox => {
+                if let Some(until_ts) = c.reached_until.or(global_oldest_nip04).filter(|&t| t > 0) {
+                    nip04_out_req_until.insert(c.relay_url.clone(), until_ts);
+                    nip04_out_targets.push((
+                        url,
+                        vec![
+                            Filter::new()
+                                .kind(Kind::EncryptedDirectMessage)
+                                .author(pubkey)
+                                .until(Timestamp::from(until_ts))
+                                .limit(100),
+                        ],
+                    ));
+                }
+            }
+        }
+    }
+
+    // Fallback when cursors were not populated yet (e.g. cold DB hydration before sync).
+    if nip17_targets.is_empty()
+        && let Some(oldest_ts) = global_oldest_wrap
+    {
+        for raw in &dm_relays {
+            if let Ok(url) = nostr::types::url::RelayUrl::parse(raw) {
+                nip17_req_until.insert(url.as_str().to_string(), oldest_ts);
+                nip17_targets.push((
+                    url,
+                    vec![
+                        Filter::new()
+                            .kind(Kind::GiftWrap)
+                            .pubkey(pubkey)
+                            .until(Timestamp::from(oldest_ts))
+                            .limit(DM_OLDER_PAGE_LIMIT),
+                    ],
+                ));
+            }
+        }
+    }
+
+    if nip17_targets.is_empty() && nip04_in_targets.is_empty() && nip04_out_targets.is_empty() {
+        *DM_HAS_MORE_HISTORY.write() = false;
+        return Ok(0);
+    }
+
+    let (nip17_report, nip04_in_report, nip04_out_report) = tokio::join!(
+        nostr_client::fetching::fetch_events_per_relay_report(
             &client,
-            filter,
-            dm_relays.clone(),
+            nip17_targets,
             Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| format!("Failed to fetch older DMs: {e}"))?;
+        ),
+        nostr_client::fetching::fetch_events_per_relay_report(
+            &client,
+            nip04_in_targets,
+            Duration::from_secs(10),
+        ),
+        nostr_client::fetching::fetch_events_per_relay_report(
+            &client,
+            nip04_out_targets,
+            Duration::from_secs(10),
+        ),
+    );
+    if !auth_store::session_current(session_gen) {
+        return Ok(0);
+    }
 
-        if !auth_store::session_current(session_gen) {
-            return Ok(0);
-        }
+    let mut unseen_events: Vec<Event> = Vec::new();
+    let mut next_global_wrap = global_oldest_wrap;
+    let mut next_global_nip04 = global_oldest_nip04;
 
-        let raw_count = events.len();
-        let mut page_min_ts: Option<u64> = None;
-        let mut new_nip17 = 0usize;
-        {
-            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in events {
-                let ts = ev.created_at.as_secs();
-                page_min_ts = Some(page_min_ts.map_or(ts, |m| m.min(ts)));
+    {
+        let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        for r in &nip17_report.relays {
+            let req_ts = nip17_req_until.get(r.relay_url.as_str()).copied();
+            let mut new_for_relay = 0usize;
+            for ev in &r.events {
                 if seen.insert(ev.id) {
-                    new_nip17 += 1;
-                    unseen_events.push(ev);
+                    new_for_relay += 1;
+                    unseen_events.push(ev.clone());
                 }
             }
-        }
-        if new_nip17 > 0 || raw_count >= DM_OLDER_PAGE_LIMIT {
-            let next_oldest = match page_min_ts {
-                Some(ts) if ts < oldest_ts => ts,
-                _ => oldest_ts.saturating_sub(1),
+            let effective_oldest = match (req_ts, r.oldest_ts) {
+                (Some(req), Some(got)) if got < req => Some(got),
+                (Some(req), Some(_)) if new_for_relay > 0 || r.events.len() >= DM_OLDER_PAGE_LIMIT => {
+                    Some(req.saturating_sub(1))
+                }
+                (_, got) => got,
             };
-            *DM_OLDEST_WRAP_TS.write() = Some(next_oldest);
-            more_nip17 = next_oldest > 0;
-        } else {
-            *DM_OLDEST_WRAP_TS.write() = Some(0);
+            if let Some(ts) = effective_oldest {
+                next_global_wrap = Some(next_global_wrap.map_or(ts, |cur| cur.min(ts)));
+            }
+            let effective_count = if new_for_relay == 0 && r.events.len() < DM_OLDER_PAGE_LIMIT {
+                0
+            } else {
+                r.events.len()
+            };
+            upsert_relay_cursor(
+                &mut cursors,
+                r.relay_url.as_str(),
+                DmHistoryProtocol::Nip17,
+                req_ts,
+                effective_count,
+                effective_oldest,
+                DM_OLDER_PAGE_LIMIT,
+                &r.outcome,
+            );
+        }
+
+        for (report, proto, req_map) in [
+            (&nip04_in_report, DmHistoryProtocol::Nip04Inbox, &nip04_in_req_until),
+            (&nip04_out_report, DmHistoryProtocol::Nip04Outbox, &nip04_out_req_until),
+        ] {
+            for r in &report.relays {
+                let req_ts = req_map.get(r.relay_url.as_str()).copied();
+                let mut new_for_relay = 0usize;
+                for ev in &r.events {
+                    if seen.insert(ev.id) {
+                        new_for_relay += 1;
+                        unseen_events.push(ev.clone());
+                    }
+                }
+                let effective_oldest = match (req_ts, r.oldest_ts) {
+                    (Some(req), Some(got)) if got < req => Some(got),
+                    (Some(req), Some(_)) if new_for_relay > 0 => Some(req.saturating_sub(1)),
+                    (_, got) => got,
+                };
+                if let Some(ts) = effective_oldest {
+                    next_global_nip04 = Some(next_global_nip04.map_or(ts, |cur| cur.min(ts)));
+                }
+                upsert_relay_cursor(
+                    &mut cursors,
+                    r.relay_url.as_str(),
+                    proto,
+                    req_ts,
+                    new_for_relay,
+                    effective_oldest,
+                    100,
+                    &r.outcome,
+                );
+            }
         }
     }
 
-    if let Some(nip04_ts) = oldest_nip04_ts {
-        let recv_filter = Filter::new()
-            .kind(Kind::EncryptedDirectMessage)
-            .pubkey(pubkey)
-            .until(Timestamp::from(nip04_ts))
-            .limit(100);
-        let sent_filter = Filter::new()
-            .kind(Kind::EncryptedDirectMessage)
-            .author(pubkey)
-            .until(Timestamp::from(nip04_ts))
-            .limit(100);
-        let (recv_res, sent_res) = tokio::join!(
-            relay::connection::fetch_events_from_relays(
-                &client,
-                recv_filter,
-                dm_relays.clone(),
-                Duration::from_secs(10),
-            ),
-            relay::connection::fetch_events_from_relays(
-                &client,
-                sent_filter,
-                dm_relays,
-                Duration::from_secs(10),
-            )
-        );
-        if !auth_store::session_current(session_gen) {
-            return Ok(0);
-        }
-        let mut nip04_events = Vec::new();
-        if let Ok(evs) = recv_res {
-            nip04_events.extend(evs);
-        }
-        if let Ok(evs) = sent_res {
-            nip04_events.extend(evs);
-        }
-        let mut page_min_ts: Option<u64> = None;
-        let mut new_nip04 = 0usize;
-        {
-            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in nip04_events {
-                let ts = ev.created_at.as_secs();
-                page_min_ts = Some(page_min_ts.map_or(ts, |m| m.min(ts)));
-                if seen.insert(ev.id) {
-                    new_nip04 += 1;
-                    unseen_events.push(ev);
-                }
-            }
-        }
-        let mut guard = OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner());
-        if new_nip04 > 0 {
-            let next_oldest = match page_min_ts {
-                Some(ts) if ts < nip04_ts => ts,
-                _ => nip04_ts.saturating_sub(1),
-            };
-            *guard = Some(next_oldest);
-            more_nip04 = next_oldest > 0;
-        } else {
-            *guard = Some(0);
-        }
-    }
-
-    *DM_HAS_MORE_HISTORY.write() = more_nip17 || more_nip04;
+    *DM_RELAY_HISTORY.write() = cursors.clone();
+    *DM_OLDEST_WRAP_TS.write() = next_global_wrap;
+    *OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()) = next_global_nip04;
+    let has_more = cursors
+        .iter()
+        .any(|c| !c.done && !c.stalled && c.reached_until.is_some_and(|t| t > 0));
+    *DM_HAS_MORE_HISTORY.write() = has_more;
 
     if unseen_events.is_empty() {
         return Ok(0);
@@ -772,7 +1133,7 @@ async fn ingest_dm_events_batch(
     if !auth_store::session_current(session_gen) {
         return 0;
     }
-    let last_read_map = DM_LAST_READ.peek().clone();
+    let last_read_map = DM_LAST_READ.resolve().snapshot_entries();
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
     let mut newly_added = 0usize;
     let total_conversations = {

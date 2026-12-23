@@ -356,9 +356,12 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     // Pinned once per layout mount so incoming events never mutate the filter
     // and tear down the live subscription.
     let dm_live_two_days_ago = use_hook(|| {
-        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)
+        let now = crate::platform::timestamp::now_secs();
+        nostr::types::time::Timestamp::from(now.saturating_sub(2 * 24 * 60 * 60))
     });
-    let dm_live_mount_now = use_hook(nostr::types::time::Timestamp::now);
+    let dm_live_mount_now = use_hook(|| {
+        nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs())
+    });
     let dm_our_pk = if crate::stores::auth_store::AUTH_STATE.read().is_authenticated {
         crate::stores::nostr_client::get_cached_pubkey().ok()
     } else {

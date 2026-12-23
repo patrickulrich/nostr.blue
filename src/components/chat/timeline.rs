@@ -106,6 +106,9 @@ pub fn ChatTimeline(
     /// Empty-state helper subtitle.
     #[props(default = "Be the first to start the conversation.".to_string())]
     empty_subtitle: String,
+    /// Optional top status / history boundary banner rendered above messages.
+    #[props(default)]
+    top_banner: Option<Element>,
     /// Chronological message nodes (oldest at top, newest at bottom).
     children: Element,
 ) -> Element {
@@ -205,6 +208,9 @@ pub fn ChatTimeline(
                         p { class: "text-xs text-muted-foreground mt-1 max-w-xs", "{empty_subtitle}" }
                     }
                 } else {
+                    if let Some(banner) = top_banner {
+                        {banner}
+                    }
                     if has_more {
                         div { class: "flex justify-center pb-3 pt-1",
                             if let Some(handler) = on_load_older {

@@ -192,6 +192,182 @@ fn clamp_filters_for_relay(relay_url: &RelayUrl, filters: Vec<Filter>) -> Vec<Fi
         .collect()
 }
 
+/// Per-relay terminal outcome observed by [`fetch_events_per_relay_report`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayPageOutcome {
+    /// Relay completed the page normally with `EOSE`.
+    Eose,
+    /// Relay closed/refused the REQ with `CLOSED <message>`.
+    Closed(String),
+    /// Relay did not send `EOSE` or `CLOSED` before the page deadline.
+    Timeout,
+    /// Relay was disconnected or could not accept the `REQ`.
+    Disconnected,
+}
+
+/// Events and cursor metadata returned by a single relay during
+/// [`fetch_events_per_relay_report`].
+#[derive(Clone, Debug)]
+pub struct PerRelayPageResult {
+    pub relay_url: RelayUrl,
+    pub events: Vec<nostr::event::Event>,
+    pub oldest_ts: Option<u64>,
+    pub outcome: RelayPageOutcome,
+}
+
+/// Aggregate per-relay fetch report preserving exact per-relay outcomes and
+/// oldest timestamps so backward pagination cursors never stall or falsely hit
+/// EOF when relays overlap or one relay is unreachable.
+#[derive(Clone, Debug, Default)]
+pub struct PerRelayFetchReport {
+    pub relays: Vec<PerRelayPageResult>,
+}
+
+impl PerRelayFetchReport {
+    /// Collect all events across all relays deduplicated by `EventId`.
+    pub fn all_events_deduped(&self) -> Vec<nostr::event::Event> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for relay in &self.relays {
+            for ev in &relay.events {
+                if seen.insert(ev.id) {
+                    out.push(ev.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// True if at least one relay completed cleanly with `EOSE`.
+    pub fn any_eose(&self) -> bool {
+        self.relays
+            .iter()
+            .any(|r| matches!(r.outcome, RelayPageOutcome::Eose))
+    }
+}
+
+/// Fetch events from explicit per-relay `(RelayUrl, Vec<Filter>)` targets while
+/// preserving exact per-relay event counts, oldest timestamps, and outcomes.
+///
+/// Uses **one distinct `SubscriptionId` per relay** fanned out concurrently via
+/// `futures::future::join_all` (`ReqTarget::manual` with a single target per
+/// subscription). This prevents `notification_dispatcher::RecentEvents` (keyed
+/// by `(SubscriptionId, EventId)`) from dropping overlapping events on slower
+/// relays while still deduplicating same-relay `Event` + `Message(Event)`
+/// deliveries, and inherits `clamp_filters_for_relay`, NIP-42
+/// `should_defer_closed_for_auth`, `record_learned_hint_from_message`, and
+/// `UnsubscribeOnDrop`.
+pub async fn fetch_events_per_relay_report(
+    client: &Client,
+    targets: Vec<(RelayUrl, Vec<Filter>)>,
+    timeout: Duration,
+) -> PerRelayFetchReport {
+    use crate::stores::notification_dispatcher::{SubFrame, SubFrameStream};
+
+    if targets.is_empty() {
+        return PerRelayFetchReport::default();
+    }
+
+    let futs = targets.into_iter().map(|(relay_url, filters)| async move {
+        if filters.is_empty() {
+            return PerRelayPageResult {
+                relay_url,
+                events: Vec::new(),
+                oldest_ts: None,
+                outcome: RelayPageOutcome::Eose,
+            };
+        }
+        let clamped = clamp_filters_for_relay(&relay_url, filters);
+        let sub_id = SubscriptionId::generate();
+        let mut frames = SubFrameStream::open(client, sub_id.clone());
+        let sub_output = match client
+            .subscribe(vec![(relay_url.clone(), clamped)])
+            .with_id(sub_id.clone())
+            .await
+        {
+            Ok(out) => out,
+            Err(_) => {
+                return PerRelayPageResult {
+                    relay_url,
+                    events: Vec::new(),
+                    oldest_ts: None,
+                    outcome: RelayPageOutcome::Disconnected,
+                };
+            }
+        };
+        let mut guard = UnsubscribeOnDrop::new(client, sub_id.clone());
+        if sub_output.success.is_empty() {
+            let _ = client.unsubscribe(&sub_id).await;
+            guard.disarm();
+            return PerRelayPageResult {
+                relay_url,
+                events: Vec::new(),
+                oldest_ts: None,
+                outcome: RelayPageOutcome::Disconnected,
+            };
+        }
+
+        let mut events: Vec<nostr::event::Event> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<EventId> = std::collections::HashSet::new();
+        let mut oldest_ts: Option<u64> = None;
+        let mut deferred_auth: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let deadline = crate::platform::timer::sleep(timeout);
+        tokio::pin!(deadline);
+
+        let outcome = loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    break RelayPageOutcome::Timeout;
+                }
+                recv = frames.next_frame() => {
+                    match recv {
+                        Some(SubFrame::Event(event)) => {
+                            if seen_ids.insert(event.id) {
+                                let ts = event.created_at.as_secs();
+                                oldest_ts = Some(oldest_ts.map_or(ts, |m| m.min(ts)));
+                                events.push((*event).clone());
+                            }
+                        }
+                        Some(SubFrame::Eose(_)) => {
+                            break RelayPageOutcome::Eose;
+                        }
+                        Some(SubFrame::Closed { relay_url: closed_url, message }) => {
+                            crate::stores::relay::refusal::record_learned_hint_from_message(
+                                &closed_url,
+                                &message,
+                            );
+                            if !should_defer_closed_for_auth(
+                                &closed_url,
+                                &message,
+                                &mut deferred_auth,
+                            ) {
+                                break RelayPageOutcome::Closed(message);
+                            }
+                        }
+                        Some(SubFrame::Shutdown) | None => {
+                            break RelayPageOutcome::Disconnected;
+                        }
+                    }
+                }
+            }
+        };
+
+        let _ = client.unsubscribe(&sub_id).await;
+        guard.disarm();
+
+        PerRelayPageResult {
+            relay_url,
+            events,
+            oldest_ts,
+            outcome,
+        }
+    });
+
+    let relays = futures::future::join_all(futs).await;
+    PerRelayFetchReport { relays }
+}
+
 /// Quorum-EOSE collection across explicit per-relay `(RelayUrl, Vec<Filter>)`
 /// targets (used by outbox-planned following feeds so a single dead outbox
 /// relay out of 25 never stalls the fetch for the full timeout).

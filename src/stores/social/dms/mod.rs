@@ -370,31 +370,27 @@ pub(super) fn upsert_message_with_meta(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let is_mine = !our_hex.is_empty() && msg.sender().to_hex().eq_ignore_ascii_case(&our_hex);
+    let is_note_to_self = !our_hex.is_empty() && conversation_key.eq_ignore_ascii_case(&our_hex);
     let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(conversation_key.as_str());
     let msg_ts = msg.created_at().as_secs();
     let now = crate::platform::timestamp::now_secs();
 
-    let mut updated_read_snapshot = None;
-    if is_mine || is_active {
+    // Auto-advance room read cursor when a self-authored copy arrives from
+    // another device (exempting note-to-self so self-notes stay surfaced until opened)
+    // or when the conversation is actively open.
+    let read_store = DM_LAST_READ.resolve();
+    if (is_mine && !is_note_to_self) || is_active {
         // Clamp sender-asserted rumor timestamps so a future-dated rumor cannot
         // poison `DM_LAST_READ` far into the future and hide subsequent real DMs.
         let clamped_ts = msg_ts.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS));
-        let mut map = DM_LAST_READ.write();
-        let entry = map.entry(conversation_key.clone()).or_insert(0);
-        if clamped_ts > *entry {
-            *entry = clamped_ts;
-            updated_read_snapshot = Some(map.clone());
+        let prev = read_store.peek_entry(&conversation_key).unwrap_or(0);
+        if clamped_ts > prev {
+            read_store.insert_entry(conversation_key.clone(), clamped_ts);
+            persist_read_state(&read_store.snapshot_entries());
         }
     }
-    if let Some(snapshot) = updated_read_snapshot {
-        persist_read_state(&snapshot);
-    }
 
-    let last_read = DM_LAST_READ
-        .peek()
-        .get(&conversation_key)
-        .copied()
-        .unwrap_or(0);
+    let last_read = read_store.peek_entry(&conversation_key).unwrap_or(0);
 
     // Short-circuit duplicate upserts via `.peek()` so re-delivered wraps never
     // take `CONVERSATIONS.write()` and trigger unnecessary full-store re-renders.
@@ -524,8 +520,12 @@ pub fn get_conversation(pubkey: &str) -> Option<Conversation> {
     convo.messages.retain(|m| !m.is_expired());
     Some(convo)
 }
-/// Get all conversations sorted by last message time (filtering out expired NIP-40 messages)
+/// Get all conversations sorted with pinned rooms anchored first and then by
+/// last message time (filtering out expired NIP-40 messages). Synthesizes stable
+/// placeholder rows for pinned non-MLS rooms whose newest wrap predates the
+/// currently loaded history window.
 pub fn get_conversations_sorted() -> Vec<Conversation> {
+    let pinned_rooms = DM_PREFS.read().pinned_rooms.clone();
     let mut convos: Vec<Conversation> = CONVERSATIONS
         .resolve()
         .data()
@@ -537,18 +537,43 @@ pub fn get_conversations_sorted() -> Vec<Conversation> {
             c
         })
         .collect();
+    for pinned_key in &pinned_rooms {
+        if pinned_key.starts_with("mls:") {
+            continue;
+        }
+        if !convos
+            .iter()
+            .any(|c| c.pubkey.eq_ignore_ascii_case(pinned_key))
+        {
+            convos.push(Conversation::new_for_key(
+                pinned_key.clone(),
+                Vec::new(),
+                None,
+            ));
+        }
+    }
+    let pin_rank = |key: &str| -> usize {
+        pinned_rooms
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(key))
+            .unwrap_or(usize::MAX)
+    };
     convos.sort_by(|a, b| {
-        let last_a = a
-            .messages
-            .last()
-            .map(|m| m.created_at())
-            .unwrap_or_default();
-        let last_b = b
-            .messages
-            .last()
-            .map(|m| m.created_at())
-            .unwrap_or_default();
-        last_b.cmp(&last_a)
+        let rank_a = pin_rank(&a.pubkey);
+        let rank_b = pin_rank(&b.pubkey);
+        rank_a.cmp(&rank_b).then_with(|| {
+            let last_a = a
+                .messages
+                .last()
+                .map(|m| m.created_at())
+                .unwrap_or_default();
+            let last_b = b
+                .messages
+                .last()
+                .map(|m| m.created_at())
+                .unwrap_or_default();
+            last_b.cmp(&last_a)
+        })
     });
     convos
 }

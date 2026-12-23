@@ -1,16 +1,27 @@
 //! Marmot / MLS (RFC 9420) encrypted group chat UI components.
 
 use crate::components::calendar::CalendarEventEmbedCard;
+use crate::components::chat::{format_chat_day_label, ChatDateDivider, ChatTimeline};
 use crate::components::chat_message_text::{
     aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
 };
+use crate::components::icons::{
+    ArrowLeftIcon, CalendarDaysIcon, EditIcon, EmojiIcon, EyeOffIcon, FileIcon, KeyIcon, LockIcon,
+    MessageCircleIcon, PlusIcon, RefreshIcon, RotateCwIcon, SendIcon, ShieldIcon, SpinnerIcon,
+    TrashIcon, UsersIcon, VolumeIcon, VolumeXIcon, XIcon,
+};
 use crate::components::modal::ModalSize;
-use crate::components::{CardErrorBoundary, Modal};
+use crate::components::{CardErrorBoundary, EmojiPicker, Modal, UserAvatar, WotAuthorCue};
 use crate::hooks::{compute_chat_tail_window, use_file_picker, FilePicked, FileSpec};
 use crate::stores::calendar_store::{self, CalendarEvent, CalendarRsvp};
+use crate::stores::media::lightbox_store::{open_lightbox, LightboxImage};
 use crate::stores::social::marmot_store;
-use crate::stores::{auth_store, profiles};
+use crate::stores::{auth_store, dms, profiles};
+use crate::utils::custom_emoji::EmojiSelection;
+use crate::utils::format::format_npub_short;
+use crate::utils::media::mime_type_from_filename;
 use crate::utils::{calendar_time, time, truncate_pubkey};
+use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use nostrblue_marmot::marmot::{
     DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary, KIND_INNER_CHAT_RUMOR,
@@ -183,6 +194,7 @@ fn build_mls_timeline_for_group(
 #[component]
 pub fn MarmotGroupsSidebar(
     selected_group_id: Signal<Option<String>>,
+    #[props(default)] search_filter: String,
 ) -> Element {
     let mut show_create = use_signal(|| false);
     let mut new_name = use_signal(String::new);
@@ -202,16 +214,41 @@ pub fn MarmotGroupsSidebar(
     let welcomes = marmot_store::MARMOT_PENDING_WELCOMES.read().clone();
     let kp_ref = marmot_store::MARMOT_KEY_PACKAGE_REF.read().clone();
 
+    // Batch-prefetch welcome sender profiles so invite cards display names/avatars + WoT cues.
+    let welcome_senders: Vec<String> = welcomes
+        .iter()
+        .map(|w| w.sender_pubkey_hex.clone())
+        .collect();
+    use_effect(use_reactive(&welcome_senders, move |pks| {
+        if !pks.is_empty() {
+            spawn(async move {
+                profiles::prefetch_profiles(pks).await;
+            });
+        }
+    }));
+
+    let q_lower = search_filter.trim().to_ascii_lowercase();
+    let visible_groups: Vec<_> = groups
+        .into_iter()
+        .filter(|g| !dms::is_room_archived(&dms::mls_read_key(&g.mls_group_id_hex)))
+        .filter(|g| {
+            q_lower.is_empty()
+                || g.name.to_ascii_lowercase().contains(&q_lower)
+                || g.description.to_ascii_lowercase().contains(&q_lower)
+        })
+        .collect();
+
     rsx! {
-        div { class: "p-3 space-y-3 border-b border-border bg-muted/20",
+        div { class: "p-3 space-y-2.5 border-b border-border/60 bg-muted/20",
             div { class: "flex items-center justify-between gap-2",
-                span { class: "text-xs font-semibold text-foreground",
+                span { class: "inline-flex items-center gap-1.5 text-xs font-semibold text-foreground",
+                    ShieldIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
                     "MLS Encrypted Groups"
                 }
                 div { class: "flex items-center gap-1.5",
                     button {
                         r#type: "button",
-                        class: "px-2 py-1 text-[11px] rounded-md border border-border hover:bg-accent transition disabled:opacity-50",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-full border border-border bg-card hover:bg-accent transition disabled:opacity-50 cursor-pointer",
                         disabled: *busy.read(),
                         onclick: move |_| {
                             spawn(async move {
@@ -224,45 +261,48 @@ pub fn MarmotGroupsSidebar(
                                 busy.set(false);
                             });
                         },
+                        RefreshIcon {
+                            class: if *busy.read() {
+                                "w-3 h-3 animate-spin".to_string()
+                            } else {
+                                "w-3 h-3".to_string()
+                            },
+                        }
                         "Sync"
                     }
                     button {
                         r#type: "button",
-                        class: "px-2 py-1 text-[11px] rounded-md bg-primary text-primary-foreground font-medium hover:opacity-90 transition",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-full bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| {
-                            let next = !*show_create.read();
+                            let next = !*show_create.peek();
                             show_create.set(next);
                         },
-                        "+ Group"
+                        PlusIcon { class: "w-3 h-3".to_string() }
+                        "Group"
                     }
                 }
             }
 
-            div { class: "flex items-center justify-between gap-2 text-[11px] bg-background border border-border rounded-md px-2.5 py-1.5",
+            div { class: "flex items-center justify-between gap-2 text-[11px] bg-background border border-border/80 rounded-xl px-2.5 py-1.5",
                 div { class: "flex items-center gap-1.5 min-w-0",
-                    span {
+                    KeyIcon {
                         class: if kp_ref.is_some() {
-                            "w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                            "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string()
                         } else {
-                            "w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                        },
-                        title: if kp_ref.is_some() {
-                            "Active kind-30443 KeyPackage published"
-                        } else {
-                            "No KeyPackage published yet"
+                            "w-3.5 h-3.5 text-amber-500 shrink-0".to_string()
                         },
                     }
                     span { class: "text-muted-foreground truncate",
                         if let Some(ref kp) = kp_ref {
                             "KeyPackage active ({&kp[..kp.len().min(8)]}…)"
                         } else {
-                            "Publish KeyPackage to receive MLS invites"
+                            "Publish KeyPackage for invites"
                         }
                     }
                 }
                 button {
                     r#type: "button",
-                    class: "shrink-0 text-primary font-medium hover:underline disabled:opacity-50",
+                    class: "shrink-0 text-primary font-semibold hover:underline disabled:opacity-50 cursor-pointer",
                     disabled: *busy.read(),
                     onclick: move |_| {
                         spawn(async move {
@@ -280,31 +320,31 @@ pub fn MarmotGroupsSidebar(
             }
 
             if *show_create.read() {
-                div { class: "space-y-2 p-2.5 rounded-md border border-border bg-background",
+                div { class: "space-y-2 p-2.5 rounded-xl border border-border bg-background",
                     input {
                         r#type: "text",
                         placeholder: "Group name",
-                        class: "w-full px-2.5 py-1.5 text-xs rounded border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                        class: "w-full px-2.5 py-1.5 text-xs rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                         value: "{new_name}",
                         oninput: move |e| new_name.set(e.value()),
                     }
                     input {
                         r#type: "text",
                         placeholder: "Description (optional)",
-                        class: "w-full px-2.5 py-1.5 text-xs rounded border border-border bg-background focus:outline-hidden focus:ring-1 focus:ring-primary",
+                        class: "w-full px-2.5 py-1.5 text-xs rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                         value: "{new_desc}",
                         oninput: move |e| new_desc.set(e.value()),
                     }
-                    div { class: "flex justify-end gap-2",
+                    div { class: "flex justify-end gap-1.5",
                         button {
                             r#type: "button",
-                            class: "px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground",
+                            class: "px-2.5 py-1 text-xs rounded-full text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer",
                             onclick: move |_| show_create.set(false),
                             "Cancel"
                         }
                         button {
                             r#type: "button",
-                            class: "px-2.5 py-1 text-xs rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                            class: "px-3 py-1 text-xs rounded-full bg-primary text-primary-foreground font-semibold disabled:opacity-50 cursor-pointer",
                             disabled: *busy.read() || new_name.read().trim().is_empty(),
                             onclick: move |_| {
                                 let name = new_name.read().clone();
@@ -337,28 +377,45 @@ pub fn MarmotGroupsSidebar(
         }
 
         if !welcomes.is_empty() {
-            div { class: "p-3 border-b border-border bg-primary/5 space-y-2",
+            div { class: "p-3 border-b border-border/60 bg-primary/5 space-y-2",
                 p { class: "text-[11px] font-semibold text-primary",
                     "Pending MLS Invites ({welcomes.len()})"
                 }
                 for w in welcomes {
                     {
                         let wid = w.wrap_event_id.clone();
-                        let sender_short = truncate_pubkey(&w.sender_pubkey_hex);
+                        let sender_pk = w.sender_pubkey_hex.clone();
+                        let sender_prof = profiles::get_cached_profile_tracked(&sender_pk);
+                        let sender_name = sender_prof
+                            .as_ref()
+                            .map(|p| p.get_display_name())
+                            .unwrap_or_else(|| format_npub_short(&sender_pk));
+                        let sender_pic = sender_prof.as_ref().and_then(|p| p.picture.clone());
                         rsx! {
                             div {
                                 key: "{wid}",
-                                class: "flex items-center justify-between gap-2 text-xs bg-background border border-border rounded-md px-2.5 py-2",
-                                div { class: "min-w-0",
-                                    p { class: "font-medium truncate", "Invite from {sender_short}" }
-                                    p { class: "text-[11px] text-muted-foreground",
-                                        "{time::format_relative_time(nostr::types::Timestamp::from(w.created_at))}"
+                                class: "p-2.5 rounded-xl bg-background border border-border/80 space-y-2 text-xs",
+                                div { class: "flex items-center gap-2 min-w-0",
+                                    UserAvatar {
+                                        picture: sender_pic,
+                                        name: sender_name.clone(),
+                                        class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                        author_pubkey: Some(sender_pk.clone()),
+                                    }
+                                    div { class: "min-w-0 flex-1",
+                                        div { class: "flex items-center gap-1",
+                                            p { class: "font-semibold text-foreground truncate", "{sender_name}" }
+                                            WotAuthorCue { author_pubkey: sender_pk }
+                                        }
+                                        p { class: "text-[11px] text-muted-foreground",
+                                            "Invited {time::format_relative_time(nostr::types::Timestamp::from(w.created_at))}"
+                                        }
                                     }
                                 }
-                                div { class: "flex items-center gap-1.5 shrink-0",
+                                div { class: "flex items-center justify-end gap-1.5",
                                     button {
                                         r#type: "button",
-                                        class: "px-2 py-1 text-[11px] rounded border border-border text-muted-foreground hover:text-foreground transition",
+                                        class: "px-2.5 py-1 text-[11px] rounded-full border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                         disabled: *busy.read(),
                                         onclick: {
                                             let id = wid.clone();
@@ -368,7 +425,7 @@ pub fn MarmotGroupsSidebar(
                                     }
                                     button {
                                         r#type: "button",
-                                        class: "px-2.5 py-1 text-[11px] rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                                        class: "px-3 py-1 text-[11px] rounded-full bg-primary text-primary-foreground font-semibold disabled:opacity-50 cursor-pointer",
                                         disabled: *busy.read(),
                                         onclick: move |_| {
                                             let id = wid.clone();
@@ -394,49 +451,64 @@ pub fn MarmotGroupsSidebar(
             }
         }
 
-        if groups.is_empty() {
-            div { class: "text-center py-10 px-4 text-muted-foreground",
-                p { class: "text-sm font-medium text-foreground mb-1", "No MLS groups yet" }
-                p { class: "text-xs",
+        if visible_groups.is_empty() {
+            div { class: "text-center py-12 px-4 space-y-2",
+                div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
+                    UsersIcon { class: "w-5 h-5".to_string() }
+                }
+                p { class: "text-sm font-semibold text-foreground", "No MLS groups yet" }
+                p { class: "text-xs text-muted-foreground",
                     "Publish your KeyPackage so peers can invite you, or create a forward-secret MLS group."
                 }
             }
         } else {
-            div { class: "divide-y divide-border",
-                for group in groups {
+            div { class: "divide-y divide-border/60",
+                for group in visible_groups {
                     {
                         let gid = group.mls_group_id_hex.clone();
+                        let rk = dms::mls_read_key(&gid);
                         let is_selected = selected_group_id.read().as_ref() == Some(&gid);
-                        let unread = crate::stores::dms::mls_group_unread_count(&gid);
+                        let unread = dms::mls_group_unread_count(&gid);
+                        let is_muted = dms::is_room_muted(&rk);
                         let disbanded = group.lifecycle == GroupLifecycle::Disbanded;
                         let row_class = if is_selected {
-                            "p-3.5 cursor-pointer bg-accent transition"
+                            "px-3.5 py-3 cursor-pointer bg-accent/90 transition"
                         } else {
-                            "p-3.5 cursor-pointer hover:bg-accent/50 transition"
+                            "px-3.5 py-3 cursor-pointer hover:bg-accent/45 transition"
                         };
                         rsx! {
                             div {
                                 key: "{gid}",
                                 class: "{row_class}",
                                 onclick: move |_| {
-                                    crate::stores::dms::mark_mls_group_read(&gid);
+                                    dms::mark_mls_group_read(&gid);
                                     selected_group_id.set(Some(gid.clone()));
                                 },
                                 div { class: "flex items-center justify-between gap-2",
-                                    p { class: "font-semibold text-sm truncate", "{group.name}" }
+                                    div { class: "flex items-center gap-1.5 min-w-0",
+                                        p { class: "font-semibold text-sm text-foreground truncate", "{group.name}" }
+                                        if is_muted {
+                                            VolumeXIcon { class: "w-3 h-3 text-muted-foreground shrink-0".to_string() }
+                                        }
+                                    }
                                     div { class: "flex items-center gap-1.5 shrink-0",
                                         if unread > 0 {
-                                            span { class: "min-w-[20px] h-5 px-1.5 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                                            span {
+                                                class: if is_muted {
+                                                    "min-w-[20px] h-5 px-1.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold flex items-center justify-center"
+                                                } else {
+                                                    "min-w-[20px] h-5 px-1.5 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center"
+                                                },
                                                 "{unread}"
                                             }
                                         }
                                         if disbanded {
-                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-600 dark:text-red-400 font-medium",
+                                            span { class: "text-[10px] px-1.5 py-0.5 rounded-full bg-destructive/15 text-destructive font-semibold",
                                                 "Disbanded"
                                             }
                                         } else {
-                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground",
-                                                "Epoch {group.epoch}"
+                                            span { class: "text-[10px] px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground font-medium",
+                                                "Ep {group.epoch}"
                                             }
                                         }
                                     }
@@ -503,22 +575,6 @@ pub fn MarmotGroupChatView(
             (timeline, content_lookup)
         },
     ));
-    let msg_count = timeline_memo.read().0.len();
-    let cid_for_scroll = container_id.read().clone();
-    use_effect(use_reactive(&msg_count, move |count| {
-        if count == 0 {
-            return;
-        }
-        let cid = cid_for_scroll.clone();
-        spawn(async move {
-            crate::platform::timer::sleep_ms(40).await;
-            let script = format!(
-                "(() => {{ const el = document.getElementById({}); if (el) {{ el.scrollTop = el.scrollHeight; }} return true; }})()",
-                serde_json::to_string(&cid).unwrap_or_else(|_| "\"\"".to_string())
-            );
-            let _ = document::eval(&script).await;
-        });
-    }));
 
     let our_pk = auth_store::AUTH_STATE
         .read()
@@ -538,6 +594,11 @@ pub fn MarmotGroupChatView(
     let gid_for_invite = mls_group_id_hex.clone();
     let gid_for_rotate = mls_group_id_hex.clone();
     let gid_for_composer = mls_group_id_hex.clone();
+    let mls_room_key = dms::mls_read_key(&mls_group_id_hex);
+    let mls_key_mute = mls_room_key.clone();
+    let mls_key_archive = mls_room_key.clone();
+    let is_muted = dms::is_room_muted(&mls_room_key);
+    let is_archived = dms::is_room_archived(&mls_room_key);
     let is_disbanded = group.lifecycle == GroupLifecycle::Disbanded;
     let is_admin = group
         .admin_pubkeys
@@ -550,26 +611,26 @@ pub fn MarmotGroupChatView(
         compute_chat_tail_window(timeline.len(), *visible_msg_limit.read());
 
     rsx! {
-        div { class: "flex-1 flex flex-col overflow-hidden relative",
-            div { class: "px-4 py-3 border-b border-border bg-background flex items-center justify-between gap-3",
+        div { class: "flex-1 flex flex-col overflow-hidden relative min-h-0",
+            div { class: "px-3 sm:px-4 py-2.5 border-b border-border/70 bg-background/90 backdrop-blur-md flex items-center justify-between gap-2.5",
                 div { class: "flex items-center gap-2 min-w-0",
                     if let Some(back) = on_back {
                         button {
                             r#type: "button",
                             aria_label: "Back to conversations",
-                            class: "sm:hidden p-1.5 -ml-1 rounded-lg hover:bg-accent text-foreground transition shrink-0",
+                            class: "sm:hidden p-1.5 -ml-1 rounded-full hover:bg-accent text-foreground transition shrink-0 cursor-pointer",
                             onclick: move |_| back.call(()),
-                            "←"
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         }
                     }
                     div { class: "min-w-0",
                         div { class: "flex items-center gap-2",
-                            h2 { class: "font-semibold text-base truncate", "{group.name}" }
-                            span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium shrink-0",
-                                "MLS · Epoch {group.epoch}"
+                            h2 { class: "font-semibold text-sm sm:text-base text-foreground truncate", "{group.name}" }
+                            span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-semibold shrink-0",
+                                "MLS · Ep {group.epoch}"
                             }
                         }
-                        p { class: "text-xs text-muted-foreground truncate",
+                        p { class: "text-[11px] text-muted-foreground truncate",
                             "{group.members.len()} member(s)"
                             if !group.description.is_empty() {
                                 " · {group.description}"
@@ -577,22 +638,43 @@ pub fn MarmotGroupChatView(
                         }
                     }
                 }
-                div { class: "flex items-center gap-1.5 shrink-0",
+                div { class: "flex items-center gap-1 shrink-0",
+                    button {
+                        r#type: "button",
+                        title: if is_muted { "Unmute group" } else { "Mute group" },
+                        aria_label: if is_muted { "Unmute group" } else { "Mute group" },
+                        class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| dms::toggle_mute_room(&mls_key_mute),
+                        if is_muted {
+                            VolumeXIcon { class: "w-4 h-4".to_string() }
+                        } else {
+                            VolumeIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        title: if is_archived { "Unarchive group" } else { "Archive group" },
+                        aria_label: if is_archived { "Unarchive group" } else { "Archive group" },
+                        class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| dms::toggle_archive_room(&mls_key_archive),
+                        EyeOffIcon { class: "w-4 h-4".to_string() }
+                    }
                     if !is_disbanded && is_admin {
                         button {
                             r#type: "button",
-                            class: "px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition",
+                            class: "inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-full border border-border bg-card hover:bg-accent transition cursor-pointer",
                             onclick: move |_| {
-                                let next = !*show_invite.read();
+                                let next = !*show_invite.peek();
                                 show_invite.set(next);
                             },
-                            "+ Invite"
+                            PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "Invite" }
                         }
                     }
                     if !is_disbanded {
                         button {
                             r#type: "button",
-                            class: "hidden sm:inline-flex px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition disabled:opacity-50",
+                            class: "hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-full border border-border bg-card hover:bg-accent transition disabled:opacity-50 cursor-pointer",
                             disabled: *rotating.read(),
                             title: "Advance MLS epoch for post-compromise security",
                             onclick: move |_| {
@@ -607,20 +689,27 @@ pub fn MarmotGroupChatView(
                                     rotating.set(false);
                                 });
                             },
-                            "Rotate Keys"
+                            RotateCwIcon {
+                                class: if *rotating.read() {
+                                    "w-3.5 h-3.5 animate-spin".to_string()
+                                } else {
+                                    "w-3.5 h-3.5".to_string()
+                                },
+                            }
+                            "Rotate"
                         }
                     }
                     button {
                         r#type: "button",
-                        class: "px-2.5 py-1.5 text-xs rounded-md border border-border hover:bg-accent transition font-medium",
+                        class: "px-2.5 py-1.5 text-xs rounded-full border border-border bg-card hover:bg-accent transition font-medium cursor-pointer",
                         onclick: move |_| show_group_info.set(true),
-                        "Group Info"
+                        "Info"
                     }
                 }
             }
 
             if is_disbanded {
-                div { class: "px-4 py-2 bg-red-500/10 border-b border-red-500/25 text-red-600 dark:text-red-400 text-xs font-medium",
+                div { class: "px-4 py-2 bg-destructive/10 border-b border-destructive/25 text-destructive text-xs font-medium",
                     "This MLS group has been permanently disbanded by an admin. Messaging and invitations are disabled."
                 }
             }
@@ -638,306 +727,270 @@ pub fn MarmotGroupChatView(
                     span { "{msg}" }
                     button {
                         r#type: "button",
-                        class: "text-muted-foreground hover:text-foreground px-1",
+                        aria_label: "Dismiss notice",
+                        class: "p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
                         onclick: move |_| feedback.set(None),
-                        "×"
+                        XIcon { class: "w-3.5 h-3.5".to_string() }
                     }
                 }
             }
 
-            div {
-                id: "{container_id.read()}",
-                class: "flex-1 overflow-y-auto p-4 space-y-3",
-                if timeline.is_empty() {
-                    div { class: "text-center py-12 text-muted-foreground text-sm",
-                        "No messages yet. Messages here are forward-secret MLS encrypted inside ephemeral kind-445 events."
-                    }
-                } else {
-                    if hidden_earlier > 0 {
-                        div { class: "py-2 flex justify-center",
-                            button {
-                                r#type: "button",
-                                class: "px-3 py-1.5 text-xs font-medium rounded-full border border-border bg-card hover:bg-accent transition text-muted-foreground hover:text-foreground",
-                                onclick: move |_| visible_msg_limit.with_mut(|n| *n = n.saturating_add(80)),
-                                "Show {hidden_earlier} earlier messages"
-                            }
-                        }
-                    }
-                    for item in timeline[visible_range].iter() {
-                        {
-                            let msg = &item.original;
-                            let msg_id = msg.event_id.clone();
-                            let is_mine = msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
-                            let sender_label = profiles::get_cached_profile_tracked(&msg.sender_pubkey_hex)
-                                .and_then(|p| p.display_name.or(p.name))
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| truncate_pubkey(&msg.sender_pubkey_hex));
-                            let align = if is_mine { "items-end" } else { "items-start" };
-                            let bubble = if is_mine {
-                                "bg-primary text-primary-foreground"
-                            } else {
-                                "bg-muted text-foreground"
-                            };
-                            let attachments = if item.is_deleted {
-                                Vec::new()
-                            } else {
-                                parse_imeta_tags(&msg.tags)
-                            };
-                            let reply_preview = item.reply_to_id.as_ref().map(|rid| {
-                                if let Some(orig) = content_lookup.get(rid) {
-                                    let snip: String = orig.chars().take(60).collect();
-                                    if orig.chars().count() > 60 {
-                                        format!("{snip}…")
+            ChatTimeline {
+                container_id: container_id.read().clone(),
+                room_key: mls_group_id_hex.clone(),
+                message_count: timeline.len(),
+                loading: false,
+                has_more: hidden_earlier > 0,
+                loading_more: false,
+                on_load_older: Some(EventHandler::new(move |_| {
+                    visible_msg_limit.with_mut(|n| *n = n.saturating_add(80));
+                })),
+                empty_title: "No messages yet".to_string(),
+                empty_subtitle: "Messages here are forward-secret MLS encrypted inside ephemeral kind-445 events.".to_string(),
+                {
+                    let slice = &timeline[visible_range.clone()];
+                    let mut prev_day: Option<u64> = None;
+                    let mut prev_sender: Option<String> = None;
+                    let mut prev_ts: u64 = 0;
+
+                    rsx! {
+                        for item in slice.iter() {
+                            {
+                                let msg = &item.original;
+                                let msg_id = msg.event_id.clone();
+                                let msg_dom_id = format!("mls-msg-{msg_id}");
+                                let day_bucket = msg.created_at / 86_400;
+                                let show_date_divider = prev_day != Some(day_bucket);
+                                let grouped_with_prev = !show_date_divider
+                                    && prev_sender.as_deref() == Some(msg.sender_pubkey_hex.as_str())
+                                    && msg.created_at.saturating_sub(prev_ts) <= 300;
+                                prev_day = Some(day_bucket);
+                                prev_sender = Some(msg.sender_pubkey_hex.clone());
+                                prev_ts = msg.created_at;
+
+                                let is_mine = msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
+                                let sender_label = profiles::get_cached_profile_tracked(&msg.sender_pubkey_hex)
+                                    .and_then(|p| p.display_name.or(p.name))
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| format_npub_short(&msg.sender_pubkey_hex));
+                                let align = if is_mine { "items-end" } else { "items-start" };
+                                let bubble = if is_mine {
+                                    "bg-blue-500 text-white"
+                                } else {
+                                    "bg-muted/85 text-foreground border border-border/50"
+                                };
+                                let attachments = if item.is_deleted {
+                                    Vec::new()
+                                } else {
+                                    parse_imeta_tags(&msg.tags)
+                                };
+                                let reply_target_for_jump = item.reply_to_id.clone();
+                                let reply_preview = item.reply_to_id.as_ref().map(|rid| {
+                                    if let Some(orig) = content_lookup.get(rid) {
+                                        let snip: String = orig.chars().take(60).collect();
+                                        if orig.chars().count() > 60 {
+                                            format!("{snip}…")
+                                        } else {
+                                            snip
+                                        }
                                     } else {
-                                        snip
+                                        format!("#{}", crate::utils::format::safe_slice(rid, 8))
+                                    }
+                                });
+                                let agg_reactions =
+                                    aggregate_reaction_counts(&item.reactions, &our_pk);
+                                let is_editing_this = editing_msg
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &msg_id);
+                                let react_picker_open =
+                                    open_react_picker_for.read().as_deref() == Some(msg_id.as_str());
+                                let gid_for_att = mls_group_id_hex.clone();
+                                let gid_for_react = mls_group_id_hex.clone();
+                                let gid_for_edit = mls_group_id_hex.clone();
+                                let gid_for_delete = mls_group_id_hex.clone();
+                                let gid_for_cal_cancel = mls_group_id_hex.clone();
+                                let reply_source = item.effective_content.clone();
+                                let edit_source = item.effective_content.clone();
+                                let spacing = if grouped_with_prev { "mt-0.5" } else { "mt-2.5" };
+
+                                if let Some((ref cal_ev, ref cal_rsvps)) = item.calendar_event {
+                                    let cal_coord = cal_ev.coordinate.clone();
+                                    let cal_ev_id = cal_ev.event_id.clone();
+                                    let cal_gid = gid_for_cal_cancel.clone();
+                                    rsx! {
+                                        div { key: "{msg_id}",
+                                            if show_date_divider {
+                                                ChatDateDivider { label: format_chat_day_label(msg.created_at) }
+                                            }
+                                            div {
+                                                id: "{msg_dom_id}",
+                                                class: "nb-virtual-item flex flex-col gap-1 {align} {spacing}",
+                                                div { class: "w-full max-w-md",
+                                                    CardErrorBoundary {
+                                                        CalendarEventEmbedCard {
+                                                            event: cal_ev.clone(),
+                                                            compact: false,
+                                                            show_rsvp_row: !is_disbanded,
+                                                            show_save: false,
+                                                            mls_rsvps: Some(cal_rsvps.clone()),
+                                                            on_mls_cancel: Some(EventHandler::new(move |_| {
+                                                                let gid = cal_gid.clone();
+                                                                let coord = cal_coord.clone();
+                                                                let ev_id = cal_ev_id.clone();
+                                                                spawn(async move {
+                                                                    if let Err(err) = calendar_store::cancel_marmot_calendar_event(
+                                                                        &gid, &ev_id, &coord,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        feedback.set(Some(format!("Cancel event failed: {err}")));
+                                                                    }
+                                                                });
+                                                            })),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 } else {
-                                    format!("#{}", crate::utils::format::safe_slice(rid, 8))
-                                }
-                            });
-                            let agg_reactions =
-                                aggregate_reaction_counts(&item.reactions, &our_pk);
-                            let is_editing_this = editing_msg
-                                .read()
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &msg_id);
-                            let react_picker_open =
-                                open_react_picker_for.read().as_deref() == Some(msg_id.as_str());
-                            let gid_for_att = mls_group_id_hex.clone();
-                            let gid_for_react = mls_group_id_hex.clone();
-                            let gid_for_edit = mls_group_id_hex.clone();
-                            let gid_for_delete = mls_group_id_hex.clone();
-                            let gid_for_cal_cancel = mls_group_id_hex.clone();
-                            let reply_source = item.effective_content.clone();
-                            let edit_source = item.effective_content.clone();
-                            if let Some((ref cal_ev, ref cal_rsvps)) = item.calendar_event {
-                                let cal_coord = cal_ev.coordinate.clone();
-                                let cal_ev_id = cal_ev.event_id.clone();
-                                let cal_gid = gid_for_cal_cancel.clone();
-                                rsx! {
-                                    div {
-                                        key: "{msg_id}",
-                                        class: "nb-virtual-item flex flex-col gap-1 {align}",
-                                        div { class: "w-full max-w-md",
+                                    rsx! {
+                                        div { key: "{msg_id}",
+                                            if show_date_divider {
+                                                ChatDateDivider { label: format_chat_day_label(msg.created_at) }
+                                            }
+                                            div {
+                                                id: "{msg_dom_id}",
+                                                class: "nb-virtual-item group flex flex-col gap-1 {align} {spacing}",
                                             CardErrorBoundary {
-                                                CalendarEventEmbedCard {
-                                                    event: cal_ev.clone(),
-                                                    compact: false,
-                                                    show_rsvp_row: !is_disbanded,
-                                                    show_save: false,
-                                                    mls_rsvps: Some(cal_rsvps.clone()),
-                                                    on_mls_cancel: Some(EventHandler::new(move |_| {
-                                                        let gid = cal_gid.clone();
-                                                        let coord = cal_coord.clone();
-                                                        let ev_id = cal_ev_id.clone();
-                                                        spawn(async move {
-                                                            if let Err(err) = calendar_store::cancel_marmot_calendar_event(
-                                                                &gid, &ev_id, &coord,
-                                                            )
-                                                            .await
-                                                            {
-                                                                feedback.set(Some(format!("Cancel event failed: {err}")));
-                                                            }
-                                                        });
-                                                    })),
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                            rsx! {
-                                div {
-                                    key: "{msg_id}",
-                                    class: "nb-virtual-item flex flex-col gap-1 {align}",
-                                    CardErrorBoundary {
-                                    div { class: "max-w-[78%] rounded-2xl px-3.5 py-2 {bubble}",
-                                        if !is_mine {
-                                            p { class: "text-[11px] font-semibold opacity-80 mb-0.5",
-                                                "{sender_label}"
-                                            }
-                                        }
-                                        if let Some(ref rp) = reply_preview {
-                                            p { class: "text-[11px] opacity-80 mb-1 border-l-2 border-current/40 pl-2 truncate",
-                                                "↩ {rp}"
-                                            }
-                                        }
-                                        if item.is_deleted {
-                                            p { class: "text-xs italic opacity-75", "Message deleted" }
-                                        } else if is_editing_this {
-                                            div { class: "flex flex-col gap-1.5 min-w-[200px]",
-                                                input {
-                                                    r#type: "text",
-                                                    class: "px-2 py-1 text-xs rounded bg-background text-foreground border border-border",
-                                                    value: "{editing_msg.read().as_ref().map(|(_, v)| v.as_str()).unwrap_or(\"\")}",
-                                                    oninput: {
-                                                        let id = msg_id.clone();
-                                                        move |e| {
-                                                            editing_msg.set(Some((id.clone(), e.value())));
+                                                div { class: "max-w-[78%] rounded-2xl px-3.5 py-2 {bubble}",
+                                                    if !is_mine && !grouped_with_prev {
+                                                        p { class: "text-[11px] font-semibold opacity-80 mb-0.5",
+                                                            "{sender_label}"
                                                         }
-                                                    },
-                                                }
-                                                div { class: "flex justify-end gap-1.5",
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "px-2 py-0.5 text-[11px] rounded bg-black/20 hover:bg-black/30",
-                                                        onclick: move |_| editing_msg.set(None),
-                                                        "Cancel"
                                                     }
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "px-2 py-0.5 text-[11px] rounded bg-background text-foreground font-medium",
-                                                        onclick: {
-                                                            let gid = gid_for_edit.clone();
-                                                            let id = msg_id.clone();
-                                                            move |_| {
-                                                                let new_text = editing_msg
-                                                                    .peek()
-                                                                    .as_ref()
-                                                                    .map(|(_, v)| v.trim().to_string())
-                                                                    .unwrap_or_default();
-                                                                if new_text.is_empty() {
-                                                                    return;
-                                                                }
-                                                                let gid = gid.clone();
-                                                                let id = id.clone();
-                                                                editing_msg.set(None);
-                                                                spawn(async move {
-                                                                    if let Err(e) = marmot_store::send_app_event(
-                                                                        &gid,
-                                                                        KIND_INNER_EDIT,
-                                                                        &new_text,
-                                                                        vec![vec!["e".to_string(), id]],
-                                                                    )
-                                                                    .await
-                                                                    {
-                                                                        feedback.set(Some(e));
-                                                                    }
-                                                                });
-                                                            }
-                                                        },
-                                                        "Save"
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            for (att_idx, att) in attachments.into_iter().enumerate() {
-                                                MarmotMediaAttachmentView {
-                                                    key: "{msg_id}-att-{att_idx}",
-                                                    mls_group_id_hex: gid_for_att.clone(),
-                                                    attachment: att,
-                                                }
-                                            }
-                                            if !item.effective_content.is_empty() {
-                                                ChatMessageText {
-                                                    content: item.effective_content.clone(),
-                                                    on_primary_bg: is_mine,
-                                                }
-                                            }
-                                        }
-                                        p { class: "text-[10px] opacity-70 mt-1 text-end",
-                                            "{time::format_relative_time(nostr::types::Timestamp::from(msg.created_at))}"
-                                            if item.is_edited {
-                                                " · edited"
-                                            }
-                                            " · ep {msg.epoch}"
-                                        }
-                                    }
-
-                                    if !item.is_deleted {
-                                        div { class: "flex flex-wrap items-center gap-1 px-1",
-                                            for (emoji, count, mine) in agg_reactions {
-                                                {
-                                                    let emoji_click = emoji.clone();
-                                                    let gid = gid_for_react.clone();
-                                                    let id = msg_id.clone();
-                                                    let pill_class = if mine {
-                                                        "text-[11px] px-1.5 py-0.5 rounded-full bg-primary/15 border border-primary/40 text-primary"
-                                                    } else {
-                                                        "text-[11px] px-1.5 py-0.5 rounded-full bg-muted border border-border hover:bg-accent"
-                                                    };
-                                                    rsx! {
+                                                    if let Some(ref rp) = reply_preview {
                                                         button {
-                                                            key: "{msg_id}-rx-{emoji}",
                                                             r#type: "button",
-                                                            class: "{pill_class}",
-                                                            disabled: is_disbanded,
-                                                            onclick: move |_| {
-                                                                let gid = gid.clone();
-                                                                let id = id.clone();
-                                                                let emoji = emoji_click.clone();
-                                                                spawn(async move {
-                                                                    if let Err(e) = marmot_store::send_app_event(
-                                                                        &gid,
-                                                                        KIND_INNER_REACTION,
-                                                                        &emoji,
-                                                                        vec![vec!["e".to_string(), id]],
-                                                                    )
-                                                                    .await
-                                                                    {
-                                                                        feedback.set(Some(e));
+                                                            class: "w-full text-left text-[11px] opacity-85 hover:opacity-100 mb-1 border-l-2 border-current/40 pl-2 truncate cursor-pointer block",
+                                                            onclick: {
+                                                                let jump_id = reply_target_for_jump.clone();
+                                                                move |_| {
+                                                                    if let Some(ref target) = jump_id {
+                                                                        let el_id = format!("mls-msg-{target}");
+                                                                        spawn(async move {
+                                                                            let script = crate::platform::dom::scroll_into_view_script(&el_id);
+                                                                            let _ = document::eval(&script).await;
+                                                                        });
                                                                     }
-                                                                });
+                                                                }
                                                             },
-                                                            if count > 1 {
-                                                                "{emoji} {count}"
-                                                            } else {
-                                                                "{emoji}"
-                                                            }
+                                                            "{rp}"
                                                         }
                                                     }
-                                                }
-                                            }
-                                            if !is_disbanded {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "text-[11px] px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
-                                                    title: "Reply",
-                                                    onclick: {
-                                                        let id = msg_id.clone();
-                                                        let src = reply_source.clone();
-                                                        move |_| {
-                                                            let snip: String = src.chars().take(80).collect();
-                                                            reply_to.set(Some((id.clone(), snip)));
-                                                        }
-                                                    },
-                                                    "↩"
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    class: "text-[11px] px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
-                                                    title: "Add reaction",
-                                                    onclick: {
-                                                        let id = msg_id.clone();
-                                                        move |_| {
-                                                            let currently_open = open_react_picker_for.read().as_deref()
-                                                                == Some(id.as_str());
-                                                            open_react_picker_for.set(if currently_open {
-                                                                None
-                                                            } else {
-                                                                Some(id.clone())
-                                                            });
-                                                        }
-                                                    },
-                                                    "☺+"
-                                                }
-                                                if react_picker_open {
-                                                    div { class: "flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-background border border-border shadow-xs",
-                                                        for q in QUICK_REACTIONS.iter() {
-                                                            {
-                                                                let gid = gid_for_react.clone();
-                                                                let id = msg_id.clone();
-                                                                let emoji = (*q).to_string();
-                                                                rsx! {
-                                                                    button {
-                                                                        key: "{msg_id}-qr-{q}",
-                                                                        r#type: "button",
-                                                                        class: "text-xs px-1 hover:scale-110 transition",
-                                                                        onclick: move |_| {
-                                                                            open_react_picker_for.set(None);
+                                                    if item.is_deleted {
+                                                        p { class: "text-xs italic opacity-75", "Message deleted" }
+                                                    } else if is_editing_this {
+                                                        div { class: "flex flex-col gap-1.5 min-w-[200px]",
+                                                            input {
+                                                                r#type: "text",
+                                                                class: "px-2 py-1 text-xs rounded-lg bg-background text-foreground border border-border",
+                                                                value: "{editing_msg.read().as_ref().map(|(_, v)| v.as_str()).unwrap_or(\"\")}",
+                                                                oninput: {
+                                                                    let id = msg_id.clone();
+                                                                    move |e| {
+                                                                        editing_msg.set(Some((id.clone(), e.value())));
+                                                                    }
+                                                                },
+                                                            }
+                                                            div { class: "flex justify-end gap-1.5",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "px-2 py-0.5 text-[11px] rounded-full bg-black/20 hover:bg-black/30 cursor-pointer",
+                                                                    onclick: move |_| editing_msg.set(None),
+                                                                    "Cancel"
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "px-2.5 py-0.5 text-[11px] rounded-full bg-background text-foreground font-semibold cursor-pointer",
+                                                                    onclick: {
+                                                                        let gid = gid_for_edit.clone();
+                                                                        let id = msg_id.clone();
+                                                                        move |_| {
+                                                                            let new_text = editing_msg
+                                                                                .peek()
+                                                                                .as_ref()
+                                                                                .map(|(_, v)| v.trim().to_string())
+                                                                                .unwrap_or_default();
+                                                                            if new_text.is_empty() {
+                                                                                return;
+                                                                            }
                                                                             let gid = gid.clone();
                                                                             let id = id.clone();
-                                                                            let emoji = emoji.clone();
+                                                                            editing_msg.set(None);
+                                                                            spawn(async move {
+                                                                                if let Err(e) = marmot_store::send_app_event(
+                                                                                    &gid,
+                                                                                    KIND_INNER_EDIT,
+                                                                                    &new_text,
+                                                                                    vec![vec!["e".to_string(), id]],
+                                                                                )
+                                                                                .await
+                                                                                {
+                                                                                    feedback.set(Some(e));
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    },
+                                                                    "Save"
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        for (att_idx, att) in attachments.into_iter().enumerate() {
+                                                            MarmotMediaAttachmentView {
+                                                                key: "{msg_id}-att-{att_idx}",
+                                                                mls_group_id_hex: gid_for_att.clone(),
+                                                                attachment: att,
+                                                            }
+                                                        }
+                                                        if !item.effective_content.is_empty() {
+                                                            ChatMessageText {
+                                                                content: item.effective_content.clone(),
+                                                                on_primary_bg: is_mine,
+                                                            }
+                                                        }
+                                                    }
+                                                    p { class: "text-[10px] opacity-70 mt-1 text-end",
+                                                        "{time::format_relative_time(nostr::types::Timestamp::from(msg.created_at))}"
+                                                        if item.is_edited { " · edited" }
+                                                        " · ep {msg.epoch}"
+                                                    }
+                                                }
+
+                                                if !item.is_deleted {
+                                                    div { class: "flex flex-wrap items-center gap-1 px-1",
+                                                        for (emoji, count, mine) in agg_reactions {
+                                                            {
+                                                                let emoji_click = emoji.clone();
+                                                                let gid = gid_for_react.clone();
+                                                                let id = msg_id.clone();
+                                                                let pill_class = if mine {
+                                                                    "text-[11px] px-1.5 py-0.5 rounded-full bg-primary/15 border border-primary/40 text-primary cursor-pointer"
+                                                                } else {
+                                                                    "text-[11px] px-1.5 py-0.5 rounded-full bg-muted border border-border hover:bg-accent cursor-pointer"
+                                                                };
+                                                                rsx! {
+                                                                    button {
+                                                                        key: "{msg_id}-rx-{emoji}",
+                                                                        r#type: "button",
+                                                                        class: "{pill_class}",
+                                                                        disabled: is_disbanded,
+                                                                        onclick: move |_| {
+                                                                            let gid = gid.clone();
+                                                                            let id = id.clone();
+                                                                            let emoji = emoji_click.clone();
                                                                             spawn(async move {
                                                                                 if let Err(e) = marmot_store::send_app_event(
                                                                                     &gid,
@@ -951,60 +1004,136 @@ pub fn MarmotGroupChatView(
                                                                                 }
                                                                             });
                                                                         },
-                                                                        "{q}"
+                                                                        if count > 1 { "{emoji} {count}" } else { "{emoji}" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if !is_disbanded {
+                                                            div { class: "flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted transition cursor-pointer",
+                                                                    title: "Reply",
+                                                                    aria_label: "Reply",
+                                                                    onclick: {
+                                                                        let id = msg_id.clone();
+                                                                        let src = reply_source.clone();
+                                                                        move |_| {
+                                                                            let snip: String = src.chars().take(80).collect();
+                                                                            reply_to.set(Some((id.clone(), snip)));
+                                                                        }
+                                                                    },
+                                                                    MessageCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted transition cursor-pointer",
+                                                                    title: "Add reaction",
+                                                                    aria_label: "Add reaction",
+                                                                    onclick: {
+                                                                        let id = msg_id.clone();
+                                                                        move |_| {
+                                                                            let currently_open = open_react_picker_for.read().as_deref()
+                                                                                == Some(id.as_str());
+                                                                            open_react_picker_for.set(if currently_open {
+                                                                                None
+                                                                            } else {
+                                                                                Some(id.clone())
+                                                                            });
+                                                                        }
+                                                                    },
+                                                                    EmojiIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                }
+                                                                if react_picker_open {
+                                                                    div { class: "flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-card border border-border shadow-sm",
+                                                                        for q in QUICK_REACTIONS.iter() {
+                                                                            {
+                                                                                let gid = gid_for_react.clone();
+                                                                                let id = msg_id.clone();
+                                                                                let emoji = (*q).to_string();
+                                                                                rsx! {
+                                                                                    button {
+                                                                                        key: "{msg_id}-qr-{q}",
+                                                                                        r#type: "button",
+                                                                                        class: "text-xs px-1 hover:scale-110 transition cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            open_react_picker_for.set(None);
+                                                                                            let gid = gid.clone();
+                                                                                            let id = id.clone();
+                                                                                            let emoji = emoji.clone();
+                                                                                            spawn(async move {
+                                                                                                if let Err(e) = marmot_store::send_app_event(
+                                                                                                    &gid,
+                                                                                                    KIND_INNER_REACTION,
+                                                                                                    &emoji,
+                                                                                                    vec![vec!["e".to_string(), id]],
+                                                                                                )
+                                                                                                .await
+                                                                                                {
+                                                                                                    feedback.set(Some(e));
+                                                                                                }
+                                                                                            });
+                                                                                        },
+                                                                                        "{q}"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if is_mine {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted transition cursor-pointer",
+                                                                        title: "Edit message",
+                                                                        aria_label: "Edit message",
+                                                                        onclick: {
+                                                                            let id = msg_id.clone();
+                                                                            let src = edit_source.clone();
+                                                                            move |_| {
+                                                                                editing_msg.set(Some((id.clone(), src.clone())));
+                                                                            }
+                                                                        },
+                                                                        EditIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "p-1 rounded-full text-muted-foreground hover:text-destructive hover:bg-muted transition cursor-pointer",
+                                                                        title: "Delete message",
+                                                                        aria_label: "Delete message",
+                                                                        onclick: {
+                                                                            let gid = gid_for_delete.clone();
+                                                                            let id = msg_id.clone();
+                                                                            move |_| {
+                                                                                let gid = gid.clone();
+                                                                                let id = id.clone();
+                                                                                spawn(async move {
+                                                                                    if let Err(e) = marmot_store::send_app_event(
+                                                                                        &gid,
+                                                                                        KIND_INNER_DELETE,
+                                                                                        "",
+                                                                                        vec![vec!["e".to_string(), id]],
+                                                                                    )
+                                                                                    .await
+                                                                                    {
+                                                                                        feedback.set(Some(e));
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        },
+                                                                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
                                                                     }
                                                                 }
                                                             }
                                                         }
                                                     }
                                                 }
-                                                if is_mine {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "text-[11px] px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
-                                                        title: "Edit message",
-                                                        onclick: {
-                                                            let id = msg_id.clone();
-                                                            let src = edit_source.clone();
-                                                            move |_| {
-                                                                editing_msg.set(Some((id.clone(), src.clone())));
-                                                            }
-                                                        },
-                                                        "Edit"
-                                                    }
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "text-[11px] px-1.5 py-0.5 rounded-full text-muted-foreground hover:text-red-500 hover:bg-muted transition",
-                                                        title: "Delete message",
-                                                        onclick: {
-                                                            let gid = gid_for_delete.clone();
-                                                            let id = msg_id.clone();
-                                                            move |_| {
-                                                                let gid = gid.clone();
-                                                                let id = id.clone();
-                                                                spawn(async move {
-                                                                    if let Err(e) = marmot_store::send_app_event(
-                                                                        &gid,
-                                                                        KIND_INNER_DELETE,
-                                                                        "",
-                                                                        vec![vec!["e".to_string(), id]],
-                                                                    )
-                                                                    .await
-                                                                    {
-                                                                        feedback.set(Some(e));
-                                                                    }
-                                                                });
-                                                            }
-                                                        },
-                                                        "Delete"
-                                                    }
-                                                }
                                             }
                                         }
-                                    }
+                                        }
                                     }
                                 }
-                            }
                             }
                         }
                     }
@@ -1095,11 +1224,48 @@ fn MarmotChatComposer(
     let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
     let uploading_media = use_signal(|| false);
+    let mut drag_over = use_signal(|| false);
     let mut show_schedule_modal = use_signal(|| false);
     let media_picker = use_file_picker();
     let gid_for_send = mls_group_id_hex.clone();
+    let gid_for_key = mls_group_id_hex.clone();
     let gid_for_media = mls_group_id_hex.clone();
+    let gid_for_drop = mls_group_id_hex.clone();
     let gid_for_schedule = mls_group_id_hex.clone();
+
+    let do_mls_send = move |gid: String| {
+        if is_disbanded {
+            return;
+        }
+        let text = draft.peek().clone();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() || *sending.peek() || *uploading_media.peek() {
+            return;
+        }
+        let reply_tags: Vec<Vec<String>> = reply_to
+            .peek()
+            .as_ref()
+            .map(|(rid, _)| vec![vec!["e".to_string(), rid.clone()]])
+            .unwrap_or_default();
+        spawn(async move {
+            sending.set(true);
+            feedback.set(None);
+            let res = if reply_tags.is_empty() {
+                marmot_store::send_message(&gid, &trimmed).await
+            } else {
+                marmot_store::send_app_event(&gid, KIND_INNER_CHAT_RUMOR, &trimmed, reply_tags)
+                    .await
+            };
+            match res {
+                Ok(_) => {
+                    draft.set(String::new());
+                    reply_to.set(None);
+                }
+                Err(err) => feedback.set(Some(err)),
+            }
+            sending.set(false);
+        });
+    };
 
     let on_media_picked = {
         let gid = gid_for_media.clone();
@@ -1139,110 +1305,144 @@ fn MarmotChatComposer(
         }
     };
     let on_media_picked_btn = on_media_picked.clone();
+    let can_send =
+        !is_disbanded && !*sending.read() && !*uploading_media.read() && !draft.read().trim().is_empty();
 
     rsx! {
-        if let Some((_, ref snippet)) = *reply_to.read() {
-            div { class: "mx-3 mb-1.5 px-3 py-1.5 rounded-lg bg-muted/60 border-l-2 border-primary text-xs flex items-center justify-between gap-2",
-                span { class: "truncate text-muted-foreground", "↩ Replying to: \"{snippet}\"" }
+        div {
+            class: if *drag_over.read() {
+                "shrink-0 border-t-2 border-dashed border-primary bg-primary/8 transition-colors"
+            } else {
+                "shrink-0 border-t border-border/70 bg-background/95 backdrop-blur-md"
+            },
+            ondragover: move |evt| {
+                if !is_disbanded {
+                    evt.prevent_default();
+                    drag_over.set(true);
+                }
+            },
+            ondragleave: move |_| drag_over.set(false),
+            ondrop: move |evt: Event<DragData>| {
+                let gid = gid_for_drop.clone();
+                let mut uploading_media = uploading_media;
+                async move {
+                    evt.prevent_default();
+                    drag_over.set(false);
+                    if is_disbanded || *uploading_media.peek() {
+                        return;
+                    }
+                    if let Some(file) = evt.files().into_iter().next() {
+                        let name = file.name();
+                        if let Ok(bytes) = file.read_bytes().await {
+                            let bytes_vec = bytes.to_vec();
+                            if bytes_vec.len() > MARMOT_ATTACHMENT_SPEC.max_bytes {
+                                feedback.set(Some("Attachment exceeds the 25 MiB limit".to_string()));
+                                return;
+                            }
+                            let mime = file
+                                .content_type()
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or_else(|| mime_type_from_filename(&name).to_string());
+                            let caption = draft.peek().clone();
+                            uploading_media.set(true);
+                            feedback.set(None);
+                            match marmot_store::send_group_media(&gid, bytes_vec, name, mime, caption).await {
+                                Ok(_) => {
+                                    draft.set(String::new());
+                                    reply_to.set(None);
+                                }
+                                Err(e) => feedback.set(Some(e)),
+                            }
+                            uploading_media.set(false);
+                        }
+                    }
+                }
+            },
+
+            if let Some((_, ref snippet)) = *reply_to.read() {
+                div { class: "mx-3 mt-2 px-3 py-1.5 rounded-xl bg-muted/60 border-l-2 border-primary text-xs flex items-center justify-between gap-2",
+                    span { class: "truncate text-muted-foreground", "Replying to: \"{snippet}\"" }
+                    button {
+                        r#type: "button",
+                        class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent shrink-0 cursor-pointer",
+                        aria_label: "Cancel reply",
+                        onclick: move |_| reply_to.set(None),
+                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                }
+            }
+            div { class: "p-3 flex items-end gap-2",
+                input {
+                    id: "{media_picker.input_id()}",
+                    class: "hidden",
+                    r#type: "file",
+                    accept: "{MARMOT_ATTACHMENT_SPEC.accept}",
+                    onchange: move |_| media_picker.take_input(MARMOT_ATTACHMENT_SPEC, on_media_picked.clone()),
+                }
+                div { class: "flex items-center gap-1 shrink-0 pb-0.5",
+                    button {
+                        r#type: "button",
+                        class: "p-2 rounded-full border border-border/70 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 cursor-pointer",
+                        disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                        title: "Send MLS encrypted attachment (encrypted-media-v2)",
+                        aria_label: "Send MLS encrypted attachment",
+                        onclick: move |_| media_picker.pick(MARMOT_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
+                        if *uploading_media.read() {
+                            SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                        } else {
+                            FileIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-2 rounded-full border border-border/70 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 cursor-pointer",
+                        disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                        title: "Schedule encrypted group event (NIP-52 over MLS)",
+                        aria_label: "Schedule encrypted group event",
+                        onclick: move |_| show_schedule_modal.set(true),
+                        CalendarDaysIcon { class: "w-4 h-4".to_string() }
+                    }
+                    EmojiPicker {
+                        icon_only: true,
+                        disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                        on_emoji_selected: move |sel: EmojiSelection| {
+                            let next = format!("{}{}", draft.peek(), sel.insertion_text());
+                            draft.set(next);
+                        },
+                    }
+                }
+                textarea {
+                    rows: "1",
+                    placeholder: if is_disbanded {
+                        "This MLS group has been disbanded"
+                    } else if *uploading_media.read() {
+                        "Encrypting & uploading attachment…"
+                    } else {
+                        "Write an MLS-encrypted message… (Shift+Enter for new line)"
+                    },
+                    disabled: is_disbanded || *uploading_media.read(),
+                    class: "flex-1 min-w-0 max-h-36 min-h-[38px] px-3.5 py-2 text-sm rounded-2xl border border-border/80 bg-muted/40 focus:bg-background focus:outline-hidden focus:ring-2 focus:ring-primary/40 resize-none scrollbar-minimal disabled:opacity-50 leading-snug",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                    onkeydown: move |evt| {
+                        if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                            evt.prevent_default();
+                            do_mls_send(gid_for_key.clone());
+                        }
+                    },
+                }
                 button {
                     r#type: "button",
-                    class: "text-muted-foreground hover:text-foreground shrink-0 px-1",
-                    aria_label: "Cancel reply",
-                    onclick: move |_| reply_to.set(None),
-                    "×"
-                }
-            }
-        }
-        form {
-            class: "p-3 border-t border-border bg-background flex items-center gap-2",
-            onsubmit: move |e| {
-                e.prevent_default();
-                if is_disbanded {
-                    return;
-                }
-                let gid = gid_for_send.clone();
-                let text = draft.peek().clone();
-                let trimmed = text.trim().to_string();
-                if trimmed.is_empty() || *sending.peek() || *uploading_media.peek() {
-                    return;
-                }
-                let reply_tags: Vec<Vec<String>> = reply_to
-                    .peek()
-                    .as_ref()
-                    .map(|(rid, _)| vec![vec!["e".to_string(), rid.clone()]])
-                    .unwrap_or_default();
-                spawn(async move {
-                    sending.set(true);
-                    feedback.set(None);
-                    let res = if reply_tags.is_empty() {
-                        marmot_store::send_message(&gid, &trimmed).await
+                    aria_label: "Send MLS message",
+                    class: "p-2.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white shadow-sm shadow-blue-500/25 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0",
+                    disabled: !can_send,
+                    onclick: move |_| do_mls_send(gid_for_send.clone()),
+                    if *sending.read() {
+                        SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
                     } else {
-                        marmot_store::send_app_event(
-                            &gid,
-                            KIND_INNER_CHAT_RUMOR,
-                            &trimmed,
-                            reply_tags,
-                        )
-                        .await
-                    };
-                    match res {
-                        Ok(_) => {
-                            draft.set(String::new());
-                            reply_to.set(None);
-                        }
-                        Err(err) => feedback.set(Some(err)),
+                        SendIcon { class: "w-4 h-4".to_string() }
                     }
-                    sending.set(false);
-                });
-            },
-            input {
-                id: "{media_picker.input_id()}",
-                class: "hidden",
-                r#type: "file",
-                accept: "{MARMOT_ATTACHMENT_SPEC.accept}",
-                onchange: move |_| media_picker.take_input(MARMOT_ATTACHMENT_SPEC, on_media_picked.clone()),
-            }
-            button {
-                r#type: "button",
-                class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
-                disabled: is_disbanded || *sending.read() || *uploading_media.read(),
-                title: "Send MLS encrypted attachment (encrypted-media-v2)",
-                aria_label: "Send MLS encrypted attachment",
-                onclick: move |_| media_picker.pick(MARMOT_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
-                if *uploading_media.read() {
-                    span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                } else {
-                    crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
                 }
-            }
-            button {
-                r#type: "button",
-                class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
-                disabled: is_disbanded || *sending.read() || *uploading_media.read(),
-                title: "Schedule encrypted group event (NIP-52 over MLS)",
-                aria_label: "Schedule encrypted group event",
-                onclick: move |_| show_schedule_modal.set(true),
-                crate::components::icons::CalendarDaysIcon { class: "w-4 h-4".to_string() }
-            }
-            input {
-                r#type: "text",
-                placeholder: if is_disbanded {
-                    "This MLS group has been disbanded"
-                } else if *uploading_media.read() {
-                    "Encrypting & uploading attachment…"
-                } else {
-                    "Write an MLS-encrypted message…"
-                },
-                disabled: is_disbanded || *uploading_media.read(),
-                class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
-                value: "{draft}",
-                oninput: move |e| draft.set(e.value()),
-            }
-            button {
-                r#type: "submit",
-                class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                disabled: is_disbanded || *sending.read() || *uploading_media.read() || draft.read().trim().is_empty(),
-                "Send"
             }
         }
         if *show_schedule_modal.read() && !is_disbanded {
@@ -1477,7 +1677,7 @@ fn MarmotGroupInfoModal(
             open,
             label: Some("MLS Group Info".to_string()),
             size: Some(ModalSize::Lg),
-            class: Some("rounded-xl max-h-[85vh] overflow-y-auto p-5 space-y-5".to_string()),
+            class: Some("rounded-2xl max-h-[85vh] overflow-y-auto scrollbar-styled p-5 space-y-5".to_string()),
             on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between gap-2 border-b border-border pb-3",
                 div {
@@ -1489,10 +1689,10 @@ fn MarmotGroupInfoModal(
                 }
                 button {
                     r#type: "button",
-                    class: "px-2 py-1 text-sm text-muted-foreground hover:text-foreground rounded",
+                    class: "p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full cursor-pointer",
                     aria_label: "Close Group Info",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    XIcon { class: "w-4 h-4".to_string() }
                 }
             }
 
@@ -1832,15 +2032,27 @@ fn MarmotMediaAttachmentView(
         div { class: "mb-1.5",
             if let Some(ref data_url) = *decrypted_url.read() {
                 if attachment.media_type.starts_with("image/") {
-                    img {
-                        src: "{data_url}",
-                        alt: "{attachment.filename}",
-                        class: "max-w-full max-h-72 rounded-lg object-contain",
+                    {
+                        let zoom_url = data_url.clone();
+                        let zoom_alt = attachment.filename.clone();
+                        rsx! {
+                            img {
+                                src: "{data_url}",
+                                alt: "{attachment.filename}",
+                                class: "max-w-full max-h-72 rounded-xl object-contain cursor-zoom-in",
+                                onclick: move |_| {
+                                    open_lightbox(
+                                        vec![LightboxImage::simple(zoom_url.clone(), Some(zoom_alt.clone()))],
+                                        0,
+                                    );
+                                },
+                            }
+                        }
                     }
                 } else if attachment.media_type.starts_with("audio/") {
                     audio { src: "{data_url}", controls: true, class: "max-w-full" }
                 } else if attachment.media_type.starts_with("video/") {
-                    video { src: "{data_url}", controls: true, class: "max-w-full max-h-72 rounded-lg" }
+                    video { src: "{data_url}", controls: true, class: "max-w-full max-h-72 rounded-xl" }
                 } else {
                     a {
                         href: "{data_url}",
@@ -1855,12 +2067,12 @@ fn MarmotMediaAttachmentView(
                         img {
                             src: "{ph}",
                             alt: "Encrypted attachment preview",
-                            class: "w-48 h-32 rounded-lg object-cover blur-xs opacity-85",
+                            class: "w-48 h-32 rounded-xl object-cover blur-xs opacity-85",
                         }
                     }
                     button {
                         r#type: "button",
-                        class: "px-3 py-1.5 rounded-lg bg-black/20 hover:bg-black/30 text-xs font-medium transition self-start disabled:opacity-50",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/20 hover:bg-black/30 text-xs font-medium transition self-start disabled:opacity-50 cursor-pointer",
                         disabled: *loading.read(),
                         onclick: {
                             let gid = mls_group_id_hex.clone();
@@ -1880,9 +2092,11 @@ fn MarmotMediaAttachmentView(
                             }
                         },
                         if *loading.read() {
-                            "Decrypting…"
+                            SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                            span { "Decrypting…" }
                         } else {
-                            "🔒 Decrypt {attachment.filename} ({attachment.media_type})"
+                            LockIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { "Decrypt {attachment.filename} ({attachment.media_type})" }
                         }
                     }
                     if let Some(ref err) = *error.read() {

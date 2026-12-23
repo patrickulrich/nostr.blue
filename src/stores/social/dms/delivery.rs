@@ -46,6 +46,26 @@ pub(crate) fn build_nip17_rumor_with_expiration(
     subject: Option<&str>,
     expiration_secs: Option<u64>,
 ) -> UnsignedEvent {
+    build_nip17_rumor_full(
+        sender_pk,
+        recipients,
+        content,
+        reply_to,
+        subject,
+        expiration_secs,
+        None,
+    )
+}
+
+pub(crate) fn build_nip17_rumor_full(
+    sender_pk: PublicKey,
+    recipients: &[PublicKey],
+    content: String,
+    reply_to: Option<EventId>,
+    subject: Option<&str>,
+    expiration_secs: Option<u64>,
+    content_warning: Option<&str>,
+) -> UnsignedEvent {
     use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
     let mut tags: Vec<Tag> = recipients.iter().map(|pk| Tag::public_key(*pk)).collect();
     if let Some(reply_id) = reply_to {
@@ -57,6 +77,14 @@ pub(crate) fn build_nip17_rumor_with_expiration(
     if let Some(ttl) = expiration_secs.filter(|&s| s > 0) {
         let expires_at = crate::platform::timestamp::now_secs().saturating_add(ttl);
         tags.push(Tag::custom("expiration", [expires_at.to_string()]));
+    }
+    if let Some(cw) = content_warning {
+        let trimmed = cw.trim();
+        if trimmed.is_empty() {
+            tags.push(Tag::custom("content-warning", Vec::<String>::new()));
+        } else {
+            tags.push(Tag::custom("content-warning", [trimmed.to_string()]));
+        }
     }
     let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, content)
         .tags(tags)
@@ -403,19 +431,42 @@ pub async fn send_dm_full(
     subject: Option<String>,
     expiration_secs: Option<u64>,
 ) -> Result<PublishResult, String> {
+    send_dm_full_with_cw(
+        conversation_key,
+        content,
+        reply_to,
+        subject,
+        expiration_secs,
+        None,
+    )
+    .await
+}
+
+/// Full-featured NIP-17 send with optional NIP-40 `expiration_secs` TTL and
+/// optional NIP-36 `content_warning` (`Some("")` = generic warning,
+/// `Some(reason)` = warning with reason).
+pub async fn send_dm_full_with_cw(
+    conversation_key: String,
+    content: String,
+    reply_to: Option<EventId>,
+    subject: Option<String>,
+    expiration_secs: Option<u64>,
+    content_warning: Option<String>,
+) -> Result<PublishResult, String> {
     let delivery = resolve_nip17_delivery(&conversation_key).await?;
     log::info!(
         "Sending NIP-17 DM from {} to {} recipient(s)",
         delivery.sender_pk.to_hex(),
         delivery.recipient_pks.len()
     );
-    let rumor = build_nip17_rumor_with_expiration(
+    let rumor = build_nip17_rumor_full(
         delivery.sender_pk,
         &delivery.recipient_pks,
         content.clone(),
         reply_to,
         subject.as_deref(),
         expiration_secs,
+        content_warning.as_deref(),
     );
     deliver_nip17_rumor(
         delivery,
