@@ -3,6 +3,7 @@
 //! Displays a badge when there are stuck/pending proofs or unswept legacy-seed
 //! sats (carried over at zero fee during wallet upgrade) and exposes a per-mint
 //! "Sweep now (X sats fee)" panel alongside the stuck-proofs modal trigger.
+use crate::components::icons::{AlertTriangleIcon, RefreshIcon};
 use crate::stores::cashu::{migration, proof_recovery};
 use dioxus::prelude::*;
 /// Inline wallet health indicator shown in the wallet card.
@@ -43,17 +44,18 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                 }
                 if health.stuck_count > 0 {
                     button {
-                        class: "flex items-center gap-1 px-2 py-1 bg-red-500/20 text-red-200 rounded-md hover:bg-red-500/30 transition",
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 bg-destructive/25 text-white rounded-full text-xs font-medium hover:bg-destructive/35 transition cursor-pointer",
                         aria_label: "Open stuck proofs modal",
                         onclick: move |_| on_open_modal.call(()),
-                        span { "!" }
+                        AlertTriangleIcon { class: "w-3.5 h-3.5".to_string() }
                         span { "{health.stuck_count} stuck" }
                     }
                 }
                 if unswept_sats > 0 {
                     button {
                         r#type: "button",
-                        class: "flex items-center gap-1 px-2 py-1 bg-white/15 hover:bg-white/25 text-white rounded-md text-xs transition",
+                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 bg-white/15 hover:bg-white/25 text-white rounded-full text-xs transition cursor-pointer",
                         onclick: move |_| {
                             let next = !*show_sweep_panel.peek();
                             show_sweep_panel.set(next);
@@ -64,7 +66,7 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                                 });
                             }
                         },
-                        span { "🔄" }
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                         span { "{unswept_sats} sats on legacy seed (rolls on spend)" }
                     }
                 }

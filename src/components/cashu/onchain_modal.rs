@@ -153,16 +153,21 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold", "On-Chain BTC" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    crate::components::icons::BitcoinIcon { class: "w-5 h-5 text-amber-500".to_string() }
+                    "On-Chain BTC"
+                }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    crate::components::icons::XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-4",
@@ -319,23 +324,23 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
                                 }
                             }
                             if let Some((paid, proof, amount)) = withdraw_result.read().as_ref() {
-                                div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 text-sm space-y-1",
+                                div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4 text-sm space-y-1",
                                     if *paid {
-                                        p { class: "font-semibold text-green-700 dark:text-green-300",
+                                        p { class: "font-semibold text-emerald-700 dark:text-emerald-300",
                                             "Sent {amount} sats on-chain"
                                         }
                                     } else {
-                                        p { class: "font-semibold text-amber-600", "Payment pending" }
+                                        p { class: "font-semibold text-amber-600 dark:text-amber-400", "Payment pending" }
                                     }
                                     if let Some(outpoint) = proof {
-                                        p { class: "text-xs text-muted-foreground break-all", "outpoint: {outpoint}" }
+                                        p { class: "text-xs text-muted-foreground break-all font-mono", "outpoint: {outpoint}" }
                                     }
                                 }
                             }
                         }
                     }
                     if let Some(err) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-600 dark:text-red-400",
+                        div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-3 text-sm text-destructive",
                             "{err}"
                         }
                     }

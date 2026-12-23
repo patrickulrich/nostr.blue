@@ -1,3 +1,4 @@
+use crate::components::icons::{CameraIcon, XIcon};
 use crate::stores::cashu;
 use crate::stores::cashu::{ReceiveTokensOptions, TokenPreview};
 use crate::stores::ui::online_status::ONLINE_STATUS;
@@ -134,16 +135,18 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-xl font-bold", "Receive Tokens" }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "x"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-4",
@@ -151,9 +154,10 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     div { class: "flex items-center justify-between mb-2",
                         label { class: "block text-sm font-semibold", "Paste Token String" }
                         button {
-                            class: "px-2 py-1 border border-border rounded-lg text-xs hover:bg-accent transition flex items-center gap-1",
+                            r#type: "button",
+                            class: "px-2.5 py-1 border border-border rounded-lg text-xs hover:bg-accent transition inline-flex items-center gap-1.5 cursor-pointer",
                             onclick: move |_| show_scanner.set(true),
-                            span { "📷" }
+                            CameraIcon { class: "w-3.5 h-3.5".to_string() }
                             "Scan QR"
                         }
                     }
@@ -231,8 +235,8 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if *show_trust_prompt.read() {
-                    div { class: "bg-amber-50 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-700 rounded-lg p-4 space-y-3",
-                        h4 { class: "text-sm font-semibold text-amber-800 dark:text-amber-200",
+                    div { class: "bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 space-y-3",
+                        h4 { class: "text-sm font-semibold text-amber-700 dark:text-amber-300",
                             "Unknown Mint"
                         }
                         p { class: "text-sm text-muted-foreground",
@@ -261,11 +265,11 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = success_message.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "+" }
+                            crate::components::icons::CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-green-800 dark:text-green-200",
+                                p { class: "text-sm text-emerald-700 dark:text-emerald-300",
                                     "{msg}"
                                 }
                             }
@@ -273,11 +277,11 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "!" }
+                            crate::components::icons::AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                p { class: "text-sm text-destructive",
                                     "{msg}"
                                 }
                             }

@@ -1,6 +1,7 @@
 //! Wallet Health Modal Component
 //!
 //! Shows detailed wallet health info and recovery options for stuck proofs.
+use crate::components::icons::{AlertTriangleIcon, ClockIcon, InfoIcon};
 use crate::components::modal::{Modal, ModalBody, ModalFooter, ModalHeader};
 use crate::stores::cashu::proof_recovery::{
     self, StuckProofInfo, UrgencyLevel, WalletHealthStats, PENDING_SPENT_TIMEOUT_DEFAULT,
@@ -77,22 +78,13 @@ fn group_by_transaction(proofs: &[StuckProofInfo]) -> Vec<ProofGroup> {
     });
     result
 }
-/// Get urgency icon
-fn urgency_icon(urgency: UrgencyLevel) -> &'static str {
-    match urgency {
-        UrgencyLevel::Critical => "!",
-        UrgencyLevel::High => "!",
-        UrgencyLevel::Warning => "?",
-        UrgencyLevel::Normal => "...",
-    }
-}
 /// Get urgency color class
 fn urgency_color_class(urgency: UrgencyLevel) -> &'static str {
     match urgency {
-        UrgencyLevel::Critical => "text-red-500",
+        UrgencyLevel::Critical => "text-destructive",
         UrgencyLevel::High => "text-orange-500",
-        UrgencyLevel::Warning => "text-yellow-500",
-        UrgencyLevel::Normal => "text-green-500",
+        UrgencyLevel::Warning => "text-amber-500",
+        UrgencyLevel::Normal => "text-emerald-500",
     }
 }
 /// Calculate the remaining seconds until a group becomes eligible for recovery
@@ -120,14 +112,25 @@ fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) ->
         .max()
         .unwrap_or(UrgencyLevel::Normal);
     let can_recover = proofs.iter().any(|p| p.can_recover);
-    let icon = urgency_icon(urgency);
     let icon_color = urgency_color_class(urgency);
     rsx! {
-        div { class: "border border-border rounded-lg p-3",
+        div { class: "border border-border rounded-xl p-3 bg-muted/30",
             div { class: "flex items-center justify-between mb-2",
                 div { class: "flex items-center gap-2",
-                    span { class: "{icon_color} font-bold", "{icon}" }
-                    span { class: "font-medium",
+                    span { class: "{icon_color} inline-flex items-center shrink-0",
+                        match urgency {
+                            UrgencyLevel::Critical | UrgencyLevel::High => rsx! {
+                                AlertTriangleIcon { class: "w-4 h-4".to_string() }
+                            },
+                            UrgencyLevel::Warning => rsx! {
+                                InfoIcon { class: "w-4 h-4".to_string() }
+                            },
+                            UrgencyLevel::Normal => rsx! {
+                                ClockIcon { class: "w-4 h-4".to_string() }
+                            },
+                        }
+                    }
+                    span { class: "font-medium text-foreground",
                         if let Some(id) = transaction_id {
                             "Transaction #{id}"
                         } else {
@@ -135,7 +138,7 @@ fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) ->
                         }
                     }
                 }
-                span { class: "font-mono text-sm", "{format_sats_with_separator(total)} sats" }
+                span { class: "font-mono text-sm tabular-nums", "{format_sats_with_separator(total)} sats" }
             }
             div { class: "space-y-1 text-sm text-muted-foreground",
                 for proof in proofs.iter() {
@@ -149,7 +152,7 @@ fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) ->
             }
             div { class: "mt-2 text-xs",
                 if can_recover {
-                    span { class: "text-green-500", "Eligible for recovery" }
+                    span { class: "text-emerald-600 dark:text-emerald-400 font-medium", "Eligible for recovery" }
                 } else {
                     span { class: "text-muted-foreground",
                         if let Some(remaining) = remaining_until_recovery(&proofs) {
@@ -232,26 +235,26 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                 on_close: move |_| on_close.call(()),
             }
             ModalBody {
-                div { class: "min-w-[350px] max-w-md",
+                div { class: "min-w-[320px] max-w-md max-h-[65vh] overflow-y-auto scrollbar-styled pr-1",
                     div { class: "space-y-2 mb-6",
                         div { class: "flex justify-between",
                             span { class: "text-muted-foreground", "Spendable" }
-                            span { class: "font-mono",
+                            span { class: "font-mono tabular-nums",
                                 "{format_sats_with_separator(health.spendable_balance)} sats"
                             }
                         }
                         if health.pending_count > 0 {
-                            div { class: "flex justify-between text-yellow-500",
+                            div { class: "flex justify-between text-amber-600 dark:text-amber-400",
                                 span { "Pending ({health.pending_count} proofs)" }
-                                span { class: "font-mono",
+                                span { class: "font-mono tabular-nums",
                                     "{format_sats_with_separator(health.pending_balance)} sats"
                                 }
                             }
                         }
                         if health.stuck_count > 0 {
-                            div { class: "flex justify-between text-red-500",
+                            div { class: "flex justify-between text-destructive",
                                 span { "Stuck ({health.stuck_count} proofs)" }
-                                span { class: "font-mono",
+                                span { class: "font-mono tabular-nums",
                                     "{format_sats_with_separator(health.stuck_balance)} sats"
                                 }
                             }

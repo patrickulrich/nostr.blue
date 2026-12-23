@@ -361,29 +361,31 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
-                    span { "lightning" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    crate::components::icons::ZapIcon { class: "w-5 h-5 text-amber-500".to_string() }
                     "Send Lightning"
                 }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "x"
+                    crate::components::icons::XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-4",
                 if let Some((paid, preimage, fee)) = payment_result.read().as_ref() {
                     if *paid {
-                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 space-y-2",
+                        div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4 space-y-2",
                             div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "+" }
+                                crate::components::icons::CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                                 div {
-                                    p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                    p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                         if *payment_mode.read() == PaymentMode::Mpp {
                                             "MPP Payment successful!"
                                         } else {
@@ -391,22 +393,22 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                         }
                                     }
                                     if let Some(pre) = preimage {
-                                        p { class: "text-xs text-green-700 dark:text-green-300 mt-1 font-mono break-all",
+                                        p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1 font-mono break-all",
                                             "Preimage: {pre}"
                                         }
                                     }
-                                    p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                    p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1",
                                         "Fee paid: {fee} sats"
                                     }
                                 }
                             }
                         }
                     } else {
-                        div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4 space-y-2",
+                        div { class: "bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 space-y-2",
                             div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "..." }
+                                crate::components::icons::ClockIcon { class: "w-5 h-5 text-amber-500 shrink-0 mt-0.5".to_string() }
                                 div {
-                                    p { class: "text-sm font-semibold text-yellow-800 dark:text-yellow-200",
+                                    p { class: "text-sm font-semibold text-amber-700 dark:text-amber-300",
                                         "Payment pending or unpaid"
                                     }
                                 }
@@ -415,11 +417,11 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "!" }
+                            crate::components::icons::AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                p { class: "text-sm text-destructive",
                                     "{msg}"
                                 }
                             }
@@ -508,19 +510,19 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                 }
                 if *is_creating_quote.read() {
-                    div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
-                        div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300",
+                    div { class: "bg-blue-500/10 border border-blue-500/25 rounded-xl p-4",
+                        div { class: "flex items-center justify-center text-sm text-blue-600 dark:text-blue-400",
                             if *payment_mode.read() == PaymentMode::Mpp {
-                                "Creating MPP quotes..."
+                                "Creating MPP quotes…"
                             } else {
-                                "Creating quote..."
+                                "Creating quote…"
                             }
                         }
                     }
                 }
                 if *is_paying.read() {
-                    div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
-                        h4 { class: "text-sm font-semibold mb-3 text-blue-800 dark:text-blue-200",
+                    div { class: "bg-blue-500/10 border border-blue-500/25 rounded-xl p-4",
+                        h4 { class: "text-sm font-semibold mb-3 text-blue-600 dark:text-blue-400",
                             "Payment Progress"
                         }
                         div { class: "space-y-2",
@@ -651,8 +653,8 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         div { class: "space-y-2",
                             label { class: "block text-sm font-semibold", "MPP-Supported Mints" }
                             if mpp_mint_balances.read().is_empty() {
-                                div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3",
-                                    p { class: "text-sm text-yellow-800 dark:text-yellow-200",
+                                div { class: "bg-amber-500/10 border border-amber-500/30 rounded-xl p-3",
+                                    p { class: "text-sm text-amber-700 dark:text-amber-300",
                                         "No mints support MPP (NUT-15). Add a mint that supports multi-path payments to use this feature."
                                     }
                                 }

@@ -2,9 +2,9 @@ use crate::stores::cashu;
 use crate::stores::cashu::MintInfoDisplay;
 use dioxus::prelude::*;
 use url::Url;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{CheckCircleIcon, PlusIcon, XCircleIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn CashuAddMintModal(
     on_close: EventHandler<()>,
@@ -92,28 +92,30 @@ pub fn CashuAddMintModal(
                 }
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
-                    span { "+" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    PlusIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     "Add Mint"
                 }
                 if !*is_checking.read() && !*is_adding.read() {
                     button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        aria_label: "Close",
+                        class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "×"
+                        XIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             }
-            div { class: "p-6 space-y-4",
+            div { class: "p-6 space-y-4 overflow-y-auto scrollbar-styled",
                 if *is_confirmed.read() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            crate::components::icons::CheckMarkAlt3Icon { class: "w-6 h-6 text-green-600 shrink-0".to_string() }
+                            CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                     "Mint added successfully!"
                                 }
-                                p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1",
                                     "You can now use this mint to receive and send ecash."
                                 }
                             }
@@ -121,10 +123,10 @@ pub fn CashuAddMintModal(
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6 text-red-600 shrink-0".to_string() }
-                            p { class: "text-sm text-red-800 dark:text-red-200",
+                            XCircleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
+                            p { class: "text-sm text-destructive",
                                 "{msg}"
                             }
                         }
@@ -164,19 +166,21 @@ pub fn CashuAddMintModal(
                             }
                         }
                         div { class: "flex gap-4 mt-2",
-                            div { class: if info.supported_nuts.contains(&4) { "text-green-500 text-sm" } else { "text-red-500 text-sm" },
+                            div { class: if info.supported_nuts.contains(&4) { "text-emerald-600 dark:text-emerald-400 text-xs font-medium inline-flex items-center gap-1" } else { "text-destructive text-xs font-medium inline-flex items-center gap-1" },
                                 if info.supported_nuts.contains(&4) {
-                                    "✓ NUT-4 (Mint)"
+                                    CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
                                 } else {
-                                    "✗ NUT-4 (Mint)"
+                                    XCircleIcon { class: "w-3.5 h-3.5".to_string() }
                                 }
+                                "NUT-4 (Mint)"
                             }
-                            div { class: if info.supported_nuts.contains(&5) { "text-green-500 text-sm" } else { "text-red-500 text-sm" },
+                            div { class: if info.supported_nuts.contains(&5) { "text-emerald-600 dark:text-emerald-400 text-xs font-medium inline-flex items-center gap-1" } else { "text-destructive text-xs font-medium inline-flex items-center gap-1" },
                                 if info.supported_nuts.contains(&5) {
-                                    "✓ NUT-5 (Melt)"
+                                    CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
                                 } else {
-                                    "✗ NUT-5 (Melt)"
+                                    XCircleIcon { class: "w-3.5 h-3.5".to_string() }
                                 }
+                                "NUT-5 (Melt)"
                             }
                         }
                         if let Some(motd) = &info.motd {

@@ -1,14 +1,14 @@
 //! Nutzap Send Modal Component
 //!
 //! UI for sending nutzaps (NIP-61 P2PK-locked ecash via Nostr events).
+use crate::components::icons::{CheckCircleIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::Modal;
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::stores::cashu;
-use crate::utils::{format::truncate_pubkey, shorten_url};
+use crate::utils::{format::format_npub_short, shorten_url};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn NutzapSendModal(
     /// Recipient's Nostr pubkey (npub or hex)
@@ -161,34 +161,36 @@ pub fn NutzapSendModal(
                 on_close.call(());
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold", "Send Nutzap" }
+                DialogTitle { class: "text-lg font-bold", "Send Nutzap" }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "x"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-6 space-y-4",
+            div { class: "p-6 space-y-4 overflow-y-auto scrollbar-styled",
                 if *is_loading_info.read() {
                     div { class: "flex items-center justify-center py-8",
                         div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500" }
                     }
                 }
                 if let Some(error) = load_error.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                        p { class: "text-sm text-red-800 dark:text-red-200",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
+                        p { class: "text-sm text-destructive",
                             "Could not load nutzap information: {error}"
                         }
                     }
                 }
                 if let Some(info) = recipient_info.read().as_ref() {
-                    div { class: "bg-accent/50 rounded-lg p-4",
+                    div { class: "bg-accent/50 rounded-xl p-4",
                         h4 { class: "text-sm font-semibold mb-2", "Recipient" }
                         div { class: "space-y-2 text-sm",
                             div { class: "flex justify-between",
-                                span { class: "text-muted-foreground", "Pubkey:" }
+                                span { class: "text-muted-foreground", "Recipient:" }
                                 span { class: "font-mono text-xs",
-                                    {truncate_pubkey(&recipient_pubkey)}
+                                    {format_npub_short(&recipient_pubkey)}
                                 }
                             }
                             div { class: "flex justify-between",
@@ -237,8 +239,8 @@ pub fn NutzapSendModal(
                         }
                     }
                     if target_event_id.is_some() {
-                        div { class: "text-xs text-muted-foreground bg-accent/30 rounded px-3 py-2",
-                            "Nutzapping event: {target_event_id.as_ref().map(|id| truncate_pubkey(id)).unwrap_or_default()}"
+                        div { class: "text-xs text-muted-foreground bg-accent/30 rounded-lg px-3 py-2 font-mono",
+                            "Nutzapping event: {target_event_id.as_ref().map(|id| crate::utils::format::safe_slice(id, 12)).unwrap_or_default()}…"
                             if let Some(kind) = target_kind {
                                 span { class: "ml-2", "(kind: {kind})" }
                             }
@@ -246,15 +248,15 @@ pub fn NutzapSendModal(
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                        p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
+                        p { class: "text-sm text-destructive", "{msg}" }
                     }
                 }
                 if let Some(msg) = success_message.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                        div { class: "flex items-center gap-2",
-                            span { class: "text-xl", "Nutzap sent!" }
-                            p { class: "text-sm text-green-800 dark:text-green-200",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
+                        div { class: "flex items-center gap-2.5",
+                            CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0".to_string() }
+                            p { class: "text-sm text-emerald-700 dark:text-emerald-300 font-medium",
                                 "{msg}"
                             }
                         }

@@ -1,4 +1,17 @@
 #[cfg(feature = "cashu")]
+use crate::components::icons::{
+    AlertTriangleIcon, CompassIcon, CopyIcon, KeyIcon, LockIcon, PlusIcon, RefreshIcon,
+    SettingsIcon, ShieldIcon, WalletIcon,
+};
+#[cfg(feature = "cashu")]
+use crate::components::PublishQueueIndicator;
+#[cfg(feature = "cashu")]
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
+#[cfg(feature = "cashu")]
+use crate::routes::Route;
+#[cfg(feature = "cashu")]
+use crate::services::payments::btc_price;
+#[cfg(feature = "cashu")]
 use crate::stores::{auth_store, cashu, nostr_client};
 use dioxus::prelude::*;
 
@@ -23,11 +36,20 @@ pub fn CashuWallet() -> Element {
     let mut show_pay_request_modal = use_signal(|| false);
     let mut show_nutzap_settings_modal = use_signal(|| false);
     let mut show_nutzap_inbox_modal = use_signal(|| false);
+    let mut refreshing = use_signal(|| false);
     let mut backup_status = use_signal(|| None::<String>);
     // NUT-27 reveal-phrase flow: confirm → derive 24 words → display.
     let mut show_reveal_backup_confirm = use_signal(|| false);
     let mut backup_words = use_signal(|| None::<Vec<String>>);
     let mut init_started = use_signal(|| false);
+
+    // Ensure secondary display-currency FX rates are fresh for the balance card.
+    use_effect(move || {
+        spawn(async move {
+            btc_price::ensure_prices_fresh().await;
+        });
+    });
+
     use_effect(move || {
         if *init_started.peek() {
             return;
@@ -43,9 +65,10 @@ pub fn CashuWallet() -> Element {
                 match cashu::check_terms_accepted().await {
                     Ok(accepted) => {
                         if accepted
-                            && let Err(e) = cashu::init_wallet().await {
-                                log::error!("Failed to initialize wallet: {}", e);
-                            }
+                            && let Err(e) = cashu::init_wallet().await
+                        {
+                            log::error!("Failed to initialize wallet: {}", e);
+                        }
                     }
                     Err(e) => log::error!("Failed to check terms: {}", e),
                 }
@@ -66,38 +89,80 @@ pub fn CashuWallet() -> Element {
             });
         }
     });
+
     let should_show_wizard = wallet_state
         .as_ref()
         .map(|w| !w.initialized)
         .unwrap_or(false)
         || *show_setup_wizard.read();
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    let is_ready = matches!(*wallet_status, cashu::WalletStatus::Ready) && !should_show_wizard;
+
     rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    h2 { class: "text-xl font-bold", "💰 Cashu Wallet" }
-                    if matches!(*wallet_status, cashu::WalletStatus::Ready) && !should_show_wizard {
-                        button {
-                            class: "px-3 py-1 text-sm bg-accent hover:bg-accent/80 rounded-lg transition",
-                            onclick: move |_| {
-                                spawn(async move {
-                                    if let Err(e) = cashu::refresh_wallet().await {
-                                        log::error!("Failed to refresh wallet: {}", e);
-                                    }
-                                });
-                            },
-                            "🔄 Refresh"
+        div { class: "min-h-dynamic-screen bg-background pb-mobile-shell sm:pb-safe-player",
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] max-w-4xl mx-auto px-3 sm:px-4 flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        div { class: "lg:hidden shrink-0",
+                            MobileMenuAvatarTrigger {}
+                        }
+                        div { class: "w-7 h-7 rounded-full bg-blue-500/12 text-blue-500 flex items-center justify-center shrink-0",
+                            WalletIcon { class: "w-4 h-4".to_string() }
+                        }
+                        h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
+                            "Cashu Wallet"
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        Link {
+                            to: Route::SettingsPayments {},
+                            class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-border/80 bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition",
+                            title: "Payments & Wallets Settings",
+                            SettingsIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "Payments" }
+                        }
+                        if is_ready {
+                            button {
+                                r#type: "button",
+                                aria_label: "Refresh wallet",
+                                title: "Refresh wallet",
+                                disabled: *refreshing.read(),
+                                class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    refreshing.set(true);
+                                    spawn(async move {
+                                        if let Err(e) = cashu::refresh_wallet().await {
+                                            log::error!("Failed to refresh wallet: {}", e);
+                                        }
+                                        refreshing.set(false);
+                                    });
+                                },
+                                RefreshIcon {
+                                    class: if *refreshing.read() {
+                                        "w-4 h-4 animate-spin".to_string()
+                                    } else {
+                                        "w-4 h-4".to_string()
+                                    },
+                                }
+                            }
+                        }
+                        div { class: "lg:hidden shrink-0",
+                            PublishQueueIndicator {}
                         }
                     }
                 }
             }
+
             if !auth.is_authenticated {
-                div { class: "text-center py-12 px-4",
-                    div { class: "text-6xl mb-4", "🔐" }
-                    h3 { class: "text-xl font-semibold mb-2", "Sign in to access your wallet" }
-                    p { class: "text-muted-foreground",
-                        "Connect your account to create or access your Cashu wallet"
+                div { class: "flex flex-col items-center justify-center py-20 px-6 text-center max-w-md mx-auto",
+                    div { class: "w-14 h-14 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center mb-4",
+                        LockIcon { class: "w-6 h-6".to_string() }
+                    }
+                    h2 { class: "text-lg font-bold text-foreground mb-1",
+                        "Sign in to access your wallet"
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        "Connect your account to create or access your NIP-60 encrypted Cashu wallet."
                     }
                 }
             } else if *terms_status == Some(false) {
@@ -111,58 +176,66 @@ pub fn CashuWallet() -> Element {
                         });
                     },
                 }
-            } else if !client_initialized || terms_status.is_none()
+            } else if !client_initialized
+                || terms_status.is_none()
                 || matches!(*wallet_status, cashu::WalletStatus::Loading)
             {
-                div { class: "flex flex-col items-center justify-center py-20",
-                    div { class: "mb-6 motion-safe:animate-bounce",
-                        div { class: "w-20 h-20 flex items-center justify-center rounded-xl bg-gradient-to-br from-purple-500 to-pink-500 shadow-lg",
-                            span { class: "text-5xl font-bold text-white", "N" }
+                div { class: "max-w-4xl mx-auto p-4 space-y-6 animate-pulse",
+                    div { class: "rounded-2xl bg-card border border-border/70 p-6 space-y-5",
+                        div { class: "space-y-2",
+                            div { class: "h-3.5 w-28 bg-muted rounded-full" }
+                            div { class: "h-12 w-48 bg-muted rounded-xl" }
+                            div { class: "h-3.5 w-24 bg-muted/70 rounded-full" }
+                        }
+                        div { class: "grid grid-cols-3 gap-3",
+                            for idx in 0..3 {
+                                div { key: "w-act-sk-{idx}", class: "h-11 rounded-xl bg-muted/80" }
+                            }
+                        }
+                        div { class: "grid grid-cols-2 gap-3",
+                            div { class: "h-11 rounded-xl bg-muted/60" }
+                            div { class: "h-11 rounded-xl bg-muted/60" }
                         }
                     }
-                    div { class: "text-center",
-                        h2 { class: "text-xl font-semibold text-foreground mb-2",
-                            if !client_initialized {
-                                "Client Initializing"
-                            } else if terms_status.is_none() {
-                                "Checking Access"
-                            } else {
-                                "Loading Wallet"
-                            }
-                        }
-                        p { class: "text-sm text-muted-foreground",
-                            if !client_initialized {
-                                "Connecting to the Nostr network..."
-                            } else if terms_status.is_none() {
-                                "Verifying wallet terms acceptance..."
-                            } else {
-                                "Fetching your Cashu wallet..."
+                    div { class: "space-y-3",
+                        div { class: "h-5 w-36 bg-muted rounded-full" }
+                        for idx in 0..2 {
+                            div { key: "w-mint-sk-{idx}", class: "h-16 rounded-2xl bg-card border border-border/70 p-4 flex items-center justify-between",
+                                div { class: "space-y-2",
+                                    div { class: "h-3.5 w-40 bg-muted rounded-full" }
+                                    div { class: "h-3 w-20 bg-muted/70 rounded-full" }
+                                }
+                                div { class: "h-4 w-24 bg-muted rounded-full" }
                             }
                         }
                     }
-                    div { class: "flex gap-2 mt-6",
-                        for (i , delay) in [0.0, 0.2, 0.4].iter().enumerate() {
-                            div {
-                                key: "{i}",
-                                class: "w-3 h-3 rounded-full bg-purple-500",
-                                style: "animation: wallet-pulse 1.5s ease-in-out {delay}s infinite;",
-                            }
+                    p { class: "text-center text-xs text-muted-foreground",
+                        if !client_initialized {
+                            "Connecting to Nostr relays…"
+                        } else if terms_status.is_none() {
+                            "Checking wallet access…"
+                        } else {
+                            "Syncing encrypted Cashu proofs…"
                         }
                     }
                 }
             } else if let cashu::WalletStatus::Error(error_msg) = &*wallet_status {
-                div { class: "text-center py-12 px-4",
-                    div { class: "text-6xl mb-4", "⚠️" }
-                    h3 { class: "text-xl font-semibold mb-2 text-destructive", "Error loading wallet" }
-                    p { class: "text-muted-foreground mb-4", "{error_msg}" }
+                div { class: "flex flex-col items-center justify-center py-16 px-6 text-center max-w-lg mx-auto space-y-4",
+                    div { class: "w-14 h-14 rounded-full nb-orb-surface text-destructive flex items-center justify-center",
+                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    div { class: "space-y-1",
+                        h3 { class: "text-lg font-bold text-destructive", "Error loading wallet" }
+                        p { class: "text-sm text-muted-foreground", "{error_msg}" }
+                    }
                     if error_msg.contains("FUNDS_KEY_REQUIRED") {
-                        div { class: "bg-card border border-border rounded-lg p-4 max-w-md mx-auto text-left space-y-3",
-                            p { class: "text-sm",
+                        div { class: "w-full bg-card border border-border/70 rounded-2xl p-4 text-left space-y-3 shadow-xs",
+                            p { class: "text-sm text-foreground",
                                 "Set up a 12-word BIP-39 Funds Recovery Phrase so your Cashu wallet works deterministically with your external signer."
                             }
                             button {
                                 r#type: "button",
-                                class: "px-4 py-2 text-sm font-semibold bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                                class: "px-4 py-2 text-sm font-semibold bg-blue-500 hover:bg-blue-600 text-white rounded-full transition cursor-pointer",
                                 onclick: move |_| {
                                     *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
                                 },
@@ -170,20 +243,18 @@ pub fn CashuWallet() -> Element {
                             }
                         }
                     } else if error_msg.contains("private key login") {
-                        div { class: "bg-card border border-border rounded-lg p-4 max-w-md mx-auto text-left",
-                            p { class: "text-sm mb-2",
-                                "NIP-60 Cashu wallets require access to your private key for encryption."
+                        div { class: "w-full bg-card border border-border/70 rounded-2xl p-4 text-left space-y-2 shadow-xs",
+                            p { class: "text-sm text-foreground",
+                                "NIP-60 Cashu wallets require encryption access from your signer."
                             }
-                            p { class: "text-sm mb-2",
-                                "Please sign in with your private key (nsec) to use this feature."
-                            }
-                            p { class: "text-sm text-muted-foreground",
-                                "If you're using a browser extension or remote signer, please authorize it or try reconnecting so it can decrypt."
+                            p { class: "text-xs text-muted-foreground",
+                                "Authorize NIP-44 decryption in your browser extension or remote signer, then retry."
                             }
                         }
                     }
                     button {
-                        class: "mt-4 px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-blue-500 hover:bg-blue-600 text-white text-sm font-semibold shadow-sm shadow-blue-500/25 transition cursor-pointer",
                         onclick: move |_| {
                             spawn(async move {
                                 if let Err(e) = cashu::init_wallet().await {
@@ -191,6 +262,7 @@ pub fn CashuWallet() -> Element {
                                 }
                             });
                         },
+                        RefreshIcon { class: "w-4 h-4".to_string() }
                         "Retry"
                     }
                 }
@@ -206,7 +278,7 @@ pub fn CashuWallet() -> Element {
                     },
                 }
             } else {
-                div { class: "max-w-4xl mx-auto p-4 pb-20",
+                div { class: "max-w-4xl mx-auto p-4 space-y-6",
                     crate::components::cashu::LegacyWalletUpgradeBanner {}
                     crate::components::WalletBalanceCard {
                         on_send: move |_| show_send_modal.set(true),
@@ -221,37 +293,44 @@ pub fn CashuWallet() -> Element {
                         on_nutzap_settings: move |_| show_nutzap_settings_modal.set(true),
                         on_nutzap_inbox: move |_| show_nutzap_inbox_modal.set(true),
                     }
-                    div { class: "mt-6",
-                        div { class: "flex items-center justify-between mb-3",
-                            h3 { class: "text-lg font-bold", "Tokens by Mint" }
+
+                    section { class: "space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
+                            h2 { class: "text-base font-bold tracking-tight text-foreground",
+                                "Tokens by Mint"
+                            }
                             div { class: "flex items-center gap-2",
                                 button {
-                                    class: "px-3 py-1 text-sm bg-purple-500/20 hover:bg-purple-500/30 text-purple-600 dark:text-purple-400 rounded-lg transition flex items-center gap-1",
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-violet-500/12 hover:bg-violet-500/20 text-violet-600 dark:text-violet-400 rounded-full transition cursor-pointer",
                                     onclick: move |_| show_discover_modal.set(true),
-                                    span { "!" }
+                                    CompassIcon { class: "w-3.5 h-3.5".to_string() }
                                     "Discover"
                                 }
                                 button {
-                                    class: "px-3 py-1 text-sm bg-accent hover:bg-accent/80 rounded-lg transition flex items-center gap-1",
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 rounded-full transition cursor-pointer",
                                     onclick: move |_| show_add_mint_modal.set(true),
-                                    span { "+" }
+                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
                                     "Add Mint"
                                 }
                             }
                         }
                         crate::components::TokenList {}
-                        // NUT-27 mint-list backup: kind-30078 event under
-                        // keys derived (per NUT-27) from a BIP-39 seed that
-                        // is itself deterministically derived from the
-                        // wallet seed. Portable to other NUT-27 clients only
-                        // when the revealed 24-word phrase is available.
-                        div {
-                            class: "mt-3 rounded-lg border border-border bg-card px-3 py-2 space-y-2",
-                            div { class: "flex items-center justify-between gap-2",
-                                span { class: "text-xs text-muted-foreground", "Mint list backup (NUT-27)" }
-                                div { class: "flex gap-2",
+
+                        // NUT-27 mint-list backup
+                        div { class: "rounded-2xl border border-border/70 bg-card p-4 shadow-xs space-y-2.5",
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                div { class: "flex items-center gap-2",
+                                    ShieldIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                                    span { class: "text-xs font-semibold text-foreground",
+                                        "Mint List Backup (NUT-27)"
+                                    }
+                                }
+                                div { class: "flex flex-wrap gap-1.5",
                                     button {
-                                        class: "px-2 py-1 text-xs bg-accent hover:bg-accent/80 rounded-md transition",
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 text-xs font-medium bg-muted hover:bg-accent text-foreground rounded-full transition cursor-pointer",
                                         onclick: move |_| {
                                             spawn(async move {
                                                 match cashu::mint_backup::publish_mint_backup().await {
@@ -269,7 +348,8 @@ pub fn CashuWallet() -> Element {
                                         "Back up mints"
                                     }
                                     button {
-                                        class: "px-2 py-1 text-xs bg-accent hover:bg-accent/80 rounded-md transition",
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 text-xs font-medium bg-muted hover:bg-accent text-foreground rounded-full transition cursor-pointer",
                                         onclick: move |_| {
                                             spawn(async move {
                                                 match cashu::mint_backup::restore_mint_backup().await {
@@ -279,13 +359,12 @@ pub fn CashuWallet() -> Element {
                                                             "Restored {} mint(s) from backup",
                                                             mints.len()
                                                         )));
-                                                        // Re-add any mints the wallet
-                                                        // does not have yet.
                                                         for mint in mints {
                                                             if !cashu::mint_mgmt::get_mints().contains(&mint)
-                                                                && let Err(e) = cashu::mint_mgmt::add_mint(&mint).await {
-                                                                    log::warn!("re-add {mint}: {e}");
-                                                                }
+                                                                && let Err(e) = cashu::mint_mgmt::add_mint(&mint).await
+                                                            {
+                                                                log::warn!("re-add {mint}: {e}");
+                                                            }
                                                         }
                                                         if let Err(e) = cashu::refresh_wallet().await {
                                                             log::warn!("refresh after restore: {e}");
@@ -301,33 +380,36 @@ pub fn CashuWallet() -> Element {
                                         "Restore"
                                     }
                                     button {
-                                        class: "px-2 py-1 text-xs bg-accent hover:bg-accent/80 rounded-md transition",
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-muted hover:bg-accent text-foreground rounded-full transition cursor-pointer",
                                         onclick: move |_| show_reveal_backup_confirm.set(true),
-                                        "Reveal backup phrase"
+                                        KeyIcon { class: "w-3 h-3".to_string() }
+                                        "Reveal phrase"
                                     }
                                 }
                             }
-                            p { class: "text-[11px] text-muted-foreground",
+                            p { class: "text-xs text-muted-foreground leading-relaxed",
                                 "Backs up your mint list encrypted under keys derived from a BIP-39 seed tied to your wallet. Any NUT-27 client can restore it when given the revealed backup phrase."
                             }
                             if let Some(status) = backup_status.read().as_ref() {
-                                p { class: "text-xs text-muted-foreground", "{status}" }
+                                p { class: "text-xs font-medium text-blue-600 dark:text-blue-400", "{status}" }
                             }
                             if let Some(words) = backup_words.read().as_ref() {
-                                div { class: "rounded-lg border border-border bg-background p-3 space-y-2",
-                                    p { class: "text-xs font-semibold text-amber-600 dark:text-amber-400",
-                                        "Write these 24 words down. Anyone with them can read your mint list (not your funds). Losing your nostr login loses the phrase unless written down."
+                                div { class: "rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-2.5",
+                                    p { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
+                                        "Write these 24 words down. Anyone with them can read your mint list (not your funds). Losing your Nostr login loses the phrase unless written down."
                                     }
                                     {
                                         let phrase = words.join(" ");
                                         rsx! {
-                                            p { class: "text-sm font-mono break-words leading-relaxed",
+                                            p { class: "text-xs sm:text-sm font-mono break-words leading-relaxed text-foreground bg-background/80 rounded-lg p-3 border border-border/60",
                                                 "{phrase}"
                                             }
                                         }
                                     }
                                     button {
-                                        class: "px-2 py-1 text-xs bg-accent hover:bg-accent/80 rounded-md transition",
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-card border border-border hover:bg-accent rounded-full transition cursor-pointer",
                                         onclick: move |_| {
                                             let phrase = backup_words
                                                 .read()
@@ -347,18 +429,23 @@ pub fn CashuWallet() -> Element {
                                                 }
                                             });
                                         },
+                                        CopyIcon { class: "w-3.5 h-3.5".to_string() }
                                         "Copy phrase"
                                     }
                                 }
                             }
                         }
                     }
-                    div { class: "mt-6",
-                        h3 { class: "text-lg font-bold mb-3", "Transaction History" }
+
+                    section { class: "space-y-3",
+                        h2 { class: "text-base font-bold tracking-tight text-foreground",
+                            "Transaction History"
+                        }
                         crate::components::TransactionHistory {}
                     }
                 }
             }
+
             if *show_send_modal.read() {
                 crate::components::CashuSendModal { on_close: move |_| show_send_modal.set(false) }
             }

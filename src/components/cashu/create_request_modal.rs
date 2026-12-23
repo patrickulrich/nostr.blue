@@ -153,13 +153,15 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                 button {
                     class: "text-muted-foreground hover:text-foreground transition p-1",
                     onclick: move |_| handle_close(()),
-                    "X"
+                    crate::components::icons::XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             if payment_received() {
                 div { class: "text-center py-8",
-                    div { class: "text-6xl mb-4", "🎉" }
-                    h3 { class: "text-xl font-bold text-green-500 mb-2", "Payment Received!" }
+                    div { class: "w-14 h-14 rounded-full nb-orb-surface text-emerald-500 flex items-center justify-center mx-auto mb-4",
+                        crate::components::icons::CheckCircleIcon { class: "w-7 h-7".to_string() }
+                    }
+                    h3 { class: "text-xl font-bold text-emerald-600 dark:text-emerald-400 mb-2", "Payment Received!" }
                     if let Some(amount) = received_amount() {
                         p { class: "text-lg", "{amount} sats received" }
                     }
@@ -273,7 +275,7 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     if let Some(err) = error_message.read().as_ref() {
-                        div { class: "mb-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-red-500 text-sm",
+                        div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-xl text-destructive text-sm",
                             "{err}"
                         }
                     }

@@ -294,6 +294,10 @@ pub fn Layout() -> Element {
     );
     #[cfg(not(feature = "mostro"))]
     let is_mostro_custom_header = false;
+    #[cfg(feature = "cashu")]
+    let is_cashu_custom_header = matches!(current_route, Route::CashuWallet {});
+    #[cfg(not(feature = "cashu"))]
+    let is_cashu_custom_header = false;
     let is_address_full_viewport_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_FULL_VIEWPORT_MODE.read();
     let is_address_custom_header_page = matches!(current_route, Route::AddressViewer { .. })
@@ -302,6 +306,7 @@ pub fn Layout() -> Element {
         current_route,
         Route::Home { .. }
             | Route::Notifications {}
+            | Route::PublishQueue {}
             | Route::Photos {}
             | Route::Videos {}
             | Route::VideosVerts {}
@@ -360,7 +365,8 @@ pub fn Layout() -> Element {
             | Route::GameDetail { .. }
             | Route::GameSubmit {}
     ) || current_route.is_composer()
-        || section == Section::Settings
+        || matches!(section, Section::Settings | Section::Relays)
+        || is_cashu_custom_header
         || is_weather_custom_header
         || is_ai_chat_custom_header
         || is_nests_custom_header

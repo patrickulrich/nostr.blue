@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
+use crate::components::icons::KeyIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::cashu::migration::{
     self, ConversionReport, LegacyWalletCase, MintSweepEstimate,
@@ -63,7 +64,7 @@ pub fn LegacyWalletUpgradeBanner() -> Element {
         div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3",
             div { class: "space-y-1",
                 h4 { class: "text-sm font-semibold text-foreground flex items-center gap-2",
-                    span { "🔑" }
+                    KeyIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
                     "{title}"
                 }
                 p { class: "text-xs text-muted-foreground", "{subtitle}" }
@@ -208,7 +209,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                     on_close.call(());
                 }
             },
-            class: "w-full max-w-xl p-6 rounded-xl space-y-4 max-h-[85vh] overflow-y-auto",
+            class: "w-full max-w-xl p-6 rounded-2xl space-y-4 max-h-[85vh] overflow-y-auto scrollbar-styled",
             DialogTitle { class: "text-xl font-bold text-foreground",
                 "Upgrade to Unified 12-Word Recovery Phrase"
             }

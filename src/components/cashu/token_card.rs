@@ -2,6 +2,7 @@
 //!
 //! Renders an interactive card for Cashu ecash tokens found in note content.
 //! Supports both V3 (cashuA) and V4 (cashuB) token formats.
+use crate::components::icons::WalletIcon;
 use crate::stores::nostr_client::HAS_SIGNER;
 use cdk::nuts::CurrencyUnit;
 use dioxus::prelude::*;
@@ -156,24 +157,26 @@ pub fn CashuTokenCard(token: String) -> Element {
         let unit_str = unit_display(&info.unit);
         rsx! {
             div {
-                class: "my-2 p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded-xl",
+                class: "my-2 p-4 bg-amber-500/10 border border-amber-500/25 rounded-2xl",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 div { class: "flex items-center gap-2 mb-3",
-                    span { class: "text-lg", "🥜" }
-                    span { class: "text-sm font-medium text-amber-800 dark:text-amber-200",
+                    div { class: "w-6 h-6 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0",
+                        WalletIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                    span { class: "text-sm font-semibold text-amber-700 dark:text-amber-300",
                         "Cashu"
                     }
                 }
-                div { class: "text-center mb-3",
-                    span { class: "text-2xl font-bold text-amber-900 dark:text-amber-100",
+                div { class: "text-center mb-2",
+                    span { class: "text-2xl font-bold text-foreground tabular-nums",
                         "{amount_display} {unit_str}"
                     }
                 }
                 div { class: "text-center mb-4",
-                    span { class: "text-xs text-amber-700 dark:text-amber-300", "Mint: {mint_display}" }
+                    span { class: "text-xs text-muted-foreground", "Mint: {mint_display}" }
                 }
                 if let ClaimState::Success(amount, unit) = &*claim_state.read() {
-                    div { class: "mb-3 p-2 bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-200 rounded-lg text-center text-sm",
+                    div { class: "mb-3 p-2.5 bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-xl text-center text-sm",
                         "Claimed {crate::utils::format::format_sats_with_separator(*amount)} {unit}!"
                     }
                 }
@@ -182,7 +185,7 @@ pub fn CashuTokenCard(token: String) -> Element {
                         let truncated = format!("{}...", crate::utils::format::safe_slice(error_msg, 47));
                         rsx! {
                             div {
-                                class: "mb-3 p-2 bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-200 rounded-lg text-center text-sm cursor-help",
+                                class: "mb-3 p-2.5 bg-destructive/10 border border-destructive/25 text-destructive rounded-xl text-center text-sm cursor-help",
                                 title: "{error_msg}",
                                 p { class: "font-medium", "Failed to claim token" }
                                 p { class: "text-xs opacity-75 mt-1", "{truncated}" }
@@ -194,7 +197,7 @@ pub fn CashuTokenCard(token: String) -> Element {
                     match &*claim_state.read() {
                         ClaimState::Success(_, _) => rsx! {
                             button {
-                                class: "px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400 rounded-full text-sm font-medium cursor-not-allowed",
+                                class: "px-4 py-2 bg-muted text-muted-foreground rounded-full text-sm font-medium cursor-not-allowed",
                                 disabled: true,
                                 "Claimed"
                             }
@@ -208,7 +211,7 @@ pub fn CashuTokenCard(token: String) -> Element {
                         },
                         _ if !*has_signer.read() => rsx! {
                             button {
-                                class: "px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400 rounded-full text-sm font-medium cursor-not-allowed",
+                                class: "px-4 py-2 bg-muted text-muted-foreground rounded-full text-sm font-medium cursor-not-allowed",
                                 disabled: true,
                                 title: "Sign in to claim",
                                 "Claim"
@@ -216,7 +219,7 @@ pub fn CashuTokenCard(token: String) -> Element {
                         },
                         _ => rsx! {
                             button {
-                                class: "px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-full text-sm font-medium transition",
+                                class: "px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-full text-sm font-medium transition cursor-pointer",
                                 onclick: handle_claim,
                                 "Claim"
                             }
@@ -224,20 +227,20 @@ pub fn CashuTokenCard(token: String) -> Element {
                     }
                     if cfg!(feature = "web") {
                         button {
-                            class: "px-4 py-2 bg-amber-100 dark:bg-amber-800/50 text-amber-800 dark:text-amber-200 hover:bg-amber-200 dark:hover:bg-amber-700/50 rounded-full text-sm font-medium transition",
+                            class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
                             onclick: handle_wallet,
                             "Wallet"
                         }
                     } else {
                         button {
-                            class: "px-4 py-2 bg-amber-100 dark:bg-amber-800/50 text-amber-800 dark:text-amber-200 rounded-full text-sm font-medium opacity-50 cursor-not-allowed",
+                            class: "px-4 py-2 bg-amber-500/10 text-amber-700 dark:text-amber-300 rounded-full text-sm font-medium opacity-50 cursor-not-allowed",
                             disabled: true,
                             title: "Not supported on this platform",
                             "Wallet"
                         }
                     }
                     button {
-                        class: "px-4 py-2 bg-amber-100 dark:bg-amber-800/50 text-amber-800 dark:text-amber-200 hover:bg-amber-200 dark:hover:bg-amber-700/50 rounded-full text-sm font-medium transition",
+                        class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
                         onclick: handle_copy,
                         if *copied.read() {
                             "Copied!"
@@ -251,20 +254,22 @@ pub fn CashuTokenCard(token: String) -> Element {
     } else {
         rsx! {
             div {
-                class: "my-2 p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded-xl",
+                class: "my-2 p-4 bg-amber-500/10 border border-amber-500/25 rounded-2xl",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 div { class: "flex items-center gap-2 mb-3",
-                    span { class: "text-lg", "🥜" }
-                    span { class: "text-sm font-medium text-amber-800 dark:text-amber-200",
+                    div { class: "w-6 h-6 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0",
+                        WalletIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                    span { class: "text-sm font-semibold text-amber-700 dark:text-amber-300",
                         "Cashu Token"
                     }
                 }
-                div { class: "text-center mb-3 text-sm text-amber-700 dark:text-amber-300",
+                div { class: "text-center mb-3 text-sm text-muted-foreground",
                     "Unable to parse token"
                 }
                 div { class: "flex items-center justify-center",
                     button {
-                        class: "px-4 py-2 bg-amber-100 dark:bg-amber-800/50 text-amber-800 dark:text-amber-200 hover:bg-amber-200 dark:hover:bg-amber-700/50 rounded-full text-sm font-medium transition",
+                        class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
                         onclick: handle_copy,
                         if *copied.read() {
                             "Copied!"
