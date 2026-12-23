@@ -177,7 +177,9 @@ fn GoogleSignInCard(
             match state {
                 GoogleBackupState::Idle => rsx! {
                     div { class: "flex items-start gap-3",
-                        div { class: "text-xl leading-none pt-0.5", "☁️" }
+                        div { class: "w-7 h-7 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-primary mt-0.5",
+                            crate::components::icons::CloudIcon { class: "w-4 h-4".to_string() }
+                        }
                         div { class: "flex-1 min-w-0",
                             span { class: "text-sm font-semibold text-foreground block",
                                 "Sign in with Google"
@@ -190,7 +192,7 @@ fn GoogleSignInCard(
                     button {
                         r#type: "button",
                         "data-testid": "welcome-google-signin-btn",
-                        class: "w-full px-4 py-2.5 bg-white hover:bg-gray-50 text-gray-800 rounded-xl font-medium text-sm transition shadow-xs border border-gray-300 flex items-center justify-center gap-2",
+                        class: "w-full px-4 py-2.5 bg-card hover:bg-accent text-foreground rounded-xl font-medium text-sm transition shadow-xs border border-border flex items-center justify-center gap-2 cursor-pointer",
                         onclick: move |_| {
                             if !*terms_checked.read() {
                                 on_terms_required.call(());

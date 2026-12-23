@@ -1,4 +1,4 @@
-import { test, expect, e2ePath, signInWithNsec } from './fixtures';
+import { test, expect, e2ePath, gotoAndUnlock, signInWithNsec } from './fixtures';
 
 test('Blossom vault, NIP-5A/5D Sites hub, and Gamestr Games hub render seeded Nostr data cleanly', async ({
   page,
@@ -69,13 +69,13 @@ test('Blossom vault, NIP-5A/5D Sites hub, and Gamestr Games hub render seeded No
   await signInWithNsec(page, accounts.alice.nsec);
 
   // 1. /blossom renders Blossom Media Storage header cleanly
-  await page.goto(e2ePath('/blossom'));
+  await gotoAndUnlock(page, '/blossom');
   await expect(page.getByRole('heading', { name: /blossom/i }).first()).toBeVisible({
     timeout: 20_000,
   });
 
   // 2. /sites renders NIP-5A/5D Sites hub and shows Astro Dash as an inert card (no inline iframe)
-  await page.goto(e2ePath('/sites'));
+  await gotoAndUnlock(page, '/sites');
   await expect(page.getByRole('heading', { name: /sites & napplets/i }).first()).toBeVisible({
     timeout: 20_000,
   });
@@ -83,7 +83,7 @@ test('Blossom vault, NIP-5A/5D Sites hub, and Gamestr Games hub render seeded No
   await expect(page.locator('iframe')).toHaveCount(0);
 
   // 3. /games renders Gamestr-aligned directory, Astro Dash card, Play in App CTA, and Leaderboard
-  await page.goto(e2ePath('/games'));
+  await gotoAndUnlock(page, '/games');
   await expect(page.getByRole('heading', { name: /^games$/i }).first()).toBeVisible({
     timeout: 20_000,
   });
@@ -97,7 +97,7 @@ test('Blossom vault, NIP-5A/5D Sites hub, and Gamestr Games hub render seeded No
   await expect(page.getByText('88,400').first()).toBeVisible({ timeout: 15_000 });
 
   // 4. /games/chess renders modernized Nostr Chess lobby
-  await page.goto(e2ePath('/games/chess'));
+  await gotoAndUnlock(page, '/games/chess');
   await expect(page.getByRole('heading', { name: /nostr chess/i }).first()).toBeVisible({
     timeout: 20_000,
   });

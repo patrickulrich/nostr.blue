@@ -887,6 +887,42 @@ fn every_rule_fails_on_its_fixture() {
         "only the self-overlapping signal write fixture is flagged: {self_borrows:?}"
     );
 
+    let legacy_palette = shown(&legacy_surface_or_text_classes(&root));
+    flagged("legacy surface/text class", &legacy_palette, "other/legacy_palette.rs:2");
+    let paths: BTreeSet<&str> = legacy_palette
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/legacy_palette.rs"]),
+        "only the legacy palette fixture is flagged: {legacy_palette:?}"
+    );
+
+    let payment_uris = shown(&ungated_external_payment_uri_hrefs(&root));
+    flagged("ungated external payment URI href", &payment_uris, "other/ungated_payment_uri.rs:3");
+    let paths: BTreeSet<&str> = payment_uris
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/ungated_payment_uri.rs"]),
+        "only the ungated payment URI fixture is flagged: {payment_uris:?}"
+    );
+
+    let composer_routes = shown(&composer_shell_routes_missing_from_is_composer(&root));
+    flagged("unregistered ComposerShell route", &composer_routes, "routes/unregistered_new.rs:2");
+    let paths: BTreeSet<&str> = composer_routes
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["routes/unregistered_new.rs"]),
+        "only the unregistered composer route fixture is flagged: {composer_routes:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -1670,5 +1706,241 @@ fn no_global_signal_borrow_across_await_in_if_let() {
         shown(&global_signal_if_let_scrutinee_borrows_across_await(&src_root())),
         BTreeSet::new(),
         "`if let` / `while let` scrutinee borrows a GlobalSignal across `.await` (AlreadyBorrowed panic risk)"
+    );
+}
+
+// ─── rule 14: no legacy concrete gray/slate/zinc surface or text classes ─
+//
+// Surfaces, borders, and body typography must use semantic Tailwind tokens
+// (`bg-background`, `bg-card`, `bg-muted`, `border-border`, `text-foreground`,
+// `text-muted-foreground`) so all 4 themes (Light, Dark, Dim, Midnight) stay
+// consistent. `bg-white` is intentionally NOT banned wholesale so toggle
+// thumbs, QR quiet zones, and `bg-white/XX` media overlays never false-positive.
+
+const LEGACY_SURFACE_CLASSES: &[&str] = &[
+    "dark:bg-gray-800",
+    "dark:bg-gray-900",
+    "bg-gray-50",
+    "bg-gray-100",
+    "text-gray-900",
+    "border-gray-200",
+    "border-gray-700",
+    "dark:bg-slate-800",
+    "dark:bg-zinc-800",
+];
+
+fn contains_class_token(code: &str, token: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices(token) {
+        let before_ok = idx == 0
+            || !matches!(bytes[idx - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        let end = idx + token.len();
+        let after_ok = end >= bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn legacy_surface_or_text_classes(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "legacy concrete gray/slate/zinc surface or text class: use semantic tokens (bg-card, bg-muted, border-border, text-foreground, text-muted-foreground)";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            let code = without_comment(line);
+            if LEGACY_SURFACE_CLASSES
+                .iter()
+                .any(|cls| contains_class_token(code, cls))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_legacy_surface_or_text_classes() {
+    assert_eq!(
+        shown(&legacy_surface_or_text_classes(&src_root())),
+        BTreeSet::new(),
+        "use semantic design-system tokens instead of hardcoded gray/slate/zinc surface or text classes"
+    );
+}
+
+// ─── rule 15: no ungated external payment URI hrefs (Play Store policy) ──
+//
+// `lightning:`, `bitcoin:`, `cashu:`, and `payto:` deep-link `href`s must be
+// gated behind `#[cfg(feature = "external_payment_uris")]` so Google Play
+// builds stay strictly NWC + QR/copy only.
+
+const PAYMENT_URI_SCHEMES: &[&str] = &["lightning:", "bitcoin:", "cashu:", "payto:"];
+
+fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
+    let mut guarded = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = without_comment(lines[i]).trim();
+        let is_positive_cfg = trimmed.starts_with("#[cfg(")
+            && trimmed.contains("feature = \"external_payment_uris\"")
+            && !trimmed.contains("not(feature = \"external_payment_uris\")");
+        if !is_positive_cfg {
+            i += 1;
+            continue;
+        }
+        guarded[i] = true;
+        // Walk forward until the opening `{` of the cfg-gated block/item.
+        let mut j = i + 1;
+        while j < lines.len() && !without_comment(lines[j]).contains('{') {
+            guarded[j] = true;
+            j += 1;
+        }
+        if j >= lines.len() {
+            break;
+        }
+        let header = without_comment(lines[j]);
+        guarded[j] = true;
+        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
+        let mut k = j + 1;
+        while depth > 0 && k < lines.len() {
+            guarded[k] = true;
+            let code = without_comment(lines[k]);
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            k += 1;
+        }
+        i = k;
+    }
+    guarded
+}
+
+fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let in_cfg = external_payment_uri_cfg_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] || in_cfg[i] {
+                continue;
+            }
+            let code = without_comment(line);
+            if code.contains("href:")
+                && PAYMENT_URI_SCHEMES.iter().any(|scheme| code.contains(scheme))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_ungated_external_payment_uri_hrefs() {
+    assert_eq!(
+        shown(&ungated_external_payment_uri_hrefs(&src_root())),
+        BTreeSet::new(),
+        "external payment URI hrefs must be gated behind `#[cfg(feature = \"external_payment_uris\")]`"
+    );
+}
+
+// ─── rule 16: every ComposerShell route is registered in Route::is_composer ──
+//
+// `Layout` suppresses the mobile shell header for routes where
+// `Route::is_composer()` returns `true`. Any route component rendering
+// `ComposerShell` that is omitted from `Route::is_composer()` renders a double
+// mobile header.
+
+fn extract_is_composer_body(route_enum_text: &str) -> Option<&str> {
+    let fn_pos = route_enum_text.find("pub fn is_composer(")?;
+    let brace_rel = route_enum_text[fn_pos..].find('{')?;
+    Some(delimited(route_enum_text, fn_pos + brace_rel))
+}
+
+fn route_variant_mentioned(is_composer_body: &str, variant: &str) -> bool {
+    let needle = format!("Route::{variant}");
+    let bytes = is_composer_body.as_bytes();
+    for (idx, _) in is_composer_body.match_indices(&needle) {
+        let end = idx + needle.len();
+        if end >= bytes.len() || !is_ident_char(bytes[end]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn composer_shell_routes_missing_from_is_composer(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "route component renders `ComposerShell` but is missing from `Route::is_composer()` in `src/routes/route_enum.rs`";
+    let all = source(root);
+    let Some((_, route_enum_text)) = all.iter().find(|(p, _)| p == "routes/route_enum.rs") else {
+        return Vec::new();
+    };
+    let Some(is_composer_body) = extract_is_composer_body(route_enum_text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (path, text) in &all {
+        if !path.starts_with("routes/") || path == "routes/route_enum.rs" {
+            continue;
+        }
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find("#[component]") {
+            let attr_at = cursor + rel;
+            cursor = attr_at + "#[component]".len();
+            if !is_code(text, attr_at) {
+                continue;
+            }
+            let after_attr = &text[cursor..];
+            let trimmed = after_attr.trim_start();
+            let Some(after_pub_fn) = trimmed.strip_prefix("pub fn ") else {
+                continue;
+            };
+            let fn_name: String = after_pub_fn
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if fn_name.is_empty() {
+                continue;
+            }
+            let fn_name_offset = text.len() - after_pub_fn.len();
+            let Some(open_paren_rel) = after_pub_fn.find('(') else {
+                continue;
+            };
+            let paren_pos = fn_name_offset + open_paren_rel;
+            let params_len = delimited(text, paren_pos).len();
+            let after_params = paren_pos + 1 + params_len + 1;
+            let Some(open_brace_rel) = text[after_params..].find('{') else {
+                continue;
+            };
+            let body = delimited(text, after_params + open_brace_rel);
+            if code_occurrences(body, "ComposerShell").next().is_some()
+                && !route_variant_mentioned(is_composer_body, &fn_name)
+            {
+                found.push(Violation::new(path, line_of(text, fn_name_offset), REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn every_composer_shell_route_is_in_is_composer() {
+    assert_eq!(
+        shown(&composer_shell_routes_missing_from_is_composer(&src_root())),
+        BTreeSet::new(),
+        "every route component using ComposerShell must be listed in Route::is_composer()"
     );
 }

@@ -55,7 +55,13 @@ pub fn CashuWallet() -> Element {
             return;
         }
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !auth_store::is_authenticated() || !client_initialized {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if !auth_store::is_authenticated()
+            || !client_initialized
+            || !has_signer
+            || !relays_applied
+        {
             return;
         }
         let terms = *cashu::TERMS_ACCEPTED.read();
@@ -177,6 +183,8 @@ pub fn CashuWallet() -> Element {
                     },
                 }
             } else if !client_initialized
+                || !*nostr_client::HAS_SIGNER.read()
+                || !*crate::stores::relay::USER_RELAYS_APPLIED.read()
                 || terms_status.is_none()
                 || matches!(*wallet_status, cashu::WalletStatus::Loading)
             {

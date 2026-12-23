@@ -1,4 +1,4 @@
-import { test, expect, e2ePath, signInWithNsec } from './fixtures';
+import { test, expect, e2ePath, gotoAndUnlock, signInWithNsec } from './fixtures';
 
 test('/nests lobby, tabs, topic pills, scheduled/ended rooms & EGG-11 recording playback', async ({
   page,
@@ -55,6 +55,7 @@ test('/nests lobby, tabs, topic pills, scheduled/ended rooms & EGG-11 recording 
         ['status', 'planned'],
         ['starts', String(nowSecs + 3600)],
         ['service', 'https://moq-auth.example.test'],
+        ['streaming', 'https://moq.example.test:4443'],
         ['t', 'community'],
         ['p', accounts.alice.pubkey, '', 'host'],
       ],
@@ -73,6 +74,7 @@ test('/nests lobby, tabs, topic pills, scheduled/ended rooms & EGG-11 recording 
         ['summary', 'Archived audio recording for replay'],
         ['status', 'ended'],
         ['service', 'https://moq-auth.example.test'],
+        ['streaming', 'https://moq.example.test:4443'],
         ['recording', 'http://127.0.0.1:17778/sample-recording.mp3'],
         ['t', 'bitcoin'],
         ['p', accounts.charlie.pubkey, '', 'host'],
@@ -147,13 +149,13 @@ test('/nests/servers manager & livestream viewer minimalist scrollbars', async (
   await signInWithNsec(page, accounts.alice.nsec);
 
   // Visit /nests/servers and confirm audio server manager renders
-  await page.goto(e2ePath('/nests/servers'));
+  await gotoAndUnlock(page, '/nests/servers');
   await expect(page.getByRole('heading', { name: /Audio Servers/i })).toBeVisible({
     timeout: 15_000,
   });
 
   // Visit /videos/live, open the seeded livestream, and confirm scrollbar-minimal is applied
-  await page.goto(e2ePath('/videos/live'));
+  await gotoAndUnlock(page, '/videos/live');
   const streamLink = page.getByText('E2E Scrollbar Verification Stream', { exact: false }).first();
   await expect(streamLink).toBeVisible({ timeout: 20_000 });
   await streamLink.click();

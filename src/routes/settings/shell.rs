@@ -373,11 +373,15 @@ pub fn SettingsShell(
                             div { class: "w-7 h-7 rounded-lg bg-blue-500/12 text-blue-600 dark:text-blue-400 flex items-center justify-center",
                                 SettingsIcon { class: "w-4 h-4".to_string() }
                             }
-                            span { class: "text-base font-bold tracking-tight", "Settings" }
+                            if is_hub_root {
+                                h1 { class: "text-base font-bold tracking-tight", "Settings" }
+                            } else {
+                                span { class: "text-base font-bold tracking-tight", "Settings" }
+                            }
                         }
                         if !is_hub_root {
                             ChevronRightAltIcon { class: "w-4 h-4 text-muted-foreground/70".to_string() }
-                            span { class: "text-sm font-medium text-muted-foreground truncate max-w-[200px]",
+                            h1 { class: "text-sm font-semibold text-foreground truncate max-w-[220px]",
                                 "{page_title}"
                             }
                         }

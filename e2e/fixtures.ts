@@ -92,6 +92,19 @@ export async function signInWithNsec(page: Page, nsec: string): Promise<void> {
   }
 }
 
+export async function unlockAccountAfterReload(page: Page): Promise<void> {
+  const pwInput = page.locator('input[placeholder="Enter password"]');
+  await expect(pwInput).toBeVisible({ timeout: 20_000 });
+  await pwInput.fill('e2e-test-pass-1234');
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await expect(pwInput).toBeHidden({ timeout: 15_000 });
+}
+
+export async function gotoAndUnlock(page: Page, routePath: string): Promise<void> {
+  await page.goto(e2ePath(routePath));
+  await unlockAccountAfterReload(page);
+}
+
 export async function switchFeedDropdownToGlobal(page: Page): Promise<void> {
   const followingTrigger = page.getByRole('button', { name: /following/i }).first();
   await expect(followingTrigger).toBeVisible({ timeout: 20_000 });

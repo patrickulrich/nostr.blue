@@ -569,16 +569,16 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
         crate::stores::onboarding::FUNDS_SCHEMA_V2,
     );
     super::internal::remember_wallet_seed(&seed);
-    *WALLET_STATE.write() = Some(WalletState {
-        privkey: Some(wallet_privkey),
-        mints: mints.clone(),
-        initialized: true,
-    });
     init_multi_mint_wallet(&mint_urls).await?;
     publish_queue::start_processor();
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed initial wallet state sync after creation: {}", e);
     }
+    *WALLET_STATE.write() = Some(WalletState {
+        privkey: Some(wallet_privkey),
+        mints: mints.clone(),
+        initialized: true,
+    });
     // Sync encrypted UserPrefsBlob with the new unified funds phrase & schema v2.
     let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
     *WALLET_STATUS.write() = WalletStatus::Ready;

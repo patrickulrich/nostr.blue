@@ -1,11 +1,4 @@
-import { test, expect, e2ePath, signInWithNsec } from './fixtures';
-
-async function unlockAccountAfterReload(page: import('@playwright/test').Page): Promise<void> {
-  const pwInput = page.locator('input[placeholder="Enter password"]');
-  await expect(pwInput).toBeVisible({ timeout: 20_000 });
-  await pwInput.fill('e2e-test-pass-1234');
-  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
-}
+import { test, expect, e2ePath, signInWithNsec, unlockAccountAfterReload } from './fixtures';
 
 test('signed-out /dms shows Sign In CTA, hides auth actions, and renders a single non-duplicated title', async ({
   page,
@@ -22,7 +15,7 @@ test('signed-out /dms shows Sign In CTA, hides auth actions, and renders a singl
 
   await expect(page.getByText('Sign in to view messages')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: 'Sign In', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /\+ New DM/i })).toBeHidden();
+  await expect(page.getByRole('button', { name: /New direct message/i })).toBeHidden();
   await expect(page.getByRole('button', { name: /Refresh/i })).toBeHidden();
 
   expect(fatalErrors).toEqual([]);
@@ -41,7 +34,9 @@ test('NIP-17 DMs preserve older threads on refresh, clear unreads, normalize npu
   await page.getByRole('button', { name: 'Sign In', exact: true }).click();
   await signInWithNsec(page, accounts.alice.nsec);
 
-  await expect(page.getByText('✉️ Messages')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole('heading', { name: 'Messages', exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
 
   // Bob's followed DM should appear in Known tab
   await expect(page.getByText('Bob E2E').first()).toBeVisible({ timeout: 25_000 });
@@ -65,24 +60,26 @@ test('NIP-17 DMs preserve older threads on refresh, clear unreads, normalize npu
     page.locator('span').filter({ hasText: 'Hello Alice via NIP-17 E2E!' }).first(),
   ).toBeVisible({ timeout: 15_000 });
 
-  // Send a NIP-17 reply to Bob and confirm delivery tick appears
-  const dmInput = page.locator('input[placeholder="Type a message..."]');
+  // Send a NIP-17 reply to Bob and confirm delivery confirmation appears
+  const dmInput = page.locator('textarea[placeholder^="Write a message"]');
   await expect(dmInput).toBeVisible({ timeout: 10_000 });
   await dmInput.fill('Hi Bob from Playwright E2E!');
-  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(
     page.locator('span').filter({ hasText: 'Hi Bob from Playwright E2E!' }).first(),
   ).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('✓✓').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('button[title^="Delivered to"]').first()).toBeVisible({
+    timeout: 15_000,
+  });
 
   // NewDMComposer normalizes npub1... to existing hex conversation without creating a duplicate row
-  await page.getByRole('button', { name: /\+ New DM/i }).click();
+  await page.getByRole('button', { name: 'New direct message', exact: true }).click();
   const recipientInput = page.locator('input[placeholder*="npub1"]');
   await expect(recipientInput).toBeVisible({ timeout: 10_000 });
   await recipientInput.fill(accounts.bob.npub);
   const newMsgBox = page.locator('textarea');
   await newMsgBox.fill('Normalized npub follow-up');
-  await page.getByRole('button', { name: 'Send Message', exact: true }).click();
+  await page.getByRole('button', { name: 'Send Encrypted', exact: true }).click();
   await expect(
     page.locator('span').filter({ hasText: 'Normalized npub follow-up' }).first(),
   ).toBeVisible({ timeout: 15_000 });
@@ -113,7 +110,9 @@ test('Marmot MLS publishes kind-30443 KeyPackage, creates group, opens Group Inf
   await page.goto(e2ePath('/dms'));
   await page.getByRole('button', { name: 'Sign In', exact: true }).click();
   await signInWithNsec(page, accounts.alice.nsec);
-  await expect(page.getByText('✉️ Messages')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole('heading', { name: 'Messages', exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
 
   // Switch to MLS tab
   const mlsTab = page.getByRole('button', { name: /^MLS/i });
@@ -140,7 +139,7 @@ test('Marmot MLS publishes kind-30443 KeyPackage, creates group, opens Group Inf
   expect(kpTags.some((t) => t[0] === 'relays')).toBe(false);
 
   // 2. Create a new Marmot MLS group
-  await page.getByRole('button', { name: '+ Group', exact: true }).click();
+  await page.getByRole('button', { name: 'Group', exact: true }).click();
   await page.locator('input[placeholder="Group name"]').fill('E2E Secret Squad');
   await page.locator('input[placeholder="Description (optional)"]').fill('Persistent MLS room');
   await page.getByRole('button', { name: 'Create', exact: true }).click();
@@ -149,7 +148,7 @@ test('Marmot MLS publishes kind-30443 KeyPackage, creates group, opens Group Inf
   });
 
   // 3. Open Group Info modal and verify member roster + Admin/You badges
-  await page.getByRole('button', { name: 'Group Info', exact: true }).click();
+  await page.getByRole('button', { name: 'Info', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'MLS Group Info' });
   await expect(dialog).toBeVisible({ timeout: 10_000 });
   await expect(dialog.getByText('Admin', { exact: true })).toBeVisible();
@@ -158,10 +157,10 @@ test('Marmot MLS publishes kind-30443 KeyPackage, creates group, opens Group Inf
   await expect(dialog).toBeHidden();
 
   // 4. Send an encrypted MLS message (kind 445)
-  const mlsInput = page.locator('input[placeholder="Write an MLS-encrypted message…"]');
+  const mlsInput = page.locator('textarea[placeholder^="Write an MLS-encrypted message"]');
   await expect(mlsInput).toBeVisible({ timeout: 10_000 });
   await mlsInput.fill('Forward-secret hello persisted in IndexedDB vault');
-  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await page.getByRole('button', { name: 'Send MLS message', exact: true }).click();
   await expect(
     page.getByText('Forward-secret hello persisted in IndexedDB vault'),
   ).toBeVisible({ timeout: 15_000 });
@@ -174,7 +173,9 @@ test('Marmot MLS publishes kind-30443 KeyPackage, creates group, opens Group Inf
   // 5. Reload the entire page, unlock account, and verify the MLS group & decrypted history survive!
   await page.reload();
   await unlockAccountAfterReload(page);
-  await expect(page.getByText('✉️ Messages')).toBeVisible({ timeout: 25_000 });
+  await expect(page.getByRole('heading', { name: 'Messages', exact: true })).toBeVisible({
+    timeout: 25_000,
+  });
   await page.getByRole('button', { name: /^MLS/i }).click();
   await expect(page.getByText('E2E Secret Squad').first()).toBeVisible({ timeout: 20_000 });
   await page.getByText('E2E Secret Squad').first().click();

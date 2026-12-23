@@ -1,0 +1,5 @@
+fn bad_donate_link() {
+    let _link = rsx! {
+        a { href: "lightning:test@example.com", "Donate" }
+    };
+}

@@ -165,19 +165,41 @@ impl IndexedDbDatabase {
     /// uniquely-named database per test case so harness fixtures (which use
     /// fixed IDs) can never leak between cases.
     pub async fn new_with_name(name: &str) -> Result<Self, database::Error> {
-        let db = Database::open(name)
-            .with_version(DB_VERSION)
-            .with_on_upgrade_needed(|_evt, db| {
-                log::info!("IndexedDB upgrade needed, creating object stores");
-                for store in ALL_STORES {
-                    if !db.object_store_names().any(|name| name == *store) {
-                        db.create_object_store(store).build()?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| Self::make_error(format!("Failed to open database: {:?}", e)))?;
+        let open_with_schema = |db_name: &str| {
+            let owned = db_name.to_string();
+            async move {
+                Database::open(&owned)
+                    .with_version(DB_VERSION)
+                    .with_on_upgrade_needed(|_evt, db| {
+                        log::info!("IndexedDB upgrade needed, creating object stores");
+                        for store in ALL_STORES {
+                            if !db.object_store_names().any(|name| name == *store) {
+                                db.create_object_store(store).build()?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| Self::make_error(format!("Failed to open database: {:?}", e)))
+            }
+        };
+
+        let mut db = open_with_schema(name).await?;
+        // Self-heal an empty shell database left behind if a tab reloaded or
+        // closed mid-initial-upgrade before any object stores were committed.
+        // Only runs when zero stores exist (provably zero persisted data).
+        if db.object_store_names().next().is_none() {
+            log::warn!(
+                "IndexedDB '{name}' opened with 0 object stores (interrupted initial upgrade); recreating schema"
+            );
+            db.close();
+            if let Ok(factory) = indexed_db_futures::factory::DBFactory::new()
+                && let Ok(req) = factory.delete_db(name)
+            {
+                let _ = req.await;
+            }
+            db = open_with_schema(name).await?;
+        }
         log::info!("IndexedDB initialized successfully");
         Ok(Self { db: Rc::new(db) })
     }

@@ -12,9 +12,10 @@ test('NIP-78 UserPrefsBlob persists + Create Menu edits locally and publishes ki
   await page.goto(e2ePath('/welcome'));
   await signInWithNsec(page, accounts.alice.nsec);
 
-  // Navigate to Settings in-app (preserves unlocked signer) and toggle the context-aware `+` menu switch
+  // Navigate to Settings → Appearance in-app (preserves unlocked signer) and toggle the context-aware `+` menu switch
   await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
-  const navHeading = page.getByText(/Navigation & \+ Create Menu/i);
+  await page.getByRole('link', { name: /Appearance/i }).first().click();
+  const navHeading = page.getByText(/Navigation & \+ Create Launcher/i);
   await expect(navHeading).toBeVisible({ timeout: 15_000 });
 
   // Open the `+` Create Menu customizer directly from Settings

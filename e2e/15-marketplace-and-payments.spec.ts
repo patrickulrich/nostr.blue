@@ -1,4 +1,4 @@
-import { test, expect, e2ePath, signInWithNsec } from './fixtures';
+import { test, expect, e2ePath, gotoAndUnlock, signInWithNsec } from './fixtures';
 
 test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 funding key portal', async ({
   page,
@@ -12,7 +12,7 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
   await page.goto(e2ePath('/welcome'));
   await signInWithNsec(page, accounts.alice.nsec);
 
-  await page.goto(e2ePath('/settings/payments'));
+  await gotoAndUnlock(page, '/settings/payments');
   await expect(page.getByRole('heading', { name: 'Payments & Wallets', exact: true })).toBeVisible({
     timeout: 20_000,
   });
@@ -23,6 +23,82 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
   // Future funding-key-derived asset paths should be visible as reserved roadmap tiles
   await expect(page.getByText(/m\/84'\/0'\/0'/)).toBeVisible();
   await expect(page.getByText(/m\/44'\/60'\/0'\/0\/0/)).toBeVisible();
+
+  // Mock default Cashu mint endpoints locally so CDK executes real WASM HTTP calls
+  // (exercises both add_mint and reload -> load_wallets -> set_mint_config without
+  // hitting cdk_common::task::spawn / tokio::task::spawn_local outside a LocalSet).
+  let mintInfoHits = 0;
+  await page.route('https://mint.minibits.cash/**', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith('/v1/info')) {
+      mintInfoHits += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        json: {
+          name: 'E2E Mock Mint',
+          pubkey: '02' + '11'.repeat(32),
+          version: 'e2e-mock/0.1',
+          nuts: {
+            '4': { methods: [{ method: 'bolt11', unit: 'sat' }], disabled: false },
+            '5': { methods: [{ method: 'bolt11', unit: 'sat' }], disabled: false },
+          },
+        },
+      });
+    }
+    if (pathname.endsWith('/v1/keysets')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        json: {
+          keysets: [
+            { id: '009a1f293253e41e', unit: 'sat', active: true, input_fee_ppk: 0 },
+          ],
+        },
+      });
+    }
+    if (pathname.endsWith('/v1/keys') || pathname.includes('/v1/keys/')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        json: {
+          keysets: [
+            {
+              id: '009a1f293253e41e',
+              unit: 'sat',
+              keys: {
+                '1': '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+              },
+            },
+          ],
+        },
+      });
+    }
+    return route.fulfill({ status: 404, contentType: 'application/json', json: {} });
+  });
+
+  // Open Cashu Wallet in-app, create wallet with mocked mint, reload & refresh to
+  // verify zero WASM executor panics on both fresh-add and DB-reloaded CDK wallets.
+  await page.getByRole('link', { name: 'Open Wallet', exact: true }).click();
+  await expect(page).toHaveURL(/\/cashuwallet/, { timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: /Cashu Wallet/i }).first()).toBeVisible({
+    timeout: 20_000,
+  });
+  await page.getByRole('button', { name: 'Create Wallet with Default Mint', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Tokens by Mint', exact: true })).toBeVisible({
+    timeout: 25_000,
+  });
+
+  // Full page reload triggers WalletRepositoryBuilder::build() -> load_wallets() -> WASM connector rebind
+  await gotoAndUnlock(page, '/cashuwallet');
+  await expect(page.getByRole('heading', { name: 'Tokens by Mint', exact: true })).toBeVisible({
+    timeout: 25_000,
+  });
+  const refreshBtn = page.getByRole('button', { name: 'Refresh wallet', exact: true });
+  await expect(refreshBtn).toBeVisible({ timeout: 10_000 });
+  await refreshBtn.click();
+  await expect(refreshBtn).toBeEnabled({ timeout: 15_000 });
+  expect(mintInfoHits).toBeGreaterThanOrEqual(1);
 
   expect(fatalErrors).toEqual([]);
 });

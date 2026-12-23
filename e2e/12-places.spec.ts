@@ -149,9 +149,11 @@ test('Places directory, OSM detail and directions share the same map engine', as
     route.fulfill({ json: [{ text: 'Paid in sats' }] }),
   );
   await page.goto(e2ePath('/places'));
-  await expect(page.locator('.leaflet-container')).toBeVisible();
   await expect(page.getByText('Market Street')).toBeVisible();
-  await page.getByRole('button', { name: 'Open now', exact: true }).click();
+  await page.getByRole('button', { name: 'Map', exact: true }).click();
+  await expect(page.locator('.leaflet-container')).toBeVisible();
+  await page.getByRole('button', { name: 'List', exact: true }).click();
+  await page.getByRole('button', { name: 'Open', exact: true }).click();
   await expect(page.getByText('Market Street')).toHaveCount(0);
   await expect(page.getByRole('link', { name: /Sunrise Coffee/ })).toHaveAttribute(
     'href',
@@ -163,6 +165,7 @@ test('Places directory, OSM detail and directions share the same map engine', as
   const pin = page.locator('path.leaflet-interactive');
   await expect(pin).toHaveCount(1);
   await pin.click();
+  await page.getByRole('link', { name: /View Place/i }).click();
   await expect(page).toHaveURL(/\/places\/osm\/node\/1001/);
   await expect(page.getByText('Paid in sats')).toBeVisible();
   await expect(page.getByText('Lightning', { exact: true })).toBeVisible();
@@ -382,7 +385,7 @@ test('BTCMap actions require opt-in and an invalid boost invoice never reaches a
   await page.getByRole('button', { name: '30 days · 100 sats' }).click();
   await expect(page.getByText(/Invalid bolt11 invoice/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Open in wallet' })).toHaveCount(0);
-  await page.getByRole('link', { name: '← Places' }).click();
+  await page.getByRole('link', { name: 'Back to Places' }).click();
   await page.getByRole('button', { name: 'Guides', exact: true }).click();
   await page.getByRole('button', { name: 'BTCMap saves' }).click();
   const savedMerchant = page.getByRole('button', { name: 'Morning Bakery' });
@@ -422,7 +425,7 @@ test('Publishing an OSM place preserves coordinates, hours, owner identity and e
       ['k', 'osm'],
     ]),
   );
-  await page.getByRole('button', { name: 'Publish to Nostr' }).click();
+  await page.getByRole('button', { name: 'Claim / Publish' }).click();
   const editor = page.getByRole('dialog');
   await expect(editor.getByLabel('OSM ID')).toHaveValue('osm:way:72');
   await expect(editor.getByRole('checkbox', { name: /Also submit/ })).not.toBeChecked();
@@ -554,7 +557,7 @@ test('A failed optional merchant submission preserves the signed Nostr place', a
     return route.fulfill({ status: 404 });
   });
   await bakery(page, accounts.alice.nsec);
-  await page.getByRole('button', { name: 'Publish to Nostr' }).click();
+  await page.getByRole('button', { name: 'Claim / Publish' }).click();
   const editor = page.getByRole('dialog');
   await editor.getByRole('checkbox', { name: /Also submit/ }).check();
   await editor.getByRole('button', { name: 'Connect with Nostr' }).click();

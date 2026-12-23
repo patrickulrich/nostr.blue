@@ -1,4 +1,4 @@
-import { test, expect, e2ePath, signInWithNsec } from './fixtures';
+import { test, expect, e2ePath, gotoAndUnlock, signInWithNsec } from './fixtures';
 
 test('/communities hub, 2-column Reddit-style CommunityViewer, pinned posts, thread detail & Mod Center', async ({
   page,
@@ -112,7 +112,7 @@ test('/communities hub, 2-column Reddit-style CommunityViewer, pinned posts, thr
   await signInWithNsec(page, accounts.alice.nsec);
 
   // Navigate to /communities directory hub
-  await page.goto(e2ePath('/communities'));
+  await gotoAndUnlock(page, '/communities');
   await expect(page.getByRole('heading', { name: 'Communities' })).toBeVisible({
     timeout: 20_000,
   });
@@ -121,9 +121,9 @@ test('/communities hub, 2-column Reddit-style CommunityViewer, pinned posts, thr
   const commCardLink = page.getByRole('link', { name: 'E2E Rust Builders' }).first();
   await expect(commCardLink).toBeVisible({ timeout: 20_000 });
 
-  // Open CommunityViewer (2-column Reddit-style layout)
+  // Open CommunityViewer (2-column Reddit-style layout via canonical NIP-19 route)
   await commCardLink.click();
-  await expect(page).toHaveURL(/\/community\/naddr1/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/(community\/)?naddr1/, { timeout: 15_000 });
 
   // Right sticky sidebar displays About Community, Rules, and Owner & Moderators
   await expect(page.getByText('About Community', { exact: false }).first()).toBeVisible({

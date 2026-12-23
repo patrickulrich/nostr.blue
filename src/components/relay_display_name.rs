@@ -25,19 +25,19 @@ pub fn RelayDisplayName(url: String) -> Element {
             }
             if let Some(name) = info.as_ref().and_then(|i| i.name.clone()) {
                 span {
-                    class: "text-sm text-gray-900 dark:text-white truncate",
+                    class: "text-sm text-foreground truncate",
                     title: "{host}",
                     "{name}"
                 }
             } else {
                 span {
-                    class: "font-mono text-sm text-gray-900 dark:text-white break-all",
+                    class: "font-mono text-sm text-foreground break-all",
                     "{host}"
                 }
             }
             if info.as_ref().is_some_and(|i| i.paid) {
                 span {
-                    class: "px-1.5 py-0.5 shrink-0 bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded text-[10px] font-semibold uppercase",
+                    class: "px-1.5 py-0.5 shrink-0 bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded text-[10px] font-semibold uppercase",
                     title: "This relay requires payment (NIP-11 payment_required)",
                     "Paid"
                 }

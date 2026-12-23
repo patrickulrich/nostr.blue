@@ -31,6 +31,33 @@ pub struct WalletBalances {
 }
 /// Global signal for balance breakdown
 pub static WALLET_BALANCES: GlobalSignal<WalletBalances> = Signal::global(WalletBalances::default);
+/// Build per-mint `WalletConfig`.
+///
+/// On `wasm32`, `cdk-common 0.18.8`'s persisted `TokenBucket::ensure_started()`
+/// spawns a background writer via `tokio::task::spawn_local` (even when rate
+/// limiting is disabled), which panics under Dioxus WASM's
+/// `wasm_bindgen_futures` executor (`spawn_local called from outside of a
+/// task::LocalSet`). Supplying plain `HttpClient` / `AuthHttpClient` connectors
+/// bypasses `RateLimitedTransport` completely so no Tokio `LocalSet` is needed.
+fn wallet_config_for_mint(mint_url: &cdk::mint_url::MintUrl) -> cdk::wallet::WalletConfig {
+    let config = cdk::wallet::WalletConfig::new()
+        .with_target_proof_count(5)
+        .with_metadata_cache_ttl(Some(std::time::Duration::from_secs(3600)));
+    #[cfg(target_arch = "wasm32")]
+    let config = config
+        .with_mint_connector(Arc::new(cdk::wallet::HttpClient::new(
+            mint_url.clone(),
+            None,
+        )))
+        .with_auth_connector(Arc::new(cdk::wallet::AuthHttpClient::new(
+            mint_url.clone(),
+            None,
+        )));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = mint_url;
+    config
+}
+
 /// Initialize the WalletRepository with the given seed and localstore
 pub async fn init_multi_wallet(
     localstore: super::wallet_database::SharedLocalstore,
@@ -39,10 +66,13 @@ pub async fn init_multi_wallet(
     *MULTI_WALLET.write() = None;
     *WALLET_BALANCES.write() = WalletBalances::default();
     log::info!("Initializing WalletRepository");
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut builder = WalletRepositoryBuilder::new()
         .localstore(localstore.erased())
         .seed(seed);
+    #[cfg(target_arch = "wasm32")]
+    {
+        builder = builder.with_rate_limiting_disabled();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(proxy_spec) = crate::stores::ui::settings_store::get_proxy_url() {
         let trimmed = proxy_spec.trim();
@@ -72,6 +102,23 @@ pub async fn init_multi_wallet(
         .build()
         .await
         .map_err(|e| format!("Failed to create WalletRepository: {}", e))?;
+    // `WalletRepositoryBuilder::build` pre-loads persisted mints via
+    // `load_wallets()` with `config = None`, which attaches CDK's default
+    // `RateLimitedHttpClient`. On WASM, re-bind every pre-loaded wallet to
+    // plain `HttpClient` / `AuthHttpClient` so mint HTTP calls never invoke
+    // `cdk_common::task::spawn` (`tokio::task::spawn_local`) outside a LocalSet.
+    #[cfg(target_arch = "wasm32")]
+    for existing in repo.get_wallets().await {
+        let cfg = wallet_config_for_mint(&existing.mint_url);
+        repo.set_mint_config(existing.mint_url.clone(), existing.unit.clone(), cfg)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to configure WASM HTTP connector for {}: {}",
+                    existing.mint_url, e
+                )
+            })?;
+    }
     let repo_arc = Arc::new(repo);
     *MULTI_WALLET.write() = Some(repo_arc.clone());
     log::info!("WalletRepository initialized successfully");
@@ -113,9 +160,7 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     let mint_url = mint_url
         .parse()
         .map_err(|e| format!("Invalid mint URL: {}", e))?;
-    let config = cdk::wallet::WalletConfig::new()
-        .with_target_proof_count(5)
-        .with_metadata_cache_ttl(Some(std::time::Duration::from_secs(3600)));
+    let config = wallet_config_for_mint(&mint_url);
     repo.add_wallet_with_config(mint_url, Some(config))
         .await
         .map_err(|e| format!("Failed to add mint: {}", e))?;

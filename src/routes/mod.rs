@@ -204,5 +204,4 @@ mod watchers;
 pub use layout::Layout;
 pub use route_enum::{Route, Section};
 pub(crate) use sidebar::CurrentUserAvatar;
-#[cfg(feature = "code_hosting")]
 pub(crate) use sidebar::MobileMenuAvatarTrigger;

@@ -390,16 +390,29 @@ fn nip04_outbox_relay_urls(dm_relays: &[String]) -> Vec<String> {
     urls
 }
 
-fn upsert_relay_cursor(
-    cursors: &mut Vec<DmRelayHistoryCursor>,
-    relay_url: &str,
+struct RelayCursorPageUpdate<'a> {
+    relay_url: &'a str,
     protocol: DmHistoryProtocol,
     requested_until: Option<u64>,
     page_events: usize,
     page_oldest_ts: Option<u64>,
     page_limit: usize,
-    outcome: &nostr_client::fetching::RelayPageOutcome,
+    outcome: &'a nostr_client::fetching::RelayPageOutcome,
+}
+
+fn upsert_relay_cursor(
+    cursors: &mut Vec<DmRelayHistoryCursor>,
+    update: RelayCursorPageUpdate<'_>,
 ) {
+    let RelayCursorPageUpdate {
+        relay_url,
+        protocol,
+        requested_until,
+        page_events,
+        page_oldest_ts,
+        page_limit,
+        outcome,
+    } = update;
     let existing = cursors
         .iter_mut()
         .find(|c| c.relay_url.eq_ignore_ascii_case(relay_url) && c.protocol == protocol);
@@ -511,11 +524,12 @@ async fn hydrate_dms_from_local_db(
         local_events.extend(evs);
     }
     if !local_events.is_empty() {
-        let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
-        for ev in &local_events {
-            seen.insert(ev.id);
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in &local_events {
+                seen.insert(ev.id);
+            }
         }
-        drop(seen);
         let _ = ingest_dm_events_batch(local_events, our_hex, session_gen).await;
     }
 }
@@ -645,37 +659,43 @@ async fn init_dms_inner() -> Result<(), String> {
     for r in &nip17_report.relays {
         upsert_relay_cursor(
             &mut cursors,
-            r.relay_url.as_str(),
-            DmHistoryProtocol::Nip17,
-            None,
-            r.events.len(),
-            r.oldest_ts,
-            300,
-            &r.outcome,
+            RelayCursorPageUpdate {
+                relay_url: r.relay_url.as_str(),
+                protocol: DmHistoryProtocol::Nip17,
+                requested_until: None,
+                page_events: r.events.len(),
+                page_oldest_ts: r.oldest_ts,
+                page_limit: 300,
+                outcome: &r.outcome,
+            },
         );
     }
     for r in &nip04_in_report.relays {
         upsert_relay_cursor(
             &mut cursors,
-            r.relay_url.as_str(),
-            DmHistoryProtocol::Nip04Inbox,
-            None,
-            r.events.len(),
-            r.oldest_ts,
-            200,
-            &r.outcome,
+            RelayCursorPageUpdate {
+                relay_url: r.relay_url.as_str(),
+                protocol: DmHistoryProtocol::Nip04Inbox,
+                requested_until: None,
+                page_events: r.events.len(),
+                page_oldest_ts: r.oldest_ts,
+                page_limit: 200,
+                outcome: &r.outcome,
+            },
         );
     }
     for r in &nip04_out_report.relays {
         upsert_relay_cursor(
             &mut cursors,
-            r.relay_url.as_str(),
-            DmHistoryProtocol::Nip04Outbox,
-            None,
-            r.events.len(),
-            r.oldest_ts,
-            200,
-            &r.outcome,
+            RelayCursorPageUpdate {
+                relay_url: r.relay_url.as_str(),
+                protocol: DmHistoryProtocol::Nip04Outbox,
+                requested_until: None,
+                page_events: r.events.len(),
+                page_oldest_ts: r.oldest_ts,
+                page_limit: 200,
+                outcome: &r.outcome,
+            },
         );
     }
     *DM_RELAY_HISTORY.write() = cursors.clone();
@@ -916,13 +936,15 @@ pub async fn load_older_dms() -> Result<usize, String> {
             };
             upsert_relay_cursor(
                 &mut cursors,
-                r.relay_url.as_str(),
-                DmHistoryProtocol::Nip17,
-                req_ts,
-                effective_count,
-                effective_oldest,
-                DM_OLDER_PAGE_LIMIT,
-                &r.outcome,
+                RelayCursorPageUpdate {
+                    relay_url: r.relay_url.as_str(),
+                    protocol: DmHistoryProtocol::Nip17,
+                    requested_until: req_ts,
+                    page_events: effective_count,
+                    page_oldest_ts: effective_oldest,
+                    page_limit: DM_OLDER_PAGE_LIMIT,
+                    outcome: &r.outcome,
+                },
             );
         }
 
@@ -949,13 +971,15 @@ pub async fn load_older_dms() -> Result<usize, String> {
                 }
                 upsert_relay_cursor(
                     &mut cursors,
-                    r.relay_url.as_str(),
-                    proto,
-                    req_ts,
-                    new_for_relay,
-                    effective_oldest,
-                    100,
-                    &r.outcome,
+                    RelayCursorPageUpdate {
+                        relay_url: r.relay_url.as_str(),
+                        protocol: proto,
+                        requested_until: req_ts,
+                        page_events: new_for_relay,
+                        page_oldest_ts: effective_oldest,
+                        page_limit: 100,
+                        outcome: &r.outcome,
+                    },
                 );
             }
         }
