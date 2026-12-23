@@ -16,6 +16,10 @@ pub static WALLET_HISTORY: GlobalStore<WalletHistoryStore> =
 /// Global signal for wallet status (loading state)
 pub static WALLET_STATUS: GlobalSignal<WalletStatus> =
     Signal::global(|| WalletStatus::Uninitialized);
+/// Whether a detached NUT-09 seed recovery scan is currently running
+pub static SEED_RECOVERY_IN_PROGRESS: GlobalSignal<bool> = Signal::global(|| false);
+/// Latest human-readable status message from NUT-09 seed proof recovery
+pub static SEED_RECOVERY_STATUS: GlobalSignal<Option<String>> = Signal::global(|| None);
 /// Global signal for terms acceptance status
 /// None = not yet checked, Some(true) = accepted, Some(false) = not accepted
 pub static TERMS_ACCEPTED: GlobalSignal<Option<bool>> = Signal::global(|| None);
@@ -538,6 +542,8 @@ pub fn reset_wallet_state() {
         data.write().clear();
     }
     *WALLET_STATUS.write() = WalletStatus::Uninitialized;
+    *SEED_RECOVERY_IN_PROGRESS.write() = false;
+    *SEED_RECOVERY_STATUS.write() = None;
     *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
         crate::stores::cashu_cdk_bridge::WalletBalances::default();
     *TERMS_ACCEPTED.write() = None;

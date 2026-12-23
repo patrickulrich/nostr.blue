@@ -25,6 +25,8 @@ const LIST_PAGE_SIZE: u32 = 500;
 const LIST_TOTAL_CAP: usize = 5_000;
 const HEAD_BACKFILL_CONCURRENCY: usize = 8;
 const HEAD_BACKFILL_MAX_PROBES: usize = 160;
+const HLS_HYDRATION_CONCURRENCY: usize = 4;
+const HLS_MAX_PLAYLIST_BYTES: u64 = 512 * 1024;
 
 /// Per-server replication status for one blob.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +233,89 @@ async fn list_files_inner() -> Result<Vec<MediaItem>, String> {
                     }
                 }
             });
+        }
+
+        // Hydrate Blossom HLS `.m3u8` playlist segment hashes via SHA-256-verified
+        // `BlossomClient::get_blob` (bounded concurrency 4, <= 512 KiB, non-402 path).
+        let hls_targets: Vec<(String, String)> = items_snapshot
+            .iter()
+            .filter(|item| {
+                item.is_hls_playlist()
+                    && item.hls_segments.is_empty()
+                    && item.size <= HLS_MAX_PLAYLIST_BYTES
+            })
+            .filter_map(|item| {
+                let server = item
+                    .presence
+                    .iter()
+                    .find_map(|p| {
+                        matches!(p.state, BlobPresenceState::Present { .. })
+                            .then(|| p.server.clone())
+                    })
+                    .or_else(|| {
+                        Url::parse(&item.url).ok().map(|u| {
+                            u.origin().ascii_serialization()
+                        })
+                    })?;
+                Some((item.sha256.clone(), server))
+            })
+            .collect();
+        if !hls_targets.is_empty() {
+            let mut hydrated: HashMap<String, Vec<String>> = HashMap::new();
+            let results: Vec<(String, Option<Vec<String>>)> = stream::iter(hls_targets)
+                .map(|(sha_hex, server_url)| async move {
+                    if let Some(cached) = super::references::get_cached_hls_segments(&sha_hex) {
+                        return (sha_hex, Some(cached));
+                    }
+                    let Ok(sha) = sha_hex.parse::<bitcoin_hashes::sha256::Hash>() else {
+                        return (sha_hex, None);
+                    };
+                    let Ok(url) = Url::parse(&server_url) else {
+                        return (sha_hex, None);
+                    };
+                    let Ok(http) = crate::platform::http::http_client_cloned() else {
+                        return (sha_hex, None);
+                    };
+                    let client = BlossomClient::with_client(url, http);
+                    match client
+                        .get_blob(sha, None, None, None::<&nostr::key::Keys>)
+                        .await
+                    {
+                        Ok(bytes) if bytes.len() as u64 <= HLS_MAX_PLAYLIST_BYTES => {
+                            let segs = super::references::cache_hls_segments_from_bytes(
+                                &sha_hex, &bytes,
+                            );
+                            (sha_hex, Some(segs))
+                        }
+                        Ok(_) => (sha_hex, None),
+                        Err(e) => {
+                            log::debug!("HLS playlist hydration skipped for {sha_hex}: {e}");
+                            (sha_hex, None)
+                        }
+                    }
+                })
+                .buffer_unordered(HLS_HYDRATION_CONCURRENCY)
+                .collect()
+                .await;
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            for (sha_hex, segs_opt) in results {
+                if let Some(segs) = segs_opt
+                    && !segs.is_empty()
+                {
+                    hydrated.insert(sha_hex.to_ascii_lowercase(), segs);
+                }
+            }
+            if !hydrated.is_empty() {
+                MEDIA_ITEMS.with_mut(|list| {
+                    for item in list.iter_mut() {
+                        if let Some(segs) = hydrated.get(&item.sha256.to_ascii_lowercase()) {
+                            item.hls_segments = segs.clone();
+                        }
+                    }
+                });
+            }
         }
 
         // Phase 2: capped HEAD /<sha256> probes for servers without `/list` AND
@@ -469,6 +554,9 @@ fn merge_list_results(
                             existing.ipfs = blob.ipfs;
                         }
                     } else {
+                        let cached_hls_segments =
+                            super::references::get_cached_hls_segments(&sha256_hex)
+                                .unwrap_or_default();
                         all_items.insert(
                             sha256_hex.clone(),
                             MediaItem {
@@ -488,7 +576,7 @@ fn merge_list_results(
                                 infohash: blob.infohash,
                                 ipfs: blob.ipfs,
                                 is_encrypted: false,
-                                hls_segments: Vec::new(),
+                                hls_segments: cached_hls_segments,
                             },
                         );
                     }

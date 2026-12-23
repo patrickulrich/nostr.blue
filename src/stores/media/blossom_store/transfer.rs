@@ -630,7 +630,7 @@ fn spawn_auto_mirror_to_backups(
             infohash: None,
             ipfs: None,
             is_encrypted: false,
-            hls_segments: Vec::new(),
+            hls_segments: super::references::get_cached_hls_segments(&sha256).unwrap_or_default(),
         };
         if let Some(uri) = build_blossom_uri(&synthetic, owner_pk.as_deref()) {
             sources.push(uri);
@@ -800,6 +800,24 @@ async fn upload_blob_with_auth(
     }
 
     let (descriptor, path) = succeeded.ok_or(last_err)?;
+    if descriptor.mime_type.to_ascii_lowercase().contains("mpegurl")
+        || descriptor.url.as_str().to_ascii_lowercase().ends_with(".m3u8")
+    {
+        let segments = super::references::cache_hls_segments_from_bytes(
+            &descriptor.sha256.to_string(),
+            &shared_data,
+        );
+        if !segments.is_empty() {
+            let sha_hex = descriptor.sha256.to_string();
+            MEDIA_ITEMS.with_mut(|items| {
+                for item in items.iter_mut() {
+                    if item.sha256.eq_ignore_ascii_case(&sha_hex) {
+                        item.hls_segments = segments.clone();
+                    }
+                }
+            });
+        }
+    }
     set_progress_if_gen_matches(generation, Some(100.0));
     progress_guard.disarm();
     spawn(async move {

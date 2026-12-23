@@ -425,6 +425,7 @@ pub fn clear_in_memory_state() {
     *MEDIA_ERROR.write() = None;
     *LAST_FETCH_TIME.write() = 0;
     REFERENCED_BLOBS.write().clear();
+    references::clear_hls_segments_cache();
     *BLOSSOM_PREFS.write() = BlossomPrefsData::default();
     *MEDIA_OPTIMIZATION_ENABLED.write() = true;
     auth::clear_list_auth_cache();

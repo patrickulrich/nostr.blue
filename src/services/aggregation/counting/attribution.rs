@@ -176,6 +176,126 @@ pub(crate) fn attribute_referenced_events(
     out
 }
 
+/// Accumulates candidate `kind:9322` Scruple Tip events per `(event_key, recipient_pubkey)`
+/// so batch/local-DB aggregation can run full Appendix E commitment (`cm`) deduplication,
+/// `locktime == 0` enforcement, and cached `kind:10022` `ScrupleTipConfig` verification
+/// without blocking feeds on mint HTTP.
+#[derive(Default)]
+pub(super) struct ScrupleTipAccumulator {
+    by_target_and_recipient: HashMap<(String, String), Vec<Event>>,
+}
+
+impl ScrupleTipAccumulator {
+    pub(super) fn record(&mut self, event_key: &str, recipient_pubkey: &str, event: &Event) {
+        self.by_target_and_recipient
+            .entry((event_key.to_string(), recipient_pubkey.to_string()))
+            .or_default()
+            .push(event.clone());
+    }
+
+    pub(super) fn finalize_into(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+    ) {
+        self.finalize_with_config_lookup(counts_map, current_user_pk, cached_scruple_tip_config);
+    }
+
+    pub(super) fn finalize_with_config_lookup<F>(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+        lookup_config: F,
+    ) where
+        F: Fn(&str) -> Option<nostrblue_protocol::scruple_tips::ScrupleTipConfig>,
+    {
+        for ((event_key, recipient_pk), tip_events) in self.by_target_and_recipient {
+            let tally = match lookup_config(&recipient_pk) {
+                Some(cfg) => {
+                    nostrblue_protocol::scruple_tips::collect_verified_tips(&tip_events, &cfg)
+                }
+                None => nostrblue_protocol::scruple_tips::collect_verified_tips_offline(
+                    &tip_events,
+                    &recipient_pk,
+                ),
+            };
+            if tally.tip_count == 0 {
+                continue;
+            }
+            let counts = counts_map.entry(event_key).or_default();
+            counts.scruple_tips += tally.tip_count;
+            counts.scruple_tip_grains = counts
+                .scruple_tip_grains
+                .saturating_add(tally.total_grains);
+            if let Some(me) = current_user_pk {
+                let attributed_set: HashSet<&str> = tally
+                    .attributed_event_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if tip_events
+                    .iter()
+                    .any(|ev| ev.pubkey == me && attributed_set.contains(ev.id.to_hex().as_str()))
+                {
+                    counts.user_scruple_tipped = Some(true);
+                }
+            }
+        }
+    }
+}
+
+fn cached_scruple_tip_config(
+    recipient_pk: &str,
+) -> Option<nostrblue_protocol::scruple_tips::ScrupleTipConfig> {
+    #[cfg(feature = "scruple")]
+    {
+        crate::stores::scruple::peek_tip_config(recipient_pk)
+    }
+    #[cfg(not(feature = "scruple"))]
+    {
+        let _ = recipient_pk;
+        None
+    }
+}
+
+/// Verify a single live-streamed `kind:9322` Scruple Tip event against cached
+/// `kind:10022` config (when available), `locktime == 0`, and stream-scoped
+/// commitment (`cm`) deduplication. Returns verified newly-seen grains, or `None`.
+pub(crate) fn verify_live_scruple_tip(
+    event: &Event,
+    recipient_pk: &str,
+    seen_commitments: &mut HashSet<[u8; 32]>,
+) -> Option<u64> {
+    let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(event).ok()?;
+    let cfg = cached_scruple_tip_config(recipient_pk);
+    let tally = match cfg.as_ref() {
+        Some(c) => nostrblue_protocol::scruple_tips::collect_verified_tips(
+            std::slice::from_ref(event),
+            c,
+        ),
+        None => nostrblue_protocol::scruple_tips::collect_verified_tips_offline(
+            std::slice::from_ref(event),
+            recipient_pk,
+        ),
+    };
+    if tally.tip_count == 0 {
+        return None;
+    }
+    let valid_cms: HashSet<[u8; 32]> = tally.unique_commitments.into_iter().collect();
+    let mut new_grains = 0u64;
+    let mut saw_new_note = false;
+    for note in &parsed.token.notes {
+        let Ok(cm) = note.commitment(&parsed.token.fed_id) else {
+            continue;
+        };
+        if valid_cms.contains(&cm) && seen_commitments.insert(cm) {
+            new_grains = new_grains.saturating_add(note.amount);
+            saw_new_note = true;
+        }
+    }
+    saw_new_note.then_some(new_grains)
+}
+
 /// Apply one interaction event's effect on a single attributed anchor's
 /// counts row. Shared by the batch backfill, the negentropy sync and the
 /// local-DB count paths so their semantics cannot drift.
@@ -183,11 +303,13 @@ pub(crate) fn attribute_referenced_events(
 /// Callers must pass events in descending `created_at` order (newest first) so
 /// `reactions_seen` keeps each author's latest NIP-25 reaction per anchor and
 /// deduplicates repeated likes or superseded `+`/`-` reactions.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_count_for_reference(
     event: &Event,
     is_quote: bool,
     counts: &mut InteractionCounts,
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
+    scruple_tips: &mut ScrupleTipAccumulator,
     event_key: &str,
     current_user_pk: Option<nostr::key::PublicKey>,
     allowed_zap_recipients: &[nostr::key::PublicKey],
@@ -260,7 +382,8 @@ pub(super) fn apply_count_for_reference(
             }
         }
         Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
-            // Offline structural & context-bound verification (zero blocking mint HTTP in feeds).
+            // Collect per `(event_key, recipient_pubkey)` for Appendix E commitment
+            // deduplication, locktime==0 enforcement, and cached kind:10022 verification.
             // Fails closed when `allowed_zap_recipients` is empty.
             if !allowed_zap_recipients.is_empty()
                 && let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(event)
@@ -269,13 +392,7 @@ pub(super) fn apply_count_for_reference(
                     .iter()
                     .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
             {
-                counts.scruple_tips += 1;
-                counts.scruple_tip_grains = counts
-                    .scruple_tip_grains
-                    .saturating_add(parsed.total_grains);
-                if is_current_user {
-                    counts.user_scruple_tipped = Some(true);
-                }
+                scruple_tips.record(event_key, &parsed.recipient_pubkey, event);
             }
         }
         _ => {}

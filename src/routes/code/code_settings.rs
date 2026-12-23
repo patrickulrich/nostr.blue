@@ -5,11 +5,13 @@
 //! toggles, GRASP server list (NIP-34 Kind `10317`), NWC wallet, and SSH keys.
 use crate::components::code::{CodeHubShell, CodeHubTab, SshKeyManager};
 use crate::components::{icons, ApiAuthRequiredState};
+use crate::hooks::use_nostr_resource;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::code_store::{load_code_prefs, save_code_prefs, CodePrefsData, CODE_PREFS};
 use crate::stores::grasp_servers::{
-    get_user_grasp_relays, is_valid_grasp_domain, publish_user_grasp_list, USER_GRASP_RELAYS,
+    get_user_grasp_relays, is_valid_grasp_domain, load_user_grasp_list, publish_user_grasp_list,
+    USER_GRASP_RELAYS,
 };
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::nwc_store::{self, ConnectionStatus};
@@ -46,6 +48,17 @@ pub fn CodeSettings() -> Element {
     let mut new_grasp_url = use_signal(String::new);
     let mut grasp_saving = use_signal(|| false);
     let mut grasp_status = use_signal(|| None::<Result<String, String>>);
+    let grasp_resource = use_nostr_resource(move || {
+        let pk_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+        async move {
+            let Some(pk_hex) = pk_opt else {
+                return Ok(Vec::new());
+            };
+            let pk = nostr_sdk::prelude::PublicKey::parse(&pk_hex)
+                .map_err(|e| format!("Invalid pubkey: {e}"))?;
+            load_user_grasp_list(&pk).await
+        }
+    });
     use_effect(move || {
         let synced_grasp = USER_GRASP_RELAYS.read().clone();
         if *grasp_list.peek() != synced_grasp {
@@ -261,6 +274,9 @@ pub fn CodeSettings() -> Element {
                                 p { class: "text-xs text-destructive", "{err}" }
                             },
                         }
+                    }
+                    if grasp_resource.is_loading() && grasp_list.read().is_empty() {
+                        p { class: "text-xs text-muted-foreground", "Loading your GRASP servers from relays..." }
                     }
                     div { class: "space-y-2",
                         for relay in grasp_list.read().iter() {

@@ -13,7 +13,7 @@ mod zap_verify;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use attribution::ReferencedEvent;
+pub(crate) use attribution::{verify_live_scruple_tip, ReferencedEvent};
 pub(super) use attribution::attribute_referenced_events;
 pub use batch::{
     fetch_interaction_counts_batch, fetch_interaction_counts_batch_first_load,

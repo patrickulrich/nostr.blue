@@ -1,5 +1,7 @@
 use super::super::*;
-use super::attribution::{apply_count_for_reference, attribute_referenced_events};
+use super::attribution::{
+    apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
+};
 use super::fetch::{
     fetch_paginated_interaction_events, fetch_paginated_quote_events, resolve_anchor_recipients,
 };
@@ -402,6 +404,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
     let mut reactions_seen: std::collections::HashSet<(String, nostr::key::PublicKey)> =
         std::collections::HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
     // R5b: yield to the event loop every INGEST_YIELD_EVERY events so a
     // 300-event parse+count burst cannot hold the single wasm thread for
     // its full duration (the browser gets paint/task opportunities
@@ -429,12 +432,14 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
                 referenced.quote,
                 counts,
                 &mut reactions_seen,
+                &mut scruple_tips,
                 &event_key,
                 current_user_pk,
                 allowed,
             );
         }
     }
+    scruple_tips.finalize_into(&mut freshly_fetched, current_user_pk);
     {
         if !edit_events.is_empty() {
             let mut event_map_for_edits: HashMap<String, Event> = HashMap::new();

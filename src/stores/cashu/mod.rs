@@ -188,7 +188,8 @@ pub use receive::{
 #[allow(unused_imports)]
 pub use recovery::{
     check_cdk_orphan_proofs, cleanup_spent_proofs, mint_all_pending_quotes, recover_cdk_sagas,
-    refresh_wallet, CdkSagaRecoveryResult,
+    recover_from_seed, refresh_wallet, start_seed_recovery_background, CdkSagaRecoveryResult,
+    RecoverySummary,
 };
 pub use send::{estimate_send_fee, get_wallet_pubkey, send_tokens, send_tokens_p2pk};
 pub use send::{extract_y_values_from_token, watch_sent_token_claims};

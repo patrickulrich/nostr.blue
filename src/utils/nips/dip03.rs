@@ -33,7 +33,8 @@ use nostr::nips::nip57::ZapRequestData;
 use super::nip57_private as nip57_v;
 use nostr::event::FinalizeEvent;
 use nostr::prelude::{
-    Event, EventBuilder, EventId, Keys, Kind, PublicKey, RelayUrl, Tag, };
+    Event, EventBuilder, EventId, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
+};
 
 const PZAP_HRP: Hrp = Hrp::parse_unchecked("pzap");
 const IV_HRP: Hrp = Hrp::parse_unchecked("iv");
@@ -156,8 +157,18 @@ pub async fn build_private_zap_request(
             .tags(inner_tags);
     let inner_event = sign_inner_event(&signer, inner_builder).await?;
 
-    // Random ephemeral keypair (pure Rust keygen; works on WASM too).
-    let ephemeral_keys = Keys::generate();
+    // Local keys derive the NIP-57 deterministic ephemeral key so the sender can
+    // also decrypt their own sent private zaps later; remote signers use a random
+    // ephemeral key because raw secret keys are unavailable.
+    let (ephemeral_keys, custom_created_at) = match &signer {
+        crate::stores::signer::SignerType::Keys(keys) => {
+            let now = Timestamp::from_secs(crate::platform::timestamp::now_secs());
+            let enc_sk = nip57_v::create_encryption_key(keys.secret_key(), &recipient_pubkey, now)
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
+            (Keys::new(enc_sk), Some(now))
+        }
+        _ => (Keys::generate(), None),
+    };
 
     let mut data = ZapRequestData::new(recipient_pubkey, relays).amount(amount_msats);
     if let Some(eid) = event_id {
@@ -167,7 +178,13 @@ pub async fn build_private_zap_request(
         data = data.event_coordinate(coord);
     }
 
-    compose_private_zap_request(inner_event, &ephemeral_keys, data, extra_tags)
+    compose_private_zap_request_impl(
+        inner_event,
+        &ephemeral_keys,
+        data,
+        extra_tags,
+        custom_created_at,
+    )
 }
 
 /// Build a DIP-03 **anonymous** zap request (kind 9734): a random ephemeral
@@ -208,17 +225,7 @@ pub(crate) fn compose_private_zap_request(
     data: ZapRequestData,
     extra_tags: &[Tag],
 ) -> Result<Event, PrivateZapError> {
-    compose_private_zap_request_impl(inner_event, ephemeral_keys, data, extra_tags)
-}
-
-#[cfg(not(test))]
-fn compose_private_zap_request(
-    inner_event: Event,
-    ephemeral_keys: &Keys,
-    data: ZapRequestData,
-    extra_tags: &[Tag],
-) -> Result<Event, PrivateZapError> {
-    compose_private_zap_request_impl(inner_event, ephemeral_keys, data, extra_tags)
+    compose_private_zap_request_impl(inner_event, ephemeral_keys, data, extra_tags, None)
 }
 
 fn compose_private_zap_request_impl(
@@ -226,6 +233,7 @@ fn compose_private_zap_request_impl(
     ephemeral_keys: &Keys,
     data: ZapRequestData,
     extra_tags: &[Tag],
+    custom_created_at: Option<Timestamp>,
 ) -> Result<Event, PrivateZapError> {
     let payload = nip57_v::encrypt_private_zap_message(
         &mut OsRng,
@@ -239,8 +247,11 @@ fn compose_private_zap_request_impl(
     tags.push(Tag::custom("anon", [payload]));
     tags.extend(extra_tags.iter().cloned());
 
-    EventBuilder::new(Kind::ZapRequest, "")
-        .tags(tags)
+    let mut builder = EventBuilder::new(Kind::ZapRequest, "").tags(tags);
+    if let Some(ts) = custom_created_at {
+        builder = builder.custom_created_at(ts);
+    }
+    builder
         .finalize(ephemeral_keys)
         .map_err(|e| PrivateZapError::Sign(e.to_string()))
 }
@@ -427,8 +438,27 @@ fn decrypt_with_keys(
     secret_key: &SecretKey,
     zap_request: &Event,
 ) -> Result<DecryptedPrivateZap, PrivateZapError> {
-    let inner = nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
-        .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
+    let local_pk = Keys::new(secret_key.clone()).public_key();
+    let outer_p = first_p_tag_pubkey(zap_request);
+    let inner = match outer_p {
+        Some(recipient_pk) if recipient_pk != local_pk => {
+            nip57_v::decrypt_sent_private_zap_message(secret_key, &recipient_pk, zap_request)
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?
+        }
+        Some(recipient_pk) => {
+            nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
+                .or_else(|_| {
+                    nip57_v::decrypt_sent_private_zap_message(
+                        secret_key,
+                        &recipient_pk,
+                        zap_request,
+                    )
+                })
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?
+        }
+        None => nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
+            .map_err(|e| PrivateZapError::Crypto(e.to_string()))?,
+    };
     validate_inner_event(inner, zap_request)
 }
 
@@ -769,6 +799,29 @@ mod tests {
             1_000_000 + TRANSIENT_RETRY_COOLDOWN_MS
         ));
         assert!(!transient_attempt_pending_at("never-attempted", 1_000_000));
+    }
+
+    #[test]
+    fn sender_with_local_keys_can_decrypt_own_sent_private_zap() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ts = Timestamp::from_secs(1_700_000_000);
+        let enc_sk =
+            nip57_v::create_encryption_key(alice.secret_key(), &bob.public_key(), ts).unwrap();
+        let ephemeral = Keys::new(enc_sk);
+
+        let inner = signed_inner(&alice, &bob.public_key(), "secret note from sender");
+        let data = ZapRequestData::new(bob.public_key(), test_relays()).amount(21_000);
+        let priv_req =
+            compose_private_zap_request_impl(inner, &ephemeral, data, &[], Some(ts)).unwrap();
+
+        let as_recipient = decrypt_with_keys(bob.secret_key(), &priv_req).unwrap();
+        assert_eq!(as_recipient.sender_pubkey, alice.public_key());
+        assert_eq!(as_recipient.message.as_deref(), Some("secret note from sender"));
+
+        let as_sender = decrypt_with_keys(alice.secret_key(), &priv_req).unwrap();
+        assert_eq!(as_sender.sender_pubkey, alice.public_key());
+        assert_eq!(as_sender.message.as_deref(), Some("secret note from sender"));
     }
 
     #[test]

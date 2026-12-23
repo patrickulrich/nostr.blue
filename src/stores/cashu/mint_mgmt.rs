@@ -649,40 +649,10 @@ pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
             message: e,
         }
     })?;
-    let pre_secrets: std::collections::HashSet<String> = wallet
-        .get_unspent_proofs()
-        .await
-        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
-        .unwrap_or_default();
-    match wallet
-        .restore_with_opts(cdk::wallet::NUT13Options::default())
-        .await
-    {
-        Ok(amount) => {
-            let restored_sats = u64::from(amount.unspent);
+    match super::recovery::restore_wallet_proofs_locked(&wallet, &normalized_mint).await {
+        Ok(restored_sats) => {
             if restored_sats > 0 {
                 log::info!("Restored {} sats from mint {}", restored_sats, normalized_mint);
-                if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
-                    let newly_restored: Vec<super::types::ProofData> = post_proofs
-                        .iter()
-                        .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
-                        .map(super::proofs::cdk_proof_to_proof_data)
-                        .collect();
-                    if !newly_restored.is_empty()
-                        && let Err(e) = super::events::publish_orphaned_proofs_event(
-                            &normalized_mint,
-                            &newly_restored,
-                            &wallet.unit.to_string(),
-                        )
-                        .await
-                    {
-                        log::warn!(
-                            "Failed to publish NIP-60 event for restored proofs from {}: {}",
-                            normalized_mint,
-                            e
-                        );
-                    }
-                }
                 if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
                     log::warn!("Failed to sync after restoration: {}", e);
                 }

@@ -1,5 +1,7 @@
 use super::super::*;
-use super::attribution::{apply_count_for_reference, attribute_referenced_events};
+use super::attribution::{
+    apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
+};
 use super::fetch::resolve_anchor_recipients;
 use super::ALL_COUNT_KINDS;
 use crate::stores::nostr_client::get_client;
@@ -148,6 +150,7 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
     anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
     let mut reactions_seen: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut attributed: HashSet<EventId> = HashSet::new();
     let mut ordered: Vec<Event> = events
         .into_iter()
@@ -162,10 +165,12 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
             requested_ids,
             result,
             &mut reactions_seen,
+            &mut scruple_tips,
             current_user_pk,
             anchor_recipients,
         );
     }
+    scruple_tips.finalize_into(result, current_user_pk);
 }
 
 /// Fold one interaction event's attribution into a counts map. Extracted
@@ -178,6 +183,7 @@ pub(super) fn fold_interaction_event(
     requested_ids: &HashSet<String>,
     result: &mut HashMap<String, InteractionCounts>,
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
+    scruple_tips: &mut ScrupleTipAccumulator,
     current_user_pk: Option<nostr::key::PublicKey>,
     anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
@@ -193,6 +199,7 @@ pub(super) fn fold_interaction_event(
             referenced.quote,
             counts,
             reactions_seen,
+            scruple_tips,
             &event_key,
             current_user_pk,
             allowed,

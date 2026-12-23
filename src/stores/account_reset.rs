@@ -523,6 +523,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/cashu/signals.rs", "PENDING_MINT_QUOTES", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_NOSTR_EVENTS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PROOF_EVENT_MAP", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "SEED_RECOVERY_IN_PROGRESS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "SEED_RECOVERY_STATUS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SHARED_LOCALSTORE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SYNC_STATE", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "TERMS_ACCEPTED", "stores/cashu/signals.rs"),
@@ -1965,6 +1967,8 @@ mod tests {
     #[cfg(feature = "cashu")]
     fn seed_cashu() {
         *cashu::WALLET_STATUS.write() = cashu::WalletStatus::Loading;
+        *cashu::SEED_RECOVERY_IN_PROGRESS.write() = true;
+        *cashu::SEED_RECOVERY_STATUS.write() = Some("seed".to_string());
         *cashu::TERMS_ACCEPTED.write() = Some(true);
         cashu::MINT_OPERATION_LOCK.with_mut(|locks| {
             locks.insert("https://mint.example".to_string());
@@ -2049,7 +2053,9 @@ mod tests {
         matches!(
             *cashu::WALLET_STATUS.peek(),
             cashu::WalletStatus::Uninitialized
-        ) && cashu::TERMS_ACCEPTED.peek().is_none()
+        ) && !*cashu::SEED_RECOVERY_IN_PROGRESS.peek()
+            && cashu::SEED_RECOVERY_STATUS.peek().is_none()
+            && cashu::TERMS_ACCEPTED.peek().is_none()
             && cashu::MINT_OPERATION_LOCK.peek().is_empty()
             && cashu::PROOF_EVENT_MAP.peek().is_empty()
             && !*cashu::NUTZAP_ENABLED.peek()

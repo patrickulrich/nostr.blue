@@ -389,6 +389,25 @@ pub fn CashuWallet() -> Element {
                                     }
                                     button {
                                         r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-muted hover:bg-accent text-foreground rounded-full transition disabled:opacity-50 cursor-pointer",
+                                        disabled: *cashu::SEED_RECOVERY_IN_PROGRESS.read(),
+                                        title: "Scan all configured mints for deterministic NUT-09 proofs tied to your seed",
+                                        onclick: move |_| cashu::start_seed_recovery_background(),
+                                        RefreshIcon {
+                                            class: if *cashu::SEED_RECOVERY_IN_PROGRESS.read() {
+                                                "w-3 h-3 animate-spin".to_string()
+                                            } else {
+                                                "w-3 h-3".to_string()
+                                            },
+                                        }
+                                        if *cashu::SEED_RECOVERY_IN_PROGRESS.read() {
+                                            "Recovering..."
+                                        } else {
+                                            "Recover proofs"
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
                                         class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-muted hover:bg-accent text-foreground rounded-full transition cursor-pointer",
                                         onclick: move |_| show_reveal_backup_confirm.set(true),
                                         KeyIcon { class: "w-3 h-3".to_string() }
@@ -401,6 +420,9 @@ pub fn CashuWallet() -> Element {
                             }
                             if let Some(status) = backup_status.read().as_ref() {
                                 p { class: "text-xs font-medium text-blue-600 dark:text-blue-400", "{status}" }
+                            }
+                            if let Some(status) = cashu::SEED_RECOVERY_STATUS.read().as_ref() {
+                                p { class: "text-xs font-medium text-emerald-700 dark:text-emerald-400", "{status}" }
                             }
                             if let Some(words) = backup_words.read().as_ref() {
                                 div { class: "rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-2.5",

@@ -501,6 +501,9 @@ async fn stream_interaction_counts_since_inner(
         // (`{ author } ∪ zap split pubkeys`), populated lazily from event_cache/DB.
         let mut anchor_recipients_cache: HashMap<String, Vec<nostr::key::PublicKey>> =
             HashMap::new();
+        // Stream-scoped Scruple Tip commitment (`cm`) set so replayed notes across
+        // distinct kind:9322 events never inflate live interaction counters.
+        let mut seen_scruple_commitments: HashSet<[u8; 32]> = HashSet::new();
         // App-enforced lifetime cap replacing SDK `.close_on(...)` so
         // `unsubscribe()` always sends an immediate `CLOSE` frame while idle
         // tabs still release relay REQs after `timeout`.
@@ -624,7 +627,14 @@ async fn stream_interaction_counts_since_inner(
                     {
                         continue;
                     }
-                    (base_is_current_user, Some(parsed.total_grains))
+                    let Some(verified_grains) = super::counting::verify_live_scruple_tip(
+                        &event,
+                        &parsed.recipient_pubkey,
+                        &mut seen_scruple_commitments,
+                    ) else {
+                        continue;
+                    };
+                    (base_is_current_user, Some(verified_grains))
                 } else {
                     (base_is_current_user, None)
                 };

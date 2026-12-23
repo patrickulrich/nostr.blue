@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventId, Filter, FromBech32, Kind, PublicKey};
+use nostr_sdk::prelude::{Event, EventId, Filter, FromBech32, Kind, PublicKey};
 use nostrblue_protocol::nsite::{
     self, NsiteManifest, NsiteTarget, DISCOVERABLE_SITE_KINDS,
 };
@@ -80,6 +80,21 @@ pub(crate) fn clear_active_site_registry() {
     }
 }
 
+/// Parse an Nsite manifest event and reject it if its optional `x` aggregate
+/// SHA-256 hash does not match the manifest's declared `(path, hash)` table.
+fn parse_verified_manifest(ev: &Event) -> Option<NsiteManifest> {
+    let manifest = nsite::parse_manifest_event(ev)?;
+    if !manifest.verify_aggregate_hash() {
+        log::warn!(
+            "Rejecting NIP-5A/5D manifest {} (kind {}): aggregate x-tag hash mismatch",
+            manifest.event_id,
+            manifest.kind
+        );
+        return None;
+    }
+    Some(manifest)
+}
+
 /// Fetch a specific NIP-5A/5D manifest (DB-first, then relays).
 pub async fn fetch_manifest(target: &NsiteTarget) -> Result<NsiteManifest, String> {
     let key = target.address_key();
@@ -106,7 +121,7 @@ pub async fn fetch_manifest(target: &NsiteTarget) -> Result<NsiteManifest, Strin
     if let Some(client) = nostr_client::get_client()
         && let Ok(events) = client.database().query(filter.clone()).await
         && let Some(ev) = events.into_iter().max_by_key(|e| e.created_at)
-        && let Some(manifest) = nsite::parse_manifest_event(&ev)
+        && let Some(manifest) = parse_verified_manifest(&ev)
     {
         register_active_site_manifest(manifest.clone());
         return Ok(manifest);
@@ -133,7 +148,7 @@ async fn fetch_manifest_network_only(target: &NsiteTarget) -> Result<NsiteManife
     fetched
         .into_iter()
         .max_by_key(|e| e.created_at)
-        .and_then(|e| nsite::parse_manifest_event(&e))
+        .and_then(|e| parse_verified_manifest(&e))
         .ok_or_else(|| "Site manifest not found on connected relays".to_string())
 }
 
@@ -176,7 +191,7 @@ pub async fn discover_sites(limit: usize) -> Result<Vec<NsiteManifest>, String> 
         && let Ok(db_events) = client.database().query(filter.clone()).await
     {
         for ev in db_events {
-            if let Some(m) = nsite::parse_manifest_event(&ev)
+            if let Some(m) = parse_verified_manifest(&ev)
                 && !m.paths.is_empty()
             {
                 let key = m.address_key();
@@ -192,7 +207,7 @@ pub async fn discover_sites(limit: usize) -> Result<Vec<NsiteManifest>, String> 
 
     if let Ok(events) = nostr_client::fetch(filter, nostr_client::FetchProfile::Discovery).await {
         for ev in events {
-            if let Some(m) = nsite::parse_manifest_event(&ev)
+            if let Some(m) = parse_verified_manifest(&ev)
                 && !m.paths.is_empty()
             {
                 let key = m.address_key();
@@ -235,7 +250,7 @@ pub async fn fetch_author_sites(pubkey_str: &str) -> Result<Vec<NsiteManifest>, 
         && let Ok(db_events) = client.database().query(filter.clone()).await
     {
         for ev in db_events {
-            if let Some(m) = nsite::parse_manifest_event(&ev)
+            if let Some(m) = parse_verified_manifest(&ev)
                 && !m.paths.is_empty()
             {
                 let key = m.address_key();
@@ -250,7 +265,7 @@ pub async fn fetch_author_sites(pubkey_str: &str) -> Result<Vec<NsiteManifest>, 
     }
     if let Ok(events) = nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
         for ev in events {
-            if let Some(m) = nsite::parse_manifest_event(&ev)
+            if let Some(m) = parse_verified_manifest(&ev)
                 && !m.paths.is_empty()
             {
                 let key = m.address_key();
@@ -272,4 +287,33 @@ pub async fn fetch_author_sites(pubkey_str: &str) -> Result<Vec<NsiteManifest>, 
             .insert_entry(m.address_key(), m.clone());
     }
     Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
+
+    #[test]
+    fn parse_verified_manifest_rejects_tampered_aggregate_hash() {
+        let keys = Keys::generate();
+        let file_hash = "a".repeat(64);
+        let paths = vec![("/index.html".to_string(), file_hash.clone())];
+        let good_x = nsite::compute_paths_aggregate_hash(&paths);
+        let bad_x = "f".repeat(64);
+
+        let valid_ev = EventBuilder::new(Kind::from(nsite::KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", file_hash.as_str()]))
+            .tag(Tag::custom("x", [good_x.as_str()]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_verified_manifest(&valid_ev).is_some());
+
+        let tampered_ev = EventBuilder::new(Kind::from(nsite::KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", file_hash.as_str()]))
+            .tag(Tag::custom("x", [bad_x.as_str()]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_verified_manifest(&tampered_ev).is_none());
+    }
 }

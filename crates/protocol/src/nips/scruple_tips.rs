@@ -1093,18 +1093,10 @@ pub struct VerifiedScrupleTipTally {
     pub attributed_event_ids: Vec<String>,
 }
 
-/// Validate a batch of `kind:9322` events against the recipient's `kind:10022` config
-/// and deduplicate individual notes strictly by commitment `cm` (Appendix E).
-///
-/// - Rejects tips referencing federations absent from `config.mints`.
-/// - Rejects notes whose `P2pkLock.receiver_pk` matches neither `config.active_sqisign_pk`
-///   nor `config.prev_sqisign_pks`.
-/// - Ignores notes with `locktime > 0` (sender-refundable).
-/// - Deduplicates across events by `cm`; if two events carry the same `cm` and only one
-///   has valid `salt` context attribution, the attributed event wins.
-pub fn collect_verified_tips(
+fn collect_tips_inner(
     events: &[Event],
-    config: &ScrupleTipConfig,
+    expected_recipient_pubkey: &str,
+    config: Option<&ScrupleTipConfig>,
 ) -> VerifiedScrupleTipTally {
     struct WinningNote {
         amount: u64,
@@ -1119,10 +1111,12 @@ pub fn collect_verified_tips(
         let Ok(parsed) = parse_tip_event(event) else {
             continue;
         };
-        if parsed.recipient_pubkey != config.nostr_pubkey {
+        if parsed.recipient_pubkey != expected_recipient_pubkey {
             continue;
         }
-        if !config.accepts_federation(&parsed.fed_id) {
+        if let Some(cfg) = config
+            && !cfg.accepts_federation(&parsed.fed_id)
+        {
             continue;
         }
         for note in &parsed.token.notes {
@@ -1132,7 +1126,9 @@ pub fn collect_verified_tips(
             if p2pk.locktime > 0 {
                 continue;
             }
-            if !config.accepts_receiver_pk(&p2pk.receiver_pk_hex()) {
+            if let Some(cfg) = config
+                && !cfg.accepts_receiver_pk(&p2pk.receiver_pk_hex())
+            {
                 continue;
             }
             let Ok(cm) = note.commitment(&parsed.token.fed_id) else {
@@ -1180,6 +1176,33 @@ pub fn collect_verified_tips(
         unique_commitments,
         attributed_event_ids: event_ids,
     }
+}
+
+/// Validate a batch of `kind:9322` events against the recipient's `kind:10022` config
+/// and deduplicate individual notes strictly by commitment `cm` (Appendix E).
+///
+/// - Rejects tips referencing federations absent from `config.mints`.
+/// - Rejects notes whose `P2pkLock.receiver_pk` matches neither `config.active_sqisign_pk`
+///   nor `config.prev_sqisign_pks`.
+/// - Ignores notes with `locktime > 0` (sender-refundable).
+/// - Deduplicates across events by `cm`; if two events carry the same `cm` and only one
+///   has valid `salt` context attribution, the attributed event wins.
+pub fn collect_verified_tips(
+    events: &[Event],
+    config: &ScrupleTipConfig,
+) -> VerifiedScrupleTipTally {
+    collect_tips_inner(events, &config.nostr_pubkey, Some(config))
+}
+
+/// Offline zero-HTTP fallback verification when the recipient's `kind:10022` config
+/// is not cached locally (or on build variants where the Scruple wallet is disabled):
+/// enforces P2PK lock presence, rejects sender-refundable notes (`locktime > 0`),
+/// and deduplicates strictly by note commitment `cm`.
+pub fn collect_verified_tips_offline(
+    events: &[Event],
+    expected_recipient_pubkey: &str,
+) -> VerifiedScrupleTipTally {
+    collect_tips_inner(events, expected_recipient_pubkey, None)
 }
 
 #[cfg(test)]
@@ -1468,9 +1491,21 @@ mod tests {
             .finalize(&sender)
             .unwrap();
 
-        let tally = collect_verified_tips(&[thief_no_salt, real_tip.clone(), refundable_tip], &cfg);
+        let tally = collect_verified_tips(
+            &[thief_no_salt.clone(), real_tip.clone(), refundable_tip.clone()],
+            &cfg,
+        );
         assert_eq!(tally.total_grains, 50_000);
         assert_eq!(tally.tip_count, 1);
         assert_eq!(tally.attributed_event_ids, vec![real_tip.id.to_hex()]);
+
+        // Offline fallback (no kind:10022 config cached) must STILL dedup by cm and reject locktime > 0.
+        let offline = collect_verified_tips_offline(
+            &[thief_no_salt, real_tip.clone(), refundable_tip],
+            &recipient.public_key().to_hex(),
+        );
+        assert_eq!(offline.total_grains, 50_000);
+        assert_eq!(offline.tip_count, 1);
+        assert_eq!(offline.attributed_event_ids, vec![real_tip.id.to_hex()]);
     }
 }

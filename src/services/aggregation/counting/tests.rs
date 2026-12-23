@@ -1,5 +1,7 @@
 use super::super::*;
-use super::attribution::{apply_count_for_reference, attribute_referenced_events};
+use super::attribution::{
+    apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
+};
 use super::batch::INTERACTION_UNION_ABS_MAX;
 use super::fetch::enforce_max_total;
 use super::local_db::fold_interaction_events;
@@ -695,11 +697,13 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
         .unwrap();
     let mut counts = InteractionCounts::default();
     let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
     apply_count_for_reference(
         &forged,
         false,
         &mut counts,
         &mut reactions_seen,
+        &mut scruple_tips,
         &anchor.to_hex(),
         None,
         &[],
@@ -756,11 +760,13 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
 
     let mut counts = InteractionCounts::default();
     let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
     apply_count_for_reference(
         &attacker_receipt,
         false,
         &mut counts,
         &mut reactions_seen,
+        &mut scruple_tips,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -790,6 +796,7 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         false,
         &mut counts,
         &mut reactions_seen,
+        &mut scruple_tips,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -804,6 +811,7 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         false,
         &mut uncached_counts,
         &mut reactions_seen,
+        &mut scruple_tips,
         &note.id.to_hex(),
         None,
         &[],

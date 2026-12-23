@@ -2,7 +2,8 @@
 //! awareness, and Blossom HLS (`.m3u8`) bundle dependency parser per
 //! `/home/patrick/blossom/implementations/hls-video-formatting.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
@@ -13,6 +14,42 @@ use crate::stores::{auth_store, nostr_client};
 /// Set of lowercase SHA-256 hashes referenced in the user's local Nostr DB
 /// events (powers the `"Unused"` filter and deletion warning badge).
 pub static REFERENCED_BLOBS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
+
+/// Content-addressed cache mapping HLS `.m3u8` playlist SHA-256 (lowercase hex)
+/// to its parsed relative segment/variant SHA-256 hashes.
+static HLS_SEGMENTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Look up cached parsed HLS segment hashes for a content-addressed `.m3u8` blob.
+pub fn get_cached_hls_segments(playlist_sha256: &str) -> Option<Vec<String>> {
+    let key = playlist_sha256.to_ascii_lowercase();
+    HLS_SEGMENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+/// Parse UTF-8 HLS `.m3u8` bytes into segment SHA-256 hashes and cache by playlist SHA-256.
+pub fn cache_hls_segments_from_bytes(playlist_sha256: &str, bytes: &[u8]) -> Vec<String> {
+    let segments = std::str::from_utf8(bytes)
+        .map(parse_hls_playlist_hashes)
+        .unwrap_or_default();
+    let key = playlist_sha256.to_ascii_lowercase();
+    HLS_SEGMENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, segments.clone());
+    segments
+}
+
+/// Clear cached parsed HLS segment lists (called at logout).
+pub fn clear_hls_segments_cache() {
+    HLS_SEGMENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobReferenceKind {
@@ -210,7 +247,6 @@ pub async fn find_blob_references(sha256: &str) -> Vec<BlobReference> {
 
 /// Parse relative `<sha256>[.<ext>]` references inside a Blossom HLS `.m3u8`
 /// playlist per Blossom HLS formatting conventions.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_hls_playlist_hashes(m3u8_text: &str) -> Vec<String> {
     let mut hashes = Vec::new();
     for line in m3u8_text.lines() {
