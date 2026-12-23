@@ -106,6 +106,11 @@ pub fn apply_global_interaction_delta(
             nostr::event::Kind::ZapReceipt => {
                 current.user_zapped = Some(true);
             }
+            nostr::event::Kind::Custom(k)
+                if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP =>
+            {
+                current.user_scruple_tipped = Some(true);
+            }
             _ => {}
         }
     }

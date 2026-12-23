@@ -512,6 +512,9 @@ mod route_def {
     #[cfg(feature = "cashu")]
     #[route("/cashuwallet")]
     CashuWallet {},
+    #[cfg(feature = "scruple")]
+    #[route("/scruplewallet?:tab")]
+    ScrupleWallet { tab: Option<String> },
     #[route("/notes/new?:quote")]
     NoteNew { quote: Option<String> },
     #[route("/articles/new?:edit")]
@@ -854,6 +857,9 @@ pub enum Section {
     /// The Cashu wallet. Without the wallet feature no route is in it.
     #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
     Wallet,
+    /// The Scruple dual-layer wallet (SIP-0002 eCash + L1 on-chain).
+    #[cfg_attr(not(feature = "scruple"), allow(dead_code))]
+    ScrupleWallet,
     Lists,
     Blossom,
     Sites,
@@ -886,6 +892,7 @@ impl Section {
                 | Self::Videos
                 | Self::VideosLive
                 | Self::Wallet
+                | Self::ScrupleWallet
                 | Self::Music
                 | Self::Podcast
                 | Self::Radio
@@ -1040,6 +1047,8 @@ impl Route {
         Route::Workouts { .. } | Route::WorkoutNew { .. } | Route::WorkoutDetail { .. } => Section::Workouts,
         #[cfg(feature = "cashu")]
         Route::CashuWallet { .. } => Section::Wallet,
+        #[cfg(feature = "scruple")]
+        Route::ScrupleWallet { .. } => Section::ScrupleWallet,
         Route::Lists { .. }
         | Route::ListsQuietFollows { .. }
         | Route::ListDetail { .. } => Section::Lists,
@@ -1294,6 +1303,7 @@ impl Route {
             | Section::AIChat
             | Section::DMs
             | Section::Wallet
+            | Section::ScrupleWallet
             | Section::Blossom => return None,
         };
         (root != *self).then_some(root)

@@ -71,6 +71,7 @@ pub fn currency_symbol(currency: &str) -> Option<&'static str> {
         "KRW" => Some("₩"),
         "INR" => Some("₹"),
         "TRY" => Some("₺"),
+        "XSL" => Some("℈"),
         _ => None,
     }
 }
@@ -105,6 +106,19 @@ pub fn format_market_price(amount: f64, currency: &str) -> String {
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
         return format!("{trimmed} BTC");
     }
+    if code == "GRAINS" || code == "GRAIN" {
+        let grains = amount.round() as u64;
+        return if grains == 1 {
+            "1 grain".to_string()
+        } else {
+            format!("{} grains", format_int_commas(grains))
+        };
+    }
+    if code == "XSL" {
+        let formatted = format!("{amount:.8}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        return format!("℈{trimmed} XSL");
+    }
     if is_zero_decimal_currency(&code) {
         let whole = format_int_commas(amount.round() as u64);
         return match currency_symbol(&code) {
@@ -136,6 +150,19 @@ pub fn format_market_price_compact(amount: f64, currency: &str) -> String {
         let formatted = format!("{amount:.8}");
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
         return format!("{trimmed} BTC");
+    }
+    if code == "GRAINS" || code == "GRAIN" {
+        let grains = amount.round() as u64;
+        return if grains == 1 {
+            "1 grain".to_string()
+        } else {
+            format!("{} grains", format_int_commas(grains))
+        };
+    }
+    if code == "XSL" {
+        let formatted = format!("{amount:.8}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        return format!("℈{trimmed}");
     }
     if is_zero_decimal_currency(&code) {
         let whole = format_int_commas(amount.round() as u64);
@@ -1155,5 +1182,16 @@ mod tests {
             assignment.fulfillment_methods,
             vec![EventFulfillmentMethod::Pickup]
         );
+    }
+
+    #[test]
+    fn test_scruple_market_price_formatting() {
+        assert_eq!(currency_symbol("XSL"), Some("℈"));
+        assert_eq!(format_market_price(1.25, "XSL"), "℈1.25 XSL");
+        assert_eq!(format_market_price_compact(1.25, "XSL"), "℈1.25");
+        assert_eq!(format_market_price(0.0005, "xsl"), "℈0.0005 XSL");
+        assert_eq!(format_market_price(50_000.0, "grains"), "50,000 grains");
+        assert_eq!(format_market_price(1.0, "grains"), "1 grain");
+        assert_eq!(format_market_price_compact(5_000.0, "GRAINS"), "5,000 grains");
     }
 }

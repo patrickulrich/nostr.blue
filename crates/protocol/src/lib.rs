@@ -58,7 +58,7 @@ pub mod zeroize_string;
 pub use nips::chess;
 pub use nips::{
     nip06, nip101e, nip15, nip17_media, nip19, nip36, nip48, nip49, nip52, nip53, nip54,
-    nip57_private, nip66, nip73, nip99_commerce, zap_poll,
+    nip57_private, nip66, nip73, nip99_commerce, scruple_tips, zap_poll,
 };
 pub use nkbips::{nkbip03, nkbip04, nkbip06, nkbip08};
 pub use audio::{blip10, opml, pc20_favorites, podcast};

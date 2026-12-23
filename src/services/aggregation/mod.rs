@@ -43,6 +43,10 @@ pub struct InteractionCounts {
     pub reposts: usize,
     pub zaps: usize,
     pub zap_amount_sats: u64,
+    /// Verified Scruple (`kind:9322`) tip count for this event
+    pub scruple_tips: usize,
+    /// Verified Scruple (`kind:9322`) tip total in exact grains
+    pub scruple_tip_grains: u64,
     /// Whether the current user has liked this event (None if not checked)
     pub user_liked: Option<bool>,
     /// The current user's reaction emoji if they reacted (None if not checked or no reaction)
@@ -55,6 +59,8 @@ pub struct InteractionCounts {
     pub user_repost_id: Option<String>,
     /// Whether the current user has zapped this event (None if not checked)
     pub user_zapped: Option<bool>,
+    /// Whether the current user has sent a Scruple tip to this event (None if not checked)
+    pub user_scruple_tipped: Option<bool>,
 }
 
 impl InteractionCounts {
@@ -75,6 +81,8 @@ impl InteractionCounts {
         self.reposts = self.reposts.max(other.reposts);
         self.zaps = self.zaps.max(other.zaps);
         self.zap_amount_sats = self.zap_amount_sats.max(other.zap_amount_sats);
+        self.scruple_tips = self.scruple_tips.max(other.scruple_tips);
+        self.scruple_tip_grains = self.scruple_tip_grains.max(other.scruple_tip_grains);
         if other.user_liked.is_some() {
             self.user_liked = other.user_liked;
         }
@@ -93,6 +101,9 @@ impl InteractionCounts {
         if other.user_zapped.is_some() {
             self.user_zapped = other.user_zapped;
         }
+        if other.user_scruple_tipped.is_some() {
+            self.user_scruple_tipped = other.user_scruple_tipped;
+        }
     }
 
     /// Add another observation's counters into this one (R4 review).
@@ -106,6 +117,10 @@ impl InteractionCounts {
         self.reposts += other.reposts;
         self.zaps += other.zaps;
         self.zap_amount_sats += other.zap_amount_sats;
+        self.scruple_tips += other.scruple_tips;
+        self.scruple_tip_grains = self
+            .scruple_tip_grains
+            .saturating_add(other.scruple_tip_grains);
     }
 }
 

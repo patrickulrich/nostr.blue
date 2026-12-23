@@ -912,7 +912,7 @@ where
         && ct.as_deref().is_some_and(media_eligible)
         && cached_caps
             .as_ref()
-            .is_none_or(|c| !c.reachable || c.bud05_put_media);
+            .is_none_or(|c| !c.probed_options || c.bud05_put_media);
     if try_media {
         let mut media_auth = auth_options.clone();
         // Media endpoint uses `t=media` (cannot reuse `t=upload` pre_signed_auth).
@@ -979,7 +979,7 @@ where
     let mut upload_proof = None;
     let should_preflight = cached_caps
         .as_ref()
-        .is_none_or(|c| !c.reachable || c.bud06_head_upload);
+        .is_none_or(|c| !c.probed_options || c.bud06_head_upload);
     if should_preflight {
         match client
             .upload_requirements(
@@ -1030,7 +1030,9 @@ where
 
     // 4. Prefer BUD-13 `PUT /<sha256>` when advertised by BUD-01 OPTIONS,
     //    falling back cleanly to BUD-02 `PUT /upload`.
-    let prefer_bud13 = cached_caps.as_ref().is_some_and(|c| c.bud13_put_hash);
+    let prefer_bud13 = cached_caps
+        .as_ref()
+        .is_some_and(|c| c.probed_options && c.bud13_put_hash);
     if prefer_bud13 {
         match client
             .upload_blob_at_hash_or_402(
@@ -1588,7 +1590,7 @@ async fn mirror_to_single_server_inner(
     // Tier 1: BUD-13 `POST /<sha256>` multi-source mirror (HTTPS + blossom: URI).
     let try_bud13 = caps
         .as_ref()
-        .is_none_or(|c| !c.reachable || c.bud13_post_mirror);
+        .is_none_or(|c| !c.probed_options || c.bud13_post_mirror);
     if try_bud13 {
         match client
             .mirror_blob_at_hash_or_402(sha, sources, Some(auth_opts.clone()), Some(&signer), None)
@@ -1629,7 +1631,7 @@ async fn mirror_to_single_server_inner(
     // Tier 2: BUD-04 `PUT /mirror` (legacy).
     let try_bud04 = caps
         .as_ref()
-        .is_none_or(|c| !c.reachable || c.bud04_put_mirror);
+        .is_none_or(|c| !c.probed_options || c.bud04_put_mirror);
     if try_bud04
         && let Ok(source_url) = Url::parse(primary_source_url)
     {
@@ -1839,29 +1841,35 @@ pub async fn import_from_external_server(
     let pubkey = PublicKey::from_bech32(&pubkey_str)
         .or_else(|_| PublicKey::from_hex(&pubkey_str))
         .map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let signer = active_blossom_signer()?;
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(url, http);
-    let auth_opts = BlossomAuthorizationOptions {
-        content: Some("Import blob list via nostr.blue".to_string()),
-        expiration: Some(expiration_after_secs(600)),
-        server_domains: super::auth::bud11_server_domain(&validated).map(|d| vec![d]),
+    let list_opts = BlossomListOptions {
+        limit: Some(500),
         ..Default::default()
     };
 
-    let descriptors = client
-        .list_blobs_page(
-            &pubkey,
-            BlossomListOptions {
-                limit: Some(500),
-                ..Default::default()
-            },
-            Some(auth_opts),
-            Some(&signer),
-            None,
-        )
+    // Try unauthenticated `/list` first (public servers return 200 without prompting the signer).
+    let descriptors = match client
+        .list_blobs_page(&pubkey, list_opts.clone(), None, None::<&nostr::key::Keys>, None)
         .await
-        .map_err(|e| format!("Failed to list blobs on {validated}: {e}"))?;
+    {
+        Ok(list) => list,
+        Err(_) => {
+            let auth_header = super::auth::get_or_sign_multi_server_list_header(
+                &pubkey.to_hex(),
+                std::slice::from_ref(&validated),
+            )
+            .await?;
+            let auth_opts = BlossomAuthorizationOptions {
+                pre_signed_auth: Some(auth_header),
+                ..Default::default()
+            };
+            client
+                .list_blobs_page(&pubkey, list_opts, Some(auth_opts), None::<&nostr::key::Keys>, None)
+                .await
+                .map_err(|e| format!("Failed to list blobs on {validated}: {e}"))?
+        }
+    };
 
     let existing_hashes: HashSet<String> = MEDIA_ITEMS
         .peek()

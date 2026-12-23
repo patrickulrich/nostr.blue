@@ -80,6 +80,7 @@ fn chip_classes(payto_type: &str) -> &'static str {
         "zcash" => "text-amber-400 border-amber-400/40 bg-amber-400/10",
         "nano" => "text-teal-400 border-teal-400/40 bg-teal-400/10",
         "solana" => "text-purple-400 border-purple-400/40 bg-purple-400/10",
+        "scruple" => "text-teal-500 border-teal-500/40 bg-teal-500/10",
         "cashme" | "venmo" | "paypal" | "revolut" => {
             "text-blue-500 border-blue-500/40 bg-blue-500/10"
         }

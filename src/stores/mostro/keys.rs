@@ -3,7 +3,7 @@
 //! The Mostro protocol uses a separate BIP-39 mnemonic (independent of the user's
 //! primary Nostr nsec) to derive per-trade keys. This module handles:
 //!
-//! - Generating a fresh 12-word mnemonic on first use
+//! - Generating a fresh 24-word BIP-39 mnemonic on first use (12- and 24-word imports supported)
 //! - Persisting it in `platform::storage` (plaintext, per design decision)
 //! - Deriving the identity key (NIP-06 path `m/44'/1237'/38383'/0/0`)
 //! - Deriving per-trade keys (path `m/44'/1237'/38383'/0/{trade_index}`)
@@ -79,7 +79,7 @@ pub enum MostroKeyState {
 /// Mostro key material plus the persistent state needed to derive per-trade keys.
 #[derive(Clone, Debug)]
 pub struct MostroKeys {
-    /// 12-word BIP-39 mnemonic. Zeroized on drop to avoid lingering in
+    /// 24-word (or imported legacy 12-word) BIP-39 mnemonic. Zeroized on drop to avoid lingering in
     /// heap memory. Stored in `platform::storage` as **plaintext**, per the
     /// design decision documented at the top of this module (localStorage on
     /// web, SharedPreferences-equivalent on mobile — NOT encrypted at rest).
@@ -321,9 +321,9 @@ fn load() -> Result<Option<MostroKeys>, String> {
     Ok(Some(materialize(&mnemonic)?))
 }
 
-/// Generate a fresh mnemonic, persist it in per-account secure storage, and return the keys.
+/// Generate a fresh 24-word BIP-39 mnemonic, persist it in per-account secure storage, and return the keys.
 fn generate() -> Result<MostroKeys, String> {
-    let m = nip06::generate_mnemonic()?;
+    let m = nip06::generate_mnemonic_24()?;
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), &m)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     materialize(&m)
@@ -510,7 +510,7 @@ pub fn stored_mnemonic() -> Option<String> {
             return Some(legacy);
         }
     // Unified Funds Key fallback: if the user generated/imported a unified
-    // 12-word BIP-39 Funds Recovery Phrase, use it directly for Mostro P2P too.
+    // 24-word (or legacy 12-word) BIP-39 Funds Recovery Phrase, use it directly for Mostro P2P too.
     if let Some(unified) = crate::stores::onboarding::load_funds_mnemonic() {
         return Some(unified.0.clone());
     }
@@ -723,5 +723,16 @@ mod tests {
             default_index, 1,
             "default trade_index fallback must be 1 (not 0 = identity)"
         );
+    }
+
+    #[test]
+    fn test_24_word_mnemonic_derives_distinct_mostro_identity_and_trade_keys() {
+        let words24 = nip06::generate_mnemonic_24().unwrap();
+        assert_eq!(words24.split_whitespace().count(), 24);
+        let id = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade1 = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+        let trade2 = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 2).unwrap();
+        assert_ne!(id.public_key().to_hex(), trade1.public_key().to_hex());
+        assert_ne!(trade1.public_key().to_hex(), trade2.public_key().to_hex());
     }
 }

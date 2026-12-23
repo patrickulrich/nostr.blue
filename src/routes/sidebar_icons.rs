@@ -110,6 +110,16 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Wallet => {
             rsx! { div {} }
         }
+        #[cfg(feature = "scruple")]
+        SidebarItem::ScrupleWallet => {
+            rsx! {
+                crate::components::icons::ScrupleIcon { class: class.to_string() }
+            }
+        }
+        #[cfg(not(feature = "scruple"))]
+        SidebarItem::ScrupleWallet => {
+            rsx! { div {} }
+        }
         SidebarItem::Mostro => {
             rsx! {
                 crate::components::icons::ArrowsExchangeIcon { class: class.to_string() }

@@ -38,7 +38,6 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::onboarding::{
     self, OnboardingDiscovery, CURATED_PACK_CATEGORIES, CURATED_STARTER_PACK_NADDRS,
-    FUNDS_SCHEMA_V2,
 };
 use crate::stores::social::packs_store::{self, StarterPack};
 #[cfg(feature = "scripture")]
@@ -111,6 +110,14 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         default_on: false,
         items: &[SidebarItem::Mostro],
     },
+    #[cfg(feature = "scruple")]
+    FeatureHubPreset {
+        id: "scruple",
+        title: "Scruple Wallet (℈ / XSL)",
+        description: "Opt-in post-quantum SIP-0002 eCash + L1 on-chain wallet and Nostr Scruple Tips",
+        default_on: false,
+        items: &[SidebarItem::ScrupleWallet],
+    },
     FeatureHubPreset {
         id: "media",
         title: "Music, Podcasts & Live",
@@ -174,7 +181,7 @@ pub fn Welcome() -> Element {
 
     // Step 3 payments & unified funds key state
     let mut welcome_payments_enabled = use_signal(|| true);
-    #[cfg_attr(not(feature = "cashu"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(unused_mut))]
     let mut welcome_selected_rails = use_signal(|| {
         use nostrblue_protocol::wallet_keys::rail_ids;
         #[cfg_attr(
@@ -604,15 +611,15 @@ pub fn Welcome() -> Element {
                                 div { class: "flex items-start justify-between gap-3",
                                     div { class: "space-y-1",
                                         h2 { class: "text-lg font-bold",
-                                            if cfg!(feature = "cashu") {
-                                                "Payments & 12-Word Funds Recovery Phrase"
+                                            if cfg!(any(feature = "cashu", feature = "scruple")) {
+                                                "Payments & 24-Word Funds Recovery Phrase"
                                             } else {
                                                 "Payments & Connected Wallets"
                                             }
                                         }
                                         p { class: "text-xs text-muted-foreground",
-                                            if cfg!(feature = "cashu") {
-                                                "Choose which payment wallets to enable (mix several, pick one, or turn payments off). One BIP-39 phrase recovers built-in wallets today and future Bitcoin or stablecoin tools later."
+                                            if cfg!(any(feature = "cashu", feature = "scruple")) {
+                                                "Choose which payment wallets to enable (mix several, pick one, or turn payments off). One 24-word post-quantum BIP-39 phrase recovers Cashu, Mostro, Scruple, and future wallets."
                                             } else {
                                                 "Choose how you want to send Lightning zaps (connect NWC, use external QR/copy invoices, or turn payments off)."
                                             }
@@ -671,11 +678,56 @@ pub fn Welcome() -> Element {
                                                                 if cashu_on { "Enabled" } else { "Off" }
                                                             }
                                                         }
-                                                        p { class: "text-[11px] text-muted-foreground", "Uses your 12-word Funding Key" }
+                                                        p { class: "text-[11px] text-muted-foreground", "Uses your 24-word Funding Key" }
                                                     }
                                                 }
                                             }
                                             #[cfg(not(feature = "cashu"))]
+                                            {
+                                                rsx! {}
+                                            }
+                                        }
+                                        {
+                                            #[cfg(feature = "scruple")]
+                                            {
+                                                let scruple_on = selected_rails_snap.iter().any(|r| {
+                                                    r == rail_ids::SCRUPLE_ECASH || r == rail_ids::SCRUPLE_ONCHAIN
+                                                });
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if scruple_on {
+                                                            "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-0.5 transition cursor-pointer"
+                                                        } else {
+                                                            "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-0.5 transition cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            let mut list = welcome_selected_rails.write();
+                                                            if scruple_on {
+                                                                list.retain(|r| {
+                                                                    r != rail_ids::SCRUPLE_ECASH
+                                                                        && r != rail_ids::SCRUPLE_ONCHAIN
+                                                                });
+                                                            } else {
+                                                                if !list.iter().any(|r| r == rail_ids::SCRUPLE_ECASH) {
+                                                                    list.push(rail_ids::SCRUPLE_ECASH.to_string());
+                                                                }
+                                                                if !list.iter().any(|r| r == rail_ids::SCRUPLE_ONCHAIN) {
+                                                                    list.push(rail_ids::SCRUPLE_ONCHAIN.to_string());
+                                                                }
+                                                            }
+                                                        },
+                                                        div { class: "flex items-center justify-between gap-2",
+                                                            span { class: "text-xs font-semibold text-foreground", "Scruple (eCash + L1)" }
+                                                            span { class: "text-[10px] font-medium text-primary",
+                                                                if scruple_on { "Enabled" } else { "Opt-in" }
+                                                            }
+                                                        }
+                                                        p { class: "text-[11px] text-muted-foreground", "Post-quantum ℈ / XSL · 24-word Funding Key" }
+                                                    }
+                                                }
+                                            }
+                                            #[cfg(not(feature = "scruple"))]
                                             {
                                                 rsx! {}
                                             }
@@ -772,7 +824,7 @@ pub fn Welcome() -> Element {
                                                 funds_mode.set("generate");
                                                 funds_error.set(None);
                                             },
-                                            "Generate New 12 Words"
+                                            "Generate New 24 Words"
                                         }
                                         button {
                                             r#type: "button",
@@ -791,12 +843,12 @@ pub fn Welcome() -> Element {
 
                                     if *funds_mode.read() == "generate" {
                                         div { class: "space-y-3",
-                                            div { class: "grid grid-cols-3 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
+                                            div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
                                                 for (idx, word) in words.iter().enumerate() {
                                                     div {
                                                         key: "{idx}",
                                                         class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
-                                                        span { class: "text-muted-foreground select-none", "{idx + 1}." }
+                                                        span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
                                                         span { class: "font-semibold", "{word}" }
                                                     }
                                                 }
@@ -815,7 +867,7 @@ pub fn Welcome() -> Element {
                                                             }
                                                         });
                                                     },
-                                                    if *funds_copied.read() { "Copied!" } else { "Copy 12 Words" }
+                                                    if *funds_copied.read() { "Copied!" } else { "Copy 24 Words" }
                                                 }
                                                 button {
                                                     r#type: "button",
@@ -837,7 +889,7 @@ pub fn Welcome() -> Element {
                                                     checked: *funds_backup_checked.read(),
                                                     onchange: move |evt| funds_backup_checked.set(evt.checked()),
                                                 }
-                                                span { "I have safely backed up my 12-word Funds Recovery Phrase." }
+                                                span { "I have safely backed up my 24-word Funds Recovery Phrase." }
                                             }
                                         }
                                     } else {
@@ -892,7 +944,7 @@ pub fn Welcome() -> Element {
                                             let phrase = if must_save_key {
                                                 if *funds_mode.read() == "generate" {
                                                     if !*funds_backup_checked.read() {
-                                                        funds_error.set(Some("Please confirm you backed up your 12 words.".to_string()));
+                                                        funds_error.set(Some("Please confirm you backed up your 24 words.".to_string()));
                                                         return;
                                                     }
                                                     Some(generated_funds_phrase.read().clone())
@@ -911,7 +963,8 @@ pub fn Welcome() -> Element {
                                                         funds_busy.set(false);
                                                         return;
                                                     }
-                                                    onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
+                                                    let target_schema = onboarding::schema_version_for_phrase(&phrase);
+                                                    onboarding::set_funds_schema_version(target_schema);
                                                 }
                                                 let mut pay_prefs = crate::stores::settings_store::SETTINGS
                                                     .peek()

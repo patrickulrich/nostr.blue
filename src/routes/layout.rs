@@ -73,6 +73,7 @@ fn mobile_header_title(route: &Route) -> &'static str {
         Section::Polls => "Polls",
         Section::Workouts => "Workouts",
         Section::Wallet => "Wallet",
+        Section::ScrupleWallet => "Scruple Wallet",
         Section::Lists => "Lists",
         Section::Blossom => "Blossom",
         Section::Sites => "Sites",
@@ -298,6 +299,10 @@ pub fn Layout() -> Element {
     let is_cashu_custom_header = matches!(current_route, Route::CashuWallet {});
     #[cfg(not(feature = "cashu"))]
     let is_cashu_custom_header = false;
+    #[cfg(feature = "scruple")]
+    let is_scruple_custom_header = matches!(current_route, Route::ScrupleWallet { .. });
+    #[cfg(not(feature = "scruple"))]
+    let is_scruple_custom_header = false;
     #[cfg(feature = "scripture")]
     let is_faith_custom_header = matches!(
         current_route,
@@ -408,6 +413,7 @@ pub fn Layout() -> Element {
     ) || current_route.is_composer()
         || matches!(section, Section::Settings | Section::Relays)
         || is_cashu_custom_header
+        || is_scruple_custom_header
         || is_faith_custom_header
         || is_podcast_custom_header
         || is_weather_custom_header

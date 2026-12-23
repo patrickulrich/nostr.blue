@@ -7,12 +7,15 @@ use crate::components::{
 };
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
+use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{
     self, CoordinatorPayOutcome, PaymentTarget,
 };
 use crate::stores::shop_store;
 use crate::utils::nip99::{extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder};
+use crate::utils::nips::nipa3::PayToTarget;
 use dioxus::prelude::*;
+use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_protocol::wallet_keys::rail_ids;
 
 /// Buyer orders page
@@ -25,6 +28,8 @@ pub fn ShopOrders() -> Element {
     let mut paying_order = use_signal(|| false);
     let mut pay_order_error = use_signal(|| None::<String>);
     let mut show_manual_invoice = use_signal(|| None::<String>);
+    let mut show_manual_scruple_l1 = use_signal(|| None::<String>);
+    let mut manual_scruple_txid = use_signal(String::new);
     // Signing out clears the list (`use_shop_orders`), and the open details
     // with it.
     let signed_in = crate::stores::auth_store::is_authenticated();
@@ -113,6 +118,8 @@ pub fn ShopOrders() -> Element {
                     selected_order.set(None);
                     pay_order_error.set(None);
                     show_manual_invoice.set(None);
+                    show_manual_scruple_l1.set(None);
+                    manual_scruple_txid.set(String::new());
                 };
                 let merchant_pk_for_dm = order.merchant_pubkey.clone();
                 let is_unpaid = order.paid_at.is_none()
@@ -145,6 +152,10 @@ pub fn ShopOrders() -> Element {
                         // Inline Pay-Later / Merchant Payment Request Settlement
                         if is_unpaid {
                             {
+                                let is_scruple_order = order.is_scruple();
+                                let scruple_ecash = order.scruple_ecash_option();
+                                let scruple_l1 = order.scruple_l1_option();
+                                let has_scruple_request = scruple_ecash.is_some() || scruple_l1.is_some();
                                 let bolt11 = payment_req_str
                                     .as_deref()
                                     .filter(|s| {
@@ -152,17 +163,45 @@ pub fn ShopOrders() -> Element {
                                         l.starts_with("lnbc") || l.starts_with("lntb")
                                     })
                                     .map(str::to_string);
-                                let target = PaymentTarget {
-                                    amount_sats: order.amount_sats,
-                                    bolt11: bolt11.clone(),
-                                    recipient_pubkey: Some(order.merchant_pubkey.clone()),
-                                    allow_pay_later: false,
-                                    ..Default::default()
+                                let target = if is_scruple_order {
+                                    PaymentTarget {
+                                        asset: PaymentAsset::ScrupleGrains,
+                                        amount_grains: order.amount_grains,
+                                        recipient_pubkey: Some(order.merchant_pubkey.clone()),
+                                        recipient_scruple_federations: scruple_ecash
+                                            .as_ref()
+                                            .map(|(fid, _)| vec![(fid.clone(), String::new())])
+                                            .unwrap_or_default(),
+                                        recipient_scruple_lock_pubkey: scruple_ecash
+                                            .as_ref()
+                                            .map(|(_, pk)| pk.clone()),
+                                        recipient_scruple_l1_address: scruple_l1.clone(),
+                                        recipient_payto: scruple_l1
+                                            .as_ref()
+                                            .map(|addr| {
+                                                vec![PayToTarget {
+                                                    payto_type: "scruple".to_string(),
+                                                    address: addr.clone(),
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                        allow_pay_later: false,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    PaymentTarget {
+                                        amount_sats: order.amount_sats,
+                                        bolt11: bolt11.clone(),
+                                        recipient_pubkey: Some(order.merchant_pubkey.clone()),
+                                        allow_pay_later: false,
+                                        ..Default::default()
+                                    }
                                 };
                                 let options = coordinator::evaluate_available_rails(&target);
                                 let active_rail = selected_pay_rail
                                     .read()
                                     .clone()
+                                    .filter(|r| options.iter().any(|o| &o.rail_id == r))
                                     .or_else(|| coordinator::default_selected_rail(&options));
                                 let order_id_for_pay = order.order_id.clone();
                                 rsx! {
@@ -170,7 +209,7 @@ pub fn ShopOrders() -> Element {
                                         div { class: "flex items-center gap-2 text-sm font-semibold text-foreground",
                                             WalletIcon { class: "w-4 h-4 text-primary" }
                                             span {
-                                                if bolt11.is_some() {
+                                                if bolt11.is_some() || has_scruple_request {
                                                     "Seller Requested Payment"
                                                 } else {
                                                     "Awaiting Seller Invoice"
@@ -180,7 +219,67 @@ pub fn ShopOrders() -> Element {
                                         if let Some(ref err) = *pay_order_error.read() {
                                             p { class: "text-xs text-destructive bg-destructive/10 p-2.5 rounded-lg", "{err}" }
                                         }
-                                        if let Some(ref inv) = *show_manual_invoice.read() {
+                                        if let Some(ref l1_addr) = *show_manual_scruple_l1.read() {
+                                            div { class: "rounded-xl border border-teal-500/40 bg-teal-500/5 p-3 space-y-3",
+                                                div { class: "flex justify-center",
+                                                    div { class: "bg-white p-3 rounded-lg",
+                                                        crate::components::QrCodeSvg {
+                                                            value: format!("scruple:{l1_addr}"),
+                                                            label: Some("Scruple L1 address QR".to_string()),
+                                                            class: Some("w-36 h-36".to_string()),
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-center text-sm font-bold text-teal-500",
+                                                    "℈ {format_scruple_auto(order.amount_grains.unwrap_or(0))}"
+                                                }
+                                                div { class: "flex items-center gap-2",
+                                                    code { class: "text-[11px] font-mono break-all flex-1 bg-background p-2 rounded border border-border",
+                                                        "{l1_addr}"
+                                                    }
+                                                    CopyButton {
+                                                        value: l1_addr.clone(),
+                                                        icon: true,
+                                                        label: String::new(),
+                                                        copied_label: String::new(),
+                                                        title: "Copy Scruple address".to_string(),
+                                                        class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
+                                                    }
+                                                }
+                                                input {
+                                                    r#type: "text",
+                                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-xs font-mono",
+                                                    placeholder: "Optional 64-hex txid after sending",
+                                                    value: "{manual_scruple_txid}",
+                                                    oninput: move |e| manual_scruple_txid.set(e.value()),
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "w-full py-2 rounded-lg text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let raw = manual_scruple_txid.read().trim().to_string();
+                                                        let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                                                            raw.to_ascii_lowercase()
+                                                        } else {
+                                                            "manual_payment".to_string()
+                                                        };
+                                                        let oid = order_id_for_pay.clone();
+                                                        spawn(async move {
+                                                            let _ = shop_store::record_buyer_order_payment(
+                                                                &oid,
+                                                                "scruple_onchain",
+                                                                &proof,
+                                                            )
+                                                            .await;
+                                                            show_manual_scruple_l1.set(None);
+                                                            manual_scruple_txid.set(String::new());
+                                                            selected_order.set(None);
+                                                        });
+                                                    },
+                                                    "I've Sent Scruple Payment"
+                                                }
+                                            }
+                                        } else if let Some(ref inv) = *show_manual_invoice.read() {
                                             LightningInvoicePanel {
                                                 invoice: inv.clone(),
                                                 expected_sats: Some(order.amount_sats),
@@ -196,6 +295,53 @@ pub fn ShopOrders() -> Element {
                                                         selected_order.set(None);
                                                     });
                                                 },
+                                            }
+                                        } else if is_scruple_order && has_scruple_request {
+                                            WalletRailPicker {
+                                                options: options.clone(),
+                                                selected_rail: active_rail.clone(),
+                                                on_select: move |r| selected_pay_rail.set(Some(r)),
+                                                compact: true,
+                                            }
+                                            {
+                                                let rail_to_run = active_rail.clone();
+                                                let l1_for_btn = scruple_l1.clone();
+                                                let target_for_btn = target.clone();
+                                                let oid_for_btn = order.order_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *paying_order.read() || rail_to_run.is_none(),
+                                                        class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let Some(rail) = rail_to_run.clone() else { return; };
+                                                            if rail == rail_ids::NIP_A3_PAYTO {
+                                                                if let Some(addr) = l1_for_btn.clone() {
+                                                                    show_manual_scruple_l1.set(Some(addr));
+                                                                }
+                                                                return;
+                                                            }
+                                                            paying_order.set(true);
+                                                            pay_order_error.set(None);
+                                                            let t = target_for_btn.clone();
+                                                            let oid = oid_for_btn.clone();
+                                                            spawn(async move {
+                                                                match coordinator::pay_via_rail(&rail, &t, None).await {
+                                                                    CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
+                                                                        let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
+                                                                        selected_order.set(None);
+                                                                    }
+                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. }
+                                                                    | CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                }
+                                                                paying_order.set(false);
+                                                            });
+                                                        },
+                                                        if *paying_order.read() { "Paying..." } else { "Pay Scruple Order Now" }
+                                                    }
+                                                }
                                             }
                                         } else if let Some(ref inv) = bolt11 {
                                             WalletRailPicker {
@@ -244,7 +390,7 @@ pub fn ShopOrders() -> Element {
                                             }
                                         } else {
                                             p { class: "text-xs text-muted-foreground",
-                                                "Your Pay-Later order was sent to the seller. Once they send a Lightning or Cashu payment request, you can pay directly here."
+                                                "Your Pay-Later order was sent to the seller. Once they send a Lightning, Cashu, or Scruple payment request, you can pay directly here."
                                             }
                                         }
                                     }

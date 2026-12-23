@@ -75,6 +75,7 @@ pub async fn fetch_local_db_counts(
             Kind::Repost,
             Kind::GenericRepost,
             Kind::ZapReceipt,
+            Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
             Kind::Custom(1010),
         ])
         .events(event_ids.to_vec())

@@ -44,17 +44,17 @@ pub fn LegacyWalletUpgradeBanner() -> Element {
         match case_kind {
             LegacyWalletCase::PromoteMostroOnly => (
                 "Unify Your Recovery Phrase",
-                "Adopt your existing 12-word Mostro phrase as your unified Funds Key so Cashu and Mostro share one backup with zero disruption.",
+                "Adopt your existing Mostro recovery phrase as your unified Funds Key so Cashu and Mostro share one backup with zero disruption.",
                 "Unify Now",
             ),
             LegacyWalletCase::BothLegacy => (
-                "Upgrade to One Unified 12-Word Phrase",
+                "Upgrade to One Unified Recovery Phrase",
                 "Adopt your existing Mostro phrase for Cashu too (keeping active trades & reputation intact). Zero-fee mints swap automatically; fee mints roll over at 0 sats fee as you spend.",
                 "Review Upgrade",
             ),
             LegacyWalletCase::CashuLegacyOnly => (
-                "Upgrade Cashu Wallet to a 12-Word Recovery Phrase",
-                "Protect your Cashu wallet and future P2P trades with one standard 12-word BIP-39 phrase. Zero-fee mints swap free; fee mints default to zero-fee carryover.",
+                "Upgrade Cashu Wallet to a 24-Word Recovery Phrase",
+                "Protect your Cashu wallet and built-in tools with one standard 24-word BIP-39 phrase. Zero-fee mints swap free; fee mints default to zero-fee carryover.",
                 "Upgrade Wallet",
             ),
         }
@@ -232,7 +232,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                     }
                     if done.carried_over_sats > 0 {
                         p { class: "text-xs text-muted-foreground",
-                            "{done.carried_over_sats} sats carried over at zero fee (rolls onto your 12-word phrase automatically as you spend, or sweep anytime in Wallet Health)."
+                            "{done.carried_over_sats} sats carried over at zero fee (rolls onto your unified recovery phrase automatically as you spend, or sweep anytime in Wallet Health)."
                         }
                     }
                     div { class: "pt-2 flex justify-end",
@@ -247,7 +247,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
             } else {
                 if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
                     p { class: "text-sm text-foreground",
-                        "Your account already has a 12-word Mostro recovery phrase and no legacy Cashu proofs. Promoting it keeps your Mostro identity, trade index, and reputation 100% untouched while enabling deterministic Cashu recovery under the same 12 words."
+                        "Your account already has a Mostro recovery phrase and no legacy Cashu proofs. Promoting it keeps your Mostro identity, trade index, and reputation 100% untouched while enabling deterministic Cashu recovery under the same phrase."
                     }
                 } else {
                     if existing_mostro.is_some() {
@@ -261,7 +261,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                                 }
                                 span {
                                     strong { "Recommended: " }
-                                    "Adopt your existing Mostro 12-word phrase so active P2P trades and reputation stay untouched."
+                                    "Adopt your existing Mostro phrase so active P2P trades and reputation stay untouched."
                                 }
                             }
                         }

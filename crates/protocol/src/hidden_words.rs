@@ -368,7 +368,7 @@ mod tests {
             make_set("s5", 1000),
             make_set("s6", 10), // exceeds 5,000 -> skipped!
         ];
-        let personal = vec!["my-personal-mute"];
+        let personal = ["my-personal-mute"];
         let idx = CompiledHiddenWordIndex::build(personal.iter().copied(), &sets);
         assert_eq!(idx.active_subscribed_sets, 5);
         assert_eq!(idx.skipped_sets_over_budget, 1);

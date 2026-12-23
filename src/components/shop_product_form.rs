@@ -25,6 +25,8 @@ use dioxus::prelude::*;
 const CURRENCY_CHOICES: &[(&str, &str)] = &[
     ("sats", "Sats"),
     ("BTC", "BTC"),
+    ("XSL", "XSL (Scruple)"),
+    ("grains", "Grains (Scruple)"),
     ("USD", "USD"),
     ("EUR", "EUR"),
     ("GBP", "GBP"),

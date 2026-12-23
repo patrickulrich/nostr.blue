@@ -84,6 +84,8 @@ pub mod close_friends_store;
 pub mod cashu;
 #[cfg(feature = "cashu")]
 pub mod cashu_cdk_bridge;
+#[cfg(feature = "scruple")]
+pub mod scruple;
 pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;

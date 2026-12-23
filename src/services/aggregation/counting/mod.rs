@@ -120,24 +120,26 @@ pub const COUNTS_FIRST_LOAD_BACKFILL: bool = false;
 /// callers. Kind 16 (NIP-18 generic repost) is included alongside kind 6
 /// and counted as a repost: reshares of non-text notes
 /// only exist as kind 16, so excluding it under-counts reshares.
-pub(super) const ALL_COUNT_KINDS: [Kind; 7] = [
+pub(super) const ALL_COUNT_KINDS: [Kind; 8] = [
     Kind::TextNote,
     Kind::Comment,
     Kind::Reaction,
     Kind::Repost,
     Kind::GenericRepost,
     Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
     Kind::Custom(1010),
 ];
 /// Trimmed kind set for the first-load backfill: TextNote/Comment (reply
 /// bodies — the heavy payloads) are dropped; reply counts remain served by
 /// the local DB (`fetch_local_db_counts` counts them via db.count) and the
 /// live stream (which subscribes to all kinds).
-pub(super) const FIRST_LOAD_COUNT_KINDS: [Kind; 5] = [
+pub(super) const FIRST_LOAD_COUNT_KINDS: [Kind; 6] = [
     Kind::Reaction,
     Kind::Repost,
     Kind::GenericRepost,
     Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
     Kind::Custom(1010),
 ];
 /// Kind set excluding kind-9735 zap receipts: used by `/polls` for zap polls

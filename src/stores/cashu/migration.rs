@@ -128,7 +128,7 @@ pub async fn promote_mostro_mnemonic_to_funds_key() -> Result<(), String> {
         crate::platform::secure_storage::flush_web_vault()
             .await
             .map_err(|e| format!("Failed to commit funds recovery phrase to web vault: {e}"))?;
-        onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
+        onboarding::set_funds_schema_version(onboarding::schema_version_for_phrase(&existing));
         onboarding::set_conversion_stage(ConversionStage::Completed);
         let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
         Ok(())
@@ -363,7 +363,7 @@ pub async fn run_legacy_wallet_conversion(
         crate::platform::secure_storage::flush_web_vault()
             .await
             .map_err(|e| format!("Failed to commit archived keys & recovery phrase to web vault: {e}"))?;
-        onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
+        onboarding::set_funds_schema_version(onboarding::schema_version_for_phrase(&valid_phrase));
         onboarding::set_conversion_stage(ConversionStage::Archived);
         // Publish encrypted UserPrefsBlob containing archived keys + new phrase first.
         crate::stores::user_prefs::sidecar::publish_main_now()
@@ -382,7 +382,7 @@ pub async fn run_legacy_wallet_conversion(
         // and open the brand-new seed-scoped DB where NUT-13 counters start at 0.
         clear_seed_cache();
         clear_shared_localstore();
-        onboarding::set_funds_schema_version(FUNDS_SCHEMA_V2);
+        onboarding::set_funds_schema_version(onboarding::schema_version_for_phrase(&valid_phrase));
         remember_wallet_seed(&new_seed);
 
         let mint_urls: Vec<Url> = mints

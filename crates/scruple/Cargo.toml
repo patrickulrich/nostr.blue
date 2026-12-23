@@ -1,0 +1,39 @@
+[package]
+name = "nostrblue-scruple"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Cross-platform pure-Rust Scruple (XSL) wallet engine: SIP-0002 post-quantum eCash + L1 On-Chain HD/Electrum/FSS-RBF + Bridge"
+license = "MIT"
+
+[features]
+default = []
+# Enables in-process native Winterfell FRI STARK proving (Desktop & FOSS Android).
+# Omitted on Web WASM so the main UI bundle stays small and delegates proving to
+# the lazy-loaded `public/scruple-prover-worker.js` sidecar.
+native-prover = ["dep:scruple-cash-zk"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = { workspace = true }
+bip39 = { workspace = true }
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rand_chacha = "0.3"
+scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23" }
+scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0"
+zeroize = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

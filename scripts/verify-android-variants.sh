@@ -96,28 +96,32 @@ for flavor in ("mobile", "playstore"):
     if flavor == "mobile":
         if "com.google.android.gms" in text:
             raise SystemExit("mobile merged manifest must not reference com.google.android.gms")
-        for scheme in ("cashu", "bitcoin", "lightning", "payto"):
+        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash"):
             if f'android:scheme="{scheme}"' not in text:
                 raise SystemExit(f"mobile merged manifest missing expected scheme {scheme}")
     else:
         if "com.google.android.gms.car.application" not in text:
             raise SystemExit("playstore merged manifest missing Android Auto metadata")
-        for scheme in ("cashu", "bitcoin", "lightning", "payto"):
+        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash"):
             if f'android:scheme="{scheme}"' in text:
                 raise SystemExit(f"playstore merged manifest must not declare crypto scheme {scheme}")
 PY
     pass "Merged XML manifests validated for both mobile and playstore flavors"
 
-    # 3. Verify Rust playstore dependency tree excludes Cashu & Mostro crates
+    # 3. Verify Rust playstore dependency tree excludes Cashu, Mostro, and Scruple crates
     if [ "$CHECK_CARGO_TREE" -eq 1 ]; then
         local tree_out
         tree_out="$(cargo tree --no-default-features --features playstore --edges normal --prefix none)"
-        for forbidden in "cdk " "cdk-common " "cdk-redb " "mostro-core " "nostrblue-mostro "; do
+        for forbidden in \
+            "cdk " "cdk-common " "cdk-redb " \
+            "mostro-core " "nostrblue-mostro " \
+            "nostrblue-scruple " "scruple-cash-core " "scruple-cash-zk " \
+            "winterfell " "sqisign " "fips204 "; do
             if grep -q "^${forbidden}" <<<"$tree_out"; then
                 fail "playstore Cargo dependency graph includes forbidden crate: ${forbidden}"
             fi
         done
-        pass "playstore Cargo dependency graph excludes cdk / cdk-common / cdk-redb / mostro-core / nostrblue-mostro"
+        pass "playstore Cargo dependency graph excludes Cashu, Mostro, and Scruple crates"
     fi
 }
 
@@ -205,16 +209,16 @@ if b"com.google.android.gms.car.application" not in manifest_bytes:
     raise SystemExit("Play Store AAB manifest missing com.google.android.gms.car.application")
 
 # Check forbidden crypto URI schemes in protobuf string pool
-for scheme in (b"cashu", b"bitcoin", b"lightning", b"payto"):
+for scheme in (b"cashu", b"bitcoin", b"lightning", b"payto", b"scruple", b"scash"):
     # Protobuf strings are length-prefixed UTF-8; verify exact scheme token isn't declared as a data scheme.
     # Look for `\n<len><scheme>` or exact standalone string entries matching the scheme.
     needle = bytes([len(scheme)]) + scheme
     # Note: "lightning" could appear in a comment (stripped by aapt2) or unrelated label,
     # so verify with bundletool when available, and check exact length-prefixed entries here.
-    if scheme in (b"cashu", b"payto") and needle in manifest_bytes:
+    if scheme in (b"cashu", b"payto", b"scruple", b"scash") and needle in manifest_bytes:
         raise SystemExit(f"Play Store AAB manifest still declares forbidden scheme: {scheme.decode()}")
 PY
-    pass "Play Store AAB manifest verified (com.nostr.blue, Android Auto enabled, no cashu/payto schemes)"
+    pass "Play Store AAB manifest verified (com.nostr.blue, Android Auto enabled, no cashu/payto/scruple/scash schemes)"
 
     # Full bundletool manifest dump if bundletool jar is cached
     local bundletool=""
@@ -225,7 +229,7 @@ PY
         manifest_xml="$(java -jar "$bundletool" dump manifest --bundle="$aab")"
         grep -q 'package="com.nostr.blue"' <<<"$manifest_xml" || fail "bundletool: AAB package is not com.nostr.blue"
         grep -q 'com.google.android.gms.car.application' <<<"$manifest_xml" || fail "bundletool: missing Android Auto metadata"
-        for scheme in cashu bitcoin lightning payto; do
+        for scheme in cashu bitcoin lightning payto scruple scash; do
             if grep -q "android:scheme=\"${scheme}\"" <<<"$manifest_xml"; then
                 fail "bundletool: Play Store AAB declares forbidden scheme=${scheme}"
             fi

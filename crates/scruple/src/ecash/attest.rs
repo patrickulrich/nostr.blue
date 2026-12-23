@@ -1,0 +1,434 @@
+//! SIP-0002 NIST FIPS-204 ML-DSA-65 guardian quorum attestation verification
+//! and 1,024-leaf privacy subtree Merkle path reconstruction.
+
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
+use scruple_cash_core::{
+    compute_federation_id, compute_mint_quote_attestation_digest_for, epoch_attestation_digest,
+    merkle_leaf_hash, merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
+    validate_guardian_descriptors, FederationInfo, GuardianSignature, Hash32, MerklePath,
+    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse,
+    MLDSA65_BFT_CONTEXT, TREE_DEPTH,
+};
+
+use crate::error::{ScrupleError, ScrupleResult};
+
+/// Verify a single NIST FIPS-204 ML-DSA-65 guardian signature over `digest`
+/// under the SIP-0002 BFT context `b"scruple-ecash-bft-v1"`.
+pub fn verify_mldsa65_sig(pk_bytes: &[u8], digest: &[u8], sig_bytes: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(sig_bytes) else {
+        return false;
+    };
+    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+        return false;
+    };
+    pk.verify(digest, &sig_arr, MLDSA65_BFT_CONTEXT)
+}
+
+/// Strictly validate `FederationInfo`:
+/// - `3M > 2N` BFT quorum safety (or 1-of-1 single_node_dev),
+/// - guardian descriptor integrity and ML-DSA-65 public key length,
+/// - `compute_federation_id(...) == info.federation_id`.
+pub fn verify_federation_info(info: &FederationInfo) -> ScrupleResult<()> {
+    validate_federation_quorum(
+        info.custody.mode,
+        info.custody.threshold,
+        info.custody.guardians_total,
+    )
+    .map_err(|e| ScrupleError::InvalidFederation(e.to_string()))?;
+
+    if info.custody.guardians.len() != info.custody.guardians_total as usize {
+        return Err(ScrupleError::InvalidFederation(format!(
+            "guardian list length {} != guardians_total {}",
+            info.custody.guardians.len(),
+            info.custody.guardians_total
+        )));
+    }
+    validate_guardian_descriptors(&info.custody.guardians)
+        .map_err(|e| ScrupleError::InvalidFederation(e.to_string()))?;
+
+    let computed = compute_federation_id(
+        info.custody.threshold,
+        info.custody.guardians_total,
+        info.suite_id,
+        &info.custody.guardians,
+    )
+    .map_err(|e| ScrupleError::InvalidFederation(e.to_string()))?;
+    if computed != info.federation_id {
+        return Err(ScrupleError::InvalidFederation(format!(
+            "federation_id mismatch: declared {}, computed {}",
+            hex::encode(info.federation_id),
+            hex::encode(computed)
+        )));
+    }
+
+    for g in &info.custody.guardians {
+        if g.mldsa65_pk.len() != ml_dsa_65::PK_LEN {
+            return Err(ScrupleError::InvalidFederation(format!(
+                "guardian {} has invalid ML-DSA-65 pubkey length {}",
+                g.guardian_id,
+                g.mldsa65_pk.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_quorum_digest_sigs(
+    info: &FederationInfo,
+    digest: &Hash32,
+    sigs: &[GuardianSignature],
+    context_label: &str,
+) -> ScrupleResult<()> {
+    verify_federation_info(info)?;
+    validate_bft_quorum_numbers(info.custody.threshold, info.custody.guardians_total)
+        .map_err(|e| ScrupleError::InvalidFederation(e.to_string()))?;
+
+    let max_sigs = info.custody.guardians_total as usize;
+    if sigs.len() > max_sigs {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "{context_label} guardian signature count {} exceeds guardians_total {max_sigs}",
+            sigs.len()
+        )));
+    }
+
+    let threshold = info.custody.threshold as usize;
+    let mut valid_signers = Vec::with_capacity(threshold);
+    for s in sigs {
+        if valid_signers.contains(&s.guardian_id) {
+            continue;
+        }
+        if let Some(desc) = info
+            .custody
+            .guardians
+            .iter()
+            .find(|g| g.guardian_id == s.guardian_id)
+            && verify_mldsa65_sig(&desc.mldsa65_pk, digest, &s.signature)
+        {
+            valid_signers.push(s.guardian_id);
+            if valid_signers.len() >= threshold {
+                return Ok(());
+            }
+        }
+    }
+    Err(ScrupleError::InvalidAttestation(format!(
+        "{context_label} has {} valid ML-DSA-65 guardian signatures < threshold {}",
+        valid_signers.len(),
+        info.custody.threshold
+    )))
+}
+
+fn check_epoch_monotonicity(
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<()> {
+    if let Some(min_id) = min_epoch_id
+        && epoch_id < min_id
+    {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "stale epoch_id {epoch_id} < minimum expected {min_id}"
+        )));
+    }
+    if let Some(min_ts) = min_epoch_timestamp
+        && epoch_timestamp < min_ts
+    {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "stale epoch_timestamp {epoch_timestamp} < minimum expected {min_ts}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_quorum_epoch_attestation(
+    info: &FederationInfo,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    tree_id: u32,
+    leaf_count: u32,
+    anchor_root: &Hash32,
+    sigs: &[GuardianSignature],
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<()> {
+    check_epoch_monotonicity(epoch_id, epoch_timestamp, min_epoch_id, min_epoch_timestamp)?;
+    let digest = epoch_attestation_digest(
+        &info.federation_id,
+        epoch_id,
+        epoch_timestamp,
+        tree_id,
+        leaf_count,
+        anchor_root,
+    );
+    verify_quorum_digest_sigs(info, &digest, sigs, "epoch attestation")
+}
+
+pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> ScrupleResult<()> {
+    let digest = compute_mint_quote_attestation_digest_for(
+        &info.federation_id,
+        &quote.quote_id,
+        &quote.address,
+        quote.amount_grains,
+        quote.expiry_unix,
+        quote.claim_pubkey.as_ref(),
+    );
+    verify_quorum_digest_sigs(
+        info,
+        &digest,
+        &quote.guardian_sigs,
+        &format!("mint quote {}", quote.quote_id),
+    )
+}
+
+pub fn verify_merkle_root_response(
+    info: &FederationInfo,
+    resp: &MerkleRootResponse,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<()> {
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.tree_id,
+        resp.leaf_count,
+        &resp.anchor_root,
+        &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
+    )
+}
+
+pub fn verify_mint_response(
+    info: &FederationInfo,
+    resp: &MintResponse,
+    expected_leaf_count: usize,
+    expected_quote_id: &str,
+    expected_tree_id: u32,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<MerkleRootResponse> {
+    if expected_leaf_count == 0 {
+        return Err(ScrupleError::InvalidResponse(
+            "mint response expected_leaf_count must be >= 1".into(),
+        ));
+    }
+    if resp.quote_id != expected_quote_id {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "mint response quote_id {:?} != expected {:?}",
+            resp.quote_id, expected_quote_id
+        )));
+    }
+    if resp.tree_id != expected_tree_id {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "mint response tree_id {} != expected {expected_tree_id}",
+            resp.tree_id
+        )));
+    }
+    if resp.leaf_indices.len() != expected_leaf_count {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "mint response returned {} leaf_indices, expected {expected_leaf_count}",
+            resp.leaf_indices.len()
+        )));
+    }
+    let &last_idx = resp
+        .leaf_indices
+        .iter()
+        .max()
+        .ok_or_else(|| ScrupleError::InvalidResponse("mint response contained no leaf_indices".into()))?;
+    let leaf_count = last_idx
+        .checked_add(1)
+        .ok_or_else(|| ScrupleError::InvalidResponse("leaf_count overflow".into()))?;
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.tree_id,
+        leaf_count,
+        &resp.new_root,
+        &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
+    )?;
+    Ok(MerkleRootResponse {
+        tree_id: resp.tree_id,
+        state: scruple_cash_core::TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_swap_response(
+    info: &FederationInfo,
+    resp: &SwapResponse,
+    expected_leaf_count: usize,
+    expected_request_id: &str,
+    expected_out_tree_id: u32,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<MerkleRootResponse> {
+    if expected_leaf_count == 0 || resp.leaf_indices.is_empty() {
+        return Err(ScrupleError::InvalidResponse(
+            "swap response must contain at least one output leaf".into(),
+        ));
+    }
+    if resp.request_id != expected_request_id {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "swap response request_id {:?} != expected {:?}",
+            resp.request_id, expected_request_id
+        )));
+    }
+    if resp.out_tree_id != expected_out_tree_id {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "swap response out_tree_id {} != expected {expected_out_tree_id}",
+            resp.out_tree_id
+        )));
+    }
+    if resp.leaf_indices.len() != expected_leaf_count {
+        return Err(ScrupleError::InvalidResponse(format!(
+            "swap response returned {} leaf_indices, expected {expected_leaf_count}",
+            resp.leaf_indices.len()
+        )));
+    }
+    let &last_idx = resp
+        .leaf_indices
+        .iter()
+        .max()
+        .ok_or_else(|| ScrupleError::InvalidResponse("swap response contained no leaf_indices".into()))?;
+    let leaf_count = last_idx
+        .checked_add(1)
+        .ok_or_else(|| ScrupleError::InvalidResponse("leaf_count overflow".into()))?;
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.out_tree_id,
+        leaf_count,
+        &resp.new_root,
+        &resp.guardian_sigs,
+        min_epoch_id,
+        min_epoch_timestamp,
+    )?;
+    Ok(MerkleRootResponse {
+        tree_id: resp.out_tree_id,
+        state: scruple_cash_core::TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    })
+}
+
+/// Strictly verify a `MerkleSubtreeResponse` against an ML-DSA-65 attested
+/// `MerkleRootResponse` and reconstruct the verified depth-28 `MerklePath`
+/// for `(leaf_index, expected_cm)`.
+pub fn verify_and_extract_subtree_path(
+    info: &FederationInfo,
+    subtree: &MerkleSubtreeResponse,
+    attested_root: &MerkleRootResponse,
+    leaf_index: u32,
+    expected_cm: &Hash32,
+    min_epoch_id: Option<u64>,
+    min_epoch_timestamp: Option<u64>,
+) -> ScrupleResult<MerklePath> {
+    if (subtree.bucket_height as usize) > TREE_DEPTH {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "bucket_height {} > TREE_DEPTH {TREE_DEPTH}",
+            subtree.bucket_height
+        )));
+    }
+    let bucket_size = 1u32 << subtree.bucket_height;
+    if subtree.leaves.len() != bucket_size as usize {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "subtree leaves len {} != bucket_size {bucket_size}",
+            subtree.leaves.len()
+        )));
+    }
+    let expected_upper = TREE_DEPTH - subtree.bucket_height as usize;
+    if subtree.upper_siblings.len() != expected_upper {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "upper_siblings len {} != expected {expected_upper}",
+            subtree.upper_siblings.len()
+        )));
+    }
+    let expected_bucket = leaf_index / bucket_size;
+    if expected_bucket != subtree.bucket_index {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "leaf_index {leaf_index} belongs to bucket {expected_bucket}, not {}",
+            subtree.bucket_index
+        )));
+    }
+
+    verify_merkle_root_response(info, attested_root, min_epoch_id, min_epoch_timestamp)?;
+    if subtree.tree_id != attested_root.tree_id {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "subtree tree_id {} != attested root tree_id {}",
+            subtree.tree_id, attested_root.tree_id
+        )));
+    }
+    if attested_root.anchor_root != subtree.anchor_root {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "subtree anchor_root {} != attested root {}",
+            hex::encode(subtree.anchor_root),
+            hex::encode(attested_root.anchor_root)
+        )));
+    }
+    let same_attestation = subtree.epoch_id == attested_root.epoch_id
+        && subtree.epoch_timestamp == attested_root.epoch_timestamp
+        && subtree.tree_id == attested_root.tree_id
+        && subtree.guardian_sigs == attested_root.guardian_sigs;
+    if !same_attestation {
+        verify_quorum_epoch_attestation(
+            info,
+            subtree.epoch_id,
+            subtree.epoch_timestamp,
+            subtree.tree_id,
+            attested_root.leaf_count,
+            &subtree.anchor_root,
+            &subtree.guardian_sigs,
+            min_epoch_id,
+            min_epoch_timestamp,
+        )?;
+    }
+
+    let local_idx = (leaf_index % bucket_size) as usize;
+    let expected_leaf_hash = merkle_leaf_hash(expected_cm);
+    if subtree.leaves[local_idx] != expected_leaf_hash {
+        return Err(ScrupleError::InvalidSubtree(format!(
+            "leaf {leaf_index} in bucket {} does not match expected note commitment",
+            subtree.bucket_index
+        )));
+    }
+
+    let mut siblings = Vec::with_capacity(TREE_DEPTH);
+    let mut level_nodes = subtree.leaves.clone();
+    let mut cur_idx = local_idx;
+    for _ in 0..subtree.bucket_height {
+        siblings.push(level_nodes[cur_idx ^ 1]);
+        let half = level_nodes.len() / 2;
+        for i in 0..half {
+            level_nodes[i] = merkle_node_hash(&level_nodes[2 * i], &level_nodes[2 * i + 1]);
+        }
+        level_nodes.truncate(half);
+        cur_idx >>= 1;
+    }
+    siblings.extend_from_slice(&subtree.upper_siblings);
+
+    let path = MerklePath { siblings };
+    if !path.verify(expected_cm, leaf_index, &subtree.anchor_root) {
+        return Err(ScrupleError::InvalidSubtree(
+            "reconstructed depth-28 Merkle path does not verify against anchor_root".into(),
+        ));
+    }
+    Ok(path)
+}

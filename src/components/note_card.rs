@@ -2,7 +2,7 @@ use crate::components::SensitiveGuard;
 use crate::components::UserAvatar;
 use crate::components::icons::{
     AlertTriangleIcon, BlueskyIcon, BookmarkIcon, ExternalLinkIcon, GlobeIcon, LockIcon,
-    MastodonIcon, MessageCircleIcon, Repeat2Icon, RssIcon, ZapIcon,
+    MastodonIcon, MessageCircleIcon, Repeat2Icon, RssIcon, ScrupleIcon, ZapIcon,
 };
 use crate::components::{
     ConfirmModal, EditStatus, ExternalContentList, HiddenPostBanner, NoteMenu, ReactionButton,
@@ -232,6 +232,8 @@ pub fn NoteCard(
     let mut reply_count = use_signal(|| 0usize);
     let mut repost_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
+    let mut scruple_tip_grains = use_signal(|| 0u64);
+    let mut is_scruple_tipped = use_signal(|| false);
     let reaction = use_reaction_with_batch(
         event_id_like.clone(),
         author_pubkey_like.clone(),
@@ -346,6 +348,7 @@ pub fn NoteCard(
                     reply_count.set(counts.replies);
                     repost_count.set(counts.reposts);
                     zap_amount_sats.set(counts.zap_amount_sats);
+                    scruple_tip_grains.set(counts.scruple_tip_grains);
                 } else {
                     // Monotonic until the first paint: every count source
                     // is an under-count of relay reality, so a later
@@ -361,6 +364,9 @@ pub fn NoteCard(
                     if counts.zap_amount_sats > *zap_amount_sats.peek() {
                         zap_amount_sats.set(counts.zap_amount_sats);
                     }
+                    if counts.scruple_tip_grains > *scruple_tip_grains.peek() {
+                        scruple_tip_grains.set(counts.scruple_tip_grains);
+                    }
                     counts_painted.set(true);
                 }
                 // User-state prefers an explicit `Some` (including
@@ -374,6 +380,9 @@ pub fn NoteCard(
                 }
                 if let Some(v) = counts.user_zapped {
                     is_zapped.set(v);
+                }
+                if let Some(v) = counts.user_scruple_tipped {
+                    is_scruple_tipped.set(v);
                 }
             }
         },
@@ -415,9 +424,11 @@ pub fn NoteCard(
                 reply_count,
                 repost_count,
                 zap_amount_sats,
+                scruple_tip_grains,
                 is_reposted,
                 user_repost_id,
                 is_zapped,
+                is_scruple_tipped,
                 is_liked: reaction.is_liked,
                 like_count: reaction.like_count,
                 user_reaction: reaction.user_reaction,
@@ -802,9 +813,11 @@ pub fn NoteCard(
                             reply_count,
                             repost_count,
                             zap_amount_sats,
+                            scruple_tip_grains,
                             is_reposted,
                             user_repost_id,
                             is_zapped,
+                            is_scruple_tipped,
                             is_reposting,
                             is_bookmarking,
                             author_metadata,
@@ -837,9 +850,11 @@ struct LocalCounts {
     replies: usize,
     reposts: usize,
     zap_amount_sats: u64,
+    scruple_tip_grains: u64,
     is_reposted: bool,
     user_repost_id: Option<String>,
     is_zapped: bool,
+    is_scruple_tipped: bool,
 }
 
 /// One equality-guarded write planned for the card's local signals.
@@ -848,9 +863,11 @@ enum CountWrite {
     Reply(usize),
     Repost(usize),
     Zap(u64),
+    ScrupleTip(u64),
     Reposted(bool),
     RepostId(Option<String>),
     Zapped(bool),
+    ScrupleTipped(bool),
 }
 
 /// Diff the fetched row — or the zero-fallback when neither the counts map
@@ -881,6 +898,9 @@ fn plan_count_writes(
             if current.zap_amount_sats != c.zap_amount_sats {
                 writes.push(CountWrite::Zap(c.zap_amount_sats));
             }
+            if current.scruple_tip_grains != c.scruple_tip_grains {
+                writes.push(CountWrite::ScrupleTip(c.scruple_tip_grains));
+            }
             // User-state flags (`user_reposted`, `user_repost_id`, `user_zapped`)
             // are only written when the incoming row explicitly checked them
             // (`Some(...)`). A `None` (unchecked batch/local count) must NOT
@@ -901,6 +921,11 @@ fn plan_count_writes(
             {
                 writes.push(CountWrite::Zapped(zapped));
             }
+            if let Some(tipped) = c.user_scruple_tipped
+                && current.is_scruple_tipped != tipped
+            {
+                writes.push(CountWrite::ScrupleTipped(tipped));
+            }
         }
         None => {
             if current.replies != 0 {
@@ -909,8 +934,14 @@ fn plan_count_writes(
             if current.zap_amount_sats != 0 {
                 writes.push(CountWrite::Zap(0));
             }
+            if current.scruple_tip_grains != 0 {
+                writes.push(CountWrite::ScrupleTip(0));
+            }
             if current.is_zapped {
                 writes.push(CountWrite::Zapped(false));
+            }
+            if current.is_scruple_tipped {
+                writes.push(CountWrite::ScrupleTipped(false));
             }
             if current.user_repost_id.is_none() {
                 if current.reposts != 0 {
@@ -937,9 +968,11 @@ fn NoteGlobalCountsSync(
     reply_count: Signal<usize>,
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
+    scruple_tip_grains: Signal<u64>,
     is_reposted: Signal<bool>,
     user_repost_id: Signal<Option<String>>,
     is_zapped: Signal<bool>,
+    is_scruple_tipped: Signal<bool>,
     is_liked: Signal<bool>,
     like_count: Signal<usize>,
     user_reaction: Signal<Option<ReactionEmoji>>,
@@ -947,9 +980,11 @@ fn NoteGlobalCountsSync(
     let mut reply_count = reply_count;
     let mut repost_count = repost_count;
     let mut zap_amount_sats = zap_amount_sats;
+    let mut scruple_tip_grains = scruple_tip_grains;
     let mut is_reposted = is_reposted;
     let mut user_repost_id = user_repost_id;
     let mut is_zapped = is_zapped;
+    let mut is_scruple_tipped = is_scruple_tipped;
     let mut is_liked = is_liked;
     let mut like_count = like_count;
     let mut user_reaction = user_reaction;
@@ -961,18 +996,22 @@ fn NoteGlobalCountsSync(
             replies: *reply_count.peek(),
             reposts: *repost_count.peek(),
             zap_amount_sats: *zap_amount_sats.peek(),
+            scruple_tip_grains: *scruple_tip_grains.peek(),
             is_reposted: *is_reposted.peek(),
             user_repost_id: user_repost_id.peek().clone(),
             is_zapped: *is_zapped.peek(),
+            is_scruple_tipped: *is_scruple_tipped.peek(),
         };
         for write in plan_count_writes(&current, fetched.as_ref()) {
             match write {
                 CountWrite::Reply(v) => reply_count.set(v),
                 CountWrite::Repost(v) => repost_count.set(v),
                 CountWrite::Zap(v) => zap_amount_sats.set(v),
+                CountWrite::ScrupleTip(v) => scruple_tip_grains.set(v),
                 CountWrite::Reposted(v) => is_reposted.set(v),
                 CountWrite::RepostId(v) => user_repost_id.set(v),
                 CountWrite::Zapped(v) => is_zapped.set(v),
+                CountWrite::ScrupleTipped(v) => is_scruple_tipped.set(v),
             }
         }
         if let Some(c) = &fetched {
@@ -1431,9 +1470,11 @@ fn NoteActionBar(
     reply_count: Signal<usize>,
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
+    scruple_tip_grains: Signal<u64>,
     is_reposted: Signal<bool>,
     user_repost_id: Signal<Option<String>>,
     is_zapped: Signal<bool>,
+    is_scruple_tipped: Signal<bool>,
     is_reposting: Signal<bool>,
     is_bookmarking: Signal<bool>,
     author_metadata: Signal<Option<nostr::nips::nip01::Metadata>>,
@@ -1646,6 +1687,34 @@ fn NoteActionBar(
                     rsx! {}
                 }
             }
+            {
+                let scruple_grains = *scruple_tip_grains.read();
+                if scruple_grains > 0 {
+                    let scruple_cls = if *is_scruple_tipped.read() {
+                        "flex items-center gap-1 text-teal-600 dark:text-teal-400 transition px-2 py-1.5 rounded"
+                    } else {
+                        "flex items-center gap-1 text-teal-600/85 dark:text-teal-400/85 hover:text-teal-500 hover:bg-teal-500/10 transition px-2 py-1.5 rounded"
+                    };
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            aria_label: "Scruple tips on this note",
+                            title: "Scruple Tips",
+                            class: "{scruple_cls}",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                active_modal.set(NoteModal::Zap);
+                            },
+                            ScrupleIcon { class: "h-4 w-4".to_string() }
+                            span { class: "text-xs font-mono",
+                                "{nostrblue_protocol::scruple_tips::format_scruple_auto(scruple_grains)}"
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
             button {
                 r#type: "button",
                 aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark note" },
@@ -1827,6 +1896,7 @@ mod count_sync_tests {
             is_reposted: true,
             is_zapped: true,
             user_repost_id: Some("undo-handle".to_string()),
+            ..LocalCounts::default()
         };
         assert!(plan_count_writes(&current, Some(&c)).is_empty());
 
@@ -1862,6 +1932,7 @@ mod count_sync_tests {
             is_reposted: true,
             user_repost_id: Some("undo-handle".to_string()),
             is_zapped: true,
+            ..LocalCounts::default()
         };
         assert_eq!(
             plan_count_writes(&current, None),

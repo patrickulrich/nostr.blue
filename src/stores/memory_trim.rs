@@ -54,6 +54,8 @@ pub fn trim_caches(level: TrimLevel) {
             }
             #[cfg(feature = "cashu")]
             crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
+            #[cfg(feature = "scruple")]
+            crate::stores::scruple::trim_tip_config_cache(500);
             log::info!(
                 "Memory trim (Moderate): evicted {} cached notes, {} profiles, and cleared search cache",
                 notes_evicted,
@@ -75,6 +77,8 @@ pub fn trim_caches(level: TrimLevel) {
             }
             #[cfg(feature = "cashu")]
             crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
+            #[cfg(feature = "scruple")]
+            crate::stores::scruple::trim_tip_config_cache(0);
             log::info!(
                 "Memory trim (Critical): evicted {} cached notes, {} profiles, and cleared transient caches",
                 notes_evicted,

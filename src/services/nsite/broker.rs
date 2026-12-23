@@ -23,7 +23,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 
 /// High-risk Nostr event kinds that can overwrite a user's identity, follows,
 /// relay routing, Blossom servers, or encrypted app prefs — never auto-approved!
-const HIGH_RISK_KINDS: &[u16] = &[0, 3, 10002, 10050, 10063, 10019, 30078, 17375, 7375, 5];
+const HIGH_RISK_KINDS: &[u16] = &[0, 3, 10002, 10050, 10063, 10019, 10022, 30078, 17375, 7375, 5];
 
 /// Incoming RPC message received from `public/nsite-host-bridge.js`.
 #[derive(Clone, Debug, Deserialize)]

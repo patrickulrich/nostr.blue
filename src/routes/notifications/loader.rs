@@ -52,6 +52,7 @@ pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
         | NotificationType::Zap(e)
+        | NotificationType::ScrupleTip(e)
         | NotificationType::BadgeAward(e)
         | NotificationType::Highlight(e)
         | NotificationType::WikiMergeRequest(e)
@@ -129,6 +130,13 @@ pub(super) fn classify_notification(
         }
         #[cfg(feature = "cashu")]
         Kind::Custom(9321) => Some(NotificationType::Nutzap(event.clone())),
+        Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+            if nostrblue_protocol::scruple_tips::parse_tip_event(event).is_ok() {
+                Some(NotificationType::ScrupleTip(event.clone()))
+            } else {
+                None
+            }
+        }
         Kind::BadgeAward => {
             if crate::utils::nip58::badge_award_is_authentic(event) {
                 Some(NotificationType::BadgeAward(event.clone()))
@@ -332,6 +340,7 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
             | NotificationType::Repost(e)
             | NotificationType::Quote(e)
             | NotificationType::Zap(e)
+            | NotificationType::ScrupleTip(e)
             | NotificationType::Reply(e)
             | NotificationType::Highlight(e) => e,
             #[cfg(feature = "cashu")]

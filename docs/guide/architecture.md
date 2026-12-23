@@ -8,25 +8,28 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **440+ component files**, and **10 workspace library crates**.
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **11 workspace library crates** (plus the standalone lazy Web WASM STARK prover crate `crates/scruple-prover-wasm`).
 
-- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, TailwindCSS 4.
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
 - **Static asset pipeline** (`npm run build:assets`):
   1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
   2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
   3. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
   4. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
+  5. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js` (lazy STARK prover `.wasm` built separately via `./scripts/build-scruple-prover.sh`)
 
 ---
 
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 10 workspace library crates (lower layers & isolated verticals)
-├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations 31871–31874,11871,30392–30395), NKBIPs (03/04/06/08), 8-family nips_registry (NBIP/Community/NKBIP_CATALOG), 3-format parsing (jotdown 0.10.0 Djot MIT/0-deps, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
+crates/                   # 11 workspace library crates + standalone lazy prover
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, Scruple tips 10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
 ├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0)
+├── scruple/              # nostrblue-scruple: cross-platform Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (feature `scruple`; excluded from `playstore`)
+├── scruple-prover-wasm/  # standalone lazy Web WASM Winterfell STARK prover sidecar (`public/scruple-prover/`, excluded from main app WASM)
 ├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)
 ├── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP, NIP-50 query_parser, scripture, wavlake, podcast RSS, ppq, routstr, geocoding, btcmap, social_graph, mempool, cloud_backup, git_native)
 ├── icons/                # nostrblue-icons: shared SVG icon components (re-exported as crate::components::icons)
@@ -83,7 +86,7 @@ android/
 | Weather (`weather`) / Places & Maps (`places`) | `/weather`, `/places` | `crates/weather/`, `routes/places/`, `components/map/` |
 | AI Chat & MCP (`ai_chat`) | `/ai-chat` | `routes/ai_chat/`, `services/ai_chat.rs`, `services/ai_tools.rs` |
 | Attestations & Trusted Lists | `/attestations` | `routes/attestations.rs`, `components/attestations/`, `stores/social/attestation_store.rs` |
-| Payments & Wallets Portal / Cashu Wallet (`cashu`) | `/settings/payments`, `/cashuwallet` | `routes/settings/settings_payments.rs`, `services/payments/coordinator.rs`, `components/wallet_selector.rs`, `crates/protocol/src/wallet_keys.rs`, `routes/cashu_wallet.rs`, `stores/cashu/` |
+| Payments & Wallets Portal / Cashu (`cashu`) / Scruple (`scruple`) | `/settings/payments`, `/cashuwallet`, `/scruplewallet` | `routes/settings/settings_payments.rs`, `services/payments/{asset,coordinator,rails/*}.rs`, `components/wallet_selector.rs`, `crates/protocol/src/wallet_keys.rs`, `routes/{cashu_wallet,scruple_wallet}.rs`, `stores/{cashu,scruple}/` |
 | Badges / Packs / Citations / Highlights / Zap Goals / Bookmarks | `/badges`, `/packs`, `/citations`, `/highlights`, `/zapgoals`, `/webbookmarks` | `routes/`, `stores/` |
 | Profile / Settings / NIPs Browser | `/profile/:pubkey`, `/settings`, `/nips`, `/nips/new?:edit` | `components/viewers/profile/`, `routes/settings/`, `routes/nips/` |
 
@@ -95,16 +98,17 @@ Defined in root `Cargo.toml` and propagated to workspace crates:
 
 | Feature | Enables | Purpose |
 |---|---|---|
-| `web` (default, with `full`) | `dioxus/web`, `nostr-sqlite`, WASM crates, `external_payment_uris`, `cashu` | Browser WASM build |
-| `desktop` | `full`, `dioxus/desktop`, `native`, `native_audio`, `cashu_native` | Linux desktop AppImage |
-| `mobile` | `full`, `dioxus/mobile`, `native`, `mobile_platform`, `cashu`, `cashu_native` | FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`, **zero Play Services**) |
-| `playstore` | `playstore_verticals`, `dioxus/mobile`, `native`, `mobile_platform`, `play_services`, `android_auto` | Google Play AAB (`com.nostr.blue`, **no Cashu, no Mostro, no in-app digital top-ups, no crypto URI intents**) |
+| `web` (default, with `full`) | `dioxus/web`, `nostr-sqlite`, WASM crates, `external_payment_uris`, `cashu`, `scruple` | Browser WASM build (STARK prover lazy-loaded in Worker) |
+| `desktop` | `full`, `dioxus/desktop`, `native`, `native_audio`, `cashu_native`, `scruple_native` | Linux desktop AppImage |
+| `mobile` | `full`, `dioxus/mobile`, `native`, `mobile_platform`, `cashu`, `cashu_native`, `scruple`, `scruple_native` | FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`, **zero Play Services**) |
+| `playstore` | `playstore_verticals`, `dioxus/mobile`, `native`, `mobile_platform`, `play_services`, `android_auto` | Google Play AAB (`com.nostr.blue`, **no Cashu, no Scruple, no Mostro, no in-app digital top-ups, no crypto URI intents**) |
 | `playstore_verticals` | `marketplace`, `code_hosting`, `scripture`, `ai_chat`, `chess`, `weather`, `places`, `podcasts`, `nests` | Play-Store-compliant vertical set |
-| `full` | `playstore_verticals`, `mostro`, `direct_digital_payments`, `external_payment_uris` | Complete vertical + direct-payment bundle |
+| `full` | `playstore_verticals`, `mostro`, `scruple`, `direct_digital_payments`, `external_payment_uris` | Complete vertical + direct-payment bundle |
 | `play_services` / `android_auto` | Capability flags on `nostrblue-platform` / `nostrblue-services-api` | Gate Google Play Services & Android Auto hooks |
 | `direct_digital_payments` | Capability flag | Gates in-app AI credit top-ups (PPQ/Routstr Lightning & Cashu); OFF on `playstore` (BYOK-only) |
-| `external_payment_uris` | Capability flag on `nostrblue-platform` | Gates `lightning:` / `bitcoin:` / `cashu:` / `payto:` OS URI handoff; OFF on `playstore` (NWC + QR/copy) |
+| `external_payment_uris` | Capability flag on `nostrblue-platform` | Gates `lightning:` / `bitcoin:` / `cashu:` / `payto:` / `scruple:` / `scash:` OS URI handoff; OFF on `playstore` (NWC + QR/copy) |
 | `cashu` / `cashu_native` | `cdk 0.18.8`, `cdk-common 0.18.8`, (+ `cdk-redb` on native) | Cashu ecash wallet (`cdk-sqlite` is never used due to `links = "sqlite3"` conflict with `rusqlite 0.38`) |
+| `scruple` / `scruple_native` | `nostrblue-scruple` (+ native Winterfell STARK prover on `scruple_native`) | Opt-in Scruple dual-layer wallet (SIP-0002 eCash + SQIsign L1); **OFF** on `playstore` |
 | `native` | `nostr-ndb`, `rusqlite`, `nostr-gossip-sqlite`, `tokio` MT, `rustls` | Shared native backend |
 | `e2e` | `?e2e_relay=ws://127.0.0.1:<port>` override | E2E harness only — **never** enabled in production builds |
 

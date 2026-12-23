@@ -63,6 +63,7 @@ pub enum SidebarItem {
     Podcasts,
     Radio,
     Wallet,
+    ScrupleWallet,
     Mostro,
     Communities,
     Topics,
@@ -145,6 +146,7 @@ impl SidebarItem {
             Self::Podcasts => "podcasts",
             Self::Radio => "radio",
             Self::Wallet => "wallet",
+            Self::ScrupleWallet => "scruple_wallet",
             Self::Mostro => "mostro",
             Self::Communities => "communities",
             Self::Topics => "topics",
@@ -202,6 +204,7 @@ impl SidebarItem {
             "podcasts" => Some(Self::Podcasts),
             "radio" => Some(Self::Radio),
             "wallet" => Some(Self::Wallet),
+            "scruple_wallet" | "scruple" => Some(Self::ScrupleWallet),
             "mostro" => Some(Self::Mostro),
             "communities" => Some(Self::Communities),
             "topics" => Some(Self::Topics),
@@ -249,7 +252,7 @@ impl SidebarItem {
             Self::Music => "text-fuchsia-500",
             Self::Podcasts | Self::Packs | Self::Highlights => "text-purple-500",
             Self::VoiceMessages | Self::PinBoards | Self::Mostro | Self::Blossom => "text-amber-500",
-            Self::Radio | Self::Workouts => "text-teal-500",
+            Self::Radio | Self::Workouts | Self::ScrupleWallet => "text-teal-500",
             Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
             Self::Polls | Self::Wallet => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
@@ -295,6 +298,7 @@ impl SidebarItem {
             | Self::Attestations => Some(AppDirectoryGroup::CommunityAndReading),
             Self::Explore
             | Self::Wallet
+            | Self::ScrupleWallet
             | Self::Mostro
             | Self::Shop
             | Self::Code
@@ -342,6 +346,7 @@ impl SidebarItem {
         Self::Podcasts,
         Self::Radio,
         Self::Wallet,
+        Self::ScrupleWallet,
         Self::Mostro,
         Self::Communities,
         Self::Topics,
@@ -404,6 +409,8 @@ impl SidebarItem {
              | SidebarItem::Nests => true,
             #[cfg(feature = "cashu")]
             SidebarItem::Wallet => true,
+            #[cfg(feature = "scruple")]
+            SidebarItem::ScrupleWallet => true,
             _ => false,
         }
     }
@@ -411,6 +418,7 @@ impl SidebarItem {
     pub fn is_feature_enabled(&self) -> bool {
         match self {
             SidebarItem::Wallet => cfg!(feature = "cashu"),
+            SidebarItem::ScrupleWallet => cfg!(feature = "scruple"),
             SidebarItem::Mostro => cfg!(feature = "mostro"),
             SidebarItem::Code => cfg!(feature = "code_hosting"),
             SidebarItem::Shop => cfg!(feature = "marketplace"),
@@ -463,6 +471,10 @@ impl SidebarItem {
             SidebarItem::Wallet => tr("nav.wallet"),
             #[cfg(not(feature = "cashu"))]
             SidebarItem::Wallet => String::new(),
+            #[cfg(feature = "scruple")]
+            SidebarItem::ScrupleWallet => tr("nav.scruple_wallet"),
+            #[cfg(not(feature = "scruple"))]
+            SidebarItem::ScrupleWallet => String::new(),
             SidebarItem::Mostro => tr("nav.mostro"),
             SidebarItem::Communities => tr("nav.communities"),
             SidebarItem::Topics => tr("nav.topics"),
@@ -544,6 +556,10 @@ impl SidebarItem {
             SidebarItem::Wallet => Some(Route::CashuWallet {}),
             #[cfg(not(feature = "cashu"))]
             SidebarItem::Wallet => None,
+            #[cfg(feature = "scruple")]
+            SidebarItem::ScrupleWallet => Some(Route::ScrupleWallet { tab: None }),
+            #[cfg(not(feature = "scruple"))]
+            SidebarItem::ScrupleWallet => None,
             #[cfg(feature = "mostro")]
             SidebarItem::Mostro => Some(Route::MostroHome {}),
             #[cfg(not(feature = "mostro"))]
@@ -885,6 +901,8 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::AIChat,
         SidebarItem::Shop,
         SidebarItem::Mostro,
+        #[cfg(feature = "scruple")]
+        SidebarItem::ScrupleWallet,
         SidebarItem::Code,
         SidebarItem::Workouts,
         SidebarItem::Games,
@@ -1285,6 +1303,7 @@ mod tests {
                 | SidebarItem::Podcasts
                 | SidebarItem::Radio
                 | SidebarItem::Wallet
+                | SidebarItem::ScrupleWallet
                 | SidebarItem::Mostro
                 | SidebarItem::Communities
                 | SidebarItem::Topics
@@ -1319,6 +1338,6 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
-        assert_eq!(SidebarItem::ALL.len(), 51);
+        assert_eq!(SidebarItem::ALL.len(), 52);
     }
 }

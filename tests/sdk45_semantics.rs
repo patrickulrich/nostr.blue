@@ -470,3 +470,119 @@ async fn nip42_auth_dm_restricts_gift_wraps_to_authenticated_recipient() {
     alice_client.shutdown().await;
     relay.shutdown();
 }
+
+// ============================================================================
+// Scruple Tips (`kind:10022` replaceable config + `kind:9322` tip fetch/dedup)
+// ============================================================================
+
+#[tokio::test]
+async fn scruple_tip_config_and_tip_events_roundtrip_on_mock_relay() {
+    use nostr::types::Timestamp;
+    use nostrblue_protocol::scruple_tips::{
+        build_tip_config_tags, parse_tip_config, ScrupleMintEntry, KIND_SCRUPLE_TIP,
+        KIND_SCRUPLE_TIP_CONFIG,
+    };
+
+    let recipient = Keys::generate();
+    let tipper = Keys::generate();
+    let (client, urls) = setup(1).await;
+
+    let fed_id = "11".repeat(32);
+    let pk_old = "aa".repeat(83);
+    let pk_new = "bb".repeat(83);
+
+    // Publish an older kind:10022 config, then a newer replacement config.
+    let old_tags = build_tip_config_tags(
+        &pk_old,
+        &[],
+        &[ScrupleMintEntry {
+            fed_id: fed_id.clone(),
+            gateway_url: "https://mint.scruple.money".to_string(),
+        }],
+        &[urls[0].clone()],
+    )
+    .expect("valid old tip config tags");
+    let old_cfg = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG), "")
+        .custom_created_at(Timestamp::from(1_700_000_000u64))
+        .tags(old_tags)
+        .finalize(&recipient)
+        .unwrap();
+    client
+        .send_event(&old_cfg)
+        .to([&urls[0]])
+        .ok_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let new_tags = build_tip_config_tags(
+        &pk_new,
+        std::slice::from_ref(&pk_old),
+        &[ScrupleMintEntry {
+            fed_id: fed_id.clone(),
+            gateway_url: "https://mint.scruple.money".to_string(),
+        }],
+        &[urls[0].clone()],
+    )
+    .expect("valid new tip config tags");
+    let new_cfg = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG), "")
+        .custom_created_at(Timestamp::from(1_700_000_100u64))
+        .tags(new_tags)
+        .finalize(&recipient)
+        .unwrap();
+    client
+        .send_event(&new_cfg)
+        .to([&urls[0]])
+        .ok_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let cfg_filter = Filter::new()
+        .kind(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG))
+        .author(recipient.public_key())
+        .limit(5);
+    let fetched_cfgs = client
+        .fetch_events(cfg_filter)
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let latest_cfg = fetched_cfgs
+        .iter()
+        .max_by_key(|e| (e.created_at, e.id))
+        .and_then(|e| parse_tip_config(e).ok())
+        .expect("latest kind:10022 must parse cleanly");
+    assert_eq!(latest_cfg.active_sqisign_pk, pk_new);
+    assert!(latest_cfg.accepts_receiver_pk(&pk_old));
+    assert_eq!(latest_cfg.mints.len(), 1);
+    assert_eq!(latest_cfg.mints[0].fed_id, fed_id);
+
+    // Publish a kind:9322 Scruple Tip referencing a target note and fetch by `#p`.
+    let target_note = signed_note(&recipient, "hello scruple");
+    let tip_event = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), "Great post!")
+        .tags(vec![
+            nostr::event::Tag::public_key(recipient.public_key()),
+            nostr::event::Tag::event(target_note.id),
+            nostr::event::Tag::custom("fed", vec![fed_id.clone()]),
+            nostr::event::Tag::custom("amount", vec!["100000".to_string(), "grains".to_string()]),
+        ])
+        .finalize(&tipper)
+        .unwrap();
+    client
+        .send_event(&tip_event)
+        .to([&urls[0]])
+        .ok_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let tip_filter = Filter::new()
+        .kind(Kind::Custom(KIND_SCRUPLE_TIP))
+        .pubkey(recipient.public_key())
+        .limit(10);
+    let fetched_tips = client
+        .fetch_events(tip_filter)
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(fetched_tips.len(), 1);
+    assert_eq!(fetched_tips.first().unwrap().id, tip_event.id);
+    client.shutdown().await;
+}

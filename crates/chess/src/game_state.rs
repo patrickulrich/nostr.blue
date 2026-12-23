@@ -30,7 +30,7 @@ impl GameState {
 
     pub fn from_fen(fen: Option<&str>) -> Result<Self, String> {
         let board = match fen {
-            Some(f) => Board::from_fen(rschess::Fen::try_from(f).map_err(|e| format!("Invalid FEN: {:?}", e))?),
+            Some(f) => Self::parse_fen_board(f)?,
             None => Board::default(),
         };
         let board_clone = board.clone();
@@ -45,52 +45,81 @@ impl GameState {
         })
     }
 
+    /// Safely parse a FEN string into a `Board` without triggering `rschess` panics
+    /// on non-ASCII inputs (e.g. a 2-byte UTF-8 en-passant square panics in `fen.rs`).
+    fn parse_fen_board(raw: &str) -> Result<Board, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.is_ascii() {
+            return Err("Invalid FEN: must be non-empty ASCII".to_string());
+        }
+        let parsed = rschess::Fen::try_from(trimmed)
+            .map_err(|e| format!("Invalid FEN: {:?}", e))?;
+        Ok(Board::from_fen(parsed))
+    }
+
     pub fn from_pgn(pgn_text: &str) -> Result<(Self, Vec<(String, String)>), String> {
-        let pgn = rschess::pgn::Pgn::try_from(pgn_text)
-            .map_err(|e| format!("Invalid PGN: {:?}", e))?;
-        let tags: Vec<(String, String)> = pgn.tag_pairs().iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let board = pgn.board().clone();
-        let movetext = board.gen_movetext();
-        let san_list: Vec<String> = if movetext.is_empty() {
-            vec![]
+        let text = pgn_text.strip_prefix('\u{feff}').unwrap_or(pgn_text).trim();
+        if text.is_empty() {
+            return Err("Invalid PGN: empty input".to_string());
+        }
+
+        let (tags, movetext_rest) = parse_pgn_headers(text);
+
+        // Honor [FEN "..."] unless [SetUp "0"] explicitly disables custom setup.
+        let setup_disabled = tags
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("SetUp") && v.trim() == "0");
+        let start_board = if !setup_disabled {
+            if let Some((_, fen_val)) = tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("FEN"))
+            {
+                Self::parse_fen_board(fen_val)?
+            } else {
+                Board::default()
+            }
         } else {
-            movetext
-                .split_whitespace()
-                .filter(|s| {
-                    !s.contains('.')
-                        && *s != "1-0"
-                        && *s != "0-1"
-                        && *s != "1/2-1/2"
-                        && *s != "*"
-                })
-                .map(|s| s.to_string())
-                .collect()
+            Board::default()
         };
-        let mut gs_board = Board::default();
+
+        let (tokens, saw_termination) = tokenize_pgn_movetext(movetext_rest);
+
+        if tags.is_empty() && tokens.is_empty() && !saw_termination {
+            return Err("Invalid PGN: no headers or moves found".to_string());
+        }
+
+        let mut gs_board = start_board;
         let mut history: Vec<HistoryStep> = vec![HistoryStep {
             board: gs_board.clone(),
             san_move: None,
         }];
-        let mut san_list_valid = vec![];
-        for san in &san_list {
-            if gs_board.make_move_san(san).is_err() {
-                break;
+        let mut san_list_valid = Vec::with_capacity(tokens.len());
+
+        for raw_san in tokens {
+            let normalized = normalize_san_token(&raw_san);
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Err(e) = gs_board.make_move_san(&normalized) {
+                return Err(format!("Invalid PGN move '{}': {:?}", raw_san, e));
             }
             history.push(HistoryStep {
                 board: gs_board.clone(),
-                san_move: Some(san.clone()),
+                san_move: Some(normalized.clone()),
             });
-            san_list_valid.push(san.clone());
+            san_list_valid.push(normalized);
         }
+
         let pointer = history.len().saturating_sub(1);
-        Ok((Self {
-            board: gs_board,
-            history,
-            pointer,
-            san_list: san_list_valid,
-        }, tags))
+        Ok((
+            Self {
+                board: gs_board,
+                history,
+                pointer,
+                san_list: san_list_valid,
+            },
+            tags,
+        ))
     }
 
     pub fn make_move_san(&mut self, san: &str) -> Result<(), String> {
@@ -155,17 +184,13 @@ impl GameState {
     }
 
     pub fn legal_moves_from(&self, file: char, rank: char) -> Vec<Move> {
-        let idx = match rschess::sq_to_idx(file, rank) {
-            Ok(i) => i,
-            Err(_) => return vec![],
-        };
+        if rschess::sq_to_idx(file, rank).is_err() {
+            return vec![];
+        }
         self.current_board()
             .gen_legal_moves()
             .into_iter()
-            .filter(|m| {
-                let (f, _r) = m.from_square();
-                f == file && m.from_square() == rschess::idx_to_sq(idx).unwrap()
-            })
+            .filter(|m| m.from_square() == (file, rank))
             .collect()
     }
 
@@ -212,7 +237,11 @@ impl GameState {
     }
 
     pub fn to_pgn(&self, extra_tags: Vec<(String, String)>) -> Result<String, String> {
-        let mut board = Board::default();
+        let mut board = self
+            .history
+            .first()
+            .map(|h| h.board.clone())
+            .unwrap_or_default();
         for san in &self.san_list {
             board
                 .make_move_san(san)
@@ -311,6 +340,298 @@ impl GameState {
             }
         }
         None
+    }
+}
+
+/// Parse leading PGN `[Key "Value"]` header tag pairs without panicking on
+/// malformed quotes, escapes, or missing brackets. Returns `(tags, remaining_movetext)`.
+fn parse_pgn_headers(input: &str) -> (Vec<(String, String)>, &str) {
+    let mut tags = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    loop {
+        // Skip whitespace and any `%...` line escapes before tag pairs.
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+            } else if b == b'%' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if i >= len || bytes[i] != b'[' {
+            break;
+        }
+        let tag_start = i;
+        i += 1; // consume '['
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'"'
+            && bytes[i] != b']'
+        {
+            i += 1;
+        }
+        let key = input[key_start..i].trim();
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'"' {
+            // Not a valid header tag; stop header parsing at `tag_start`.
+            i = tag_start;
+            break;
+        }
+        i += 1; // consume opening '"'
+        let mut value = String::new();
+        let mut closed_quote = false;
+        let mut chars = input[i..].char_indices();
+        let mut consumed = 0usize;
+        while let Some((offset, ch)) = chars.next() {
+            consumed = offset + ch.len_utf8();
+            if ch == '\\' {
+                if let Some((esc_off, esc_ch)) = chars.next() {
+                    consumed = esc_off + esc_ch.len_utf8();
+                    value.push(esc_ch);
+                }
+            } else if ch == '"' {
+                closed_quote = true;
+                break;
+            } else {
+                value.push(ch);
+            }
+        }
+        i += consumed;
+        if !closed_quote {
+            i = tag_start;
+            break;
+        }
+        while i < len && bytes[i] != b']' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i < len && bytes[i] == b']' {
+            i += 1;
+        }
+        if !key.is_empty() {
+            tags.push((key.to_string(), value));
+        }
+    }
+
+    (tags, &input[i..])
+}
+
+/// Tokenize PGN movetext, stripping `{...}` comments, `;...` line comments,
+/// `%...` escape lines, nested `(...)` variations, `$N` NAGs, and move numbers.
+/// Returns `(san_tokens, saw_game_termination_marker)`.
+fn tokenize_pgn_movetext(input: &str) -> (Vec<String>, bool) {
+    let mut tokens = Vec::new();
+    let mut saw_termination = false;
+    let mut current = String::new();
+    let mut paren_depth: usize = 0;
+    let mut in_brace_comment = false;
+    let mut in_line_comment = false;
+    let mut at_line_start = true;
+
+    let flush_token = |buf: &mut String, out: &mut Vec<String>, terminated: &mut bool| -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        let raw = std::mem::take(buf);
+        if *terminated {
+            return true;
+        }
+        let tok = strip_move_number_prefix(&raw);
+        if tok.is_empty() || tok.starts_with('$') {
+            return false;
+        }
+        if matches!(tok, "1-0" | "0-1" | "1/2-1/2" | "*") {
+            *terminated = true;
+            return true;
+        }
+        out.push(tok.to_string());
+        false
+    };
+
+    for ch in input.chars() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                at_line_start = true;
+            }
+            continue;
+        }
+        if in_brace_comment {
+            if ch == '}' {
+                in_brace_comment = false;
+            }
+            if ch == '\n' {
+                at_line_start = true;
+            }
+            continue;
+        }
+        if at_line_start && ch == '%' {
+            in_line_comment = true;
+            at_line_start = false;
+            continue;
+        }
+        match ch {
+            '{' => {
+                if paren_depth == 0 && flush_token(&mut current, &mut tokens, &mut saw_termination)
+                {
+                    break;
+                }
+                in_brace_comment = true;
+                at_line_start = false;
+            }
+            ';' => {
+                if paren_depth == 0 && flush_token(&mut current, &mut tokens, &mut saw_termination)
+                {
+                    break;
+                }
+                in_line_comment = true;
+                at_line_start = false;
+            }
+            '(' => {
+                if paren_depth == 0 && flush_token(&mut current, &mut tokens, &mut saw_termination)
+                {
+                    break;
+                }
+                paren_depth = paren_depth.saturating_add(1);
+                at_line_start = false;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                at_line_start = false;
+            }
+            c if c.is_whitespace() => {
+                if paren_depth == 0 && flush_token(&mut current, &mut tokens, &mut saw_termination)
+                {
+                    break;
+                }
+                at_line_start = c == '\n';
+            }
+            c => {
+                if paren_depth == 0 {
+                    current.push(c);
+                }
+                at_line_start = false;
+            }
+        }
+    }
+
+    if paren_depth == 0 {
+        let _ = flush_token(&mut current, &mut tokens, &mut saw_termination);
+    }
+
+    (tokens, saw_termination)
+}
+
+/// Strip leading move numbers such as `"1."`, `"1..."`, `"12.e4"`, `"12...Nf6"`.
+/// Preserves game results like `"1-0"`, `"0-1"`, `"1/2-1/2"`.
+fn strip_move_number_prefix(token: &str) -> &str {
+    if matches!(token, "1-0" | "0-1" | "1/2-1/2" | "*") {
+        return token;
+    }
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+        while i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+        }
+        return &token[i..];
+    }
+    // Pure ellipsis token like `"..."`
+    if !bytes.is_empty() && bytes.iter().all(|&b| b == b'.') {
+        return "";
+    }
+    token
+}
+
+/// Normalize SAN move tokens for `rschess`: strip trailing annotation glyphs
+/// (`!`, `?`) and map digit-zero castling (`0-0`, `0-0-0`) to `O-O` / `O-O-O`.
+fn normalize_san_token(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['!', '?']);
+    if let Some(suffix) = trimmed.strip_prefix("0-0-0") {
+        format!("O-O-O{suffix}")
+    } else if let Some(suffix) = trimmed.strip_prefix("0-0") {
+        format!("O-O{suffix}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_fen_in_pgn_returns_err_instead_of_panicking() {
+        // Exact error class reported from relay kind-64 PGN: rank 8 has only 7 squares.
+        let bad_pgn = r#"[Event "Corrupt"]
+[FEN "rnbqkbn/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"]
+
+1. e4 e5 *"#;
+        let err = GameState::from_pgn(bad_pgn).unwrap_err();
+        assert!(err.contains("Invalid FEN"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn non_ascii_en_passant_fen_returns_err_instead_of_panicking() {
+        // 2-byte UTF-8 en-passant field previously panicked inside `rschess/src/fen.rs`.
+        let bad_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq é 0 1";
+        assert!(GameState::from_fen(Some(bad_fen)).is_err());
+    }
+
+    #[test]
+    fn custom_fen_pgn_replays_from_starting_fen() {
+        let pgn = r#"[Event "Endgame"]
+[SetUp "1"]
+[FEN "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"]
+
+1. e4 {advance pawn} (1. e3 Kf7) 1... Kf7 2. Kf2 *"#;
+        let (gs, tags) = GameState::from_pgn(pgn).unwrap();
+        assert_eq!(gs.san_list(), &["e4", "Kf7", "Kf2"]);
+        assert_eq!(gs.total_moves(), 3);
+        assert!(tags.iter().any(|(k, _)| k == "FEN"));
+        assert!(gs.occupant('e', '4').is_some());
+        assert!(gs.occupant('f', '2').is_some());
+    }
+
+    #[test]
+    fn pgn_handles_comments_variations_nags_and_zero_castling() {
+        let pgn = r#"[Event "Annotated"]
+[Result "1-0"]
+
+1. e4! {King's pawn} e5? $2 2. Nf3 Nc6 (2... d6 3. d4) 3. Bb5 a6 4. Ba4 Nf6 5. 0-0; line comment
+Be7 1-0"#;
+        let (gs, tags) = GameState::from_pgn(pgn).unwrap();
+        assert_eq!(
+            gs.san_list(),
+            &["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6", "O-O", "Be7"]
+        );
+        assert!(tags.iter().any(|(k, v)| k == "Result" && v == "1-0"));
+    }
+
+    #[test]
+    fn overflow_move_number_and_garbage_pgn_do_not_panic() {
+        let huge_num = "999999999999999999999999999999. e4 e5 *";
+        let (gs, _) = GameState::from_pgn(huge_num).unwrap();
+        assert_eq!(gs.san_list(), &["e4", "e5"]);
+
+        assert!(GameState::from_pgn("").is_err());
+        assert!(GameState::from_pgn("not a chess game at all").is_err());
+        assert!(GameState::from_pgn("[FEN \"unterminated").is_err());
     }
 }
 

@@ -90,9 +90,10 @@ pub(super) fn AccountCategoryContent() -> Element {
             SettingsSectionCard {
                 title: "Unified Funds Recovery Phrase".to_string(),
                 description: Some(if funds_ready {
-                    "Your 12-word BIP-39 Funds Phrase is configured and synced encrypted to your relays.".to_string()
+                    let count = crate::stores::onboarding::funds_mnemonic_word_count().unwrap_or(24);
+                    format!("Your {count}-word BIP-39 Funds Phrase is configured and synced encrypted to your relays.")
                 } else {
-                    "Configure a 12-word BIP-39 phrase to deterministically back up your Cashu wallet and P2P trades.".to_string()
+                    "Configure a 24-word post-quantum BIP-39 phrase to deterministically back up your built-in wallets.".to_string()
                 }),
                 protocol_tag: Some("BIP-39 · Encrypted".to_string()),
                 icon: Some(rsx! { KeyIcon { class: "w-5 h-5".to_string() } }),

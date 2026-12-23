@@ -259,6 +259,25 @@ pub(super) fn apply_count_for_reference(
                 }
             }
         }
+        Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+            // Offline structural & context-bound verification (zero blocking mint HTTP in feeds).
+            // Fails closed when `allowed_zap_recipients` is empty.
+            if !allowed_zap_recipients.is_empty()
+                && let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(event)
+                && parsed.target_event_id.as_deref() == Some(event_key)
+                && allowed_zap_recipients
+                    .iter()
+                    .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+            {
+                counts.scruple_tips += 1;
+                counts.scruple_tip_grains = counts
+                    .scruple_tip_grains
+                    .saturating_add(parsed.total_grains);
+                if is_current_user {
+                    counts.user_scruple_tipped = Some(true);
+                }
+            }
+        }
         _ => {}
     }
 }

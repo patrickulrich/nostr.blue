@@ -7,14 +7,14 @@
 //! PayTo, or Pay Later depending on what they turned on in `/settings/payments`.
 
 use crate::components::icons::{
-    BitcoinIcon, BoltIcon, CheckCircleIcon, ClockIcon, GlobeIcon, KeyIcon, SettingsIcon,
-    WalletIcon,
+    BitcoinIcon, BoltIcon, CheckCircleIcon, ClockIcon, GlobeIcon, KeyIcon, ScrupleIcon,
+    SettingsIcon, WalletIcon,
 };
 use crate::routes::Route;
+use crate::services::payments::asset::AssetAmount;
 use crate::services::payments::coordinator::{AvailableRailOption, RailReadiness};
 use crate::stores::settings_store;
 use dioxus::prelude::*;
-use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::wallet_keys::rail_ids;
 
 #[component]
@@ -80,9 +80,9 @@ pub fn WalletRailPicker(
                             let is_selected = selected_rail.as_deref() == Some(opt.rail_id.as_str());
                             let is_ready = opt.readiness.is_ready();
                             let (badge_text, badge_cls, subtitle) = match &opt.readiness {
-                                RailReadiness::Ready { balance_sats, subtitle } => {
-                                    let b = balance_sats
-                                        .map(format_sats_exact)
+                                RailReadiness::Ready { balance, subtitle } => {
+                                    let b = balance
+                                        .map(AssetAmount::format_exact)
                                         .unwrap_or_else(|| "Ready".to_string());
                                     (
                                         b,
@@ -152,6 +152,9 @@ fn render_rail_icon(rail_id: &str) -> Element {
     match rail_id {
         rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => rsx! {
             WalletIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400" }
+        },
+        rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => rsx! {
+            ScrupleIcon { class: "w-4 h-4 text-teal-600 dark:text-teal-400" }
         },
         rail_ids::NWC | rail_ids::WEBLN => rsx! {
             BoltIcon { class: "w-4 h-4 text-amber-500" }

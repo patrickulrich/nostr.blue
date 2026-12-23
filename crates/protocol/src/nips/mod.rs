@@ -15,4 +15,5 @@ pub mod nip66;
 pub mod nip72;
 pub mod nip73;
 pub mod nip99_commerce;
+pub mod scruple_tips;
 pub mod zap_poll;

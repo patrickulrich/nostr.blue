@@ -7,16 +7,16 @@
 //!   per-server presence matrix in place.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use dioxus::prelude::*;
 use futures::stream::{self, StreamExt};
 use nostr_blossom::prelude::*;
 use nostr_sdk::prelude::{FromBech32, PublicKey, Url};
 use serde::{Deserialize, Serialize};
+use universal_time::Instant;
 
-use super::auth::{active_blossom_signer, expiration_after_secs};
-use super::servers::{get_servers, probe_all_servers};
+use super::auth::{active_blossom_signer, get_or_sign_multi_server_list_header};
+use super::servers::{get_servers, mark_server_online_from_list, probe_all_servers};
 use super::{get_url_origin, is_valid_sha256, MediaItem};
 use crate::stores::auth_store;
 use crate::stores::media::blossom_payment::{self, PaymentOperation};
@@ -81,132 +81,123 @@ async fn list_files_inner() -> Result<Vec<MediaItem>, String> {
         return Ok(vec![]);
     }
 
-    // Fire server capability/health probes concurrently alongside listing.
+    // Fire server reachability/capability probes concurrently alongside Pass 1 listing.
     let probe_fut = probe_all_servers();
 
-    let adapter = Arc::new(active_blossom_signer()?);
-    let auth_options = BlossomAuthorizationOptions {
-        content: Some("List files via nostr.blue".to_string()),
-        expiration: Some(expiration_after_secs(600)),
-        ..Default::default()
-    };
-
-    // Phase 1: parallel cursor-paginated `/list/<pubkey>` across all servers.
-    let list_futs = servers.iter().cloned().map(|server| {
-        let adapter = Arc::clone(&adapter);
-        let auth_options = auth_options.clone();
-        async move {
-            let server_trimmed = server.trim_end_matches('/').to_string();
-            let url = match Url::parse(&server_trimmed) {
-                Ok(u) => u,
-                Err(e) => return (server_trimmed, Err(format!("Invalid server URL: {e}"))),
-            };
-            let res = list_server_blobs_paginated(&url, &pubkey, adapter.as_ref(), &auth_options)
-                .await;
-            (server_trimmed, res)
-        }
+    // Pass 1: try unauthenticated `GET /list/<pubkey>` across every server first.
+    // Public servers (such as Khatru/Blossom relays) return 200 immediately with
+    // zero signer prompts and zero browser CORS preflight overhead.
+    let pass1_futs = servers.iter().cloned().map(|server| async move {
+        let server_trimmed = server.trim_end_matches('/').to_string();
+        let url = match Url::parse(&server_trimmed) {
+            Ok(u) => u,
+            Err(e) => return (server_trimmed, 0u32, Err(format!("Invalid server URL: {e}"))),
+        };
+        let start = Instant::now();
+        let res = list_server_blobs_paginated(&url, &pubkey, None).await;
+        let rtt_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        (server_trimmed, rtt_ms, res)
     });
 
-    let (list_results, _health_results) =
-        futures::future::join(futures::future::join_all(list_futs), probe_fut).await;
+    let (pass1_results, _health_results) =
+        futures::future::join(futures::future::join_all(pass1_futs), probe_fut).await;
 
     if !auth_store::session_current(session_gen) {
         return Ok(vec![]);
     }
 
-    let mut all_items: HashMap<String, MediaItem> = HashMap::new();
-    let mut presence_by_hash: HashMap<String, HashMap<String, ServerPresence>> = HashMap::new();
-    let mut servers_without_list: Vec<String> = Vec::new();
-    let mut success_count = 0usize;
-    let mut last_error = String::new();
+    let mut combined_results: Vec<(String, Result<Vec<nostr_blossom::bud02::BlobDescriptor>, String>)> =
+        Vec::with_capacity(pass1_results.len());
+    let mut auth_retry_servers: Vec<String> = Vec::new();
+    let mut pass1_success = 0usize;
 
-    for (server_url, res) in list_results {
-        let server_origin = get_url_origin(&server_url);
+    for (server_url, rtt_ms, res) in pass1_results {
         match res {
             Ok(blobs) => {
-                success_count += 1;
-                for blob in blobs {
-                    let sha256_hex = blob.sha256.to_string().to_ascii_lowercase();
-                    if !is_valid_sha256(&sha256_hex) {
-                        continue;
-                    }
-                    if get_url_origin(blob.url.as_str()) != server_origin {
-                        log::debug!(
-                            "Blob {} served from CDN origin ({} vs {})",
-                            sha256_hex,
-                            blob.url,
-                            server_url
-                        );
-                    }
-                    let blob_url = blob.url.to_string();
-                    let nip94_tags: Vec<Vec<String>> = blob
-                        .nip94
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|t| t.as_slice().iter().map(|v| v.to_string()).collect())
-                        .collect();
-
-                    presence_by_hash
-                        .entry(sha256_hex.clone())
-                        .or_default()
-                        .insert(
-                            server_url.clone(),
-                            ServerPresence {
-                                server: server_url.clone(),
-                                state: BlobPresenceState::Present { sunset: None },
-                                url: Some(blob_url.clone()),
-                            },
-                        );
-
-                    if let Some(existing) = all_items.get_mut(&sha256_hex) {
-                        if existing.url != blob_url && !existing.mirrors.contains(&blob_url) {
-                            existing.mirrors.push(blob_url);
-                        }
-                        if existing.nip94.is_empty() && !nip94_tags.is_empty() {
-                            existing.nip94 = nip94_tags;
-                        }
-                        if existing.magnet.is_none() {
-                            existing.magnet = blob.magnet;
-                        }
-                        if existing.infohash.is_none() {
-                            existing.infohash = blob.infohash;
-                        }
-                        if existing.ipfs.is_none() {
-                            existing.ipfs = blob.ipfs;
-                        }
-                    } else {
-                        all_items.insert(
-                            sha256_hex.clone(),
-                            MediaItem {
-                                sha256: sha256_hex,
-                                mime_type: if blob.mime_type.is_empty() {
-                                    "application/octet-stream".to_string()
-                                } else {
-                                    blob.mime_type
-                                },
-                                url: blob_url,
-                                size: blob.size,
-                                uploaded: blob.uploaded.as_secs(),
-                                mirrors: Vec::new(),
-                                presence: Vec::new(),
-                                nip94: nip94_tags,
-                                magnet: blob.magnet,
-                                infohash: blob.infohash,
-                                ipfs: blob.ipfs,
-                                is_encrypted: false,
-                                hls_segments: Vec::new(),
-                            },
-                        );
-                    }
-                }
+                pass1_success += 1;
+                mark_server_online_from_list(&server_url, rtt_ms);
+                combined_results.push((server_url, Ok(blobs)));
             }
-            Err(e) => {
-                log::warn!("BUD-12 /list failed on {}: {}", server_url, e);
-                servers_without_list.push(server_url);
-                last_error = e;
+            Err(err) => {
+                if should_retry_list_with_auth(&err) {
+                    auth_retry_servers.push(server_url);
+                } else {
+                    combined_results.push((server_url, Err(err)));
+                }
             }
         }
     }
+
+    // Hydrate Pass-1 results immediately so public servers render even while
+    // an external signer prompt is awaiting user approval for Pass-2 servers.
+    if pass1_success > 0 && !auth_retry_servers.is_empty() {
+        let (partial_items, _, _, _) =
+            merge_list_results(&servers, combined_results.clone());
+        *MEDIA_ITEMS.write() = partial_items;
+        *LAST_FETCH_TIME.write() = crate::platform::timestamp::now_secs();
+    }
+
+    // Pass 2: sign at most ONE multi-server BUD-11 `list` header (cached per
+    // session) and retry only the servers whose unauthenticated `/list` failed
+    // with an auth or CORS-masked 400/401/403 error.
+    if !auth_retry_servers.is_empty() {
+        if active_blossom_signer().is_ok() {
+            match get_or_sign_multi_server_list_header(&pubkey.to_hex(), &auth_retry_servers).await
+            {
+                Ok(pre_signed) => {
+                    let pass2_futs = auth_retry_servers.into_iter().map(|server_url| {
+                        let pre_signed = pre_signed.clone();
+                        async move {
+                            let url = match Url::parse(&server_url) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    return (
+                                        server_url,
+                                        0u32,
+                                        Err(format!("Invalid server URL: {e}")),
+                                    );
+                                }
+                            };
+                            let start = Instant::now();
+                            let res =
+                                list_server_blobs_paginated(&url, &pubkey, Some(pre_signed)).await;
+                            let rtt_ms =
+                                start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            (server_url, rtt_ms, res)
+                        }
+                    });
+                    for (server_url, rtt_ms, res) in futures::future::join_all(pass2_futs).await {
+                        if res.is_ok() {
+                            mark_server_online_from_list(&server_url, rtt_ms);
+                        }
+                        combined_results.push((server_url, res));
+                    }
+                }
+                Err(sign_err) => {
+                    for server_url in auth_retry_servers {
+                        combined_results.push((
+                            server_url,
+                            Err(format!("Authorization required to list blobs: {sign_err}")),
+                        ));
+                    }
+                }
+            }
+        } else {
+            for server_url in auth_retry_servers {
+                combined_results.push((
+                    server_url,
+                    Err("Server requires Nostr signer authorization to list blobs".to_string()),
+                ));
+            }
+        }
+    }
+
+    if !auth_store::session_current(session_gen) {
+        return Ok(vec![]);
+    }
+
+    let (items, servers_without_list, success_count, last_error) =
+        merge_list_results(&servers, combined_results);
 
     if success_count == 0 && !servers.is_empty() {
         return Err(format!(
@@ -215,30 +206,6 @@ async fn list_files_inner() -> Result<Vec<MediaItem>, String> {
             last_error,
         ));
     }
-
-    // Build initial ordered presence matrix for every item across all servers.
-    let normalized_servers: Vec<String> = servers
-        .iter()
-        .map(|s| s.trim_end_matches('/').to_string())
-        .collect();
-    let mut items: Vec<MediaItem> = all_items
-        .into_values()
-        .map(|mut item| {
-            let map = presence_by_hash.remove(&item.sha256).unwrap_or_default();
-            item.presence = normalized_servers
-                .iter()
-                .map(|srv| {
-                    map.get(srv).cloned().unwrap_or_else(|| ServerPresence {
-                        server: srv.clone(),
-                        state: BlobPresenceState::Missing,
-                        url: None,
-                    })
-                })
-                .collect();
-            item
-        })
-        .collect();
-    items.sort_by_key(|b| std::cmp::Reverse(b.uploaded));
 
     // Hydrate initial Phase-1 results immediately so UI renders fast.
     *MEDIA_ITEMS.write() = items.clone();
@@ -414,20 +381,168 @@ pub(crate) fn set_presence_in_place(
     });
 }
 
-async fn list_server_blobs_paginated<T>(
+/// Determine whether an unauthenticated `/list` failure warrants retrying with
+/// a signed BUD-11 `Authorization: Nostr ...` header.
+fn should_retry_list_with_auth(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("400")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("auth")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return true;
+    }
+    // On Web WASM, servers such as `blossom.primal.net` omit
+    // `Access-Control-Allow-Origin` on `400 missing auth event` responses, so
+    // the browser surfaces them as opaque fetch/CORS errors ("error sending request").
+    #[cfg(target_arch = "wasm32")]
+    if lower.contains("error sending request") || lower.contains("failed to fetch") {
+        return true;
+    }
+    false
+}
+
+fn merge_list_results(
+    servers: &[String],
+    list_results: Vec<(String, Result<Vec<nostr_blossom::bud02::BlobDescriptor>, String>)>,
+) -> (Vec<MediaItem>, Vec<String>, usize, String) {
+    let mut all_items: HashMap<String, MediaItem> = HashMap::new();
+    let mut presence_by_hash: HashMap<String, HashMap<String, ServerPresence>> = HashMap::new();
+    let mut servers_without_list: Vec<String> = Vec::new();
+    let mut success_count = 0usize;
+    let mut last_error = String::new();
+
+    for (server_url, res) in list_results {
+        let server_origin = get_url_origin(&server_url);
+        match res {
+            Ok(blobs) => {
+                success_count += 1;
+                for blob in blobs {
+                    let sha256_hex = blob.sha256.to_string().to_ascii_lowercase();
+                    if !is_valid_sha256(&sha256_hex) {
+                        continue;
+                    }
+                    if get_url_origin(blob.url.as_str()) != server_origin {
+                        log::debug!(
+                            "Blob {} served from CDN origin ({} vs {})",
+                            sha256_hex,
+                            blob.url,
+                            server_url
+                        );
+                    }
+                    let blob_url = blob.url.to_string();
+                    let nip94_tags: Vec<Vec<String>> = blob
+                        .nip94
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| t.as_slice().iter().map(|v| v.to_string()).collect())
+                        .collect();
+
+                    presence_by_hash
+                        .entry(sha256_hex.clone())
+                        .or_default()
+                        .insert(
+                            server_url.clone(),
+                            ServerPresence {
+                                server: server_url.clone(),
+                                state: BlobPresenceState::Present { sunset: None },
+                                url: Some(blob_url.clone()),
+                            },
+                        );
+
+                    if let Some(existing) = all_items.get_mut(&sha256_hex) {
+                        if existing.url != blob_url && !existing.mirrors.contains(&blob_url) {
+                            existing.mirrors.push(blob_url);
+                        }
+                        if existing.nip94.is_empty() && !nip94_tags.is_empty() {
+                            existing.nip94 = nip94_tags;
+                        }
+                        if existing.magnet.is_none() {
+                            existing.magnet = blob.magnet;
+                        }
+                        if existing.infohash.is_none() {
+                            existing.infohash = blob.infohash;
+                        }
+                        if existing.ipfs.is_none() {
+                            existing.ipfs = blob.ipfs;
+                        }
+                    } else {
+                        all_items.insert(
+                            sha256_hex.clone(),
+                            MediaItem {
+                                sha256: sha256_hex,
+                                mime_type: if blob.mime_type.is_empty() {
+                                    "application/octet-stream".to_string()
+                                } else {
+                                    blob.mime_type
+                                },
+                                url: blob_url,
+                                size: blob.size,
+                                uploaded: blob.uploaded.as_secs(),
+                                mirrors: Vec::new(),
+                                presence: Vec::new(),
+                                nip94: nip94_tags,
+                                magnet: blob.magnet,
+                                infohash: blob.infohash,
+                                ipfs: blob.ipfs,
+                                is_encrypted: false,
+                                hls_segments: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("BUD-12 /list failed on {}: {}", server_url, e);
+                servers_without_list.push(server_url);
+                last_error = e;
+            }
+        }
+    }
+
+    let normalized_servers: Vec<String> = servers
+        .iter()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .collect();
+    let mut items: Vec<MediaItem> = all_items
+        .into_values()
+        .map(|mut item| {
+            let map = presence_by_hash.remove(&item.sha256).unwrap_or_default();
+            item.presence = normalized_servers
+                .iter()
+                .map(|srv| {
+                    map.get(srv).cloned().unwrap_or_else(|| ServerPresence {
+                        server: srv.clone(),
+                        state: BlobPresenceState::Missing,
+                        url: None,
+                    })
+                })
+                .collect();
+            item
+        })
+        .collect();
+    items.sort_by_key(|b| std::cmp::Reverse(b.uploaded));
+
+    (items, servers_without_list, success_count, last_error)
+}
+
+async fn list_server_blobs_paginated(
     server: &Url,
     pubkey: &PublicKey,
-    signer: &T,
-    auth_options: &BlossomAuthorizationOptions,
-) -> Result<Vec<nostr_blossom::bud02::BlobDescriptor>, String>
-where
-    T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
-{
+    pre_signed_auth: Option<reqwest::header::HeaderValue>,
+) -> Result<Vec<nostr_blossom::bud02::BlobDescriptor>, String> {
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(server.clone(), http);
     let mut blobs: Vec<nostr_blossom::bud02::BlobDescriptor> = Vec::new();
     let mut cursor: Option<bitcoin_hashes::sha256::Hash> = None;
     let mut payment: Option<BlossomPaymentProof> = None;
+
+    let auth_options = pre_signed_auth.map(|header| BlossomAuthorizationOptions {
+        pre_signed_auth: Some(header),
+        ..Default::default()
+    });
 
     loop {
         let outcome = client
@@ -438,8 +553,8 @@ where
                     limit: Some(LIST_PAGE_SIZE),
                     ..Default::default()
                 },
-                Some(auth_options.clone()),
-                Some(signer),
+                auth_options.clone(),
+                None::<&nostr::key::Keys>,
                 payment.as_ref(),
             )
             .await

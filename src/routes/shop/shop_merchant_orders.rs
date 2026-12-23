@@ -1,10 +1,16 @@
 //! Shop Merchant Orders — the seller's incoming orders.
 use crate::components::icons::{MailIcon, SendIcon};
-use crate::components::{OrderCard, OrderDetailsModal, OrdersPage, OrderSide, use_shop_orders};
+use crate::components::{
+    CopyButton, OrderCard, OrderDetailsModal, OrderSide, OrdersPage, use_shop_orders,
+};
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
 use crate::stores::shop_store::{send_seller_payment_request, update_order_status};
+#[cfg(feature = "scruple")]
+use crate::stores::shop_store::send_seller_payment_options;
 use crate::utils::format::truncate_id;
+#[cfg(feature = "scruple")]
+use crate::utils::nip99::OrderPaymentOption;
 use crate::utils::nip99::{OrderStatus, ShippingStatus, ShopOrder};
 use dioxus::prelude::*;
 
@@ -52,6 +58,10 @@ pub fn ShopMerchantOrders() -> Element {
     let mut carrier = use_signal(String::new);
     let mut payment_req_input = use_signal(String::new);
     let mut sending_payment_req = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_verify_busy = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_verify_status = use_signal(|| None::<Result<String, String>>);
 
     let shown: Vec<ShopOrder> = shop_orders
         .orders
@@ -183,7 +193,11 @@ pub fn ShopMerchantOrders() -> Element {
             }
             if let Some(order) = selected_order.read().clone() {
                 {
-                    let on_close = move |_| selected_order.set(None);
+                    let on_close = move |_| {
+                        selected_order.set(None);
+                        #[cfg(feature = "scruple")]
+                        scruple_verify_status.set(None);
+                    };
                     rsx! {
                         OrderDetailsModal { order: order.clone(), on_close,
                             div { class: "border-t border-border pt-4 flex items-center justify-between gap-2",
@@ -212,17 +226,21 @@ pub fn ShopMerchantOrders() -> Element {
                                 {
                                     let oid_for_req = order.order_id.clone();
                                     let reload_cb = shop_orders.reload;
+                                    #[cfg(feature = "scruple")]
+                                    let oid_for_scruple_opts = order.order_id.clone();
+                                    #[cfg(feature = "scruple")]
+                                    let is_scruple_order = order.is_scruple();
                                     rsx! {
                                         div { class: "border-t border-border pt-4 space-y-2",
                                             h3 { class: "font-medium text-sm", "Send Payment Request (Kind 16)" }
                                             p { class: "text-xs text-muted-foreground",
-                                                "Paste a BOLT11 Lightning invoice or Cashu payment request for this Pay-Later order."
+                                                "Paste a BOLT11 Lightning invoice, Cashu request, or Scruple L1 address (xsl1...) for this Pay-Later order."
                                             }
                                             div { class: "flex gap-2",
                                                 input {
                                                     r#type: "text",
                                                     class: "flex-1 px-3 py-2 rounded-lg border border-border bg-background text-xs font-mono",
-                                                    placeholder: "lnbc1... or creq...",
+                                                    placeholder: "lnbc1..., creq..., or xsl1p...",
                                                     value: "{payment_req_input}",
                                                     oninput: move |e| payment_req_input.set(e.value()),
                                                 }
@@ -235,8 +253,11 @@ pub fn ShopMerchantOrders() -> Element {
                                                         if req.is_empty() {
                                                             return;
                                                         }
-                                                        let method = if req.to_ascii_lowercase().starts_with("creq") {
+                                                        let low = req.to_ascii_lowercase();
+                                                        let method = if low.starts_with("creq") {
                                                             "cashu"
+                                                        } else if low.starts_with("xsl1") || low.starts_with("scruple:") {
+                                                            "scruple"
                                                         } else {
                                                             "lightning"
                                                         };
@@ -254,6 +275,185 @@ pub fn ShopMerchantOrders() -> Element {
                                                     if *sending_payment_req.read() { "Sending..." } else { "Send" }
                                                 }
                                             }
+                                            {
+                                                #[cfg(feature = "scruple")]
+                                                {
+                                                    use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+                                                    let ready = crate::stores::scruple::is_wallet_ready();
+                                                    if is_scruple_order && ready {
+                                                        let store = SCRUPLE_WALLET.resolve();
+                                                        let feds = store.federations().read().clone();
+                                                        let lock_pk = store.tip_sqisign_pk().read().clone();
+                                                        let l1_addr = store.current_l1_address().read().clone();
+                                                        let has_any = (lock_pk.is_some() && !feds.is_empty()) || l1_addr.is_some();
+                                                        rsx! {
+                                                            if has_any {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *sending_payment_req.read(),
+                                                                    class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-600 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 transition cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let mut opts: Vec<OrderPaymentOption> = Vec::new();
+                                                                        if let Some(ref pk) = lock_pk {
+                                                                            for fed in &feds {
+                                                                                opts.push(OrderPaymentOption {
+                                                                                    medium: "scruple".to_string(),
+                                                                                    reference: "ecash".to_string(),
+                                                                                    detail: Some(format!("{}:{}", fed.federation_id, pk)),
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                        if let Some(ref addr) = l1_addr {
+                                                                            opts.push(OrderPaymentOption {
+                                                                                medium: "scruple".to_string(),
+                                                                                reference: "onchain".to_string(),
+                                                                                detail: Some(addr.clone()),
+                                                                            });
+                                                                        }
+                                                                        if opts.is_empty() {
+                                                                            return;
+                                                                        }
+                                                                        let oid = oid_for_scruple_opts.clone();
+                                                                        sending_payment_req.set(true);
+                                                                        spawn(async move {
+                                                                            if send_seller_payment_options(&oid, opts).await.is_ok() {
+                                                                                reload_cb.call(());
+                                                                            }
+                                                                            sending_payment_req.set(false);
+                                                                        });
+                                                                    },
+                                                                    "Send My Scruple Payment Options (eCash + L1)"
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "scruple"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref proof) = order.payment_proof {
+                                div { class: "border-t border-border pt-4 space-y-2.5",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        h3 { class: "font-medium text-sm", "Payment Receipt Proof" }
+                                        if let Some(ref method) = order.payment_method {
+                                            span { class: "text-[11px] font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground",
+                                                "{method}"
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-2",
+                                        code { class: "text-[11px] font-mono break-all flex-1 bg-muted/50 px-2.5 py-1.5 rounded border border-border",
+                                            if proof.len() > 72 {
+                                                "{&proof[..36]}...{&proof[proof.len() - 24..]}"
+                                            } else {
+                                                "{proof}"
+                                            }
+                                        }
+                                        CopyButton {
+                                            value: proof.clone(),
+                                            icon: true,
+                                            label: String::new(),
+                                            copied_label: String::new(),
+                                            title: "Copy payment proof".to_string(),
+                                            class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
+                                        }
+                                    }
+                                    {
+                                        #[cfg(feature = "scruple")]
+                                        {
+                                            let is_scash = proof.starts_with("scashA");
+                                            let is_l1_txid = order.is_scruple()
+                                                && proof.len() == 64
+                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
+                                            let proof_for_claim = proof.clone();
+                                            let proof_for_verify = proof.clone();
+                                            let expected_grains = order.amount_grains.unwrap_or(0);
+                                            let verify_l1_addr = {
+                                                use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+                                                order
+                                                    .scruple_l1_option()
+                                                    .or_else(|| SCRUPLE_WALLET.resolve().current_l1_address().read().clone())
+                                            };
+                                            rsx! {
+                                                if is_scash {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *scruple_verify_busy.read(),
+                                                        class: "w-full py-2 px-3 rounded-lg text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let tok = proof_for_claim.clone();
+                                                            scruple_verify_busy.set(true);
+                                                            scruple_verify_status.set(None);
+                                                            spawn(async move {
+                                                                match crate::stores::scruple::receive_ecash_token(&tok).await {
+                                                                    Ok(note) => {
+                                                                        let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(note.amount);
+                                                                        scruple_verify_status.set(Some(Ok(format!(
+                                                                            "Claimed ℈ {amt} into your Scruple eCash wallet!"
+                                                                        ))));
+                                                                    }
+                                                                    Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                                }
+                                                                scruple_verify_busy.set(false);
+                                                            });
+                                                        },
+                                                        if *scruple_verify_busy.read() { "Claiming..." } else { "Claim Scruple eCash Token" }
+                                                    }
+                                                } else if is_l1_txid {
+                                                    if let Some(target_addr) = verify_l1_addr {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *scruple_verify_busy.read(),
+                                                            class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-600 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let txid = proof_for_verify.clone();
+                                                                let addr = target_addr.clone();
+                                                                scruple_verify_busy.set(true);
+                                                                scruple_verify_status.set(None);
+                                                                spawn(async move {
+                                                                    match crate::stores::scruple::verify_l1_payment(&txid, &addr, expected_grains).await {
+                                                                        Ok(Some((paid_grains, confirmed))) => {
+                                                                            let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(paid_grains);
+                                                                            let conf_txt = if confirmed { "confirmed on-chain" } else { "seen in mempool (unconfirmed)" };
+                                                                            scruple_verify_status.set(Some(Ok(format!(
+                                                                                "Verified ℈ {amt} to your L1 address ({conf_txt})."
+                                                                            ))));
+                                                                        }
+                                                                        Ok(None) => scruple_verify_status.set(Some(Err(
+                                                                            "Transaction not yet found or output below expected amount.".to_string()
+                                                                        ))),
+                                                                        Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                                    }
+                                                                    scruple_verify_busy.set(false);
+                                                                });
+                                                            },
+                                                            if *scruple_verify_busy.read() { "Verifying on Electrum..." } else { "Verify L1 Payment on Electrum" }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref res) = *scruple_verify_status.read() {
+                                                    match res {
+                                                        Ok(msg) => rsx! {
+                                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 p-2 rounded-lg", "{msg}" }
+                                                        },
+                                                        Err(err) => rsx! {
+                                                            p { class: "text-xs text-destructive bg-destructive/10 p-2 rounded-lg", "{err}" }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(feature = "scruple"))]
+                                        {
+                                            rsx! {}
                                         }
                                     }
                                 }

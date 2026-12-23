@@ -340,12 +340,13 @@ impl PaymentPreferences {
         use nostrblue_protocol::wallet_keys::rail_ids;
         match rail_id {
             rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
+            rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => cfg!(feature = "scruple"),
             rail_ids::NWC
             | rail_ids::WEBLN
             | rail_ids::EXTERNAL_QR
             | rail_ids::NIP_A3_PAYTO
             | rail_ids::PAY_LATER => true,
-            // Future funding-key rails are stored forward-compatibly but not executable yet.
+            // Unknown or future rails are stored forward-compatibly but not executable yet.
             _ => false,
         }
     }

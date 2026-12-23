@@ -1,11 +1,12 @@
-//! Unified BIP-39 Funding Key derivation registry & extensible multi-rail
-//! payment catalog.
+//! Unified 24-Word Post-Quantum BIP-39 Funding Key derivation registry &
+//! extensible multi-rail payment catalog.
 //!
 //! `nostr.blue` stores a single per-account BIP-39 phrase (`funds_mnemonic`) in
-//! platform secure storage (`FUNDS_SCHEMA_V2 = 2`). Every built-in self-custodial
-//! wallet derives from a non-overlapping standard BIP-32/44/84/86/SLIP-44 path
-//! so one recovery phrase covers today's wallets (Cashu, Mostro) and any future
-//! coin/stablecoin rails a user chooses to enable later.
+//! platform secure storage (`FUNDS_SCHEMA_V3 = 3`, defaulting to 24 words /
+//! 256-bit entropy while remaining backward-compatible with imported 12-word
+//! phrases). Every built-in self-custodial wallet derives from a non-overlapping
+//! deterministic path so one recovery phrase covers Cashu, Mostro P2P, Scruple
+//! On-Chain L1, and Scruple eCash without collisions.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,46 +22,40 @@ pub mod derivation_paths {
     /// Mostro P2P trade identity & order keys prefix (existing, immutable).
     pub const MOSTRO_ACCOUNT_PREFIX: &str = "m/44'/1237'/38383'/0/{index}";
 
-    /// Reserved future: On-chain Bitcoin Native SegWit (BIP-84).
-    pub const FUTURE_BTC_SEGWIT_ACCOUNT: &str = "m/84'/0'/0'";
+    /// Scruple On-Chain L1 post-quantum SQIsign HD derivation (even = receive, odd = change).
+    pub const SCRUPLE_ONCHAIN_SPEC: &str = "scruple-hd-v1 (SQIsign L1, even receive / odd change)";
 
-    /// Reserved future: On-chain Bitcoin Taproot (BIP-86).
-    pub const FUTURE_BTC_TAPROOT_ACCOUNT: &str = "m/86'/0'/0'";
-
-    /// Reserved future: EVM chains & stablecoins (USDC / USDT / ETH, BIP-44).
-    pub const FUTURE_EVM_ACCOUNT: &str = "m/44'/60'/0'/0/0";
-
-    /// Reserved future: Solana & SPL stablecoins (SLIP-10 Ed25519).
-    pub const FUTURE_SOLANA_ACCOUNT: &str = "m/44'/501'/0'/0'";
+    /// Scruple SIP-0002 eCash BLAKE3 HD derivation + SQIsign P2PK receiving key (account 2).
+    pub const SCRUPLE_ECASH_SPEC: &str = "scruple-ecash-hd-v1 (SIP-0002, account 2 P2PK)";
 }
 
 /// Stable string IDs for payment rails persisted in `UserPrefsBlob`.
 ///
 /// Stored as strings rather than a closed enum in preferences so newer rails
-/// added on one device (or future coin modules) round-trip intact on older
-/// versions or feature-restricted builds (e.g. Google Play).
+/// added on one device round-trip intact on older versions or feature-restricted
+/// builds (e.g. Google Play).
 pub mod rail_ids {
     pub const CASHU_DIRECT: &str = "cashu_direct";
     pub const CASHU_LIGHTNING: &str = "cashu_lightning";
+    pub const SCRUPLE_ECASH: &str = "scruple_ecash";
+    pub const SCRUPLE_ONCHAIN: &str = "scruple_onchain";
     pub const NWC: &str = "nwc";
     pub const WEBLN: &str = "webln";
     pub const EXTERNAL_QR: &str = "external_qr";
     pub const NIP_A3_PAYTO: &str = "nip_a3_payto";
     pub const PAY_LATER: &str = "pay_later";
-
-    // Reserved future funding-key-derived rails
-    pub const BTC_ONCHAIN: &str = "btc_onchain";
-    pub const EVM_STABLECOIN: &str = "evm_stablecoin";
-    pub const SOLANA_STABLECOIN: &str = "solana_stablecoin";
 }
 
-/// Availability lifecycle for a payment rail in the Payments portal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PaymentRailLifecycle {
-    /// Implemented and usable (subject to build feature flags).
-    Available,
-    /// Derivation path reserved on the Unified Funding Key; module planned.
-    Planned,
+/// Settlement asset family supported by a payment rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentAssetKind {
+    /// Bitcoin / Lightning / Cashu settled in satoshis.
+    BtcSats,
+    /// Scruple (`XSL` / `℈`) settled in grains (`1 XSL = 100,000,000 grains`).
+    ScrupleGrains,
+    /// Target-driven rail supporting multiple assets (e.g. NIP-A3 `payto`).
+    MultiAsset,
 }
 
 /// Category grouping for the `/settings/payments` portal.
@@ -69,10 +64,9 @@ pub enum PaymentRailCategory {
     BuiltInFundingKey,
     ExternalWallet,
     DirectAndInvoice,
-    FutureAssets,
 }
 
-/// Static catalog entry describing one payment rail.
+/// Static catalog entry describing one active payment rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaymentRailSpec {
     pub id: &'static str,
@@ -80,7 +74,7 @@ pub struct PaymentRailSpec {
     pub short_label: &'static str,
     pub description: &'static str,
     pub category: PaymentRailCategory,
-    pub lifecycle: PaymentRailLifecycle,
+    pub asset: PaymentAssetKind,
     /// True when enabling this rail derives keys from the Unified BIP-39 Funding Key.
     pub uses_funding_key: bool,
     pub derivation_path: Option<&'static str>,
@@ -88,7 +82,7 @@ pub struct PaymentRailSpec {
     pub supports_receive: bool,
 }
 
-/// Complete catalog of active and planned payment rails.
+/// Complete catalog of implemented payment rails.
 pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
     PaymentRailSpec {
         id: rail_ids::CASHU_DIRECT,
@@ -96,7 +90,7 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         short_label: "Cashu Direct",
         description: "Send instant, zero-routing-fee ecash tokens directly to merchants & nutzap recipients.",
         category: PaymentRailCategory::BuiltInFundingKey,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::BtcSats,
         uses_funding_key: true,
         derivation_path: Some(derivation_paths::CASHU_P2PK_PATH),
         supports_send: true,
@@ -108,11 +102,35 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         short_label: "Cashu Lightning",
         description: "Pay any standard Lightning invoice by melting ecash from your Cashu mints.",
         category: PaymentRailCategory::BuiltInFundingKey,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::BtcSats,
         uses_funding_key: true,
         derivation_path: Some(derivation_paths::CASHU_NUT13_SEED_SPEC),
         supports_send: true,
         supports_receive: false,
+    },
+    PaymentRailSpec {
+        id: rail_ids::SCRUPLE_ECASH,
+        label: "Scruple eCash (SIP-0002)",
+        short_label: "Scruple eCash",
+        description: "Send instant post-quantum SIP-0002 Scruple eCash tips and direct merchant payments.",
+        category: PaymentRailCategory::BuiltInFundingKey,
+        asset: PaymentAssetKind::ScrupleGrains,
+        uses_funding_key: true,
+        derivation_path: Some(derivation_paths::SCRUPLE_ECASH_SPEC),
+        supports_send: true,
+        supports_receive: true,
+    },
+    PaymentRailSpec {
+        id: rail_ids::SCRUPLE_ONCHAIN,
+        label: "Scruple On-Chain (L1)",
+        short_label: "Scruple On-Chain",
+        description: "Send and receive self-custodial post-quantum Scruple L1 UTXO transactions via Electrum.",
+        category: PaymentRailCategory::BuiltInFundingKey,
+        asset: PaymentAssetKind::ScrupleGrains,
+        uses_funding_key: true,
+        derivation_path: Some(derivation_paths::SCRUPLE_ONCHAIN_SPEC),
+        supports_send: true,
+        supports_receive: true,
     },
     PaymentRailSpec {
         id: rail_ids::NWC,
@@ -120,7 +138,7 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         short_label: "NWC Lightning",
         description: "Connect Alby, Coinos, Primal, Mutiny, Zeus, or your own node for one-click Lightning payments.",
         category: PaymentRailCategory::ExternalWallet,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::BtcSats,
         uses_funding_key: false,
         derivation_path: None,
         supports_send: true,
@@ -132,7 +150,7 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         short_label: "WebLN",
         description: "Pay Lightning invoices via an installed WebLN browser extension.",
         category: PaymentRailCategory::ExternalWallet,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::BtcSats,
         uses_funding_key: false,
         derivation_path: None,
         supports_send: true,
@@ -144,7 +162,7 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         short_label: "QR / External Wallet",
         description: "Scan a QR code, copy a BOLT11 invoice, or hand off to an installed Lightning app.",
         category: PaymentRailCategory::DirectAndInvoice,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::BtcSats,
         uses_funding_key: false,
         derivation_path: None,
         supports_send: true,
@@ -154,47 +172,11 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         id: rail_ids::NIP_A3_PAYTO,
         label: "Multi-Asset Payment Targets (NIP-A3)",
         short_label: "NIP-A3 PayTo",
-        description: "Use merchants' published Lightning, Bitcoin, BIP-353, and multi-currency payto targets.",
+        description: "Use merchants' published Lightning, Bitcoin, Scruple, BIP-353, and multi-currency payto targets.",
         category: PaymentRailCategory::DirectAndInvoice,
-        lifecycle: PaymentRailLifecycle::Available,
+        asset: PaymentAssetKind::MultiAsset,
         uses_funding_key: false,
         derivation_path: None,
-        supports_send: true,
-        supports_receive: true,
-    },
-    PaymentRailSpec {
-        id: rail_ids::BTC_ONCHAIN,
-        label: "On-Chain Bitcoin (BIP-84 / Taproot)",
-        short_label: "Bitcoin On-Chain",
-        description: "Self-custodial native SegWit & Taproot wallet derived from your Unified Funding Key.",
-        category: PaymentRailCategory::FutureAssets,
-        lifecycle: PaymentRailLifecycle::Planned,
-        uses_funding_key: true,
-        derivation_path: Some(derivation_paths::FUTURE_BTC_SEGWIT_ACCOUNT),
-        supports_send: true,
-        supports_receive: true,
-    },
-    PaymentRailSpec {
-        id: rail_ids::EVM_STABLECOIN,
-        label: "Stablecoins & EVM (USDC / USDT)",
-        short_label: "Stablecoins (EVM)",
-        description: "Dollar-pegged stablecoins derived deterministically from the same 12-word Funding Key.",
-        category: PaymentRailCategory::FutureAssets,
-        lifecycle: PaymentRailLifecycle::Planned,
-        uses_funding_key: true,
-        derivation_path: Some(derivation_paths::FUTURE_EVM_ACCOUNT),
-        supports_send: true,
-        supports_receive: true,
-    },
-    PaymentRailSpec {
-        id: rail_ids::SOLANA_STABLECOIN,
-        label: "Solana & SPL Stablecoins",
-        short_label: "Solana / USDC",
-        description: "Fast low-fee stablecoin & SPL settlement backed by your Unified Funding Key.",
-        category: PaymentRailCategory::FutureAssets,
-        lifecycle: PaymentRailLifecycle::Planned,
-        uses_funding_key: true,
-        derivation_path: Some(derivation_paths::FUTURE_SOLANA_ACCOUNT),
         supports_send: true,
         supports_receive: true,
     },
@@ -246,7 +228,10 @@ mod tests {
             rail_ids::CASHU_DIRECT.to_string(),
         ]));
         assert!(any_rail_requires_funding_key(&[
-            rail_ids::EVM_STABLECOIN.to_string(),
+            rail_ids::SCRUPLE_ECASH.to_string(),
+        ]));
+        assert!(any_rail_requires_funding_key(&[
+            rail_ids::SCRUPLE_ONCHAIN.to_string(),
         ]));
     }
 }

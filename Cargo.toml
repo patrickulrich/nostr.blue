@@ -12,9 +12,11 @@ members = [
     "crates/ui",
     "crates/nests-audio",
     "crates/weather",
+    "crates/scruple",
 ]
 exclude = [
     "vendor/*",
+    "crates/scruple-prover-wasm",
 ]
 
 [workspace.dependencies]
@@ -23,6 +25,7 @@ base64 = "0.22"
 bech32 = "0.12"
 bip39 = "2.2"
 bitcoin_hashes = { version = "1.1", default-features = false }
+blake3 = { version = "1.5", features = ["pure"] }
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false }
 dioxus = { version = "=0.7.10", default-features = false }
@@ -125,6 +128,8 @@ external_payment_uris = ["nostrblue-platform/external_payment_uris"]
 e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
+scruple = ["dep:nostrblue-scruple"]
+scruple_native = ["scruple", "nostrblue-scruple/native-prover"]
 mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform"]
 # Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
 # NWC-only payments (no Cashu, no Mostro, no in-app digital credit top-ups,
@@ -155,12 +160,13 @@ web = [
     "chrono/wasmbind", "uuid/js", "getrandom/js",
     "external_payment_uris",
     "cashu",
+    "scruple",
 ]
 native_audio = ["nostrblue-nests-audio?/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native"]
 # FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
-# (Cashu + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native"]
+# (Cashu + Scruple + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
@@ -207,6 +213,7 @@ nostrblue-icons = { path = "crates/icons" }
 nostrblue-ui = { path = "crates/ui" }
 nostrblue-nests-audio = { path = "crates/nests-audio", optional = true }
 nostrblue-weather = { path = "crates/weather", default-features = false, optional = true }
+nostrblue-scruple = { path = "crates/scruple", default-features = false, optional = true }
 zeroize = { workspace = true }
 
 # Chess engine
@@ -393,6 +400,11 @@ web-sys = { workspace = true, optional = true, features = [
     "ReadableStream",
     "ReadableStreamDefaultReader",
     "Location",
+    # Lazy Web Worker STARK prover for SIP-0002 Scruple eCash
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+    "MessageEvent",
 ] }
 
 # Logging
@@ -463,6 +475,13 @@ nostr-blossom = { path = "vendor/nostr-blossom" }
 
 [profile.dev]
 opt-level = 0
+
+# Keep Winterfell FRI STARK proving fast in dev/test builds (~1-3s instead of minutes).
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3
 
 [profile.wasm-dev]
 inherits = "dev"

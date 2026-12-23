@@ -913,16 +913,35 @@ pub fn SettingsMostro() -> Element {
                                         }
                                     }
                                 }
-                                p { class: "text-xs text-muted-foreground",
-                                    "Back up your Mostro mnemonic. Anyone with this phrase can trade as you. Auto-hides after 30 seconds."
-                                }
-                                if *mnemonic_revealed.read() {
-                                    div { class: "p-3 bg-muted rounded-xl font-mono text-xs break-all select-all",
-                                        "{mnemonic}"
-                                    }
-                                } else {
-                                    div { class: "p-3 bg-muted rounded-xl font-mono text-xs text-muted-foreground select-none blur-[3px] pointer-events-none",
-                                        "•••• •••• •••• •••• •••• •••• •••• •••• •••• •••• •••• ••••"
+                                {
+                                    let word_count = mnemonic.split_whitespace().count().max(12);
+                                    let using_unified = crate::stores::onboarding::load_funds_mnemonic()
+                                        .is_some_and(|u| &*u == mnemonic.as_str());
+                                    let blur_mask = std::iter::repeat_n("••••", word_count)
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    rsx! {
+                                        div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                                            span {
+                                                "Back up your Mostro mnemonic. Anyone with this phrase can trade as you. Auto-hides after 30 seconds."
+                                            }
+                                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-foreground",
+                                                if using_unified {
+                                                    "Unified {word_count}-word Funding Key"
+                                                } else {
+                                                    "Dedicated {word_count}-word Mostro Phrase"
+                                                }
+                                            }
+                                        }
+                                        if *mnemonic_revealed.read() {
+                                            div { class: "p-3 bg-muted rounded-xl font-mono text-xs break-all select-all",
+                                                "{mnemonic}"
+                                            }
+                                        } else {
+                                            div { class: "p-3 bg-muted rounded-xl font-mono text-xs text-muted-foreground select-none blur-[3px] pointer-events-none",
+                                                "{blur_mask}"
+                                            }
+                                        }
                                     }
                                 }
                             }

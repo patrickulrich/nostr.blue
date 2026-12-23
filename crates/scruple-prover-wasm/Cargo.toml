@@ -1,0 +1,34 @@
+[workspace]
+
+[package]
+name = "nostrblue-scruple-prover-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lazy-loaded Web Worker Winterfell FRI STARK prover sidecar for SIP-0002 Scruple eCash in nostr.blue"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+blake3 = { version = "1.5", features = ["pure"] }
+getrandom = { version = "0.2", features = ["js"] }
+hex = "0.4"
+scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23" }
+scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasm-bindgen = "=0.2.128"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3

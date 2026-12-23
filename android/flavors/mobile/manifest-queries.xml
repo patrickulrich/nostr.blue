@@ -18,3 +18,13 @@
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="cashu" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="scruple" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="scash" />
+        </intent>

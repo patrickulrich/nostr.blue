@@ -4,7 +4,8 @@
 set -euo pipefail
 
 ROOT_DIR="${1:-target/dx/nostrblue/release/web/public}"
-WASM_FILE="$(find "$ROOT_DIR" -type f -name '*.wasm' | sort | head -n 1 || true)"
+WASM_FILE="$(find "$ROOT_DIR" -type f -name '*.wasm' ! -path '*/scruple-prover/*' | sort | head -n 1 || true)"
+PROVER_WASM="$(find "$ROOT_DIR" -type f -path '*/scruple-prover/*.wasm' | sort | head -n 1 || true)"
 
 if [ -z "$WASM_FILE" ] || [ ! -f "$WASM_FILE" ]; then
     echo "ERROR: No .wasm artifact found under '$ROOT_DIR'" >&2
@@ -28,6 +29,14 @@ echo "  Raw:    $(fmt_mib "$RAW_BYTES")"
 echo "  Gzip:   $(fmt_mib "$GZIP_BYTES")"
 if [ -n "$BROTLI_BYTES" ]; then
     echo "  Brotli: $(fmt_mib "$BROTLI_BYTES")"
+fi
+
+if [ -n "$PROVER_WASM" ] && [ -f "$PROVER_WASM" ]; then
+    PROVER_RAW="$(wc -c < "$PROVER_WASM")"
+    PROVER_GZIP="$(gzip -9 -c "$PROVER_WASM" | wc -c)"
+    echo "Lazy sidecar (Scruple STARK prover): $PROVER_WASM"
+    echo "  Raw:    $(fmt_mib "$PROVER_RAW")"
+    echo "  Gzip:   $(fmt_mib "$PROVER_GZIP")"
 fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

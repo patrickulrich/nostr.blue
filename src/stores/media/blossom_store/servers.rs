@@ -59,11 +59,6 @@ pub const RECOMMENDED_SERVER_PRESETS: &[BlossomServerPreset] = &[
         host_label: "nostr.download",
         summary: "Public Blossom upload & mirror server",
     },
-    BlossomServerPreset {
-        url: "https://files.v0l.io",
-        host_label: "files.v0l.io",
-        summary: "Public Blossom file host",
-    },
 ];
 
 /// Reachability classification for a configured Blossom server.
@@ -501,6 +496,34 @@ pub fn peek_server_health(server_url: &str) -> Option<ServerHealthInfo> {
     dioxus_core::Runtime::try_current()?;
     let key = server_url.trim().trim_end_matches('/').to_ascii_lowercase();
     SERVER_HEALTH.resolve().peek_entry(&key)
+}
+
+/// Promote a server's health to `Online`/`Slow` after a live `/list` request
+/// succeeds, without clobbering any previously probed `OPTIONS` capabilities.
+pub(crate) fn mark_server_online_from_list(server_url: &str, rtt_ms: u32) {
+    let normalized = crate::utils::validation::validate_blossom_server_url(server_url)
+        .unwrap_or_else(|_| server_url.trim().trim_end_matches('/').to_string());
+    let key = normalized.to_ascii_lowercase();
+    let mut caps = peek_server_health(&normalized)
+        .map(|h| h.capabilities)
+        .unwrap_or_default();
+    caps.reachable = true;
+    caps.get = true;
+    caps.bud12_list = true;
+    let health = if rtt_ms > 1_500 {
+        ServerHealth::Slow { rtt_ms }
+    } else {
+        ServerHealth::Online { rtt_ms }
+    };
+    SERVER_HEALTH.resolve().insert_entry(
+        key,
+        ServerHealthInfo {
+            url: normalized,
+            health,
+            capabilities: caps,
+            checked_at: crate::platform::timestamp::now_secs(),
+        },
+    );
 }
 
 /// True if the server is known to be `Offline` from a recent probe.

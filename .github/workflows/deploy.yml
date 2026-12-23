@@ -79,6 +79,14 @@ jobs:
       - name: Build CSS and JS assets
         run: npm run build:all
 
+      - name: Build lazy Scruple STARK prover WASM
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1; then
+            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+          fi
+          npm run scruple-prover:build
+
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 

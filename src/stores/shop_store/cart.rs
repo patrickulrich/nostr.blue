@@ -124,10 +124,26 @@ pub fn set_cart_item_shipping(naddr: &str, shipping_naddr: Option<String>) {
     recalculate_cart_total();
 }
 
+/// Remove all items belonging to a specific settlement asset (used after single-asset checkout
+/// when a cart contains both Bitcoin and Scruple items).
+pub fn remove_asset_items_from_cart(asset: crate::services::payments::asset::PaymentAsset) {
+    let mut items = CART_ITEMS.write();
+    items.retain(|item| item_payment_asset(item) != asset);
+    let snapshot = items.clone();
+    drop(items);
+    if snapshot.is_empty() {
+        clear_persisted_cart();
+    } else {
+        save_persisted_cart(&snapshot);
+    }
+    recalculate_cart_total();
+}
+
 /// Clear the entire cart.
 pub fn clear_cart() {
     CART_ITEMS.write().clear();
     *CART_TOTAL_SATS.write() = 0;
+    *CART_TOTAL_GRAINS.write() = 0;
     clear_persisted_cart();
 }
 
@@ -194,19 +210,73 @@ pub fn calculate_item_total_sats(item: &CartItem) -> std::result::Result<u64, St
     Ok(item_total)
 }
 
-/// Recalculate cart total (internal helper).
+/// Determine the settlement asset (`BtcSats` vs `ScrupleGrains`) of a cart item.
+pub fn item_payment_asset(item: &CartItem) -> crate::services::payments::asset::PaymentAsset {
+    crate::services::payments::asset::PaymentAsset::from_currency_code(&item.product.price.currency)
+}
+
+/// Calculate the exact Scruple grain total for a single Scruple-priced cart item,
+/// including quantity and selected shipping cost. Fails closed if the item is not
+/// Scruple-priced, shipping is non-Scruple and non-free, or arithmetic overflows.
+pub fn calculate_item_total_grains(item: &CartItem) -> std::result::Result<u64, String> {
+    let unit_grains = item.product.price.to_grains().ok_or_else(|| {
+        format!(
+            "Item '{}' ({} {}) is not priced in Scruple (XSL/grains)",
+            item.product.title, item.product.price.amount, item.product.price.currency
+        )
+    })?;
+    let mut item_total = unit_grains
+        .checked_mul(item.quantity as u64)
+        .ok_or_else(|| format!("Price overflow for '{}'", item.product.title))?;
+    if item.fulfillment_mode.as_deref() == Some("pickup") {
+        return Ok(item_total);
+    }
+    if let Some(shipping_naddr) = &item.selected_shipping {
+        let shipping = get_cached_shipping(shipping_naddr).ok_or_else(|| {
+            format!(
+                "Selected shipping option not loaded for '{}'",
+                item.product.title
+            )
+        })?;
+        let shipping_grains = shipping.to_grains().ok_or_else(|| {
+            format!(
+                "Shipping rate {} {} for '{}' is not denominated in Scruple (XSL/grains)",
+                shipping.base_price, shipping.currency, shipping.title
+            )
+        })?;
+        item_total = item_total
+            .checked_add(shipping_grains)
+            .ok_or_else(|| format!("Shipping total overflow for '{}'", item.product.title))?;
+    }
+    Ok(item_total)
+}
+
+/// Recalculate cart totals separately for Bitcoin (sats) and Scruple (grains).
 pub(super) fn recalculate_cart_total() {
+    use crate::services::payments::asset::PaymentAsset;
     let items = CART_ITEMS.read();
-    let mut total: u64 = 0;
+    let mut total_sats: u64 = 0;
+    let mut total_grains: u64 = 0;
     for item in items.iter() {
-        match calculate_item_total_sats(item) {
-            Ok(item_sats) => {
-                total = total.saturating_add(item_sats);
-            }
-            Err(e) => {
-                log::debug!("Cart item conversion pending: {}", e);
-            }
+        match item_payment_asset(item) {
+            PaymentAsset::BtcSats => match calculate_item_total_sats(item) {
+                Ok(item_sats) => {
+                    total_sats = total_sats.saturating_add(item_sats);
+                }
+                Err(e) => {
+                    log::debug!("Cart item sat conversion pending: {}", e);
+                }
+            },
+            PaymentAsset::ScrupleGrains => match calculate_item_total_grains(item) {
+                Ok(item_grains) => {
+                    total_grains = total_grains.saturating_add(item_grains);
+                }
+                Err(e) => {
+                    log::debug!("Cart item grain conversion pending: {}", e);
+                }
+            },
         }
     }
-    *CART_TOTAL_SATS.write() = total;
+    *CART_TOTAL_SATS.write() = total_sats;
+    *CART_TOTAL_GRAINS.write() = total_grains;
 }

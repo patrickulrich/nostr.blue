@@ -229,20 +229,18 @@ Surfaces across `nostr.blue` (Nostr notes, long-form articles, protocol specs, w
 
 ## 12. Unified Multi-Rail Payments & Wallet Architecture
 
-`nostr.blue` treats payments as a **user-sovereign, multi-rail system** rather than locking users into a single wallet. A user can turn payments completely off, enable one wallet, or run any combination side-by-side (Cashu Direct/P2PK, Cashu → Lightning melt, NWC NIP-47, WebLN, BYO Lightning QR/Copy/App, NIP-A3 `payto`, and future funding-key-derived coins) and choose or override their preferred rail at payment time.
+> **Deep dive**: See [`docs/guide/payments-and-wallets.md`](guide/payments-and-wallets.md) for the complete reference on the 24-word Funding Key, modular `PaymentAsset` rails, Scruple dual-layer wallet, lazy STARK prover, Nostr Scruple Tips, and `playstore` boundaries.
 
-### A. Unified BIP-39 Funding Key & Reserved Derivation Registry (`crates/protocol/src/wallet_keys.rs`)
-- **Single per-account recovery phrase**: `nostr.blue` stores one 12-word BIP-39 phrase (`funds_mnemonic`, `FUNDS_SCHEMA_V2 = 2`) in platform secure storage (`src/stores/onboarding.rs`). Self-custodial built-in wallets derive deterministically from **non-overlapping standard BIP-32/44/84/86/SLIP-44 paths** so one backup covers today's wallets and future coin modules without key collisions:
-  - **Active today**:
-    - Cashu NUT-13 seed: `BIP-39 seed (NUT-13)` (`mnemonic.to_seed("")` — immutable)
-    - Cashu NIP-60/61 P2PK receiving key: `m/44'/1237'/17375'/0/0` (immutable)
-    - Mostro P2P trade/order keys: `m/44'/1237'/38383'/0/{index}` (immutable)
-  - **Reserved for future wallet modules** (visible as "Coming Soon" roadmap tiles in `/settings/payments`):
-    - On-chain Bitcoin Native SegWit (BIP-84): `m/84'/0'/0'` (`rail_ids::BTC_ONCHAIN`)
-    - On-chain Bitcoin Taproot (BIP-86): `m/86'/0'/0'`
-    - EVM chains & stablecoins (USDC / USDT / ETH, BIP-44): `m/44'/60'/0'/0/0` (`rail_ids::EVM_STABLECOIN`)
-    - Solana & SPL stablecoins (SLIP-10 Ed25519): `m/44'/501'/0'/0'` (`rail_ids::SOLANA_STABLECOIN`)
-- **Never change or reuse an active derivation path**: New self-custodial rails must claim a distinct SLIP-44 coin type or hardened branch in `wallet_keys::derivation_paths` and register a `PaymentRailSpec` entry in `PAYMENT_RAIL_CATALOG`.
+`nostr.blue` treats payments as a **user-sovereign, multi-asset, multi-rail system** rather than locking users into a single wallet. A user can turn payments completely off, enable one wallet, or run any combination side-by-side (Cashu Direct/P2PK, Cashu → Lightning melt, Scruple SIP-0002 eCash, Scruple L1 On-Chain, NWC NIP-47, WebLN, BYO Lightning QR/Copy/App, and NIP-A3 `payto`) and choose or override their preferred rail at payment time.
+
+### A. Unified 24-Word Post-Quantum BIP-39 Funding Key (`crates/protocol/src/wallet_keys.rs`)
+- **Single per-account recovery phrase**: `nostr.blue` stores one **24-word (256-bit) BIP-39 phrase** (`funds_mnemonic`, `FUNDS_SCHEMA_V3 = 3`) in platform secure storage (`src/stores/onboarding.rs`), keeping full backward compatibility for imported legacy 12-word (`FUNDS_SCHEMA_V2`) phrases and remaining completely separate from the 12-word NIP-06 Cloud Backup key. Self-custodial built-in wallets derive deterministically from **non-overlapping paths**:
+  - Cashu NUT-13 seed: `BIP-39 seed (NUT-13)` (`mnemonic.to_seed("")` — immutable)
+  - Cashu NIP-60/61 P2PK receiving key: `m/44'/1237'/17375'/0/0` (immutable)
+  - Mostro P2P trade/order keys: `m/44'/1237'/38383'/0/{index}` (immutable)
+  - Scruple On-Chain L1 HD (SQIsign): `scruple-hd-v1` (even receive / odd change)
+  - Scruple SIP-0002 eCash HD + P2PK: `scruple-ecash-hd-v1` (account 2 P2PK)
+- **Never change or reuse an active derivation path**: New self-custodial rails must claim a distinct non-overlapping domain/SLIP-44 branch in `wallet_keys::derivation_paths` and register a `PaymentRailSpec` entry in `PAYMENT_RAIL_CATALOG`.
 
 ### B. Multi-Rail Preferences & Sync (`src/stores/ui/settings_store.rs`)
 - `PaymentPreferences` lives inside `AppSettings` and syncs across devices via the encrypted NIP-78 `UserPrefsBlob` (`d`-tag `nostr.blue/prefs`):
@@ -252,36 +250,32 @@ Surfaces across `nostr.blue` (Nostr notes, long-form articles, protocol specs, w
   - `spend_priority: Vec<String>` — user-ordered preference list highlighting which enabled rail is selected first.
   - `ask_before_paying: bool` — whether to always confirm/pick a wallet before sending.
   - `display_currency: String` — preferred secondary fiat currency (`USD`, `EUR`, `GBP`, `CAD`, `AUD`, `CHF`, `JPY`, `BRL`, `MXN`) used alongside native listing currencies.
-- **Forward-compatible preservation**: Always store rail IDs as strings (`Vec<String>`) and filter by `is_rail_supported_in_build()` only at evaluation/render time — **never** strip disabled-in-this-build rail IDs (e.g., `cashu_direct` on a `playstore` build) when saving preferences.
+- **Forward-compatible preservation**: Always store rail IDs as strings (`Vec<String>`) and filter by `is_rail_supported_in_build()` only at evaluation/render time — **never** strip disabled-in-this-build rail IDs (e.g., `cashu_direct` or `scruple_ecash` on a `playstore` build) when saving preferences.
 
-### C. Central Coordinator & Reusable Rail Picker
-- **`WalletPaymentCoordinator` (`src/services/payments/coordinator.rs`)**:
-  - Single execution and readiness engine shared by Marketplace Checkout, Buyer Order Settlement, and `ZapModal`.
-  - `evaluate_available_rails(&PaymentTarget)` inspects user-enabled rails, live balances (Cashu mints, NWC balance), WebLN detection, recipient Cashu mints/P2PK, BOLT11 invoice presence, and NIP-A3 `payto` targets to produce ordered `AvailableRailOption` entries with `RailReadiness` (`Ready`, `InsufficientBalance`, `NeedsSetup`, `Incompatible`).
-  - `pay_via_rail(rail_id, &target, selected_mint)` enforces **strict BOLT11 validation** (`validate_invoice` against expected sats) before sending and distinguishes deterministic pre-send failures (`Failed { before_publish: true }`) from uncertain transport states (`Ambiguous`) — **never auto-retry ambiguous payments** and always preserve paid preimages/proofs per-merchant.
+### C. Central Coordinator & Modular Rails (`src/services/payments/`)
+- **`PaymentAsset` & `WalletPaymentCoordinator` (`src/services/payments/{asset,coordinator,rails/*}.rs`)**:
+  - Strictly segregates `PaymentAsset::BtcSats` and `PaymentAsset::ScrupleGrains` — never silently cross-converts assets.
+  - `evaluate_available_rails(&PaymentTarget)` dispatches to per-rail modules (`lightning`, `cashu`, `scruple_ecash`, `scruple_onchain`, `payto`, `pay_later`) and returns ordered `AvailableRailOption` entries with `RailReadiness` (`Ready`, `InsufficientBalance`, `NeedsSetup`, `Incompatible`).
+  - `pay_via_rail(rail_id, &target, selected_mint)` enforces **strict BOLT11 validation** (`validate_invoice`) for Lightning and dust-floor/address checks for Scruple L1, distinguishing deterministic pre-send failures (`Failed { before_publish: true }`) from uncertain transport states (`Ambiguous`) — **never auto-retry ambiguous payments** and always preserve paid proofs per-merchant.
 - **`WalletRailPicker` (`src/components/wallet_selector.rs`)**:
-  - Reusable pill/card picker displaying every user-enabled wallet with live balance/readiness badges, Cashu mint selector when multiple mints are available, and quick links to `/settings/payments` when a rail needs setup.
+  - Reusable pill/card picker displaying every user-enabled wallet matching the target's `PaymentAsset`, with live balance/readiness badges and quick links to `/settings/payments` or `/scruplewallet` when setup is needed.
 
 ### D. Unified Payment Surfaces
-1. **Payments & Wallets Portal (`/settings/payments`, `src/routes/settings/settings_payments.rs`)**: Dedicated custom-header settings page (linked prominently from Settings home, NWC section, and Marketplace overflow) managing the master toggle, secondary display currency, multi-select rail cards, priority ordering (`↑`/`↓`), unified BIP-39 Funding Key management (`FUNDS_KEY_MODAL_OPEN`), reserved future-asset derivation paths, and custom Mempool endpoint.
-2. **Onboarding Step 3 (`/welcome`, `src/routes/welcome/mod.rs`)**: Lets new accounts opt into payments (or skip), pick any combination of rails, connect NWC inline, and conditionally back up/import their 12-word BIP-39 Funding Key when a funding-key-derived rail is selected.
-3. **`ZapModal` (`src/components/zap_modal.rs`)**: Surfaces inline multi-rail wallet pills (`Auto` + every user-enabled rail) including direct **Cashu → Lightning melt** execution alongside NWC, WebLN, and QR fallback.
-4. **Marketplace Checkout & Order Settlement (`src/routes/shop/{shop_checkout,shop_orders}.rs`)**: Drives multi-merchant checkout and inline settlement of Pay-Later / Type-2 Payment Requests through `WalletRailPicker` + `WalletPaymentCoordinator` (supporting Cashu Direct/P2PK, Cashu → Lightning melt, NWC, WebLN, QR/External, and Pay-Later).
+1. **Payments & Wallets Portal (`/settings/payments`, `src/routes/settings/settings_payments.rs`)**: Dedicated custom-header settings page managing the master toggle, secondary display currency, multi-select rail cards, priority ordering (`↑`/`↓`), opt-in Scruple Dual-Layer Wallet section, unified 24-word BIP-39 Funding Key management (`FUNDS_KEY_MODAL_OPEN`), and custom Mempool endpoint.
+2. **Scruple Dual-Layer Wallet (`/scruplewallet`, `src/routes/scruple_wallet.rs`)**: Opt-in hub (gated by `Terms::ScrupleWallet`, excluded from default primary sidebar & Fast Pass) providing `eCash` (SIP-0002), `On-Chain L1` (SQIsign/Electrum/FSS-RBF), 1-click `Bridge`, and `Tips` (`kind:10022`/`9322`).
+3. **Onboarding Step 3 & Step 5 (`/welcome`, `src/routes/welcome/mod.rs`)**: Lets new accounts opt into payments (including an opt-in Scruple tile), pick any combination of rails, connect NWC inline, and back up/import their 24-word BIP-39 Funding Key.
+4. **`ZapModal` (`src/components/zap_modal.rs`)**: Surfaces inline multi-rail Lightning pills (`Auto`, Cashu Melt, NWC, WebLN, QR) plus a non-destructive `℈ Scruple` tab whenever the recipient accepts Scruple Tips (`kind:10022`) or NIP-A3 `"scruple"` L1 payments.
+5. **Marketplace Checkout & Order Settlement (`src/routes/shop/{shop_checkout,shop_orders,shop_merchant_orders}.rs`)**: Partitions mixed carts strictly by `(merchant_pubkey, PaymentAsset)` and drives checkout, multi-`payment`-tag Kind-16 Type-2 requests, 4-element Kind-17 receipts, and merchant eCash claim / Electrum L1 verification through `WalletRailPicker` + `WalletPaymentCoordinator`.
 
 ### E. Build-Variant & Google Play (`playstore`) Isolation
-- **Full builds** (`web`, `desktop`, FOSS Android `mobile`): All active rails (`cashu_direct`, `cashu_lightning`, `nwc`, `webln`, `external_qr`, `nip_a3_payto`, `pay_later`) enabled; `cashu`, `mostro`, `direct_digital_payments`, and `external_payment_uris` ON.
+- **Full builds** (`web`, `desktop`, FOSS Android `mobile`): All active rails enabled; `cashu`, `scruple`, `mostro`, `direct_digital_payments`, and `external_payment_uris` ON.
 - **Google Play build (`playstore`)**:
-  - `cashu` / `cashu_native`, `mostro`, `direct_digital_payments`, and `external_payment_uris` are compiled out (`Cargo.toml`, verified by `./scripts/verify-android-variants.sh`).
-  - `/settings/payments`, `ZapModal`, and Checkout automatically exclude Cashu rails and OS `lightning:`/`bitcoin:`/`cashu:`/`payto:` URI handoffs (retaining NWC NIP-47 + QR/Copy + NIP-A3 text display).
+  - `cashu` / `cashu_native`, `scruple` / `scruple_native`, `mostro`, `direct_digital_payments`, and `external_payment_uris` are compiled out (`Cargo.toml`, verified by `./scripts/verify-android-variants.sh`).
+  - `/settings/payments`, `ZapModal`, and Checkout automatically exclude Cashu/Scruple wallet rails and OS `lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:` URI handoffs (retaining NWC NIP-47 + QR/Copy + NIP-A3 text display + read-only offline Scruple tip/token rendering).
   - Digital marketplace listings remain browseable, with their in-app checkout CTA swapped to **"Message Seller"** (encrypted DM).
 
-### F. Extending the Architecture: Adding a New Coin or Payment Rail
-Future agents adding on-chain Bitcoin, EVM stablecoins, Solana, or another rail should follow these 5 steps:
-1. **Claim a derivation path & rail ID**: Update the rail's `PaymentRailLifecycle::Planned` → `Available` in `crates/protocol/src/wallet_keys.rs` (or add a new `PaymentRailSpec` with a non-overlapping SLIP-44 path and `uses_funding_key: true/false`).
-2. **Isolate protocol/signing crate**: Place pure-Rust key derivation and transaction/signing logic in a workspace crate (or behind a dedicated Cargo feature flag that remains OFF on `playstore` if restricted by store policy) deriving from `onboarding::load_funds_mnemonic()`.
-3. **Register feature gating**: Update `PaymentPreferences::is_rail_supported_in_build()` in `src/stores/ui/settings_store.rs` so lean/store builds filter cleanly without wiping saved `enabled_rails`.
-4. **Wire into `WalletPaymentCoordinator`**: Add readiness evaluation in `evaluate_available_rails()` and execution in `pay_via_rail()` inside `src/services/payments/coordinator.rs` (preserving `Ambiguous` no-auto-retry safety and preimage/txid persistence).
-5. **Surface in UI**: Add the rail's setup/balance card in `src/routes/settings/settings_payments.rs` (and optional Step 3 tile in `src/routes/welcome/mod.rs`); `WalletRailPicker`, `ZapModal`, and Marketplace Checkout automatically pick up the new rail from `WalletPaymentCoordinator`.
+### F. Extending the Architecture
+See [`docs/guide/payments-and-wallets.md`](guide/payments-and-wallets.md) (§7) for the step-by-step playbook for adding new assets or payment rails.
 
 ---
 
@@ -294,7 +288,7 @@ The redesigned `/marketplace` vertical (`src/routes/shop/`, `src/components/shop
    - Row 1 holds `MobileMenuAvatarTrigger`, brand link, inline search, `WotTogglePill`, Geohash "Around Me" location selector, persistent slide-over `CartSheet` badge (grouped by merchant), and overflow menu (Orders, Seller Studio, Payments Portal, Legacy NIP-15 Archive). Row 2 holds primary tabs (`Discover`, `Merchants`, `Events`, `Collections`, `My Orders`, `Seller Studio`).
    - Respects Section 5: zero page-level `+` buttons on hub pages (product creation lives in the global `+` keystone).
 2. **Listing-Native Primary Currency + Live Secondary FX (`PriceDisplay`, `src/services/payments/btc_price.rs`)**:
-   - Every product card, cart line, storefront, and detail view renders the seller's **listing-native currency as primary** (exact sats via `format_sats_exact`, trimmed 8-decimal BTC, 0-decimal JPY/KRW or 2-decimal fiat) paired with a live secondary equivalent (`≈ 41,200 sats` for fiat listings, or `≈ $29.40` in `payments.display_currency` for sats/BTC listings).
+   - Every product card, cart line, storefront, and detail view renders the seller's **listing-native currency as primary** (exact sats via `format_sats_exact`, trimmed 8-decimal BTC, `XSL` / `grains` for Scruple listings, 0-decimal JPY/KRW or 2-decimal fiat) paired with a live secondary equivalent for BTC/fiat listings (`≈ 41,200 sats` or `≈ $29.40`). Scruple (`XSL`/`grains`) cart totals and checkout batches stay strictly partitioned from BTC/sats (`CART_TOTAL_GRAINS` vs `CART_TOTAL_SATS`).
 3. **Product Families, Storefronts & Mutual-Ack Collections (`crates/protocol/src/nips/nip99_commerce.rs`)**:
    - Variation listings sharing a product family (`product_group` / `group` tag) collapse into one card (`ProductFamilyGroup`) on browse/search grids and render interactive multi-axis pills (`ProductVariationSelector`) on `ShopProductViewer`, authored via the Variation Matrix Builder in `ShopProductForm`.
    - Round-robin merchant diversity (`interleave_by_merchant`) prevents a single merchant from monopolizing the discovery grid.

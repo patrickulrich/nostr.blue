@@ -1072,6 +1072,22 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
             "Powers /places with kind 37515 GeoJSON places, OSM/BTCMap linkage, sovereign business storefront self-claiming, future-time opening_hours evaluation, kind 38381/31555 reviews, #checkin / #spent-sats check-ins, Trip Planning Pinboards (NBIP-01), and encrypted Travel Passports (NBIP-04).",
         ),
     },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "scruple-tips",
+        title: "Scruple Tips",
+        kinds: Some("10022, 9322"),
+        upstream_url: "https://github.com/nostr-protocol/nips/pull/2579",
+        notes_file: Some("community_scruple_tips.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::DraftExternal {
+            note: "Community NIP PR #2579 (SIP-0002 post-quantum Scruple eCash tips); local archive bundled in nostr.blue.",
+        },
+        impl_notes: Some(
+            "Powers opt-in /scruplewallet post-quantum Scruple (XSL) tipping with replaceable kind:10022 tip configuration (SQIsign pubkey + accepted SIP-0002 federations), kind:9322 context-bound P2PK tips, offline scashA token validation & cm-deduplicated tallies, and automatic recipient swap-on-receipt.",
+        ),
+    },
     // --- NUTs (Cashu) ---
     nut_entry("00", "Notation and Encoding", Some("nut_00.md"), None),
     nut_entry("01", "Mint public keys", Some("nut_01.md"), None),
@@ -1307,7 +1323,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         event: None,
         status: SpecStatus::Active,
         impl_notes: Some(
-            "Powers /marketplace with NIP-99 listings (30402), collections (30405), shipping zones (30406), NIP-17 commerce order rumors (16/17), reviews (31555), and Event Markets (30409 Market Roster, 3841 Merchant Authorization, 30410 Occurrence Product Assignment).",
+            "Powers /marketplace with NIP-99 listings (30402), collections (30405), shipping zones (30406), multi-asset BTC/Scruple NIP-17 commerce order & receipt rumors (16/17), reviews (31555), and Event Markets (30409 Market Roster, 3841 Merchant Authorization, 30410 Occurrence Product Assignment).",
         ),
     },
 ];
@@ -1546,7 +1562,7 @@ mod tests {
             .iter()
             .filter(|s| s.spec_type == SpecType::Community)
             .collect();
-        assert_eq!(community.len(), 10, "expected 10 Community specs");
+        assert_eq!(community.len(), 11, "expected 11 Community specs");
         for spec in &community {
             assert_eq!(spec.badge(), "Community");
             assert!(
@@ -1563,6 +1579,7 @@ mod tests {
         assert!(find("community-recipes").is_some());
         assert!(find("community-entity-ratings").is_some());
         assert!(find("community-places").is_some());
+        assert!(find("community-scruple-tips").is_some());
         assert!(find("nip-03").is_some());
         assert!(find("nip-7d").is_some());
         assert!(find("nip-oa").is_some());
@@ -1629,6 +1646,6 @@ mod tests {
 
     #[test]
     fn test_registry_is_populated() {
-        assert_eq!(SUPPORTED_SPECS.len(), 155);
+        assert_eq!(SUPPORTED_SPECS.len(), 156);
     }
 }

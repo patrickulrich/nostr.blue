@@ -901,6 +901,8 @@ fn every_rule_fails_on_its_fixture() {
 
     let payment_uris = shown(&ungated_external_payment_uri_hrefs(&root));
     flagged("ungated external payment URI href", &payment_uris, "other/ungated_payment_uri.rs:3");
+    flagged("ungated scruple URI href", &payment_uris, "other/ungated_payment_uri.rs:4");
+    flagged("ungated scash URI href", &payment_uris, "other/ungated_payment_uri.rs:5");
     let paths: BTreeSet<&str> = payment_uris
         .iter()
         .map(|v| v.split(':').next().unwrap_or(""))
@@ -1779,11 +1781,18 @@ fn no_legacy_surface_or_text_classes() {
 
 // ─── rule 15: no ungated external payment URI hrefs (Play Store policy) ──
 //
-// `lightning:`, `bitcoin:`, `cashu:`, and `payto:` deep-link `href`s must be
-// gated behind `#[cfg(feature = "external_payment_uris")]` so Google Play
-// builds stay strictly NWC + QR/copy only.
+// `lightning:`, `bitcoin:`, `cashu:`, `payto:`, `scruple:`, and `scash:`
+// deep-link `href`s must be gated behind `#[cfg(feature = "external_payment_uris")]`
+// so Google Play builds stay strictly NWC + QR/copy only.
 
-const PAYMENT_URI_SCHEMES: &[&str] = &["lightning:", "bitcoin:", "cashu:", "payto:"];
+const PAYMENT_URI_SCHEMES: &[&str] = &[
+    "lightning:",
+    "bitcoin:",
+    "cashu:",
+    "payto:",
+    "scruple:",
+    "scash:",
+];
 
 fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
     let mut guarded = vec![false; lines.len()];
@@ -1823,7 +1832,7 @@ fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
 }
 
 fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         let raw_lines: Vec<&str> = text.lines().collect();

@@ -796,6 +796,7 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
             | Section::Dvm
             | Section::AIChat
             | Section::Wallet
+            | Section::ScrupleWallet
             | Section::Blossom
             | Section::Faith
             | Section::Settings

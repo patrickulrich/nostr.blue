@@ -7,7 +7,8 @@ use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
 use crate::stores::profiles::{self, Profile};
 use crate::stores::shop_store::{
-    clear_cart, get_cart_count, remove_from_cart, update_cart_quantity, CART_ITEMS, CART_TOTAL_SATS,
+    clear_cart, get_cart_count, remove_from_cart, update_cart_quantity, CART_ITEMS,
+    CART_TOTAL_GRAINS, CART_TOTAL_SATS,
 };
 use crate::utils::format::{format_sats_with_separator, truncate_id};
 use crate::utils::nip99::CartItem;
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 pub fn ShopCart() -> Element {
     let cart_items = CART_ITEMS.read();
     let total_sats = *CART_TOTAL_SATS.read();
+    let total_grains = *CART_TOTAL_GRAINS.read();
     let item_count = get_cart_count();
     let merchant_groups: HashMap<String, Vec<CartItem>> = {
         let mut groups: HashMap<String, Vec<CartItem>> = HashMap::new();
@@ -111,7 +113,7 @@ pub fn ShopCart() -> Element {
                                 show_header: has_multiple_merchants,
                             }
                         }
-                        CartSummary { total_sats, item_count }
+                        CartSummary { total_sats, total_grains, item_count }
                         Link {
                             to: Route::ShopCheckout {},
                             class: "block w-full py-3.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-2xl text-center font-semibold transition",
@@ -139,10 +141,17 @@ fn MerchantCartGroup(
     profile: Option<Profile>,
     show_header: bool,
 ) -> Element {
-    let subtotal: u64 = items
+    let subtotal_sats: u64 = items
         .iter()
+        .filter(|item| !item.product.price.is_scruple())
         .map(|item| crate::stores::shop_store::calculate_item_total_sats(item).unwrap_or(0))
         .sum();
+    let subtotal_grains: u64 = items
+        .iter()
+        .filter(|item| item.product.price.is_scruple())
+        .map(|item| crate::stores::shop_store::calculate_item_total_grains(item).unwrap_or(0))
+        .sum();
+    let has_btc_items = items.iter().any(|item| !item.product.price.is_scruple());
     let has_lightning = profile.as_ref().and_then(|p| p.lud16.as_ref()).is_some();
     rsx! {
         div { class: "bg-card border border-border/80 rounded-2xl overflow-hidden",
@@ -186,12 +195,19 @@ fn MerchantCartGroup(
                                 }
                             }
                         }
-                        div { class: "text-right",
-                            p { class: "font-semibold text-amber-500 inline-flex items-center gap-1 justify-end",
-                                ZapIcon { class: "w-3.5 h-3.5" }
-                                "{format_sats_with_separator(subtotal)} sats"
+                        div { class: "text-right space-y-0.5",
+                            if subtotal_sats > 0 || subtotal_grains == 0 {
+                                p { class: "font-semibold text-amber-500 inline-flex items-center gap-1 justify-end",
+                                    ZapIcon { class: "w-3.5 h-3.5" }
+                                    "{format_sats_with_separator(subtotal_sats)} sats"
+                                }
                             }
-                            if !has_lightning {
+                            if subtotal_grains > 0 {
+                                p { class: "font-semibold text-teal-500 text-sm",
+                                    "℈ {nostrblue_protocol::scruple_tips::format_scruple_auto(subtotal_grains)}"
+                                }
+                            }
+                            if has_btc_items && !has_lightning {
                                 p { class: "text-xs text-amber-600 dark:text-amber-400 flex items-center justify-end gap-1",
                                     AlertTriangleIcon { class: "w-3 h-3" }
                                     "No Lightning"

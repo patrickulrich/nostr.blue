@@ -707,7 +707,8 @@ mod tests {
             medium: Pc20Medium::Podcast,
             feed_guid: "b".into(),
         };
-        let err = assert_no_unintended_drop(&[a.clone(), b.clone()], &[a.clone()], &[]).unwrap_err();
+        let err = assert_no_unintended_drop(&[a.clone(), b.clone()], std::slice::from_ref(&a), &[])
+            .unwrap_err();
         assert_eq!(err.unintended_drops.len(), 1);
         assert!(assert_no_unintended_drop(&[a.clone(), b.clone()], &[a], &[b]).is_ok());
     }

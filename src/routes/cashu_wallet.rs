@@ -239,7 +239,7 @@ pub fn CashuWallet() -> Element {
                     if error_msg.contains("FUNDS_KEY_REQUIRED") {
                         div { class: "w-full bg-card border border-border/70 rounded-2xl p-4 text-left space-y-3 shadow-xs",
                             p { class: "text-sm text-foreground",
-                                "Set up a 12-word BIP-39 Funds Recovery Phrase so your Cashu wallet works deterministically with your external signer."
+                                "Set up a 24-word BIP-39 Funds Recovery Phrase so your Cashu wallet works deterministically with your external signer."
                             }
                             button {
                                 r#type: "button",
@@ -247,7 +247,7 @@ pub fn CashuWallet() -> Element {
                                 onclick: move |_| {
                                     *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
                                 },
-                                "Set Up 12-Word Funds Phrase"
+                                "Set Up 24-Word Funds Phrase"
                             }
                         }
                     } else if error_msg.contains("private key login") {

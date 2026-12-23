@@ -556,6 +556,20 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 }
             }
         }
+        SidebarItem::ScrupleWallet => {
+            {
+                #[cfg(feature = "scruple")]
+                {
+                    rsx! {
+                        icons::ScrupleIcon { class: "w-5 h-5 {class}" }
+                    }
+                }
+                #[cfg(not(feature = "scruple"))]
+                {
+                    rsx! { div {} }
+                }
+            }
+        }
         SidebarItem::Mostro => {
             rsx! {
                 svg {

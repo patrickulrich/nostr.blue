@@ -170,6 +170,29 @@ pub fn BitcoinIcon(props: IconProps) -> Element {
     }
 }
 
+/// Scruple (`℈` / `XSL`) post-quantum coin icon
+#[component]
+pub fn ScrupleIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            circle { cx: "12", cy: "12", r: "10" }
+            path { d: "M9 8.5c0-1.1 1.3-2 3-2s3 .9 3 2c0 1.3-1.4 2-3 2.5 1.7.5 3.2 1.3 3.2 2.8 0 1.4-1.4 2.4-3.2 2.4-1.7 0-3-.9-3-2.1" }
+            path { d: "M8.5 11.2h6.8" }
+        }
+    }
+}
+
 #[component]
 pub fn LockIcon(props: IconProps) -> Element {
     rsx! {

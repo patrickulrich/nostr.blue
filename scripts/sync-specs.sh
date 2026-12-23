@@ -109,6 +109,13 @@ if [[ -n "$LOCAL_ROOT" && -f "$LOCAL_ROOT/attestr/docs/attestation-nip.md" ]]; t
   } > "$DOCS_DIR/community_attestations.md"
 fi
 
+if [[ -n "$LOCAL_ROOT" && -f "$LOCAL_ROOT/scruple-tips/nip.md" ]]; then
+  {
+    printf '<!-- Community Spec: Scruple Tips (kinds 10022, 9322); local archive synced from https://github.com/nostr-protocol/nips/pull/2579 (%s). -->\n' "$TODAY"
+    cat "$LOCAL_ROOT/scruple-tips/nip.md"
+  } > "$DOCS_DIR/community_scruple_tips.md"
+fi
+
 echo "==> Verifying registry & bundled asset sync tests..."
 cd "$REPO_ROOT"
 cargo test -p nostrblue-protocol -- nips_registry

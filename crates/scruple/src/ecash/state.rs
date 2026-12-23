@@ -1,0 +1,302 @@
+//! Persistent multi-federation SIP-0002 eCash wallet state structures.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use scruple_cash_core::serde_hex::{hex32, hex32_vec, opt_hex32, opt_hex_bytes};
+use scruple_cash_core::{
+    compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
+    MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network,
+    RecoveryHintEnvelope,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::ScrupleResult;
+
+/// Default per-federation soft balance cap (100 XSL = 10,000,000,000 grains).
+pub const DEFAULT_SOFT_BALANCE_CAP_GRAINS: u64 = 10_000_000_000;
+
+/// Lifecycle state of an eCash note owned by the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EcashNoteState {
+    Unspent,
+    PendingSend { request_id: String },
+    PendingMelt { quote_id: String },
+    Spent,
+}
+
+/// Persisted SIP-0002 eCash note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcashNote {
+    pub id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount: u64,
+    #[serde(with = "hex32")]
+    pub lock_hash: Hash32,
+    #[serde(default, with = "opt_hex_bytes")]
+    pub lock_desc: Option<Vec<u8>>,
+    #[serde(with = "hex32")]
+    pub secret: Hash32,
+    /// `Some(counter)` for deterministic `scruple-ecash-hd-v1` seed-derived notes.
+    pub hd_counter: Option<u32>,
+    pub state: EcashNoteState,
+    #[serde(default)]
+    pub cached_path: Option<MerklePath>,
+    #[serde(default, with = "opt_hex32")]
+    pub cached_anchor_root: Option<Hash32>,
+}
+
+impl EcashNote {
+    pub fn note_id(&self) -> Hash32 {
+        compute_note_id(&self.secret)
+    }
+
+    pub fn commitment(&self) -> ScrupleResult<Hash32> {
+        Ok(compute_commitment(
+            &self.fed_id,
+            self.tree_id,
+            self.amount,
+            &self.lock_hash,
+            &self.note_id(),
+        )?)
+    }
+
+    pub fn nullifier(&self) -> ScrupleResult<Hash32> {
+        let cm = self.commitment()?;
+        Ok(compute_nullifier(
+            &self.fed_id,
+            self.tree_id,
+            &cm,
+            &self.secret,
+        ))
+    }
+}
+
+/// Pending change or Path-B refund output held locally until an L1 melt settles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOutputNote {
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub tree_id: u32,
+    pub amount: u64,
+    #[serde(with = "hex32")]
+    pub lock_hash: Hash32,
+    #[serde(with = "hex32")]
+    pub secret: Hash32,
+    pub hd_counter: u32,
+}
+
+/// Joined federation metadata, failover guardian URLs, optional browser CORS proxy,
+/// soft cap, cached 1,024-leaf subtrees, and monotonic epoch watermarks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationRecord {
+    pub info: FederationInfo,
+    pub guardian_urls: Vec<String>,
+    /// Optional user-configured HTTPS CORS proxy prefix for Web WASM sessions.
+    #[serde(default)]
+    pub cors_proxy_url: Option<String>,
+    pub soft_balance_cap_grains: u64,
+    #[serde(default)]
+    pub cached_subtrees: BTreeMap<String, MerkleSubtreeResponse>,
+    #[serde(default)]
+    pub last_attested_epoch_id: u64,
+    #[serde(default)]
+    pub last_attested_epoch_timestamp: u64,
+}
+
+impl FederationRecord {
+    pub fn subtree_key(tree_id: u32, bucket_index: u32) -> String {
+        format!("{tree_id}:{bucket_index}")
+    }
+}
+
+/// Persisted L1 deposit mint quote awaiting confirmations / claim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMintQuoteRecord {
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub quote: MintQuote,
+    #[serde(default)]
+    pub allocated_counter: Option<(u32, u32)>,
+    #[serde(default)]
+    pub claim_key_index: Option<u32>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Write-ahead persisted record for an in-flight `send` swap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSendRecord {
+    pub request_id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub suite_id: u8,
+    pub gateway_url: String,
+    pub in_tree_id: u32,
+    pub out_tree_id: u32,
+    pub input_note_ids: Vec<String>,
+    #[serde(with = "hex32_vec")]
+    pub input_nullifiers: Vec<Hash32>,
+    pub change_counter: Option<u32>,
+    pub change_amount: u64,
+    #[serde(with = "hex32")]
+    pub recipient_secret: Hash32,
+    pub recipient_amount: u64,
+    #[serde(default, with = "opt_hex_bytes")]
+    pub recipient_lock_desc: Option<Vec<u8>>,
+    #[serde(with = "hex32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(with = "hex32")]
+    pub bind_digest: Hash32,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    pub fee_grains: u64,
+    pub memo: String,
+}
+
+/// Write-ahead persisted record for an in-flight `receive` swap-on-receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingReceiveRecord {
+    pub out_tree_id: u32,
+    pub hd_counter: u32,
+    pub request_id: String,
+    pub token_str: String,
+    pub fee_grains: u64,
+    pub out_amount: u64,
+    #[serde(default, with = "hex32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(default, with = "opt_hex32")]
+    pub bind_digest: Option<Hash32>,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+}
+
+/// Write-ahead persisted record for an in-flight eCash -> L1 melt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMeltRecord {
+    pub quote_id: String,
+    pub request_id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub in_tree_id: u32,
+    pub out_tree_id: u32,
+    pub target_address: String,
+    pub amount_grains: u64,
+    pub fee_reserve_grains: u64,
+    pub input_note_ids: Vec<String>,
+    #[serde(default, with = "hex32_vec")]
+    pub input_nullifiers: Vec<Hash32>,
+    pub pending_change_notes: Vec<PendingOutputNote>,
+    pub pending_refund_note: Option<PendingOutputNote>,
+    #[serde(default, with = "opt_hex32")]
+    pub refund_note_id: Option<Hash32>,
+    #[serde(default, with = "opt_hex32")]
+    pub refund_lock_hash: Option<Hash32>,
+    #[serde(default)]
+    pub refund_recovery_hint: Option<RecoveryHintEnvelope>,
+    #[serde(default, with = "hex32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(default, with = "hex32")]
+    pub bind_digest: Hash32,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    pub submitted: bool,
+    pub state: MeltState,
+    #[serde(default, with = "opt_hex32")]
+    pub l1_txid: Option<Hash32>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Kind of user-facing eCash transaction history row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EcashTxKind {
+    MintDeposit,
+    Receive,
+    SendBearer,
+    SendTip,
+    MeltWithdraw,
+    TreeMigration,
+}
+
+/// Lightweight persisted eCash activity log entry for `/scruplewallet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcashTxRecord {
+    pub id: String,
+    pub kind: EcashTxKind,
+    pub fed_id_hex: String,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub timestamp: u64,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+/// Root serializable multi-federation SIP-0002 eCash wallet database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashWalletState {
+    pub version: u8,
+    pub network: Network,
+    pub default_soft_balance_cap_grains: u64,
+    pub counters: MonotonicCounterTracker,
+    pub federations: BTreeMap<String, FederationRecord>,
+    pub notes: Vec<EcashNote>,
+    #[serde(default)]
+    pub pending_mint_quotes: BTreeMap<String, PendingMintQuoteRecord>,
+    #[serde(default)]
+    pub pending_sends: BTreeMap<String, PendingSendRecord>,
+    #[serde(default)]
+    pub pending_melts: BTreeMap<String, PendingMeltRecord>,
+    #[serde(default)]
+    pub pending_receives: BTreeMap<String, PendingReceiveRecord>,
+    #[serde(default)]
+    pub mint_claim_counters: BTreeMap<String, u32>,
+    /// Claimed incoming nullifiers (`hex32`) for Appendix F tip & receive idempotency.
+    #[serde(default)]
+    pub claimed_nullifiers: BTreeSet<String>,
+    /// Bounded recent activity log (newest entries kept up to 250).
+    #[serde(default)]
+    pub tx_history: Vec<EcashTxRecord>,
+    #[serde(default)]
+    pub next_local_seq: u64,
+}
+
+impl EcashWalletState {
+    pub fn new(network: Network) -> Self {
+        Self {
+            version: 1,
+            network,
+            default_soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+            counters: MonotonicCounterTracker::new(),
+            federations: BTreeMap::new(),
+            notes: Vec::new(),
+            pending_mint_quotes: BTreeMap::new(),
+            pending_sends: BTreeMap::new(),
+            pending_melts: BTreeMap::new(),
+            pending_receives: BTreeMap::new(),
+            mint_claim_counters: BTreeMap::new(),
+            claimed_nullifiers: BTreeSet::new(),
+            tx_history: Vec::new(),
+            next_local_seq: 1,
+        }
+    }
+
+    pub fn allocate_local_id(&mut self, prefix: &str) -> String {
+        let seq = self.next_local_seq;
+        self.next_local_seq = self.next_local_seq.saturating_add(1);
+        format!("{prefix}_{seq:08x}")
+    }
+
+    pub fn push_tx_history(&mut self, record: EcashTxRecord) {
+        self.tx_history.insert(0, record);
+        if self.tx_history.len() > 250 {
+            self.tx_history.truncate(250);
+        }
+    }
+}

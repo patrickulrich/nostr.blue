@@ -427,6 +427,7 @@ pub fn clear_in_memory_state() {
     REFERENCED_BLOBS.write().clear();
     *BLOSSOM_PREFS.write() = BlossomPrefsData::default();
     *MEDIA_OPTIMIZATION_ENABLED.write() = true;
+    auth::clear_list_auth_cache();
     sync_queue::reset_sync_queue();
 }
 
@@ -434,18 +435,22 @@ pub fn clear_in_memory_state() {
 mod tests {
     use super::auth::bud11_server_domain;
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
+    use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as BASE64URL}, Engine as _};
 
     #[test]
-    fn auth_header_encoding_is_base64url_without_padding() {
+    fn auth_header_encoding_supports_standard_with_base64url_fallback() {
         let json = r#"{"id":"??>>==","content":"+/_PAD"}"#;
-        let encoded = BASE64URL.encode(json.as_bytes());
+        let std_encoded = STANDARD.encode(json.as_bytes());
+        let header = reqwest::header::HeaderValue::try_from(format!("Nostr {std_encoded}")).unwrap();
+        let reencoded = nostr_blossom::client::BlossomClient::reencode_auth_header_url_safe_no_pad(&header)
+            .expect("standard base64 with +/=/ should re-encode to base64url");
+        let token = reencoded.to_str().unwrap().strip_prefix("Nostr ").unwrap();
         assert!(
-            !encoded.contains('+') && !encoded.contains('/') && !encoded.contains('='),
-            "base64url alphabet expected, got {encoded}"
+            !token.contains('+') && !token.contains('/') && !token.contains('='),
+            "base64url alphabet expected, got {token}"
         );
         assert_eq!(
-            BASE64URL.decode(encoded.as_bytes()).unwrap(),
+            BASE64URL.decode(token.as_bytes()).unwrap(),
             json.as_bytes()
         );
     }

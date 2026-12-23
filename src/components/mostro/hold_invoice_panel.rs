@@ -280,7 +280,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             label: "QR / External Wallet".to_string(),
             short_label: "QR / Copy Invoice".to_string(),
             readiness: RailReadiness::Ready {
-                balance_sats: None,
+                balance: None,
                 subtitle: qr_subtitle.to_string(),
             },
             selected_mint: None,
@@ -370,10 +370,11 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             let mint = mint_opt.clone();
             spawn(async move {
                 match coordinator::pay_via_rail(&rail_id, &target, mint.as_deref()).await {
-                    CoordinatorPayOutcome::Paid { fee_sats, .. } => {
-                        let desc = match fee_sats {
-                            Some(f) if f > 0 => format!(
-                                "Hold invoice locked via wallet (routing fee: {f} sats)."
+                    CoordinatorPayOutcome::Paid { fee, .. } => {
+                        let desc = match fee {
+                            Some(f) if f.minor_units > 0 => format!(
+                                "Hold invoice locked via wallet (routing fee: {}).",
+                                f.format_exact()
                             ),
                             _ => "Hold invoice accepted/locked via connected wallet.".to_string(),
                         };

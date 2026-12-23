@@ -367,12 +367,38 @@ impl ProductPrice {
     pub fn is_subscription(&self) -> bool {
         self.frequency.is_some()
     }
+    /// Check if this price is denominated in Scruple (`XSL` or `grains`).
+    pub fn is_scruple(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("xsl")
+            || self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+    }
+    /// Get price in Scruple grains (`1 XSL = 100,000,000 grains`).
+    /// Returns `None` for non-Scruple currencies (never silently converts BTC/fiat to XSL).
+    pub fn to_grains(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+        {
+            return Some(self.amount.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("xsl") {
+            let grains = (self.amount * 100_000_000.0).round();
+            if grains < 0.0 || !grains.is_finite() || grains > u64::MAX as f64 {
+                return None;
+            }
+            return Some(grains as u64);
+        }
+        None
+    }
     /// Get price in satoshis
     /// Returns the amount directly if currency is sats/sat or converts BTC directly.
     /// Converts from fiat using exchange rate if available.
-    /// Returns None if conversion is not possible (no exchange rate) or amount is invalid.
+    /// Returns None if currency is Scruple, conversion is not possible (no exchange rate), or amount is invalid.
     pub fn to_sats(&self) -> Option<u64> {
-        if self.amount < 0.0 || !self.amount.is_finite() {
+        if self.amount < 0.0 || !self.amount.is_finite() || self.is_scruple() {
             return None;
         }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
@@ -593,10 +619,45 @@ impl ShippingOption {
             )
         }
     }
+    /// Check if this shipping rate is denominated in Scruple (`XSL` or `grains`).
+    pub fn is_scruple(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("xsl")
+            || self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+    }
+    /// Convert shipping price to Scruple grains.
+    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    pub fn to_grains(&self) -> Option<u64> {
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+        {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("xsl") {
+            let grains = (self.base_price * 100_000_000.0).round();
+            if grains < 0.0 || !grains.is_finite() || grains > u64::MAX as f64 {
+                return None;
+            }
+            return Some(grains as u64);
+        }
+        None
+    }
     /// Convert shipping price to satoshis
     /// Returns None if currency is not supported or conversion fails
     pub fn to_sats(&self) -> Option<u64> {
         if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.is_scruple() {
             return None;
         }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
@@ -708,6 +769,16 @@ impl CartItem {
         self.product.price.amount * self.quantity as f64
     }
 }
+/// One structured payment option attached to a Kind-16 Type-2 Payment Request
+/// via `["payment", medium, reference, detail?]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderPaymentOption {
+    pub medium: String,
+    pub reference: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// Shop Order
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShopOrder {
@@ -716,6 +787,12 @@ pub struct ShopOrder {
     pub merchant_pubkey: String,
     pub items: Vec<OrderItem>,
     pub amount_sats: u64,
+    /// Settlement currency minor unit (`None` / `"sat"` for Bitcoin, `"grains"` for Scruple).
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Order total in Scruple grains when `currency == Some("grains")`.
+    #[serde(default)]
+    pub amount_grains: Option<u64>,
     pub status: OrderStatus,
     pub shipping_status: Option<ShippingStatus>,
     pub shipping_option: Option<String>,
@@ -732,15 +809,18 @@ pub struct ShopOrder {
     pub note: Option<String>,
     pub download_url: Option<String>,
     pub license_key: Option<String>,
-    /// Payment rail/method used (e.g. "lightning", "cashu", "pay_later", "payto").
+    /// Payment rail/method used (e.g. "lightning", "cashu", "scruple_ecash", "scruple_onchain", "pay_later", "payto").
     #[serde(default)]
     pub payment_method: Option<String>,
-    /// Payment proof (Lightning preimage, Cashu token, txid, etc.).
+    /// Payment proof (Lightning preimage, Cashu token, `scashA...` token, txid, etc.).
     #[serde(default)]
     pub payment_proof: Option<String>,
-    /// Pending payment request sent by merchant (Kind-16 Type-2 BOLT11 / Cashu / PayTo).
+    /// Pending payment request sent by merchant (Kind-16 Type-2 BOLT11 / Cashu / Scruple / PayTo).
     #[serde(default)]
     pub payment_request: Option<String>,
+    /// All structured payment options received in a Kind-16 Type-2 Payment Request.
+    #[serde(default)]
+    pub payment_options: Vec<OrderPaymentOption>,
     /// Optional Event Market roster coordinate (`30409:<org>:<d>`).
     #[serde(default)]
     pub event_market_coord: Option<String>,
@@ -750,6 +830,87 @@ pub struct ShopOrder {
     /// Fulfillment mode (`"shipping"`, `"digital"`, `"pickup"`).
     #[serde(default)]
     pub fulfillment_mode: Option<String>,
+}
+
+impl ShopOrder {
+    /// Returns `true` when this order is denominated in Scruple (`grains` / `XSL`).
+    pub fn is_scruple(&self) -> bool {
+        self.amount_grains.is_some()
+            || self.currency.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("grains")
+                    || c.eq_ignore_ascii_case("grain")
+                    || c.eq_ignore_ascii_case("xsl")
+            })
+    }
+
+    /// Format the order total in its native settlement asset.
+    pub fn display_total(&self) -> String {
+        if self.is_scruple() {
+            let grains = self.amount_grains.unwrap_or(0);
+            format!(
+                "℈ {}",
+                nostrblue_protocol::scruple_tips::format_scruple_auto(grains)
+            )
+        } else {
+            format!(
+                "⚡{} sats",
+                crate::utils::format::format_sats_with_separator(self.amount_sats)
+            )
+        }
+    }
+
+    /// Extract a Scruple L1 address from `payment_options` or `payment_request`.
+    pub fn scruple_l1_option(&self) -> Option<String> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let r = opt.reference.trim();
+            if m == "scruple" && r.eq_ignore_ascii_case("onchain") {
+                if let Some(ref addr) = opt.detail
+                    && nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr.trim())
+                {
+                    return Some(addr.trim().to_string());
+                }
+            } else if (m == "scruple" || m == "scruple_onchain")
+                && nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(r)
+            {
+                return Some(r.to_string());
+            }
+        }
+        self.payment_request.as_deref().and_then(|req| {
+            let stripped = req
+                .trim()
+                .strip_prefix("scruple:")
+                .or_else(|| req.trim().strip_prefix("SCRUPLE:"))
+                .unwrap_or(req.trim());
+            let addr = stripped.split('?').next().unwrap_or(stripped).trim();
+            nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr)
+                .then(|| addr.to_string())
+        })
+    }
+
+    /// Extract a Scruple eCash `(federation_id_hex, sqisign_pubkey_hex)` option from `payment_options`.
+    pub fn scruple_ecash_option(&self) -> Option<(String, String)> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let candidate = if m == "scruple" && opt.reference.eq_ignore_ascii_case("ecash") {
+                opt.detail.as_deref()
+            } else if m == "scruple_ecash" {
+                Some(opt.reference.as_str())
+            } else {
+                None
+            };
+            if let Some(raw) = candidate
+                && let Some((fed_id, lock_pk)) = raw.trim().split_once(':')
+            {
+                let fed = fed_id.trim().to_ascii_lowercase();
+                let pk = lock_pk.trim().to_ascii_lowercase();
+                if !fed.is_empty() && !pk.is_empty() {
+                    return Some((fed, pk));
+                }
+            }
+        }
+        None
+    }
 }
 /// Parse a Kind 30402 event into a Product
 pub fn parse_product(event: &Event) -> Result<Product, String> {

@@ -157,13 +157,44 @@ impl OrderMessageContent {
         amount_sats: u64,
         shipping_option: Option<String>,
     ) -> Self {
+        Self::new_order_with_currency(
+            order_id,
+            items,
+            shipping_address,
+            amount_sats,
+            None,
+            None,
+            shipping_option,
+        )
+    }
+
+    pub fn new_order_with_currency(
+        order_id: &str,
+        items: Vec<OrderItem>,
+        shipping_address: Option<String>,
+        amount_sats: u64,
+        currency: Option<&str>,
+        amount_grains: Option<u64>,
+        shipping_option: Option<String>,
+    ) -> Self {
+        let mut payload = serde_json::json!({
+            "items": items,
+            "shipping_address": shipping_address,
+            "amount_sats": amount_sats,
+            "shipping_option": shipping_option,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(curr) = currency {
+                obj.insert("currency".to_string(), serde_json::Value::String(curr.to_string()));
+            }
+            if let Some(grains) = amount_grains {
+                obj.insert("amount_grains".to_string(), grains.into());
+            }
+        }
         Self {
             message_type: OrderMessageType::OrderCreation.as_str().to_string(),
             order_id: order_id.to_string(),
-            payload: serde_json::json!(
-                { "items" : items, "shipping_address" : shipping_address, "amount_sats" :
-                amount_sats, "shipping_option" : shipping_option, }
-            ),
+            payload,
             timestamp: now_secs(),
         }
     }
@@ -175,6 +206,48 @@ impl OrderMessageContent {
             payload: serde_json::json!(
                 { "method" : payment_method, "proof" : payment_proof, }
             ),
+            timestamp: now_secs(),
+        }
+    }
+
+    /// Construct a market-spec Kind-16 Type-2 Payment Request carrying multiple
+    /// structured `["payment", medium, reference, detail?]` options (e.g., Scruple
+    /// eCash + L1 on-chain simultaneously).
+    pub fn new_payment_options(
+        order_id: &str,
+        options: Vec<OrderPaymentOption>,
+        currency: Option<&str>,
+        amount_minor: Option<u64>,
+    ) -> Self {
+        let first = options.first();
+        let method = first.map(|o| o.medium.as_str()).unwrap_or("scruple");
+        let reference = first
+            .and_then(|o| o.detail.as_deref().or(Some(o.reference.as_str())))
+            .unwrap_or("");
+        let mut payload = serde_json::json!({
+            "method": method,
+            "proof": reference,
+            "payment_options": options,
+        });
+        if let Some(obj) = payload.as_object_mut()
+            && let Some(curr) = currency
+        {
+            obj.insert(
+                "currency".to_string(),
+                serde_json::Value::String(curr.to_string()),
+            );
+            if curr.eq_ignore_ascii_case("grains") {
+                if let Some(amt) = amount_minor {
+                    obj.insert("amount_grains".to_string(), amt.into());
+                }
+            } else if let Some(amt) = amount_minor {
+                obj.insert("amount_sats".to_string(), amt.into());
+            }
+        }
+        Self {
+            message_type: OrderMessageType::PaymentRequest.as_str().to_string(),
+            order_id: order_id.to_string(),
+            payload,
             timestamp: now_secs(),
         }
     }
@@ -219,10 +292,19 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     ];
     match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => {
-            if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
-                tags.push(Tag::custom("amount",
-                    vec![amt.to_string()],
+            if msg
+                .payload
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case("grains"))
+                && let Some(grains) = msg.payload.get("amount_grains").and_then(|v| v.as_u64())
+            {
+                tags.push(Tag::custom(
+                    "amount",
+                    vec![grains.to_string(), "grains".to_string()],
                 ));
+            } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
+                tags.push(Tag::custom("amount", vec![amt.to_string()]));
             }
             if let Some(items) = msg.payload.get("items").and_then(|v| v.as_array()) {
                 for item in items {
@@ -249,18 +331,38 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 }
         }
         Some(OrderMessageType::PaymentRequest) => {
-            if let (Some(m), Some(p)) = (
+            if let Some(opts) = msg
+                .payload
+                .get("payment_options")
+                .and_then(|v| serde_json::from_value::<Vec<OrderPaymentOption>>(v.clone()).ok())
+                && !opts.is_empty()
+            {
+                for opt in opts {
+                    let mut values = vec![opt.medium, opt.reference];
+                    if let Some(detail) = opt.detail.filter(|d| !d.is_empty()) {
+                        values.push(detail);
+                    }
+                    tags.push(Tag::custom("payment", values));
+                }
+            } else if let (Some(m), Some(p)) = (
                 msg.payload.get("method").and_then(|v| v.as_str()),
                 msg.payload.get("proof").and_then(|v| v.as_str()),
             ) {
-                tags.push(Tag::custom("payment",
-                    vec![m.to_string(), p.to_string()],
-                ));
+                tags.push(Tag::custom("payment", vec![m.to_string(), p.to_string()]));
             }
-            if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
-                tags.push(Tag::custom("amount",
-                    vec![amt.to_string()],
+            if msg
+                .payload
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case("grains"))
+                && let Some(grains) = msg.payload.get("amount_grains").and_then(|v| v.as_u64())
+            {
+                tags.push(Tag::custom(
+                    "amount",
+                    vec![grains.to_string(), "grains".to_string()],
                 ));
+            } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
+                tags.push(Tag::custom("amount", vec![amt.to_string()]));
             }
         }
         Some(OrderMessageType::StatusUpdate) => {
@@ -329,10 +431,24 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
     if !items.is_empty() {
         payload.insert("items".into(), serde_json::Value::Array(items));
     }
-    if let Some(amt) = first_tag_value(&rumor.tags, "amount")
-        && let Ok(n) = amt.parse::<u64>()
+    if let Some(amount_tag) = rumor
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("amount"))
     {
-        payload.insert("amount_sats".into(), n.into());
+        let s = amount_tag.as_slice();
+        if let Some(amt_str) = s.get(1)
+            && let Ok(n) = amt_str.parse::<u64>()
+        {
+            let unit = s.get(2).map(|u| u.trim().to_ascii_lowercase());
+            if matches!(unit.as_deref(), Some("grains") | Some("grain")) {
+                payload.insert("currency".into(), "grains".into());
+                payload.insert("amount_grains".into(), n.into());
+                payload.insert("amount_sats".into(), 0u64.into());
+            } else {
+                payload.insert("amount_sats".into(), n.into());
+            }
+        }
     }
     for (payload_key, tag_name) in [
         ("status", "status"),
@@ -346,8 +462,21 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
             payload.insert(payload_key.into(), v.into());
         }
     }
-    // Extract payment tags (`["payment", medium, reference, proof?]`)
+    // Extract ALL payment tags (`["payment", medium, reference, proof?]`) without dropping options
     let payment_tags = nostrblue_protocol::nip99_commerce::parse_commerce_payment_tags(rumor);
+    if !payment_tags.is_empty() {
+        let options: Vec<OrderPaymentOption> = payment_tags
+            .iter()
+            .map(|p| OrderPaymentOption {
+                medium: p.medium.clone(),
+                reference: p.reference.clone(),
+                detail: p.proof.clone(),
+            })
+            .collect();
+        if let Ok(val) = serde_json::to_value(&options) {
+            payload.insert("payment_options".into(), val);
+        }
+    }
     if let Some(first_pay) = payment_tags.first() {
         payload.insert("method".into(), first_pay.medium.clone().into());
         payload.insert("reference".into(), first_pay.reference.clone().into());
@@ -513,6 +642,30 @@ pub async fn send_payment_receipt(
     medium_reference: &str,
     proof: &str,
 ) -> Result<String> {
+    send_payment_receipt_with_currency(
+        merchant_pubkey,
+        order_id,
+        amount_sats,
+        "sat",
+        payment_method,
+        medium_reference,
+        proof,
+    )
+    .await
+}
+
+/// Currency-aware Kind 17 payment receipt builder emitting a market-spec 4-element
+/// `["payment", payment_method, medium_reference, proof]` tag and
+/// `["amount", "<amount>", "<currency_unit>"]` (`"sat"` or `"grains"`).
+pub async fn send_payment_receipt_with_currency(
+    merchant_pubkey: &str,
+    order_id: &str,
+    amount_minor: u64,
+    currency_unit: &str,
+    payment_method: &str,
+    medium_reference: &str,
+    proof: &str,
+) -> Result<String> {
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -527,28 +680,31 @@ pub async fn send_payment_receipt(
         .ok_or("Failed to get signer: no signer available")?;
     let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
+    let amount_label = if currency_unit.eq_ignore_ascii_case("grains") {
+        nostrblue_protocol::scruple_tips::format_scruple_auto(amount_minor)
+    } else {
+        format!("{amount_minor} sats")
+    };
     let content = format!(
-        "Payment receipt for order {} - {} sats via {}",
-        order_id, amount_sats, payment_method,
+        "Payment receipt for order {} - {} via {}",
+        order_id, amount_label, payment_method,
     );
     let tags = vec![
         Tag::public_key(recipient_pk),
-        Tag::custom("alt",
-            vec!["Payment receipt".to_string()],
-        ),
-        Tag::custom("subject",
-            vec!["order-receipt".to_string()],
-        ),
+        Tag::custom("alt", vec!["Payment receipt".to_string()]),
+        Tag::custom("subject", vec!["order-receipt".to_string()]),
         Tag::custom("order", vec![order_id.to_string()]),
-        Tag::custom("payment",
+        Tag::custom(
+            "payment",
             vec![
                 payment_method.to_string(),
                 medium_reference.to_string(),
                 proof.to_string(),
             ],
         ),
-        Tag::custom("amount",
-            vec![amount_sats.to_string(), "sat".to_string()],
+        Tag::custom(
+            "amount",
+            vec![amount_minor.to_string(), currency_unit.to_string()],
         ),
     ];
     let rumor = {
@@ -612,6 +768,51 @@ fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<(
             }
             if !payment_proof.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err("Invalid Bitcoin txid: must be hexadecimal".to_string());
+            }
+        }
+        "scruple_ecash" => {
+            for token in payment_proof.split(',') {
+                let trimmed = token.trim();
+                if trimmed == "manual_payment" {
+                    continue;
+                }
+                if !trimmed.starts_with("scashA") {
+                    return Err(
+                        "Invalid Scruple eCash token format: must start with 'scashA'".to_string(),
+                    );
+                }
+                nostrblue_protocol::scruple_tips::decode_scash_token_offline(trimmed)
+                    .map_err(|e| format!("Invalid Scruple eCash token: {e}"))?;
+            }
+        }
+        "scruple_onchain" => {
+            for txid in payment_proof.split(',') {
+                let trimmed = txid.trim();
+                if trimmed == "manual_payment" {
+                    continue;
+                }
+                if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(
+                        "Invalid Scruple L1 txid: expected 64 hexadecimal characters".to_string(),
+                    );
+                }
+            }
+        }
+        "scruple" => {
+            for part in payment_proof.split(',') {
+                let trimmed = part.trim();
+                if trimmed == "manual_payment" {
+                    continue;
+                }
+                if trimmed.starts_with("scashA") {
+                    nostrblue_protocol::scruple_tips::decode_scash_token_offline(trimmed)
+                        .map_err(|e| format!("Invalid Scruple eCash token: {e}"))?;
+                } else if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(
+                        "Invalid Scruple proof: expected scashA token or 64-hex L1 txid"
+                            .to_string(),
+                    );
+                }
             }
         }
         _ => {
@@ -783,6 +984,8 @@ pub async fn create_shop_order_with_proofs(
             merchant_pubkey: merchant_pubkey.clone(),
             items: merchant_items.clone(),
             amount_sats: *merchant_total,
+            currency: Some("sat".to_string()),
+            amount_grains: None,
             status: OrderStatus::Pending,
             shipping_status: None,
             shipping_option: merchant_shipping,
@@ -802,6 +1005,7 @@ pub async fn create_shop_order_with_proofs(
             payment_method: Some(payment_method.to_string()),
             payment_proof: Some(merchant_proof),
             payment_request: None,
+            payment_options: Vec::new(),
             event_market_coord: first_merchant_item.and_then(|i| i.event_market_coord.clone()),
             event_occurrence_coord: first_merchant_item
                 .and_then(|i| i.event_occurrence_coord.clone()),
@@ -818,6 +1022,129 @@ pub async fn create_shop_order_with_proofs(
     Ok(order_id)
 }
 
+/// Create and place a Scruple-denominated (`XSL` / `grains`) marketplace order with per-merchant
+/// eCash (`scashA...`) or L1 (`txid`) payment proofs and market-spec 4-element Kind-17 receipts.
+pub async fn create_scruple_shop_order_with_proofs(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    payment_method: &str,
+    payment_proof: &str,
+    merchant_proofs: HashMap<String, (String, String)>,
+) -> Result<String> {
+    let buyer_pubkey = nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex())
+        .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
+    if items.is_empty() {
+        return Err("Cannot create order with no items".to_string());
+    }
+    validate_payment_proof(payment_method, payment_proof)?;
+    let order_id = crate::utils::format::generate_unique_id();
+    let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
+    for item in &items {
+        let item_grains = calculate_item_total_grains(item)?;
+        let entry = merchants
+            .entry(item.product.pubkey.clone())
+            .or_insert((Vec::new(), 0u64));
+        entry.0.push(OrderItem {
+            product_coordinate: item.product.coordinate.clone(),
+            quantity: item.quantity,
+        });
+        entry.1 = entry
+            .1
+            .checked_add(item_grains)
+            .ok_or_else(|| "Arithmetic overflow calculating merchant Scruple subtotal".to_string())?;
+    }
+    for (merchant_pubkey, (merchant_items, subtotal_grains)) in &merchants {
+        let (merchant_medium, merchant_proof) = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| (payment_method.to_string(), payment_proof.to_string()));
+        let receipt_sub_medium = if merchant_medium == "scruple_ecash"
+            || merchant_proof.starts_with("scashA")
+        {
+            "ecash"
+        } else {
+            "onchain"
+        };
+        let order_msg = OrderMessageContent::new_order_with_currency(
+            &order_id,
+            merchant_items.clone(),
+            shipping_address.clone(),
+            0,
+            Some("grains"),
+            Some(*subtotal_grains),
+            shipping_option.clone(),
+        );
+        send_order_message(merchant_pubkey, order_msg).await?;
+        let payment_msg = OrderMessageContent::new_payment(&order_id, &merchant_medium, &merchant_proof);
+        send_order_message(merchant_pubkey, payment_msg).await?;
+        if let Err(e) = send_payment_receipt_with_currency(
+            merchant_pubkey,
+            &order_id,
+            *subtotal_grains,
+            "grains",
+            "scruple",
+            receipt_sub_medium,
+            &merchant_proof,
+        )
+        .await
+        {
+            log::warn!("Failed to send Scruple payment receipt: {}", e);
+        }
+    }
+    let now = now_secs();
+    let merchant_count = merchants.len();
+    for (merchant_pubkey, (merchant_items, subtotal_grains)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
+        let first_item = items
+            .iter()
+            .find(|item| &item.product.pubkey == merchant_pubkey);
+        let (merchant_medium, merchant_proof) = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| (payment_method.to_string(), payment_proof.to_string()));
+        let order = ShopOrder {
+            order_id: merchant_order_id,
+            buyer_pubkey: buyer_pubkey.clone(),
+            merchant_pubkey: merchant_pubkey.clone(),
+            items: merchant_items.clone(),
+            amount_sats: 0,
+            currency: Some("grains".to_string()),
+            amount_grains: Some(*subtotal_grains),
+            status: OrderStatus::Pending,
+            shipping_status: None,
+            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_address: shipping_address.clone(),
+            tracking_number: None,
+            carrier: None,
+            email: None,
+            phone: None,
+            created_at: now,
+            updated_at: now,
+            paid_at: Some(now),
+            shipped_at: None,
+            delivered_at: None,
+            note: None,
+            download_url: None,
+            license_key: None,
+            payment_method: Some(merchant_medium),
+            payment_proof: Some(merchant_proof),
+            payment_request: None,
+            payment_options: Vec::new(),
+            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
+            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
+            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
+        };
+        add_buyer_order(order).await;
+    }
+    Ok(order_id)
+}
+
 /// Place a Pay-Later / Request-Invoice order (sends Kind-16 Type-1 order without
 /// upfront payment; the merchant can reply with a Kind-16 Type-2 Payment Request
 /// or buyer can settle later from `/marketplace/orders`).
@@ -827,6 +1154,7 @@ pub async fn create_pay_later_order(
     shipping_option: Option<String>,
     buyer_note: Option<String>,
 ) -> Result<String> {
+    use crate::services::payments::asset::PaymentAsset;
     let buyer_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
@@ -834,46 +1162,64 @@ pub async fn create_pay_later_order(
         return Err("Cannot create order with no items".to_string());
     }
     let order_id = crate::utils::format::generate_unique_id();
-    let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
+    // Partition strictly by (merchant_pubkey, PaymentAsset) — never mix BTC sats and Scruple grains!
+    let mut groups: HashMap<(String, PaymentAsset), (Vec<OrderItem>, u64)> = HashMap::new();
     for item in &items {
-        let price_sats = item.product.price.to_sats().unwrap_or(0);
-        let item_total = price_sats.saturating_mul(item.quantity as u64);
-        let entry = merchants
-            .entry(item.product.pubkey.clone())
+        let asset = item_payment_asset(item);
+        let item_minor = match asset {
+            PaymentAsset::BtcSats => calculate_item_total_sats(item)
+                .unwrap_or_else(|_| item.product.price.to_sats().unwrap_or(0).saturating_mul(item.quantity as u64)),
+            PaymentAsset::ScrupleGrains => calculate_item_total_grains(item)
+                .unwrap_or_else(|_| item.product.price.to_grains().unwrap_or(0).saturating_mul(item.quantity as u64)),
+        };
+        let entry = groups
+            .entry((item.product.pubkey.clone(), asset))
             .or_insert((Vec::new(), 0u64));
         entry.0.push(OrderItem {
             product_coordinate: item.product.coordinate.clone(),
             quantity: item.quantity,
         });
-        entry.1 = entry.1.saturating_add(item_total);
+        entry.1 = entry.1.saturating_add(item_minor);
     }
 
     let now = now_secs();
-    let merchant_count = merchants.len();
-    for (merchant_pubkey, (merchant_items, subtotal)) in &merchants {
-        let merchant_order_id = if merchant_count > 1 {
-            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+    let group_count = groups.len();
+    for ((merchant_pubkey, asset), (merchant_items, subtotal)) in &groups {
+        let merchant_order_id = if group_count > 1 {
+            let suffix = match asset {
+                PaymentAsset::BtcSats => "btc",
+                PaymentAsset::ScrupleGrains => "xsl",
+            };
+            format!("{}-{}-{}", order_id, truncate_pubkey(merchant_pubkey), suffix)
         } else {
             order_id.clone()
         };
-        let order_msg = OrderMessageContent::new_order(
+        let (amount_sats, currency, amount_grains) = match asset {
+            PaymentAsset::BtcSats => (*subtotal, Some("sat"), None),
+            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(*subtotal)),
+        };
+        let order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
-            *subtotal,
+            amount_sats,
+            currency,
+            amount_grains,
             shipping_option.clone(),
         );
         send_order_message(merchant_pubkey, order_msg).await?;
 
         let first_item = items
             .iter()
-            .find(|item| &item.product.pubkey == merchant_pubkey);
+            .find(|item| &item.product.pubkey == merchant_pubkey && item_payment_asset(item) == *asset);
         let order = ShopOrder {
             order_id: merchant_order_id,
             buyer_pubkey: buyer_pubkey.clone(),
             merchant_pubkey: merchant_pubkey.clone(),
             items: merchant_items.clone(),
-            amount_sats: *subtotal,
+            amount_sats,
+            currency: currency.map(str::to_string),
+            amount_grains,
             status: OrderStatus::Pending,
             shipping_status: None,
             shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
@@ -893,6 +1239,7 @@ pub async fn create_pay_later_order(
             payment_method: Some("pay_later".to_string()),
             payment_proof: None,
             payment_request: None,
+            payment_options: Vec::new(),
             event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
             event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
             fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
@@ -917,10 +1264,51 @@ pub async fn send_seller_payment_request(
             .ok_or("Order not found")?;
         order.payment_request = Some(payment_request.to_string());
         order.payment_method = Some(method.to_string());
+        order.payment_options = vec![OrderPaymentOption {
+            medium: method.to_string(),
+            reference: payment_request.to_string(),
+            detail: None,
+        }];
         order.updated_at = now_secs();
         (order.buyer_pubkey.clone(), order.clone())
     };
     let msg = OrderMessageContent::new_payment(order_id, method, payment_request);
+    send_order_message(&buyer_pubkey, msg).await?;
+    let _ = update_persisted_order(&updated).await;
+    Ok(())
+}
+
+/// Seller action: send a multi-option Kind-16 Type-2 Payment Request carrying multiple
+/// `["payment", ...]` tags (e.g. Scruple eCash + L1 on-chain simultaneously).
+#[cfg_attr(not(feature = "scruple"), allow(dead_code))]
+pub async fn send_seller_payment_options(
+    order_id: &str,
+    options: Vec<OrderPaymentOption>,
+) -> Result<()> {
+    if options.is_empty() {
+        return Err("At least one payment option is required".to_string());
+    }
+    let (buyer_pubkey, currency, amount_minor, updated) = {
+        let mut orders = SELLER_ORDERS.write();
+        let order = orders
+            .iter_mut()
+            .find(|o| o.order_id == order_id)
+            .ok_or("Order not found")?;
+        let first_display = options
+            .first()
+            .and_then(|o| o.detail.clone().or_else(|| Some(o.reference.clone())));
+        order.payment_request = first_display;
+        order.payment_method = options.first().map(|o| o.medium.clone());
+        order.payment_options = options.clone();
+        order.updated_at = now_secs();
+        let (curr, amt) = if order.is_scruple() {
+            (Some("grains"), order.amount_grains)
+        } else {
+            (Some("sat"), Some(order.amount_sats))
+        };
+        (order.buyer_pubkey.clone(), curr, amt, order.clone())
+    };
+    let msg = OrderMessageContent::new_payment_options(order_id, options, currency, amount_minor);
     send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
@@ -934,7 +1322,7 @@ pub async fn record_buyer_order_payment(
     payment_proof: &str,
 ) -> Result<()> {
     validate_payment_proof(payment_method, payment_proof)?;
-    let (merchant_pubkey, amount_sats, updated) = {
+    let (merchant_pubkey, is_scruple, amount_minor, updated) = {
         let mut orders = BUYER_ORDERS.write();
         let order = orders
             .iter_mut()
@@ -948,23 +1336,36 @@ pub async fn record_buyer_order_payment(
         if order.status == OrderStatus::Pending {
             order.status = OrderStatus::Confirmed;
         }
-        (
-            order.merchant_pubkey.clone(),
-            order.amount_sats,
-            order.clone(),
-        )
+        let scruple = order.is_scruple();
+        let amt = if scruple {
+            order.amount_grains.unwrap_or(0)
+        } else {
+            order.amount_sats
+        };
+        (order.merchant_pubkey.clone(), scruple, amt, order.clone())
     };
-    let medium_ref = match payment_method {
-        "cashu" => "ecash",
-        "lightning" => "lightning",
-        "bitcoin" => "bitcoin",
-        other => other,
+    let (wire_method, medium_ref) = match payment_method {
+        "cashu" => ("cashu", "ecash"),
+        "lightning" => ("lightning", "lightning"),
+        "bitcoin" => ("bitcoin", "bitcoin"),
+        "scruple_ecash" => ("scruple", "ecash"),
+        "scruple_onchain" => ("scruple", "onchain"),
+        "scruple" => {
+            if payment_proof.starts_with("scashA") {
+                ("scruple", "ecash")
+            } else {
+                ("scruple", "onchain")
+            }
+        }
+        other => (other, other),
     };
-    let _ = send_payment_receipt(
+    let unit = if is_scruple { "grains" } else { "sat" };
+    let _ = send_payment_receipt_with_currency(
         &merchant_pubkey,
         order_id,
-        amount_sats,
-        payment_method,
+        amount_minor,
+        unit,
+        wire_method,
         medium_ref,
         payment_proof,
     )
@@ -1032,6 +1433,15 @@ pub async fn process_order_message(
                             .get("amount_sats")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
+                        let currency = msg
+                            .payload
+                            .get("currency")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let amount_grains = msg
+                            .payload
+                            .get("amount_grains")
+                            .and_then(|v| v.as_u64());
                         let merchant_pubkey = match nostr_client::get_cached_pubkey() {
                             Ok(pk) => pk.to_hex(),
                             Err(_) => {
@@ -1048,6 +1458,8 @@ pub async fn process_order_message(
                             merchant_pubkey,
                             items,
                             amount_sats: total_sats,
+                            currency,
+                            amount_grains,
                             status: OrderStatus::Pending,
                             shipping_status: None,
                             shipping_option,
@@ -1067,6 +1479,7 @@ pub async fn process_order_message(
                             payment_method: None,
                             payment_proof: None,
                             payment_request: None,
+                            payment_options: Vec::new(),
                             event_market_coord: None,
                             event_occurrence_coord: None,
                             fulfillment_mode: msg
@@ -1093,13 +1506,40 @@ pub async fn process_order_message(
                 .get("method")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let looks_like_invoice = proof_or_req.as_deref().is_some_and(|s| {
-                let low = s.to_ascii_lowercase();
-                low.starts_with("lnbc")
-                    || low.starts_with("lntb")
-                    || low.starts_with("creq")
-                    || low.starts_with("lightning:")
-            });
+            let parsed_options: Vec<OrderPaymentOption> = msg
+                .payload
+                .get("payment_options")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let options_look_like_request = !parsed_options.is_empty()
+                && parsed_options.iter().any(|opt| {
+                    let m = opt.medium.to_ascii_lowercase();
+                    let r = opt.reference.trim();
+                    let d = opt.detail.as_deref().unwrap_or("").trim();
+                    let low_r = r.to_ascii_lowercase();
+                    let low_d = d.to_ascii_lowercase();
+                    low_r.starts_with("lnbc")
+                        || low_r.starts_with("lntb")
+                        || low_r.starts_with("creq")
+                        || low_r.starts_with("lightning:")
+                        || low_r.starts_with("xsl1")
+                        || low_r.starts_with("scruple:")
+                        || (m == "scruple"
+                            && (r.eq_ignore_ascii_case("ecash") || r.eq_ignore_ascii_case("onchain"))
+                            && !d.starts_with("scashA")
+                            && !(d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+                            && (low_d.starts_with("xsl1") || d.contains(':')))
+                });
+            let looks_like_invoice = options_look_like_request
+                || proof_or_req.as_deref().is_some_and(|s| {
+                    let low = s.trim().to_ascii_lowercase();
+                    low.starts_with("lnbc")
+                        || low.starts_with("lntb")
+                        || low.starts_with("creq")
+                        || low.starts_with("lightning:")
+                        || low.starts_with("xsl1")
+                        || low.starts_with("scruple:")
+                });
 
             // Check buyer orders first (merchant sent us a payment request or confirmation).
             let buyer_update = {
@@ -1108,6 +1548,15 @@ pub async fn process_order_message(
                     if looks_like_invoice {
                         order.payment_request = proof_or_req.clone();
                         order.payment_method = method.clone();
+                        if !parsed_options.is_empty() {
+                            order.payment_options = parsed_options.clone();
+                        } else if let (Some(m), Some(r)) = (method.clone(), proof_or_req.clone()) {
+                            order.payment_options = vec![OrderPaymentOption {
+                                medium: m,
+                                reference: r,
+                                detail: None,
+                            }];
+                        }
                     } else {
                         order.status = OrderStatus::Confirmed;
                         order.paid_at = Some(msg.timestamp);
@@ -1261,7 +1710,15 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
         }
         let payments = nostrblue_protocol::nip99_commerce::parse_commerce_payment_tags(rumor);
         let first_pay = payments.first();
-        let method = first_pay.map(|p| p.medium.clone());
+        let method = first_pay.map(|p| {
+            if p.medium == "scruple" && p.reference.eq_ignore_ascii_case("ecash") {
+                "scruple_ecash".to_string()
+            } else if p.medium == "scruple" && p.reference.eq_ignore_ascii_case("onchain") {
+                "scruple_onchain".to_string()
+            } else {
+                p.medium.clone()
+            }
+        });
         let proof = first_pay.and_then(|p| p.proof.clone().or_else(|| Some(p.reference.clone())));
         let ts = rumor.created_at.as_secs();
 
@@ -1334,6 +1791,15 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
                         .get("amount_sats")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0),
+                    currency: msg
+                        .payload
+                        .get("currency")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    amount_grains: msg
+                        .payload
+                        .get("amount_grains")
+                        .and_then(|v| v.as_u64()),
                     status: OrderStatus::Pending,
                     shipping_status: None,
                     shipping_option: msg
@@ -1361,6 +1827,7 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
                     payment_method: None,
                     payment_proof: None,
                     payment_request: None,
+                    payment_options: Vec::new(),
                     event_market_coord: None,
                     event_occurrence_coord: None,
                     fulfillment_mode: msg

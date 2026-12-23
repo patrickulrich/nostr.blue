@@ -100,6 +100,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
         recipient_payto: Vec::new(),
         allow_pay_later: false,
         allowed_currencies: None,
+        ..Default::default()
     };
 
     let options = coordinator::evaluate_available_rails(&target);

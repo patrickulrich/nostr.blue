@@ -1,12 +1,37 @@
 //! Unified BUD-11 (`kind 24242`) authorization & signing helpers built over
 //! `BlueSigner` and `platform::timestamp::now_secs()`.
 
+use std::sync::{LazyLock, Mutex};
+
 use bitcoin_hashes::sha256::Hash as Sha256Hash;
 use nostr::event::FinalizeEventAsync;
 use nostr_blossom::client::BlossomClient;
 use nostr_sdk::prelude::{Event, EventBuilder, PublicKey, Timestamp};
 
 use crate::stores::nostr_client;
+
+const LIST_AUTH_TTL_SECS: u64 = 600;
+const LIST_AUTH_MIN_REMAINING_SECS: u64 = 60;
+
+#[derive(Clone, Debug)]
+struct CachedListAuth {
+    pubkey_hex: String,
+    domains: Vec<String>,
+    header: reqwest::header::HeaderValue,
+    expires_at: u64,
+}
+
+/// Session-scoped in-memory cache for the multi-server BUD-11 `list` header.
+/// Cleared by `blossom_store::clear_in_memory_state()` on logout.
+static CACHED_LIST_AUTH: LazyLock<Mutex<Option<CachedListAuth>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Clear any cached BUD-11 `list` authorization header (called on logout).
+pub fn clear_list_auth_cache() {
+    if let Ok(mut guard) = CACHED_LIST_AUTH.lock() {
+        *guard = None;
+    }
+}
 
 /// Adapter bridging `BlueSigner` into `nostr`'s `AsyncGetPublicKey + AsyncSignEvent`
 /// traits used by `vendor/nostr-blossom`.
@@ -107,4 +132,52 @@ pub async fn sign_multi_server_upload_header(
     )
     .await
     .map_err(|e| format!("Failed to sign upload authorization: {e}"))
+}
+
+/// Return a cached session BUD-11 `list` `Authorization` header covering all
+/// `servers`, or sign ONE multi-server `list` event (`["server", host1]`, ...)
+/// and cache it in memory until near expiration (or logout).
+pub async fn get_or_sign_multi_server_list_header(
+    pubkey_hex: &str,
+    servers: &[String],
+) -> Result<reqwest::header::HeaderValue, String> {
+    let mut domains: Vec<String> = Vec::new();
+    for s in servers {
+        if let Some(d) = bud11_server_domain(s)
+            && !domains.contains(&d)
+        {
+            domains.push(d);
+        }
+    }
+
+    let now = crate::platform::timestamp::now_secs();
+    if let Ok(guard) = CACHED_LIST_AUTH.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.pubkey_hex.eq_ignore_ascii_case(pubkey_hex)
+        && cached.expires_at > now.saturating_add(LIST_AUTH_MIN_REMAINING_SECS)
+        && domains.iter().all(|d| cached.domains.contains(d))
+    {
+        return Ok(cached.header.clone());
+    }
+
+    let adapter = active_blossom_signer()?;
+    let expires_at = now.saturating_add(LIST_AUTH_TTL_SECS);
+    let header = BlossomClient::sign_list_authorization(
+        &adapter,
+        domains.clone(),
+        Timestamp::from_secs(expires_at),
+        "List files via nostr.blue",
+    )
+    .await
+    .map_err(|e| format!("Failed to sign list authorization: {e}"))?;
+
+    if let Ok(mut guard) = CACHED_LIST_AUTH.lock() {
+        *guard = Some(CachedListAuth {
+            pubkey_hex: pubkey_hex.to_ascii_lowercase(),
+            domains,
+            header: header.clone(),
+            expires_at,
+        });
+    }
+    Ok(header)
 }

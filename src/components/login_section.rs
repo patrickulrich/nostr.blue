@@ -816,7 +816,7 @@ pub fn AuthSignInCard(
                             {
                                 rsx! {
                                     p { "• Self-custodial financial tools: Cashu ecash wallets, Lightning zaps, and Mostro P2P trades run directly between you and your chosen mints/nodes. nostr.blue never holds funds or keys." }
-                                    p { "• Back up your keys: losing your Nostr key or 12-word Funds Recovery Phrase permanently loses access to associated funds." }
+                                    p { "• Back up your keys: losing your Nostr key or 24-word Funds Recovery Phrase permanently loses access to associated funds." }
                                 }
                             }
                             #[cfg(not(any(feature = "cashu", feature = "mostro")))]
@@ -1197,7 +1197,7 @@ pub fn AuthSignInCard(
                 div { class: "space-y-3",
                     p { class: "text-xs text-muted-foreground",
                         if cfg!(any(feature = "cashu", feature = "mostro")) {
-                            "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll also set up a 12-word Funds Recovery Phrase next."
+                            "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll also set up a 24-word Funds Recovery Phrase next."
                         } else {
                             "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll pick relays, Blossom media storage, and follow packs next."
                         }

@@ -23,6 +23,8 @@ pub mod faith;
 pub mod bookmarks;
 #[cfg(feature = "cashu")]
 pub mod cashu_wallet;
+#[cfg(feature = "scruple")]
+pub mod scruple_wallet;
 pub mod chats;
 pub mod citations;
 #[cfg(feature = "code_hosting")]
@@ -101,6 +103,8 @@ use blossom::BlossomPage;
 use bookmarks::Bookmarks;
 #[cfg(feature = "cashu")]
 use cashu_wallet::CashuWallet;
+#[cfg(feature = "scruple")]
+use scruple_wallet::ScrupleWallet;
 use chats::{ChatDetail, ChatNew, Chats};
 use citations::{CitationsHome};
 #[cfg(feature = "code_hosting")]

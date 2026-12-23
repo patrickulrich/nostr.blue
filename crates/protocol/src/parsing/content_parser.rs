@@ -32,6 +32,9 @@ static HASHTAG_PATTERN: LazyLock<Regex> =
 #[cfg(feature = "cashu")]
 static CASHU_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"cashu[AB][A-Za-z0-9_=-]+").expect("Failed to compile cashu regex"));
+static SCRUPLE_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bscashA[A-Za-z0-9_-]{24,}\b").expect("Failed to compile scruple token regex")
+});
 static ISBN_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"isbn:[\dXx-]{10,17}").expect("Failed to compile ISBN regex"));
 static DOI_PATTERN: LazyLock<Regex> =
@@ -94,6 +97,7 @@ pub enum ContentToken {
     ZapStream(String),
     ZapCookingRecipe(String),
     CashuToken(String),
+    ScrupleToken(String),
     Isbn(String),
     Doi(String),
     Isan(String),
@@ -260,6 +264,10 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     for mat in CASHU_PATTERN.find_iter(content) {
         let token_str = mat.as_str().to_string();
         matches.push((mat.start(), mat.end(), ContentToken::CashuToken(token_str)));
+    }
+    for mat in SCRUPLE_TOKEN_PATTERN.find_iter(content) {
+        let token_str = mat.as_str().to_string();
+        matches.push((mat.start(), mat.end(), ContentToken::ScrupleToken(token_str)));
     }
     for mat in ISBN_PATTERN.find_iter(content) {
         let isbn = mat
@@ -1242,6 +1250,15 @@ mod tests {
         assert_eq!(tokens.len(), 3);
         assert!(matches!(&tokens[0], ContentToken::Text(_)));
         assert!(matches!(&tokens[1], ContentToken::CashuToken(_)));
+        assert!(matches!(&tokens[2], ContentToken::Text(_)));
+    }
+    #[test]
+    fn test_parse_scruple_token() {
+        let sample = "scashAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let tokens = parse_content(&format!("Here is a Scruple token {sample} for you"), &[]);
+        assert_eq!(tokens.len(), 3);
+        assert!(matches!(&tokens[0], ContentToken::Text(_)));
+        assert!(matches!(&tokens[1], ContentToken::ScrupleToken(t) if t == sample));
         assert!(matches!(&tokens[2], ContentToken::Text(_)));
     }
     #[test]

@@ -51,6 +51,7 @@ pub(super) enum NotificationType {
     Zap(NostrEvent),
     #[cfg(feature = "cashu")]
     Nutzap(NostrEvent),
+    ScrupleTip(NostrEvent),
     BadgeAward(NostrEvent),
     Highlight(NostrEvent),
     WikiMergeRequest(NostrEvent),
@@ -101,7 +102,10 @@ impl NotificationFilter {
                 NotificationType::Repost(_) | NotificationType::Quote(_)
             ),
             Self::Zaps => {
-                let is_zap = matches!(notification, NotificationType::Zap(_));
+                let is_zap = matches!(
+                    notification,
+                    NotificationType::Zap(_) | NotificationType::ScrupleTip(_)
+                );
                 #[cfg(feature = "cashu")]
                 let is_zap = is_zap || matches!(notification, NotificationType::Nutzap(_));
                 is_zap
@@ -231,7 +235,10 @@ fn is_notification_muted(
 }
 
 fn is_zap_notification(notif: &NotificationType) -> bool {
-    let z = matches!(notif, NotificationType::Zap(_));
+    let z = matches!(
+        notif,
+        NotificationType::Zap(_) | NotificationType::ScrupleTip(_)
+    );
     #[cfg(feature = "cashu")]
     let z = z || matches!(notif, NotificationType::Nutzap(_));
     z

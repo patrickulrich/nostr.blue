@@ -20,6 +20,7 @@ base64 = { workspace = true }
 bech32 = { workspace = true }
 bip39 = { workspace = true }
 bitcoin_hashes = { workspace = true }
+blake3 = { workspace = true }
 cbc = "0.1"
 chacha20poly1305 = { workspace = true }
 chrono = { workspace = true, default-features = true }

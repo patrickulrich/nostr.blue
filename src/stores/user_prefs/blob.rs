@@ -44,6 +44,15 @@ pub type CodePrefsField = crate::stores::content::code_store::CodePrefsData;
 #[cfg(not(feature = "code_hosting"))]
 pub type CodePrefsField = serde_json::Value;
 
+/// Wire-compatible Scruple wallet preferences payload. Full builds deserialize
+/// directly into `ScruplePrefsData`; builds without `feature = "scruple"` (such as
+/// Google Play Store) preserve the raw JSON so saving prefs never erases settings
+/// authored on a full build.
+#[cfg(feature = "scruple")]
+pub type ScruplePrefsField = crate::stores::scruple::ScruplePrefsData;
+#[cfg(not(feature = "scruple"))]
+pub type ScruplePrefsField = serde_json::Value;
+
 /// Carries forward preference fields belonging to verticals disabled at compile
 /// time (`ai_chat` / `mostro` / `weather`) so saving `UserPrefsBlob` from a lean
 /// build never erases data authored on a full build. Cleared on logout.
@@ -59,6 +68,11 @@ struct PreservedDisabledFields {
     p2p_terms_accepted: Option<u32>,
     #[cfg(not(feature = "mostro"))]
     mostro_mnemonic: Option<String>,
+    /// Scruple wallet preferences & terms preserved when `feature = "scruple"` is disabled (e.g. Play Store).
+    #[cfg(not(feature = "scruple"))]
+    scruple_prefs: Option<serde_json::Value>,
+    #[cfg(not(feature = "scruple"))]
+    scruple_terms_accepted: Option<u32>,
     /// Sidebar items compiled out in lean / Play Store builds (e.g. `Wallet`
     /// without `cashu`, `Mostro` without `mostro`) retained so saving from a
     /// lean build never erases slots authored on a full build.
@@ -143,9 +157,14 @@ pub struct UserPrefsBlob {
     #[serde(default)]
     pub p2p_terms_accepted: Option<u32>,
 
-    /// Unified 12/24-word BIP-39 Funds Recovery Phrase (deriving Cashu NUT-13
-    /// seed, Cashu P2PK key, and Mostro trade keys). Encrypted at the blob level
-    /// via NIP-44 to self; ALWAYS stripped by `sanitized_for_local_cache()`.
+    /// Scruple wallet experimental risk terms acceptance version (`Some(v)` if accepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_terms_accepted: Option<u32>,
+
+    /// Unified 24-word (or legacy 12-word) BIP-39 Funds Recovery Phrase (deriving
+    /// Cashu NUT-13 seed, Cashu P2PK key, Mostro trade keys, Scruple On-Chain L1,
+    /// and Scruple eCash). Encrypted at the blob level via NIP-44 to self;
+    /// ALWAYS stripped by `sanitized_for_local_cache()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funds_mnemonic: Option<String>,
 
@@ -203,6 +222,11 @@ pub struct UserPrefsBlob {
     /// rooms, accepted message requests, and media auto-decrypt setting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dm_prefs: Option<crate::stores::dms::DmPrefsData>,
+
+    /// Scruple wallet preferences (federations, CORS proxies, Electrum URL, soft balance cap,
+    /// tip relays, `pubkey_prev` rotation history). Preserved across builds without `scruple`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_prefs: Option<ScruplePrefsField>,
 }
 
 fn default_version() -> u32 {
@@ -227,6 +251,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("app_terms_accepted", &self.app_terms_accepted)
             .field("cashu_terms_accepted", &self.cashu_terms_accepted)
             .field("p2p_terms_accepted", &self.p2p_terms_accepted)
+            .field("scruple_terms_accepted", &self.scruple_terms_accepted)
             .field(
                 "funds_mnemonic",
                 &self.funds_mnemonic.as_ref().map(|_| "<redacted>"),
@@ -248,6 +273,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("blossom_prefs_present", &self.blossom_prefs.is_some())
             .field("nsite_prefs_present", &self.nsite_prefs.is_some())
             .field("dm_prefs_present", &self.dm_prefs.is_some())
+            .field("scruple_prefs_present", &self.scruple_prefs.is_some())
             .finish()
     }
 }
@@ -266,6 +292,7 @@ impl Default for UserPrefsBlob {
             app_terms_accepted: None,
             cashu_terms_accepted: None,
             p2p_terms_accepted: None,
+            scruple_terms_accepted: None,
             funds_mnemonic: None,
             legacy_cashu_p2pk_privkeys: Vec::new(),
             legacy_cashu_seeds: Vec::new(),
@@ -278,6 +305,7 @@ impl Default for UserPrefsBlob {
             blossom_prefs: None,
             nsite_prefs: None,
             dm_prefs: None,
+            scruple_prefs: None,
         }
     }
 }
@@ -296,10 +324,35 @@ impl UserPrefsBlob {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
+        merged.scruple_terms_accepted = match (local.scruple_terms_accepted, remote.scruple_terms_accepted) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        // Schema-monotonic `funds_mnemonic` anti-regression: a higher
+        // `funds_schema_version` (e.g. V3 24-word PQ key) is never overwritten
+        // by a lagging V2 12-word blob from another device. On equal schema,
+        // prefer a 24-word phrase over a 12-word phrase.
         merged.funds_schema_version = local.funds_schema_version.max(remote.funds_schema_version);
-        if merged.funds_mnemonic.is_none() {
-            merged.funds_mnemonic = local.funds_mnemonic.clone();
-        }
+        merged.funds_mnemonic = match (&local.funds_mnemonic, &remote.funds_mnemonic) {
+            (Some(l), Some(r)) => {
+                if local.funds_schema_version > remote.funds_schema_version {
+                    Some(l.clone())
+                } else if remote.funds_schema_version > local.funds_schema_version {
+                    Some(r.clone())
+                } else {
+                    let l_24 = crate::stores::onboarding::is_24_word_phrase(l);
+                    let r_24 = crate::stores::onboarding::is_24_word_phrase(r);
+                    if l_24 && !r_24 {
+                        Some(l.clone())
+                    } else {
+                        Some(r.clone())
+                    }
+                }
+            }
+            (Some(l), None) => Some(l.clone()),
+            (None, Some(r)) => Some(r.clone()),
+            (None, None) => None,
+        };
         for key in &local.legacy_cashu_p2pk_privkeys {
             if !merged
                 .legacy_cashu_p2pk_privkeys
@@ -335,6 +388,9 @@ impl UserPrefsBlob {
         }
         if merged.nsite_prefs.is_none() {
             merged.nsite_prefs = local.nsite_prefs.clone();
+        }
+        if merged.scruple_prefs.is_none() {
+            merged.scruple_prefs = local.scruple_prefs.clone();
         }
         merged.dm_prefs = match (&local.dm_prefs, &remote.dm_prefs) {
             (Some(l), Some(r)) => Some(crate::stores::dms::DmPrefsData::merge(l, r)),
@@ -418,6 +474,7 @@ impl PrefsBlob for UserPrefsBlob {
             app_terms_accepted,
             cashu_terms_accepted: snapshot_cashu_terms(),
             p2p_terms_accepted: snapshot_p2p_terms(),
+            scruple_terms_accepted: snapshot_scruple_terms(),
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
@@ -430,6 +487,7 @@ impl PrefsBlob for UserPrefsBlob {
             blossom_prefs: crate::stores::media::blossom_store::snapshot_blossom_prefs(),
             nsite_prefs: crate::stores::nsite::snapshot_nsite_prefs(),
             dm_prefs: crate::stores::dms::snapshot_dm_prefs(),
+            scruple_prefs: snapshot_scruple_prefs(),
         }
     }
 
@@ -533,15 +591,46 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
+        if let Some(version) = self.scruple_terms_accepted {
+            #[cfg(feature = "scruple")]
+            {
+                crate::stores::scruple::apply_scruple_terms(version);
+            }
+            #[cfg(not(feature = "scruple"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scruple_terms_accepted = Some(version);
+            }
+        }
+
         // Unified BIP-39 Funds Key & archived legacy Cashu keys — restore from
         // authoritative encrypted relay/live blob only (never from plaintext cache).
+        // Enforce schema-monotonic anti-regression so a lagging V2 12-word relay
+        // blob never downgrades a local V3 24-word post-quantum Funding Key.
         if !matches!(source, BlobSource::Cache) {
+            let local_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if let Some(ref remote_funds) = self.funds_mnemonic {
                 let local_funds = crate::stores::onboarding::load_funds_mnemonic();
-                if local_funds.as_deref() != Some(remote_funds.as_str())
-                    && let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds) {
-                        log::warn!("apply (main): failed to restore funds mnemonic: {e}");
-                    }
+                let local_is_v3_24 = local_schema >= crate::stores::onboarding::FUNDS_SCHEMA_V3
+                    && local_funds
+                        .as_deref()
+                        .is_some_and(crate::stores::onboarding::is_24_word_phrase);
+                let remote_is_24 = crate::stores::onboarding::is_24_word_phrase(remote_funds);
+                let would_regress = local_is_v3_24
+                    && (self.funds_schema_version < crate::stores::onboarding::FUNDS_SCHEMA_V3
+                        || !remote_is_24);
+                if would_regress {
+                    log::info!(
+                        "apply (main): refusing to regress local FUNDS_SCHEMA_V3 24-word phrase with remote v{}",
+                        self.funds_schema_version
+                    );
+                } else if local_funds.as_deref() != Some(remote_funds.as_str())
+                    && let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds)
+                {
+                    log::warn!("apply (main): failed to restore funds mnemonic: {e}");
+                }
             }
             for legacy_pk in &self.legacy_cashu_p2pk_privkeys {
                 let _ = crate::stores::onboarding::archive_legacy_cashu_keys(Some(legacy_pk), None);
@@ -550,7 +639,6 @@ impl PrefsBlob for UserPrefsBlob {
                 let _ =
                     crate::stores::onboarding::archive_legacy_cashu_keys(None, Some(legacy_seed));
             }
-            let local_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if self.funds_schema_version > local_schema {
                 crate::stores::onboarding::set_funds_schema_version(self.funds_schema_version);
             }
@@ -665,6 +753,21 @@ impl PrefsBlob for UserPrefsBlob {
         // DM preferences & monotonic read cursors.
         if let Some(ref remote_dm_prefs) = self.dm_prefs {
             crate::stores::dms::apply_dm_prefs(remote_dm_prefs);
+        }
+
+        // Scruple wallet preferences (preserved across builds without `scruple`).
+        if let Some(ref remote_scruple) = self.scruple_prefs {
+            #[cfg(feature = "scruple")]
+            {
+                crate::stores::scruple::apply_scruple_prefs(remote_scruple.clone());
+            }
+            #[cfg(not(feature = "scruple"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scruple_prefs = Some(remote_scruple.clone());
+            }
         }
 
         log::debug!(
@@ -848,6 +951,45 @@ fn snapshot_p2p_terms() -> Option<u32> {
     }
 }
 
+fn snapshot_scruple_terms() -> Option<u32> {
+    #[cfg(feature = "scruple")]
+    {
+        if crate::stores::scruple::check_terms_accepted() {
+            return Some(1);
+        }
+        None
+    }
+    #[cfg(not(feature = "scruple"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scruple_terms_accepted
+    }
+}
+
+fn snapshot_scruple_prefs() -> Option<ScruplePrefsField> {
+    #[cfg(feature = "scruple")]
+    {
+        use crate::stores::scruple::ScrupleWalletStoreStoreExt;
+        Some(
+            crate::stores::scruple::SCRUPLE_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .clone(),
+        )
+    }
+    #[cfg(not(feature = "scruple"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scruple_prefs
+            .clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,5 +1036,37 @@ mod tests {
         let debug_str = format!("{blob:?}");
         assert!(!debug_str.contains("secret funds words"));
         assert!(!debug_str.contains("secret mostro words"));
+    }
+
+    #[test]
+    fn merge_schema_v3_24_word_never_regresses_to_lagging_v2_12_word() {
+        let phrase_12 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let phrase_24 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let v3_blob = UserPrefsBlob {
+            funds_schema_version: crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            funds_mnemonic: Some(phrase_24.to_string()),
+            scruple_terms_accepted: Some(1),
+            ..Default::default()
+        };
+        let v2_blob = UserPrefsBlob {
+            funds_schema_version: crate::stores::onboarding::FUNDS_SCHEMA_V2,
+            funds_mnemonic: Some(phrase_12.to_string()),
+            ..Default::default()
+        };
+
+        let merged_local_v3 = UserPrefsBlob::merge(&v3_blob, &v2_blob);
+        assert_eq!(
+            merged_local_v3.funds_schema_version,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3
+        );
+        assert_eq!(merged_local_v3.funds_mnemonic.as_deref(), Some(phrase_24));
+        assert_eq!(merged_local_v3.scruple_terms_accepted, Some(1));
+
+        let merged_remote_v3 = UserPrefsBlob::merge(&v2_blob, &v3_blob);
+        assert_eq!(
+            merged_remote_v3.funds_schema_version,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3
+        );
+        assert_eq!(merged_remote_v3.funds_mnemonic.as_deref(), Some(phrase_24));
     }
 }

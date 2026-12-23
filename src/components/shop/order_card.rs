@@ -1,6 +1,6 @@
 //! OrderCard component - displays an order in the orders list
 use super::OrderStatusBadge;
-use crate::utils::format::{format_sats_with_separator, truncate_id};
+use crate::utils::format::truncate_id;
 use crate::utils::nip99::ShopOrder;
 use dioxus::prelude::*;
 #[derive(Props, Clone, PartialEq)]
@@ -14,7 +14,12 @@ pub struct OrderCardProps {
 #[component]
 pub fn OrderCard(props: OrderCardProps) -> Element {
     let order = &props.order;
-    let total_formatted = format_sats_with_separator(order.amount_sats);
+    let total_display = order.display_total();
+    let total_class = if order.is_scruple() {
+        "font-semibold text-teal-500"
+    } else {
+        "font-semibold text-amber-500"
+    };
     let item_count = order.items.len();
     let order_id_short = truncate_id(&order.order_id, 8);
     rsx! {
@@ -29,7 +34,7 @@ pub fn OrderCard(props: OrderCardProps) -> Element {
                     }
                 }
                 div { class: "text-right",
-                    div { class: "font-semibold text-amber-500", "⚡{total_formatted} sats" }
+                    div { class: "{total_class}", "{total_display}" }
                     p { class: "text-xs text-muted-foreground",
                         {
                             let suffix = if item_count != 1 { "s" } else { "" };

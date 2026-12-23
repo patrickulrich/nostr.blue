@@ -205,6 +205,10 @@ fn reset_account_signals() {
         crate::stores::cashu::offline_receive::clear_pending_offline_tokens();
         crate::stores::cashu::signals::reset_wallet_state();
     }
+    #[cfg(feature = "scruple")]
+    {
+        crate::stores::scruple::reset_scruple_state();
+    }
     reset_nip78_preference_signals();
     reset_user_prefs_markers();
     reset_per_account_content();
@@ -389,6 +393,7 @@ fn reset_relay_list_signals() {
 /// view-receipt lists.
 fn delete_per_pubkey_cache_keys(pubkey: &str) {
     let _ = crate::platform::storage::delete(&format!("cashu_terms_accepted/{pubkey}"));
+    let _ = crate::platform::storage::delete(&format!("scruple_terms_accepted/{pubkey}"));
     for prefix in [PREFS_CACHE_PREFIX, MOSTRO_PREFS_CACHE_PREFIX] {
         let _ = crate::platform::storage::delete(&format!("{prefix}{pubkey}"));
     }
@@ -667,10 +672,13 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/relay/nip65/mod.rs", "TRUSTED_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "USER_RELAY_METADATA", "stores/account_reset.rs"),
     ("stores/relay/signals.rs", "USER_RELAYS_APPLIED", "stores/nostr_client/mod.rs"),
+    ("stores/scruple/signals.rs", "SCRUPLE_TIP_CONFIG_CACHE", "stores/scruple/signals.rs"),
+    ("stores/scruple/signals.rs", "SCRUPLE_WALLET", "stores/scruple/signals.rs"),
     ("stores/shop_store/mod.rs", "ALL_COLLECTIONS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "BUYER_ORDERS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_DRAWER_OPEN", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_ITEMS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_TOTAL_SATS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "EVENT_MARKETS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "MY_COLLECTIONS", "stores/shop_store/mod.rs"),

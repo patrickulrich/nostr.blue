@@ -2,6 +2,8 @@ use crate::services::lnurl;
 use crate::stores::nostr_client::get_client;
 #[cfg(feature = "cashu")]
 use crate::stores::cashu;
+#[cfg(feature = "scruple")]
+use crate::stores::scruple;
 use crate::components::LightningInvoicePanel;
 use crate::platform::lightning;
 use crate::stores::publish_queue::signing::sign_event_builder_with_signer;
@@ -12,7 +14,7 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::prelude::{EventId, PublicKey, RelayUrl, Tag};
 use std::time::Duration;
-#[cfg(feature = "cashu")]
+#[cfg(any(feature = "cashu", feature = "scruple"))]
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::{DialogDescription, DialogTitle};
 use crate::components::{ZapVisibilitySelector, Modal};
@@ -211,6 +213,25 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut checking_nutzap = use_signal(|| false);
     #[cfg(feature = "cashu")]
     let nutzap_request_version = use_stale_guard();
+    #[cfg(feature = "scruple")]
+    let mut scruple_tip_config =
+        use_signal(|| None::<nostrblue_protocol::scruple_tips::ScrupleTipConfig>);
+    #[cfg(feature = "scruple")]
+    let scruple_config_guard = use_stale_guard();
+    #[cfg(feature = "scruple")]
+    let mut scruple_mode = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_amount_grains = use_signal(|| 100_000u64);
+    #[cfg(feature = "scruple")]
+    let mut scruple_custom_input = use_signal(String::new);
+    #[cfg(feature = "scruple")]
+    let mut scruple_in_xsl = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_anonymous = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_sending = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_error = use_signal(|| None::<String>);
     {
         let initial_amount_prop = props.initial_amount;
         let min_amount_prop = props.min_amount;
@@ -258,6 +279,30 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             });
         }));
     }
+    #[cfg(feature = "scruple")]
+    {
+        let recipient_pubkey = props.recipient_pubkey.clone();
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
+            let ver = scruple_config_guard.bump();
+            if lightning_only {
+                scruple_tip_config.set(None);
+                scruple_mode.set(false);
+                return;
+            }
+            let pk = recipient_pubkey.clone();
+            scruple_tip_config.set(scruple::peek_tip_config(&pk));
+            spawn(async move {
+                let res = scruple::fetch_tip_config(&pk, false).await;
+                if scruple_config_guard.current() != ver {
+                    return;
+                }
+                if let Ok(cfg) = res {
+                    scruple_tip_config.set(cfg);
+                }
+            });
+        }));
+    }
     let notify_success = move || {
         if let Some(cb) = props.on_success {
             cb.call(());
@@ -265,6 +310,10 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         props.on_close.call(());
     };
     let zap_splits_for_view = props.zap_splits.clone();
+    #[cfg(feature = "scruple")]
+    let recipient_pubkey_for_scruple = props.recipient_pubkey.clone();
+    #[cfg(feature = "scruple")]
+    let event_id_for_scruple = props.event_id.clone();
     let handle_zap = move |_| {
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
@@ -1039,20 +1088,52 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                         != crate::utils::nips::nipa3::RenderKind::NativeLightning)
                                     .cloned()
                                     .collect();
-                            if generic_targets.is_empty() {
+                            #[cfg(feature = "scruple")]
+                            let show_scruple_chip = scruple_tip_config.read().is_some()
+                                || generic_targets.iter().any(|t| t.payto_type == "scruple");
+                            #[cfg(not(feature = "scruple"))]
+                            let show_scruple_chip = false;
+                            if generic_targets.is_empty() && !show_scruple_chip {
                                 rsx! {}
                             } else {
+                                #[cfg(feature = "scruple")]
+                                let is_scruple_active = *scruple_mode.read();
+                                #[cfg(not(feature = "scruple"))]
+                                let is_scruple_active = false;
                                 rsx! {
                                     div { class: "flex flex-wrap gap-2 mb-2",
                                         button {
-                                            class: if selected_payto.read().is_none() {
+                                            class: if selected_payto.read().is_none() && !is_scruple_active {
                                                 "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
                                             } else {
                                                 "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
                                             },
                                             r#type: "button",
-                                            onclick: move |_| selected_payto.set(None),
+                                            onclick: move |_| {
+                                                selected_payto.set(None);
+                                                #[cfg(feature = "scruple")]
+                                                scruple_mode.set(false);
+                                            },
                                             "⚡ Lightning"
+                                        }
+                                        if show_scruple_chip {
+                                            button {
+                                                class: if is_scruple_active {
+                                                    "px-3 py-1.5 rounded-full bg-teal-600 text-white text-sm font-medium"
+                                                } else {
+                                                    "px-3 py-1.5 rounded-full border border-teal-500/40 text-teal-700 dark:text-teal-300 text-sm hover:bg-teal-500/10"
+                                                },
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    selected_payto.set(None);
+                                                    #[cfg(feature = "scruple")]
+                                                    {
+                                                        scruple_mode.set(true);
+                                                        scruple_error.set(None);
+                                                    }
+                                                },
+                                                "℈ Scruple"
+                                            }
                                         }
                                         for target in generic_targets.iter() {
                                             {
@@ -1069,7 +1150,11 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                             "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
                                                         },
                                                         r#type: "button",
-                                                        onclick: move |_| selected_payto.set(Some(target.clone())),
+                                                        onclick: move |_| {
+                                                            #[cfg(feature = "scruple")]
+                                                            scruple_mode.set(false);
+                                                            selected_payto.set(Some(target.clone()));
+                                                        },
                                                         "{crate::utils::nips::nipa3::label_for(&target)}"
                                                     }
                                                 }
@@ -1080,9 +1165,212 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                         }
                     }
-                    if let Some(target) = selected_payto.read().clone() {
-                        crate::components::PayToTargetPanel { target: target.clone() }
-                    } else {
+                    {
+                        #[cfg(feature = "scruple")]
+                        let scruple_tab_open = !props.lightning_only && *scruple_mode.read();
+                        #[cfg(not(feature = "scruple"))]
+                        let scruple_tab_open = false;
+
+                        if scruple_tab_open {
+                            #[cfg(feature = "scruple")]
+                            {
+                                use nostrblue_protocol::scruple_tips::{
+                                    format_grains_exact, format_scruple_auto,
+                                };
+                                const SCRUPLE_PRESETS: [(u64, &str); 6] = [
+                                    (10_000, "10k gr"),
+                                    (50_000, "50k gr"),
+                                    (10_000_000, "0.1 XSL"),
+                                    (50_000_000, "0.5 XSL"),
+                                    (100_000_000, "1 XSL"),
+                                    (500_000_000, "5 XSL"),
+                                ];
+                                let cfg_snap = scruple_tip_config.read().clone();
+                                let l1_target_opt = payto_targets
+                                    .read()
+                                    .iter()
+                                    .find(|t| t.payto_type == "scruple")
+                                    .cloned();
+                                let recip_pk_scruple = recipient_pubkey_for_scruple.clone();
+                                let event_id_scruple = event_id_for_scruple.clone();
+                                let toast_scruple = toast;
+                                let l1_addr_for_send = l1_target_opt.as_ref().map(|t| t.address.clone());
+
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        if let Some(ref cfg) = cfg_snap {
+                                            div { class: "rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 text-xs text-teal-800 dark:text-teal-200",
+                                                "✓ Recipient accepts instant private Scruple Tips (kind:9322) across {cfg.mints.len()} federation(s)."
+                                            }
+                                        } else if l1_target_opt.is_some() {
+                                            div { class: "rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground",
+                                                "Recipient has a Scruple On-Chain L1 address (min 5,000 grains)."
+                                            }
+                                        }
+
+                                        div { class: "space-y-2",
+                                            div { class: "flex items-center justify-between",
+                                                label { class: "block text-sm font-medium", "Select Amount (Scruple)" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "text-xs text-primary hover:underline cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let next = !*scruple_in_xsl.peek();
+                                                        scruple_in_xsl.set(next);
+                                                    },
+                                                    if *scruple_in_xsl.read() { "Input: XSL" } else { "Input: grains" }
+                                                }
+                                            }
+                                            div { class: "grid grid-cols-3 gap-2",
+                                                for (amt, label) in SCRUPLE_PRESETS {
+                                                    button {
+                                                        key: "{amt}",
+                                                        r#type: "button",
+                                                        class: if *scruple_amount_grains.read() == amt {
+                                                            "px-3 py-2 rounded-lg bg-teal-600 text-white text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            scruple_amount_grains.set(amt);
+                                                            scruple_custom_input.set(String::new());
+                                                            scruple_error.set(None);
+                                                        },
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-2 mt-2",
+                                                input {
+                                                    class: "flex-1 px-3 py-2 bg-background border border-border rounded text-sm font-mono",
+                                                    r#type: "text",
+                                                    placeholder: if *scruple_in_xsl.read() { "Custom XSL (e.g. 0.25)" } else { "Custom grains (e.g. 25000)" },
+                                                    value: "{scruple_custom_input}",
+                                                    oninput: move |e| {
+                                                        let val = e.value();
+                                                        scruple_custom_input.set(val.clone());
+                                                        if let Ok(g) = crate::components::scruple::parse_scruple_input_to_grains(&val, *scruple_in_xsl.peek()) {
+                                                            scruple_amount_grains.set(g);
+                                                            scruple_error.set(None);
+                                                        }
+                                                    },
+                                                }
+                                                span { class: "text-xs font-mono text-muted-foreground shrink-0",
+                                                    "{format_grains_exact(*scruple_amount_grains.read())}"
+                                                }
+                                            }
+                                        }
+
+                                        if cfg_snap.is_some() {
+                                            div { class: "space-y-2",
+                                                input {
+                                                    class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
+                                                    r#type: "text",
+                                                    placeholder: "Optional tip note…",
+                                                    value: "{zap_message}",
+                                                    oninput: move |e| zap_message.set(e.value()),
+                                                }
+                                                label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        checked: *scruple_anonymous.read(),
+                                                        onchange: move |e| scruple_anonymous.set(e.checked()),
+                                                    }
+                                                    span { "Send anonymously (sign kind:9322 with a fresh ephemeral key)" }
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(ref err) = *scruple_error.read() {
+                                            p { class: "text-xs text-destructive break-words", "{err}" }
+                                        }
+
+                                        button {
+                                            r#type: "button",
+                                            disabled: *scruple_sending.read(),
+                                            class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                let amt = *scruple_amount_grains.peek();
+                                                let comment = zap_message.peek().clone();
+                                                let anon = *scruple_anonymous.peek();
+                                                let has_cfg = scruple_tip_config.peek().is_some();
+                                                let rpk = recip_pk_scruple.clone();
+                                                let eid = event_id_scruple.clone();
+                                                let l1_addr = l1_addr_for_send.clone();
+                                                scruple_sending.set(true);
+                                                scruple_error.set(None);
+                                                spawn(async move {
+                                                    if !scruple::is_wallet_ready()
+                                                        && let Err(e) = scruple::init_wallet().await
+                                                    {
+                                                        scruple_error.set(Some(e));
+                                                        scruple_sending.set(false);
+                                                        return;
+                                                    }
+                                                    let outcome = if has_cfg {
+                                                        scruple::send_scruple_tip(scruple::SendScrupleTipRequest {
+                                                            recipient_pubkey: rpk,
+                                                            amount_grains: amt,
+                                                            comment,
+                                                            target_event_id: eid,
+                                                            target_coordinate: None,
+                                                            target_kind: None,
+                                                            anonymous: anon,
+                                                            federation_id: None,
+                                                        })
+                                                        .await
+                                                        .map(|r| format!("Sent {} Scruple tip!", format_scruple_auto(r.amount_grains)))
+                                                    } else if let Some(addr) = l1_addr {
+                                                        scruple::send_l1(&addr, amt, None)
+                                                            .await
+                                                            .map(|r| format!("Broadcast {} on Scruple L1!", format_scruple_auto(r.amount_grains)))
+                                                    } else {
+                                                        Err("Recipient has no Scruple tip config or L1 address".to_string())
+                                                    };
+                                                    match outcome {
+                                                        Ok(desc) => {
+                                                            toast_scruple.success(
+                                                                "Scruple sent!".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description(desc)
+                                                                    .duration(Duration::from_secs(3))
+                                                                    .permanent(false),
+                                                            );
+                                                            scruple_sending.set(false);
+                                                            notify_success();
+                                                        }
+                                                        Err(e) => {
+                                                            scruple_error.set(Some(e));
+                                                            scruple_sending.set(false);
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                            if *scruple_sending.read() {
+                                                "Proving STARK & Sending Scruple…"
+                                            } else if cfg_snap.is_some() {
+                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} Tip"
+                                            } else {
+                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} On-Chain"
+                                            }
+                                        }
+
+                                        if let Some(ref target) = l1_target_opt {
+                                            div { class: "pt-3 border-t border-border/60",
+                                                crate::components::PayToTargetPanel { target: target.clone() }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "scruple"))]
+                            {
+                                rsx! {}
+                            }
+                        } else if let Some(target) = selected_payto.read().clone() {
+                            rsx! { crate::components::PayToTargetPanel { target: target.clone() } }
+                        } else {
+                            rsx! {
                     {
                         #[cfg(feature = "cashu")]
                         {
@@ -1308,6 +1596,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                         }
                     }
+                            }
+                        }
                     }
                 }
             }

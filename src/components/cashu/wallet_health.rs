@@ -74,7 +74,7 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
             if *show_sweep_panel.read() && unswept_sats > 0 {
                 div { class: "rounded-lg bg-black/25 border border-white/15 p-3 space-y-2 text-xs text-white",
                     p { class: "text-white/80",
-                        "These proofs carry over at 0 fee and automatically move onto your 12-word phrase as you spend them. You can also sweep any mint now:"
+                        "These proofs carry over at 0 fee and automatically move onto your unified recovery phrase as you spend them. You can also sweep any mint now:"
                     }
                     for est in sweep_estimates.read().iter() {
                         {

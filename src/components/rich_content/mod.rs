@@ -33,6 +33,7 @@ use nostr_blue_renderers::{
 
 #[cfg(feature = "cashu")]
 use crate::components::CashuTokenCard;
+use crate::components::ScrupleTokenCard;
 use crate::routes::Route;
 use crate::stores::media::{self, ImetaEntry, LightboxImage};
 use crate::utils::content_parser::{parse_content, ContentToken};
@@ -85,6 +86,7 @@ pub fn RichContent(
                             | ContentToken::ZapStream(_)
                             | ContentToken::EventMention(_)
                             | ContentToken::CashuToken(_)
+                            | ContentToken::ScrupleToken(_)
                             | ContentToken::NostrBlueLiveStream(_)
                             | ContentToken::NostrBlueVideo(_)
                             | ContentToken::NostrBluePhoto(_)
@@ -456,6 +458,7 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::CashuToken(token) => format!("cashu-{}-{:x}", idx, hash_str(token)),
         #[cfg(not(feature = "cashu"))]
         ContentToken::CashuToken(token) => format!("token-{}-{:x}", idx, hash_str(token)),
+        ContentToken::ScrupleToken(token) => format!("scruple-{}-{:x}", idx, hash_str(token)),
         ContentToken::Isbn(isbn) => format!("isbn-{}-{}", idx, isbn),
         ContentToken::Doi(doi) => format!("doi-{}-{:x}", idx, hash_str(doi)),
         ContentToken::Isan(isan) => format!("isan-{}-{}", idx, isan),
@@ -897,6 +900,7 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
             }
         }
         ContentToken::CashuToken(token) => render_cashu_token(token),
+        ContentToken::ScrupleToken(token) => rsx! { ScrupleTokenCard { token: token.clone() } },
         ContentToken::Isbn(isbn) => {
             rsx! {
                 IsbnRenderer { isbn: isbn.clone() }

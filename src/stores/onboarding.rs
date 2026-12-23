@@ -39,11 +39,14 @@ pub const CASHU_P2PK_ACCOUNT: u32 = 17375;
 
 /// Funds schema version:
 /// - `1`: legacy (separate random Cashu seed/privkey + optional separate Mostro mnemonic)
-/// - `2`: unified BIP-39 `funds_mnemonic` + seed-scoped Cashu DB
+/// - `2`: unified 12-word BIP-39 `funds_mnemonic` + seed-scoped Cashu DB
+/// - `3`: unified 24-word post-quantum BIP-39 `funds_mnemonic` (Cashu + Mostro + Scruple L1/eCash)
 pub const FUNDS_SCHEMA_V2: u32 = 2;
+pub const FUNDS_SCHEMA_V3: u32 = 3;
 
 const KEY_APP_TERMS_PREFIX: &str = "app_terms_accepted";
 const KEY_FUNDS_MNEMONIC: &str = "funds_mnemonic";
+const KEY_SCRUPLE_MNEMONIC: &str = "scruple_mnemonic";
 const KEY_LEGACY_P2PK_PRIVKEYS: &str = "legacy_cashu_p2pk_privkeys";
 const KEY_LEGACY_SEEDS: &str = "legacy_cashu_seeds";
 const KEY_FUNDS_SCHEMA_VERSION: &str = "funds_schema_version";
@@ -262,12 +265,19 @@ pub fn init_for_active_account() {
         }
     }
 
-    let has_funds = load_funds_mnemonic().is_some();
+    let loaded_funds = load_funds_mnemonic();
+    let has_funds = loaded_funds.is_some();
     *FUNDS_KEY_READY.write() = has_funds;
 
+    let inferred_schema = match loaded_funds.as_deref() {
+        Some(m) if is_24_word_phrase(m) => FUNDS_SCHEMA_V3,
+        Some(_) => FUNDS_SCHEMA_V2,
+        None => 1,
+    };
     let schema = storage::get::<u32>(&scoped_key(KEY_FUNDS_SCHEMA_VERSION, Some(pk_hex)))
         .ok()
-        .unwrap_or(if has_funds { FUNDS_SCHEMA_V2 } else { 1 });
+        .map(|s| s.max(inferred_schema))
+        .unwrap_or(inferred_schema);
     *FUNDS_SCHEMA_VERSION.write() = schema;
 
     let stage = storage::get::<ConversionStage>(&scoped_key(KEY_CONVERSION_STAGE, Some(pk_hex)))
@@ -304,6 +314,7 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
         return;
     }
     let _ = secure_storage::delete_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SEEDS, Some(&pk)));
     let _ = storage::delete(&app_terms_storage_key(Some(&pk)));
@@ -314,10 +325,59 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
 
 // ── Unified BIP-39 Funds Key Derivation & Secure Storage ───────────────────
 
-/// Generate a fresh 12-word BIP-39 Funds Recovery Phrase.
+/// Generate a fresh 24-word post-quantum BIP-39 Funds Recovery Phrase (256-bit entropy).
 pub fn generate_funds_mnemonic() -> Result<ZeroizeString, String> {
-    let phrase = nip06::generate_mnemonic()?;
+    let phrase = nip06::generate_mnemonic_24()?;
     Ok(ZeroizeString(phrase))
+}
+
+/// Returns `true` when `words` has exactly 24 whitespace-separated words.
+pub fn is_24_word_phrase(words: &str) -> bool {
+    words.split_whitespace().count() == 24
+}
+
+/// Return the word count (`12` or `24`) of the stored unified Funds Recovery Phrase, if any.
+pub fn funds_mnemonic_word_count() -> Option<usize> {
+    load_funds_mnemonic().map(|m| m.split_whitespace().count())
+}
+
+/// Returns `true` when the active account holds a 24-word post-quantum Funds Recovery Phrase.
+#[allow(dead_code)]
+pub fn is_post_quantum_funds_mnemonic() -> bool {
+    funds_mnemonic_word_count() == Some(24)
+}
+
+/// Target schema version (`FUNDS_SCHEMA_V3` for 24-word phrases, `FUNDS_SCHEMA_V2` for 12-word).
+pub fn schema_version_for_phrase(words: &str) -> u32 {
+    if is_24_word_phrase(words) {
+        FUNDS_SCHEMA_V3
+    } else {
+        FUNDS_SCHEMA_V2
+    }
+}
+
+/// Persist an optional standalone 24-word Scruple mnemonic when a user keeps a
+/// legacy 12-word unified Funds Recovery Phrase rather than upgrading it.
+#[allow(dead_code)]
+pub fn store_standalone_scruple_mnemonic(words: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(words)?;
+    if !is_24_word_phrase(&valid) {
+        return Err("Scruple wallets require a 24-word post-quantum BIP-39 phrase".to_string());
+    }
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    secure_storage::set_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)), &valid)
+        .map_err(|e| format!("Failed to persist standalone Scruple recovery phrase: {e}"))?;
+    Ok(())
+}
+
+/// Load the optional standalone 24-word Scruple mnemonic for the active account.
+#[allow(dead_code)]
+pub fn load_standalone_scruple_mnemonic() -> Option<ZeroizeString> {
+    let pk = active_pubkey_scope()?;
+    secure_storage::get_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(ZeroizeString)
 }
 
 /// Validate and normalize a 12- or 24-word BIP-39 phrase (verifying checksum).
@@ -369,21 +429,57 @@ pub fn seed_fingerprint_8hex(seed: &[u8; 64]) -> String {
 /// Persist the unified BIP-39 Funds Recovery Phrase in per-account
 /// `secure_storage` (NEVER plaintext `localStorage`/`settings.json`).
 ///
-/// If Mostro has no separate mnemonic yet, automatically seeds Mostro with the
-/// same phrase so P2P trades and Cashu share one 12-word recovery phrase.
+/// Preserves any existing Mostro P2P identity by default when upgrading from a
+/// prior phrase; for brand-new accounts without a Mostro mnemonic yet, hydrates
+/// Mostro from the same phrase so Cashu, Mostro, and Scruple share one 24-word backup.
 pub fn store_funds_mnemonic(words: &str) -> Result<(), String> {
+    store_funds_mnemonic_with_options(words, false)
+}
+
+/// Persist the unified BIP-39 Funds Recovery Phrase with explicit Mostro rotation control.
+///
+/// - When `rotate_mostro` is `false` (default): if a previous `funds_mnemonic`
+///   existed and Mostro had no dedicated `mostro_mnemonic_{pk}` yet, snapshots
+///   the previous phrase into `mostro_mnemonic_{pk}` before writing the new
+///   phrase so active P2P trades, bonds, and daemon reputation are never orphaned.
+/// - When `rotate_mostro` is `true`: rotates Mostro's dedicated mnemonic to the
+///   new phrase (`mostro::keys::import_mnemonic`), resetting the trade index to 1
+///   (callers must guard against active trades / unclaimed bonds before enabling).
+#[cfg_attr(not(feature = "mostro"), allow(unused_variables))]
+pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Result<(), String> {
     let valid = validate_funds_mnemonic(words)?;
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    #[cfg(feature = "mostro")]
+    let previous_funds = load_funds_mnemonic();
+
+    // Preserve any existing Mostro identity derived from an older funds_mnemonic
+    // before replacing `funds_mnemonic_{pk}` (audit §1.4).
+    #[cfg(feature = "mostro")]
+    if !rotate_mostro
+        && let Some(ref prev) = previous_funds
+        && **prev != *valid
+        && !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
+        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(prev)
+    {
+        log::warn!("store_funds_mnemonic: failed to preserve prior Mostro identity: {e}");
+    }
+
     secure_storage::set_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk)), &valid)
         .map_err(|e| format!("Failed to persist funds recovery phrase: {e}"))?;
     *FUNDS_KEY_READY.write() = true;
-    // If Mostro doesn't already have its own distinct mnemonic, hydrate it from
-    // the unified phrase without disturbing any existing trade index.
+
     #[cfg(feature = "mostro")]
-    if !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
-        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid)
     {
-        log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
+        if rotate_mostro {
+            if let Err(e) = crate::stores::mostro::keys::import_mnemonic(&valid) {
+                log::warn!("store_funds_mnemonic: failed to rotate Mostro keys: {e}");
+            }
+        } else if previous_funds.is_none()
+            && !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
+            && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(&valid)
+        {
+            log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
+        }
     }
     Ok(())
 }
@@ -713,6 +809,15 @@ mod tests {
         assert_eq!(fp.len(), 8);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(fp, seed_fingerprint_8hex(&seed));
+    }
+
+    #[test]
+    fn generate_funds_mnemonic_defaults_to_24_words_post_quantum() {
+        let generated = generate_funds_mnemonic().unwrap();
+        assert!(is_24_word_phrase(&generated));
+        assert_eq!(schema_version_for_phrase(&generated), FUNDS_SCHEMA_V3);
+        assert!(validate_funds_mnemonic(&generated).is_ok());
+        assert_eq!(schema_version_for_phrase(TEST_MNEMONIC), FUNDS_SCHEMA_V2);
     }
 
     #[test]

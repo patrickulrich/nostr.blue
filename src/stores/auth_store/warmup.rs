@@ -268,6 +268,21 @@ pub(super) fn run_post_login_init() {
                 {
                     // Cashu feature disabled at compile time; nothing to do.
                 }
+                #[cfg(feature = "scruple")]
+                {
+                    use crate::stores::scruple::ScrupleWalletStoreStoreExt;
+                    let auto_load = crate::stores::scruple::SCRUPLE_WALLET
+                        .resolve()
+                        .prefs()
+                        .peek()
+                        .auto_load;
+                    if auto_load && crate::stores::scruple::check_terms_accepted() {
+                        log::info!("Auto-loading opted-in Scruple wallet...");
+                        if let Err(e) = crate::stores::scruple::init_wallet().await {
+                            log::warn!("Failed to auto-load Scruple wallet: {e}");
+                        }
+                    }
+                }
             },
         );
         superseded!();

@@ -14,10 +14,11 @@ Authoritative guide for building, extending, and auditing the two distinct Andro
 | **Package format** | Signed/debug `.apk` (`nostrblue-release.apk`) | Signed/debug `.aab` (`nostrblue-android-play-store-release.aab`) |
 | **Google Play Services (GMS)** | **ZERO** (no `com.google.android.gms`, no `credentials-play-services-auth`, no `googleid`) | Included (`play-services-auth`, `credentials-play-services-auth`, `googleid`) |
 | **Cashu (`cashu` / `cashu_native`)** | Enabled (`cdk 0.18.8` + `cdk-redb`) | **Compiled out** |
+| **Scruple (`scruple` / `scruple_native`)** | Enabled opt-in (`nostrblue-scruple`, SIP-0002 eCash + L1 SQIsign) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |
 | **Mostro P2P (`mostro`)** | Enabled (`mostro-core 0.18.0`) | **Compiled out** |
-| **Marketplace (NIP-99)** | Enabled (physical goods + Lightning/Cashu) | Enabled (physical goods; Cashu compiled out) |
+| **Marketplace (NIP-99)** | Enabled (physical goods + Lightning/Cashu/Scruple) | Enabled (physical goods; Cashu & Scruple wallet rails compiled out; NWC + L1 QR/Copy + Pay Later) |
 | **NWC (NIP-47)** | Enabled | Enabled (non-custodial remote wallet connector) |
-| **External payment URI intents** (`external_payment_uris`) | Enabled (`lightning:`, `bitcoin:`, `payto:`, `cashu:` in `<queries>`) | **Compiled out** (zero crypto URI `<queries>`; NWC + QR/copy only) |
+| **External payment URI intents** (`external_payment_uris`) | Enabled (`lightning:`, `bitcoin:`, `payto:`, `cashu:`, `scruple:`, `scash:` in `<queries>`) | **Compiled out** (zero crypto URI `<queries>`; NWC + QR/copy only) |
 | **AI Chat (PPQ / Routstr)** (`direct_digital_payments`) | Full (BYOK + in-app Lightning/Cashu credit top-ups + report button) | **BYOK-only** (paste existing API keys; no in-app credit purchase UI; in-app report button included) |
 | **Google Drive Key Backup** | Zero-GMS **RFC 8252 Browser OAuth 2.0 + PKCE** (`CloudAuthBridge.kt` in `mobile` flavor) + OkHttp | Native **CredentialManager + Play Services Identity** (`CloudAuthBridge.kt` in `playstore` flavor) + OkHttp |
 | **Media3 Audio & Background Playback** | Enabled (`androidx.media3`, lock-screen, notification, Bluetooth — pure AOSP) | Enabled + **Android Auto** (`com.google.android.gms.car.*`, `MediaBrowseTree`, `BrowseCache`, `WavlakeClient`) |
@@ -41,7 +42,7 @@ android/
 └── flavors/
     ├── mobile/                          # FOSS APK overlay (ZERO GMS)
     │   ├── gradle-deps.txt              # Pure AndroidX + Media3 + Health Connect + OkHttp + Coroutines
-    │   ├── manifest-queries.xml         # lightning:, bitcoin:, payto:, cashu: <queries>
+    │   ├── manifest-queries.xml         # lightning:, bitcoin:, payto:, cashu:, scruple:, scash: <queries>
     │   └── kotlin/dev/dioxus/main/
     │       ├── CloudAuthBridge.kt       # Zero-GMS RFC 8252 system-browser PKCE OAuth
     │       └── AutoMediaBridge.kt       # AOSP Media3 session callback (no Android Auto)

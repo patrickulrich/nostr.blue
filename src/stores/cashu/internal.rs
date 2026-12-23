@@ -539,7 +539,7 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
     } else {
         *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
         return Err(
-            "FUNDS_KEY_REQUIRED: Set up your 12-word Funds Recovery Phrase to use your Cashu wallet with an external signer."
+            "FUNDS_KEY_REQUIRED: Set up your 24-word Funds Recovery Phrase to use your Cashu wallet with an external signer."
                 .to_string(),
         );
     };

@@ -68,6 +68,7 @@ impl PayToMethodDef {
             "zcash" => Some(format!("zcash:{addr}")),
             "nano" => Some(format!("nano:{addr}")),
             "solana" => Some(format!("solana:{addr}")),
+            "scruple" => Some(format!("scruple:{addr}")),
             "cashme" => {
                 let handle = strip_handle(addr);
                 Some(format!("https://cash.app/${handle}"))
@@ -107,6 +108,7 @@ impl PayToMethodDef {
             "zcash" => is_zcash_address(addr),
             "nano" => is_nano_address(addr),
             "solana" => is_solana_address(addr),
+            "scruple" => nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr),
             "cashme" | "venmo" | "paypal" | "revolut" => is_payment_handle(addr),
             "bip352" => is_silent_payment_code(addr),
             "bip353" => is_handle_domain(addr),
@@ -125,6 +127,7 @@ pub const PAYMENT_METHODS: &[PayToMethodDef] = &[
     PayToMethodDef { type_key: "zcash", label: "Zcash", ticker: "ZEC", render: RenderKind::Generic, placeholder: "zs1… / u1… (Zcash address)" },
     PayToMethodDef { type_key: "nano", label: "Nano", ticker: "XNO", render: RenderKind::Generic, placeholder: "nano_… (Nano address)" },
     PayToMethodDef { type_key: "solana", label: "Solana", ticker: "SOL", render: RenderKind::Generic, placeholder: "Base58 Solana address" },
+    PayToMethodDef { type_key: "scruple", label: "Scruple", ticker: "XSL", render: RenderKind::Generic, placeholder: "xsl1p… (Scruple L1 address)" },
     PayToMethodDef { type_key: "cashme", label: "Cash App", ticker: "Cash App", render: RenderKind::Generic, placeholder: "$cashtag" },
     PayToMethodDef { type_key: "venmo", label: "Venmo", ticker: "Venmo", render: RenderKind::Generic, placeholder: "@username" },
     PayToMethodDef { type_key: "paypal", label: "PayPal", ticker: "PayPal", render: RenderKind::Generic, placeholder: "PayPal.me username" },
@@ -144,6 +147,7 @@ fn canonical_alias(type_str: &str) -> Option<&'static str> {
         "zec" => Some("zcash"),
         "xno" | "xrb" => Some("nano"),
         "sol" => Some("solana"),
+        "xsl" => Some("scruple"),
         "cashapp" => Some("cashme"),
         "sp" | "silentpayments" => Some("bip352"),
         "bip353" | "dns" => Some("bip353"),
@@ -745,5 +749,21 @@ mod tests {
         assert_eq!(event.kind.as_u16(), KIND_PAYMENT_TARGETS);
         assert_eq!(parse_payto_targets(&event), targets);
         assert!(event.tags.iter().any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("alt")));
+    }
+
+    #[test]
+    fn scruple_alias_uri_and_validation() {
+        assert_eq!(normalize_type("XSL"), "scruple");
+        let def = method_for("xsl").expect("scruple method exists");
+        assert_eq!(def.type_key, "scruple");
+        assert_eq!(def.ticker, "XSL");
+        let valid_addr = "xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93";
+        // Confirm URI formation & validator delegation (non-empty Bech32m invalid checksum fails)
+        assert!(!def.validate("not-a-scruple-address"));
+        let t = PayToTarget {
+            payto_type: "scruple".into(),
+            address: valid_addr.into(),
+        };
+        assert_eq!(uri_for(&t).as_deref(), Some("scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93"));
     }
 }

@@ -12,8 +12,12 @@
 
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
+#[cfg(any(feature = "cashu", feature = "scruple"))]
+use crate::components::icons::ExternalLinkIcon;
 #[cfg(feature = "cashu")]
-use crate::components::icons::{ExternalLinkIcon, WalletIcon};
+use crate::components::icons::WalletIcon;
+#[cfg(feature = "scruple")]
+use crate::components::icons::ScrupleIcon;
 use crate::components::icons::{
     BitcoinIcon, BoltIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon,
     GlobeIcon, KeyIcon, ShieldIcon,
@@ -22,15 +26,16 @@ use crate::components::{NwcSetupModal, SettingsStatusPill, SettingsTone};
 #[cfg(feature = "mostro")]
 use crate::components::SettingsNavRow;
 use crate::platform::lightning;
-#[cfg(any(feature = "cashu", feature = "mostro"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
 use crate::routes::Route;
 use crate::stores::{nwc_store, onboarding, settings_store};
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
-use nostrblue_protocol::wallet_keys::{
-    derivation_paths, find_rail_spec, rail_ids, PaymentRailCategory, PaymentRailLifecycle,
-    PAYMENT_RAIL_CATALOG,
-};
+#[cfg(feature = "scruple")]
+use nostrblue_protocol::scruple_tips::format_scruple_auto;
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
+use nostrblue_protocol::wallet_keys::derivation_paths;
+use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids};
 
 const CURRENCY_OPTIONS: &[(&str, &str)] = &[
     ("USD", "USD ($)"),
@@ -60,12 +65,21 @@ pub fn SettingsPayments() -> Element {
     let nwc_balance = *nwc_store::NWC_BALANCE.read();
     let has_webln = lightning::webln_available();
     let _fk_modal_tick = *onboarding::FUNDS_KEY_MODAL_OPEN.read();
-    let has_funds_key = onboarding::load_funds_mnemonic().is_some();
+    let funds_word_count = onboarding::funds_mnemonic_word_count();
+    let has_funds_key = funds_word_count.is_some();
+    let is_pq_funds_key = funds_word_count == Some(24);
 
     #[cfg(feature = "cashu")]
     let cashu_balance_sats = crate::services::payments::coordinator::total_cashu_balance_sats();
     #[cfg(feature = "cashu")]
     let cashu_mint_count = crate::stores::cashu::get_mints().len();
+    #[cfg(feature = "scruple")]
+    let (scruple_total_grains, scruple_fed_count) = {
+        use crate::stores::scruple::SCRUPLE_WALLET;
+        let store = SCRUPLE_WALLET.resolve();
+        let snapshot = store.read();
+        (snapshot.total_balance_grains(), snapshot.federations.len())
+    };
 
     let effective_rails = payments.effective_ordered_rails(&settings);
     let wallets_badge_text = if !payments.enabled {
@@ -102,7 +116,7 @@ pub fn SettingsPayments() -> Element {
                                 "Enable In-App Payments"
                             }
                             p { class: "text-xs text-muted-foreground leading-relaxed",
-                                "Turn payments on to connect any combination of wallets — use Cashu, NWC, WebLN, QR invoices, and future coins side-by-side, or turn payments off completely."
+                                "Turn payments on to connect any combination of wallets — use Cashu, Scruple, NWC, WebLN, and QR invoices side-by-side, or turn payments off completely."
                             }
                         }
                         label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
@@ -226,6 +240,74 @@ pub fn SettingsPayments() -> Element {
                             }
                         }
                         #[cfg(not(feature = "cashu"))]
+                        {
+                            rsx! {}
+                        }
+                    }
+
+                    // Scruple Dual-Layer Section (Opt-in; omitted on Play Store)
+                    {
+                        #[cfg(feature = "scruple")]
+                        {
+                            let ecash_on = payments.is_rail_enabled(rail_ids::SCRUPLE_ECASH);
+                            let onchain_on = payments.is_rail_enabled(rail_ids::SCRUPLE_ONCHAIN);
+                            rsx! {
+                                div { class: "rounded-xl border border-border/80 bg-muted/20 p-4 space-y-3",
+                                    div { class: "flex items-center justify-between gap-3",
+                                        div { class: "flex items-center gap-2.5",
+                                            div { class: "w-9 h-9 rounded-xl bg-teal-500/12 border border-teal-500/25 flex items-center justify-center",
+                                                ScrupleIcon { class: "w-4.5 h-4.5 text-teal-600 dark:text-teal-400" }
+                                            }
+                                            div {
+                                                div { class: "flex items-center gap-2",
+                                                    span { class: "text-sm font-semibold text-foreground",
+                                                        "Scruple Wallet (℈ / XSL)"
+                                                    }
+                                                    span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300",
+                                                        "{format_scruple_auto(scruple_total_grains)} · {scruple_fed_count} fed(s)"
+                                                    }
+                                                }
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Post-quantum SIP-0002 private eCash + SQIsign L1 on-chain wallet powered by your 24-word Funding Key."
+                                                }
+                                            }
+                                        }
+                                        Link {
+                                            to: Route::ScrupleWallet { tab: None },
+                                            class: "shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
+                                            "Open Wallet"
+                                            ExternalLinkIcon { class: "w-3.5 h-3.5" }
+                                        }
+                                    }
+
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1",
+                                        RailToggleTile {
+                                            title: "Scruple eCash (SIP-0002)",
+                                            subtitle: "Instant private tips (kind:9322) & Marketplace checkout via STARK notes.",
+                                            enabled: ecash_on,
+                                            disabled: !payments.enabled,
+                                            on_toggle: move |on| {
+                                                spawn(async move {
+                                                    settings_store::toggle_payment_rail(rail_ids::SCRUPLE_ECASH, on).await;
+                                                });
+                                            },
+                                        }
+                                        RailToggleTile {
+                                            title: "Scruple On-Chain (L1)",
+                                            subtitle: "Self-custodial SQIsign UTXO payments with Ownership-Proven FSS-RBF.",
+                                            enabled: onchain_on,
+                                            disabled: !payments.enabled,
+                                            on_toggle: move |on| {
+                                                spawn(async move {
+                                                    settings_store::toggle_payment_rail(rail_ids::SCRUPLE_ONCHAIN, on).await;
+                                                });
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "scruple"))]
                         {
                             rsx! {}
                         }
@@ -509,7 +591,7 @@ pub fn SettingsPayments() -> Element {
                     }
                 }
 
-                // ── 4. Unified BIP-39 Funding Key & Future Multi-Asset Roadmap ──
+                // ── 4. Unified 24-Word BIP-39 Funding Key ──
                 section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
                     div { class: "flex items-start justify-between gap-4",
                         div { class: "flex items-start gap-3",
@@ -519,12 +601,17 @@ pub fn SettingsPayments() -> Element {
                             div { class: "space-y-1",
                                 div { class: "flex flex-wrap items-center gap-2",
                                     h2 { class: "text-base font-semibold text-foreground",
-                                        "Unified BIP-39 Funding Key"
+                                        "Unified 24-Word BIP-39 Funding Key"
                                     }
-                                    if has_funds_key {
+                                    if is_pq_funds_key {
                                         span { class: "inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
                                             ShieldIcon { class: "w-3 h-3" }
-                                            "Active & Secured"
+                                            "24 words · Post-Quantum Ready"
+                                        }
+                                    } else if has_funds_key {
+                                        span { class: "inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300",
+                                            ShieldIcon { class: "w-3 h-3" }
+                                            "12 words · Upgrade to 24 Words"
                                         }
                                     } else {
                                         span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground",
@@ -533,7 +620,7 @@ pub fn SettingsPayments() -> Element {
                                     }
                                 }
                                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                                    "One standard 12-word recovery phrase deterministically powers your built-in self-custodial wallets today (Cashu ecash, NIP-61 nutzaps, Mostro P2P) and future Bitcoin, stablecoin, and altcoin tools you enable later."
+                                    "One standard 24-word post-quantum BIP-39 recovery phrase deterministically powers your built-in self-custodial wallets without key collisions. Imported legacy 12-word phrases remain supported."
                                 }
                             }
                         }
@@ -543,47 +630,76 @@ pub fn SettingsPayments() -> Element {
                             onclick: move |_| {
                                 *onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
                             },
-                            if has_funds_key { "Manage Phrase" } else { "Set Up Key" }
+                            if is_pq_funds_key {
+                                "Manage Phrase"
+                            } else if has_funds_key {
+                                "Upgrade / Manage"
+                            } else {
+                                "Set Up Key"
+                            }
                         }
                     }
 
-                    // Active & Reserved Derivation Paths
+                    // Active Derived Wallets
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
-                        div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1",
-                            div { class: "flex items-center justify-between gap-2",
-                                span { class: "text-xs font-semibold text-foreground", "Cashu Ecash & Nutzaps" }
-                                span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "Active" }
-                            }
-                            p { class: "text-[11px] font-mono text-muted-foreground",
-                                "{derivation_paths::CASHU_P2PK_PATH}"
-                            }
-                        }
-                        div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1",
-                            div { class: "flex items-center justify-between gap-2",
-                                span { class: "text-xs font-semibold text-foreground", "Mostro P2P Trading" }
-                                span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "Active" }
-                            }
-                            p { class: "text-[11px] font-mono text-muted-foreground",
-                                "{derivation_paths::MOSTRO_ACCOUNT_PREFIX}"
-                            }
-                        }
-                        for rail in PAYMENT_RAIL_CATALOG.iter().filter(|r| {
-                            r.category == PaymentRailCategory::FutureAssets
-                                && r.lifecycle == PaymentRailLifecycle::Planned
-                        }) {
-                            div {
-                                key: "{rail.id}",
-                                class: "p-3 rounded-xl border border-dashed border-border/80 bg-muted/10 space-y-1",
-                                div { class: "flex items-center justify-between gap-2",
-                                    span { class: "text-xs font-semibold text-foreground/85", "{rail.short_label}" }
-                                    span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-muted text-muted-foreground", "Coming Soon" }
-                                }
-                                p { class: "text-[11px] text-muted-foreground", "{rail.description}" }
-                                if let Some(path) = rail.derivation_path {
-                                    p { class: "text-[10px] font-mono text-muted-foreground/80",
-                                        "Reserved: {path}"
+                        {
+                            #[cfg(feature = "cashu")]
+                            {
+                                rsx! {
+                                    div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            span { class: "text-xs font-semibold text-foreground", "Cashu Ecash & Nutzaps" }
+                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "Active" }
+                                        }
+                                        p { class: "text-[11px] font-mono text-muted-foreground",
+                                            "{derivation_paths::CASHU_P2PK_PATH}"
+                                        }
                                     }
                                 }
+                            }
+                            #[cfg(not(feature = "cashu"))]
+                            {
+                                rsx! {}
+                            }
+                        }
+                        {
+                            #[cfg(feature = "mostro")]
+                            {
+                                rsx! {
+                                    div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            span { class: "text-xs font-semibold text-foreground", "Mostro P2P Trading" }
+                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "Active" }
+                                        }
+                                        p { class: "text-[11px] font-mono text-muted-foreground",
+                                            "{derivation_paths::MOSTRO_ACCOUNT_PREFIX}"
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "mostro"))]
+                            {
+                                rsx! {}
+                            }
+                        }
+                        {
+                            #[cfg(feature = "scruple")]
+                            {
+                                rsx! {
+                                    div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1 sm:col-span-2",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            span { class: "text-xs font-semibold text-foreground", "Scruple L1 + SIP-0002 eCash (Post-Quantum)" }
+                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-teal-500/12 text-teal-700 dark:text-teal-300", "24 Words" }
+                                        }
+                                        p { class: "text-[11px] font-mono text-muted-foreground",
+                                            "{derivation_paths::SCRUPLE_ONCHAIN_SPEC} · {derivation_paths::SCRUPLE_ECASH_SPEC}"
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "scruple"))]
+                            {
+                                rsx! {}
                             }
                         }
                     }

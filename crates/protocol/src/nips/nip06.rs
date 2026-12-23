@@ -14,10 +14,20 @@ use nostr::nips::nip06::FromMnemonic;
 
 /// Generate a fresh 12-word BIP-39 mnemonic using 128 bits of entropy.
 ///
-/// Returns the space-separated words. To derive keys, pass this string to
-/// [`keys_from_mnemonic`] or [`derive_at`].
+/// Retained for Google Drive cloud backup Nostr identity (`nsec`) signup.
+/// Built-in financial wallets use [`generate_mnemonic_24`] (256-bit post-quantum entropy).
 pub fn generate_mnemonic() -> Result<String, String> {
     let entropy: [u8; 16] = rand::random();
+    let mnemonic = Mnemonic::from_entropy(&entropy).map_err(|e| e.to_string())?;
+    Ok(mnemonic.to_string())
+}
+
+/// Generate a fresh 24-word BIP-39 mnemonic using 256 bits of entropy.
+///
+/// Default for the unified BIP-39 Funding Key (`FUNDS_SCHEMA_V3`), powering
+/// Cashu, Mostro P2P, Scruple On-Chain L1, and Scruple eCash from one phrase.
+pub fn generate_mnemonic_24() -> Result<String, String> {
+    let entropy: [u8; 32] = rand::random();
     let mnemonic = Mnemonic::from_entropy(&entropy).map_err(|e| e.to_string())?;
     Ok(mnemonic.to_string())
 }
@@ -60,6 +70,16 @@ mod tests {
         let words = generate_mnemonic().unwrap();
         let count = words.split_whitespace().count();
         assert_eq!(count, 12, "expected 12-word mnemonic, got {} words", count);
+    }
+
+    #[test]
+    fn test_generate_mnemonic_24_is_twenty_four_words_and_derives_nip06() {
+        let words = generate_mnemonic_24().unwrap();
+        let count = words.split_whitespace().count();
+        assert_eq!(count, 24, "expected 24-word mnemonic, got {} words", count);
+        let k0 = derive_at(&words, None, 38383, 0, 0).unwrap();
+        let k1 = derive_at(&words, None, 38383, 0, 1).unwrap();
+        assert_ne!(k0.public_key().to_hex(), k1.public_key().to_hex());
     }
 
     #[test]

@@ -248,6 +248,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.podcasts", Locale::En), "Podcasts");
     m.insert(("nav.radio", Locale::En), "Radio");
     m.insert(("nav.wallet", Locale::En), "Wallet");
+    m.insert(("nav.scruple_wallet", Locale::En), "Scruple Wallet");
     m.insert(("nav.mostro", Locale::En), "Mostro");
     m.insert(("nav.communities", Locale::En), "Communities");
     m.insert(("nav.topics", Locale::En), "Topics");
@@ -459,6 +460,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.podcasts", Locale::Es), "Pódcasts");
     m.insert(("nav.radio", Locale::Es), "Radio");
     m.insert(("nav.wallet", Locale::Es), "Billetera");
+    m.insert(("nav.scruple_wallet", Locale::Es), "Billetera Scruple");
     m.insert(("nav.mostro", Locale::Es), "Mostro");
     m.insert(("nav.communities", Locale::Es), "Comunidades");
     m.insert(("nav.topics", Locale::Es), "Temas");
@@ -664,6 +666,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.podcasts", Locale::It), "Podcast");
     m.insert(("nav.radio", Locale::It), "Radio");
     m.insert(("nav.wallet", Locale::It), "Portafoglio");
+    m.insert(("nav.scruple_wallet", Locale::It), "Portafoglio Scruple");
     m.insert(("nav.mostro", Locale::It), "Mostro");
     m.insert(("nav.communities", Locale::It), "Comunità");
     m.insert(("nav.topics", Locale::It), "Argomenti");
@@ -869,6 +872,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.podcasts", Locale::De), "Podcasts");
     m.insert(("nav.radio", Locale::De), "Radio");
     m.insert(("nav.wallet", Locale::De), "Wallet");
+    m.insert(("nav.scruple_wallet", Locale::De), "Scruple-Wallet");
     m.insert(("nav.mostro", Locale::De), "Mostro");
     m.insert(("nav.communities", Locale::De), "Communities");
     m.insert(("nav.topics", Locale::De), "Themen");
@@ -1074,6 +1078,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.podcasts", Locale::Fr), "Podcasts");
     m.insert(("nav.radio", Locale::Fr), "Radio");
     m.insert(("nav.wallet", Locale::Fr), "Portefeuille");
+    m.insert(("nav.scruple_wallet", Locale::Fr), "Portefeuille Scruple");
     m.insert(("nav.mostro", Locale::Fr), "Mostro");
     m.insert(("nav.communities", Locale::Fr), "Communautés");
     m.insert(("nav.topics", Locale::Fr), "Sujets");

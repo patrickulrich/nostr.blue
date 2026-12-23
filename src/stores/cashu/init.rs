@@ -566,7 +566,7 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     let mint_urls = publish_wallet_snapshot_event(&wallet_privkey, &seed_hex, &mints).await?;
     log::info!("Wallet creation published to relays");
     crate::stores::onboarding::set_funds_schema_version(
-        crate::stores::onboarding::FUNDS_SCHEMA_V2,
+        crate::stores::onboarding::schema_version_for_phrase(&funds_mnemonic),
     );
     super::internal::remember_wallet_seed(&seed);
     init_multi_mint_wallet(&mint_urls).await?;

@@ -7,7 +7,7 @@
 //!
 //! It cannot be dismissed: the only ways out are to accept, or to leave.
 
-#[cfg(feature = "cashu")]
+#[cfg(any(feature = "cashu", feature = "scruple"))]
 use crate::components::icons::AlertTriangleIcon;
 use crate::components::icons::FileTextIcon;
 #[cfg(feature = "mostro")]
@@ -25,7 +25,7 @@ pub enum TermsText {
     Emphasis(&'static str),
     /// A loss the reader is being warned about. Only the wallet's terms have
     /// one, so without the wallet nothing builds it.
-    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(dead_code))]
     Danger(&'static str),
 }
 
@@ -35,7 +35,7 @@ pub enum TermsWarning {
     /// A risk to take knowingly.
     Caution,
     /// Something not to do. Only the wallet's terms end with one.
-    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(dead_code))]
     Danger,
 }
 
@@ -43,7 +43,7 @@ pub enum TermsWarning {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermsIcon {
     Document,
-    #[cfg(feature = "cashu")]
+    #[cfg(any(feature = "cashu", feature = "scruple"))]
     Warning,
     #[cfg(feature = "mostro")]
     Handshake,
@@ -78,6 +78,9 @@ pub enum Terms {
     /// The wallet's: it is experimental, and may lose funds.
     #[cfg(feature = "cashu")]
     CashuWallet,
+    /// The Scruple dual-layer wallet's self-custodial & experimental terms.
+    #[cfg(feature = "scruple")]
+    ScrupleWallet,
     /// The P2P trading disclaimer.
     #[cfg(feature = "mostro")]
     MostroTrading,
@@ -90,6 +93,8 @@ impl Terms {
             Self::AppWide => crate::stores::onboarding::accept_app_terms_and_sync().await,
             #[cfg(feature = "cashu")]
             Self::CashuWallet => crate::stores::cashu::accept_terms().await,
+            #[cfg(feature = "scruple")]
+            Self::ScrupleWallet => crate::stores::scruple::accept_terms().await,
             #[cfg(feature = "mostro")]
             Self::MostroTrading => nip78::accept_p2p_terms().await,
         }
@@ -120,7 +125,7 @@ impl Terms {
                 paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
                 warning: (
                     TermsWarning::Caution,
-                    "Back up your Nostr key and your 12-word Funds Recovery Phrase safely. Start with small amounts while exploring financial tools."
+                    "Back up your Nostr key and your 24-word Funds Recovery Phrase safely. Start with small amounts while exploring financial tools."
                         .to_string(),
                 ),
                 accept_label: "I Agree & Continue",
@@ -157,6 +162,38 @@ impl Terms {
                 accept_label: "I Understand & Accept the Risks",
                 accept_class: "w-full py-3 bg-destructive hover:bg-destructive/90 \
                     text-destructive-foreground rounded-lg font-semibold transition \
+                    disabled:opacity-50 disabled:cursor-not-allowed",
+            },
+            #[cfg(feature = "scruple")]
+            Self::ScrupleWallet => TermsCopy {
+                icon: TermsIcon::Warning,
+                title: "Scruple Wallet — Experimental Self-Custody",
+                title_class: "text-xl font-bold text-center mb-4 text-foreground",
+                paragraphs: vec![
+                    vec![
+                        TermsText::Plain("The Scruple (℈ / XSL) wallet combines "),
+                        TermsText::Emphasis("self-custodial L1 on-chain keys"),
+                        TermsText::Plain(" with "),
+                        TermsText::Emphasis("federated SIP-0002 post-quantum eCash"),
+                        TermsText::Plain("."),
+                    ],
+                    vec![
+                        TermsText::Plain("nostr.blue never holds your 24-word recovery phrase or coins. "),
+                        TermsText::Danger("Federated eCash depends on third-party federation guardians"),
+                        TermsText::Plain(", and early post-quantum wallet software "),
+                        TermsText::Danger("may contain bugs that risk funds"),
+                        TermsText::Plain("."),
+                    ],
+                ],
+                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
+                warning: (
+                    TermsWarning::Caution,
+                    "Back up your 24-word BIP-39 Funding Recovery Phrase offline and only store amounts you can afford to risk while testing Scruple."
+                        .to_string(),
+                ),
+                accept_label: "I Understand & Enable Scruple Wallet",
+                accept_class: "w-full py-3 bg-primary hover:bg-primary/90 \
+                    text-primary-foreground rounded-lg font-semibold transition \
                     disabled:opacity-50 disabled:cursor-not-allowed",
             },
             #[cfg(feature = "mostro")]
@@ -263,7 +300,7 @@ pub fn TermsAcceptanceModal(terms: Terms, on_accept: EventHandler<()>) -> Elemen
                             FileTextIcon { class: "w-7 h-7".to_string() }
                         }
                     },
-                    #[cfg(feature = "cashu")]
+                    #[cfg(any(feature = "cashu", feature = "scruple"))]
                     TermsIcon::Warning => rsx! {
                         div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
                             AlertTriangleIcon { class: "w-7 h-7".to_string() }

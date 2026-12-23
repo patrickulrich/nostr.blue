@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bitcoin_hashes::sha256::Hash as Sha256Hash;
 // nostr.blue: upload bodies are refcount-shared (`Bytes`) so the
 // /media -> /upload -> 402-retry chain holds ONE byte buffer across all
@@ -32,6 +32,7 @@ use crate::error::{Error, ErrorKind};
 // nostr.blue: per-request timeout for lightweight OPTIONS/HEAD capability probes.
 const BLOB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 // nostr.blue: syntactically valid placeholder sha256 used for BUD-01 OPTIONS /<sha256> discovery.
+#[cfg(not(target_arch = "wasm32"))]
 const OPTIONS_PROBE_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -96,6 +97,10 @@ pub enum BlossomTransferOutcome<T> {
 pub struct BlossomServerCapabilities {
     /// Whether the server answered at least one probe request.
     pub reachable: bool,
+    /// True when real BUD-01 `OPTIONS` capability discovery completed (native targets).
+    /// On Web WASM, `OPTIONS` requests are skipped to avoid browser CORS preflight
+    /// failures, so callers must not treat `false` capability flags as unsupported.
+    pub probed_options: bool,
     /// `GET /<sha256>` (BUD-01)
     pub get: bool,
     /// `HEAD /<sha256>` (BUD-01)
@@ -279,8 +284,12 @@ impl BlossomClient {
     }
 
     // nostr.blue: BUD-01 concurrent OPTIONS capability discovery across all
-    // standard Blossom endpoints.
-    /// Probes all standard Blossom endpoints via `OPTIONS` concurrently.
+    // standard Blossom endpoints (native only; on Web WASM browsers enforce
+    // CORS preflights on `fetch(method: "OPTIONS")` which fail on servers whose
+    // `Access-Control-Allow-Methods` omits `OPTIONS`, so WASM uses a single
+    // CORS-safelisted `GET /` reachability probe instead).
+    /// Probes Blossom server reachability and (on native) BUD-01 `OPTIONS` capabilities.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn probe_capabilities(
         &self,
         probe_pubkey: Option<&PublicKey>,
@@ -320,6 +329,7 @@ impl BlossomClient {
 
         BlossomServerCapabilities {
             reachable,
+            probed_options: reachable,
             get: has(&blob_res, "GET"),
             head: has(&blob_res, "HEAD"),
             bud13_put_hash: has(&blob_res, "PUT"),
@@ -333,6 +343,89 @@ impl BlossomClient {
             bud09_put_report: has(&report_res, "PUT"),
             bud12_list: has(&list_res, "GET"),
         }
+    }
+
+    /// On Web WASM, avoid `OPTIONS` probes (which fail browser CORS preflight on
+    /// servers that omit `OPTIONS` from `Access-Control-Allow-Methods`) and
+    /// instead perform a single CORS-safelisted `GET /` reachability check.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn probe_capabilities(
+        &self,
+        _probe_pubkey: Option<&PublicKey>,
+    ) -> BlossomServerCapabilities {
+        let reachable = self
+            .client
+            .get(self.base_url.clone())
+            .timeout(BLOB_PROBE_TIMEOUT)
+            .send()
+            .await
+            .is_ok();
+        BlossomServerCapabilities {
+            reachable,
+            probed_options: false,
+            get: reachable,
+            head: reachable,
+            ..Default::default()
+        }
+    }
+
+    // nostr.blue: BUD-11 reusable `list` authorization token scoped to one or
+    // more lowercase server domains so listing across multiple auth-requiring
+    // servers prompts external signers at most once per session.
+    /// Signs a BUD-11 `list` authorization header scoped to `domains`.
+    pub async fn sign_list_authorization<T>(
+        signer: &T,
+        domains: Vec<String>,
+        expiration: Timestamp,
+        content: impl Into<String>,
+    ) -> Result<HeaderValue, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let normalized: Vec<String> = domains
+            .into_iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let auth = BlossomAuthorization::new(
+            content.into(),
+            expiration,
+            BlossomAuthorizationVerb::List,
+            BlossomAuthorizationScope::ServerDomains(normalized),
+        );
+        Self::build_auth_header(signer, auth).await
+    }
+
+    // nostr.blue: zero-re-sign Base64url fallback helper. Default auth headers
+    // use standard Base64 (`+`, `/`, `=`) which every major Blossom server
+    // accepts (`blossom.primal.net`, Khatru, `blossom.band`, `cdn.satellite.earth`,
+    // `nostr.download`). If a strict BUD-11-only server rejects standard Base64
+    // with `400`/`401`, this re-encodes the exact same signed JSON event as
+    // `URL_SAFE_NO_PAD` without prompting the signer again.
+    /// Re-encodes a `"Nostr <standard-base64>"` authorization header as
+    /// `"Nostr <base64url-no-pad>"`. Returns `None` if already identical or not
+    /// a decodable `Nostr ` standard-Base64 header.
+    pub fn reencode_auth_header_url_safe_no_pad(header: &HeaderValue) -> Option<HeaderValue> {
+        let raw = header.to_str().ok()?;
+        let token = raw.strip_prefix("Nostr ")?;
+        let decoded = STANDARD.decode(token.as_bytes()).ok()?;
+        let reencoded = URL_SAFE_NO_PAD.encode(&decoded);
+        if reencoded == token {
+            return None;
+        }
+        HeaderValue::try_from(format!("Nostr {reencoded}")).ok()
+    }
+
+    fn retry_auth_headers_if_needed(status: StatusCode, headers: &HeaderMap) -> Option<HeaderMap> {
+        if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED) {
+            return None;
+        }
+        let alt = headers
+            .get(AUTHORIZATION)
+            .and_then(Self::reencode_auth_header_url_safe_no_pad)?;
+        let mut next = headers.clone();
+        next.insert(AUTHORIZATION, alt);
+        Some(next)
     }
 
     // nostr.blue: BUD-11 reusable upload authorization token scoped to one or
@@ -415,13 +508,22 @@ impl BlossomClient {
         )
         .await?;
 
-        let response = self
+        let mut response = self
             .client
-            .put(url)
-            .headers(headers)
-            .body(data)
+            .put(url.clone())
+            .headers(headers.clone())
+            .body(data.clone())
             .send()
             .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .put(url)
+                .headers(alt_headers)
+                .body(data)
+                .send()
+                .await?;
+        }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
@@ -518,13 +620,22 @@ impl BlossomClient {
         )
         .await?;
 
-        let response = self
+        let mut response = self
             .client
-            .post(url)
-            .headers(headers)
-            .body(body)
+            .post(url.clone())
+            .headers(headers.clone())
+            .body(body.clone())
             .send()
             .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .post(url)
+                .headers(alt_headers)
+                .body(body)
+                .send()
+                .await?;
+        }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
@@ -598,7 +709,6 @@ impl BlossomClient {
         let file_hashes: Vec<Sha256Hash> = vec![hash];
 
         let data_len = data.len();
-        let mut request = self.client.put(url).body(data);
         let mut headers = HeaderMap::new();
 
         headers.insert(CONTENT_LENGTH, HeaderValue::from(data_len));
@@ -619,9 +729,22 @@ impl BlossomClient {
         )
         .await?;
 
-        request = request.headers(headers);
-
-        let response: Response = request.send().await?;
+        let mut response: Response = self
+            .client
+            .put(url.clone())
+            .headers(headers.clone())
+            .body(data.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .put(url)
+                .headers(alt_headers)
+                .body(data)
+                .send()
+                .await?;
+        }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
@@ -669,7 +792,6 @@ impl BlossomClient {
         let file_hashes: Vec<Sha256Hash> = vec![hash];
 
         let data_len = data.len();
-        let mut request = self.client.put(url).body(data);
         let mut headers = HeaderMap::new();
 
         headers.insert(CONTENT_LENGTH, HeaderValue::from(data_len));
@@ -690,9 +812,22 @@ impl BlossomClient {
         )
         .await?;
 
-        request = request.headers(headers);
-
-        let response: Response = request.send().await?;
+        let mut response: Response = self
+            .client
+            .put(url.clone())
+            .headers(headers.clone())
+            .body(data.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .put(url)
+                .headers(alt_headers)
+                .body(data)
+                .send()
+                .await?;
+        }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
@@ -773,25 +908,27 @@ impl BlossomClient {
                 .append_pair("until", until.to_string().as_str());
         }
 
-        let mut request = self.client.get(url);
         let mut headers = HeaderMap::new();
 
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::List,
-                "Blossom list authorization",
-                BlossomAuthorizationScope::ServerUrl(self.base_url.clone()),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::List,
+            "Blossom list authorization",
+            BlossomAuthorizationScope::ServerUrl(self.base_url.clone()),
+            authorization_options,
+            signer,
+        )
+        .await?;
+
+        let mut response: Response = self
+            .client
+            .get(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self.client.get(url).headers(alt_headers).send().await?;
         }
-
-        request = request.headers(headers);
-
-        let response: Response = request.send().await?;
 
         match response.status() {
             StatusCode::OK => {
@@ -868,7 +1005,15 @@ impl BlossomClient {
             signer,
         )
         .await?;
-        let response = self.client.get(url).headers(headers).send().await?;
+        let mut response = self
+            .client
+            .get(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self.client.get(url).headers(alt_headers).send().await?;
+        }
         match response.status() {
             StatusCode::OK => Ok(BlossomTransferOutcome::Ok(response.json().await?)),
             StatusCode::PAYMENT_REQUIRED => {
@@ -943,7 +1088,6 @@ impl BlossomClient {
 
         // nostr.blue: bound every fetch (per-request timeout + capped body —
         // see BLOB_FETCH_TIMEOUT / BLOB_FETCH_HARD_CAP).
-        let mut request = self.client.get(url).timeout(BLOB_FETCH_TIMEOUT);
         let mut headers = HeaderMap::new();
 
         let verify_hash = range.is_none();
@@ -961,10 +1105,23 @@ impl BlossomClient {
         )
         .await?;
 
-        request = request.headers(headers.clone());
-
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut response: Response = request.send().await?;
+        let mut response: Response = self
+            .client
+            .get(url.clone())
+            .timeout(BLOB_FETCH_TIMEOUT)
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            headers = alt_headers;
+            response = self
+                .client
+                .get(url)
+                .timeout(BLOB_FETCH_TIMEOUT)
+                .headers(headers.clone())
+                .send()
+                .await?;
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1122,13 +1279,22 @@ impl BlossomClient {
         )
         .await?;
 
-        let response: Response = self
+        let mut response: Response = self
             .client
-            .head(url)
+            .head(url.clone())
             .timeout(BLOB_PROBE_TIMEOUT)
-            .headers(headers)
+            .headers(headers.clone())
             .send()
             .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .head(url)
+                .timeout(BLOB_PROBE_TIMEOUT)
+                .headers(alt_headers)
+                .send()
+                .await?;
+        }
 
         let reason = response
             .headers()
@@ -1295,7 +1461,20 @@ impl BlossomClient {
         headers.insert(AUTHORIZATION, auth_header);
         Self::add_payment_header(&mut headers, payment)?;
 
-        let response: Response = self.client.delete(url).headers(headers).send().await?;
+        let mut response: Response = self
+            .client
+            .delete(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .delete(url)
+                .headers(alt_headers)
+                .send()
+                .await?;
+        }
 
         if response.status().is_success() {
             Ok(BlossomTransferOutcome::Ok(()))
@@ -1376,13 +1555,22 @@ impl BlossomClient {
         )
         .await?;
 
-        let response = self
+        let mut response = self
             .client
-            .put(url)
-            .headers(headers)
+            .put(url.clone())
+            .headers(headers.clone())
             .json(&MirrorRequest { url: &blob.url })
             .send()
             .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .put(url)
+                .headers(alt_headers)
+                .json(&MirrorRequest { url: &blob.url })
+                .send()
+                .await?;
+        }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
                 let descriptor: BlobDescriptor = response.json().await?;
@@ -1527,13 +1715,22 @@ impl BlossomClient {
         )
         .await?;
 
-        let response = self
+        let mut response = self
             .client
-            .put(url)
-            .headers(headers)
-            .body(data)
+            .put(url.clone())
+            .headers(headers.clone())
+            .body(data.clone())
             .send()
             .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .put(url)
+                .headers(alt_headers)
+                .body(data)
+                .send()
+                .await?;
+        }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
                 let descriptor: BlobDescriptor = response.json().await?;
@@ -1663,7 +1860,20 @@ impl BlossomClient {
         )
         .await?;
 
-        let response = self.client.head(url).headers(headers).send().await?;
+        let mut response = self
+            .client
+            .head(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            response = self
+                .client
+                .head(url)
+                .headers(alt_headers)
+                .send()
+                .await?;
+        }
         match response.status() {
             StatusCode::OK => Ok(BlossomPreflight::Accepted),
             StatusCode::PAYMENT_REQUIRED => {
@@ -1858,6 +2068,18 @@ impl BlossomClient {
                     }
                 }
             }
+            (BlossomAuthorizationScope::ServerUrl(_), Some(domains)) => {
+                let cleaned: Vec<String> = domains
+                    .into_iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                if cleaned.is_empty() {
+                    default.scope.clone()
+                } else {
+                    BlossomAuthorizationScope::ServerDomains(cleaned)
+                }
+            }
             _ => default.scope.clone(),
         };
         BlossomAuthorization {
@@ -1879,7 +2101,10 @@ impl BlossomClient {
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
         let auth_event: Event = authz.finalize_async(signer).await?;
-        let encoded_auth: String = URL_SAFE_NO_PAD.encode(auth_event.as_json());
+        // Standard Base64 (RFC 4648 §4) is accepted by every deployed Blossom
+        // server (Primal, Khatru, blossom.band, satellite, nostr.download);
+        // strict BUD-11-only servers fall back via `retry_auth_headers_if_needed`.
+        let encoded_auth: String = STANDARD.encode(auth_event.as_json());
         let value: String = format!("Nostr {}", encoded_auth);
         Ok(HeaderValue::try_from(value)?)
     }
@@ -2523,5 +2748,113 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(del_out, BlossomTransferOutcome::PaymentRequired(reqs) if reqs.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn sign_list_authorization_uses_standard_base64_and_multi_server_tags() {
+        let keys = Keys::generate();
+        let header = BlossomClient::sign_list_authorization(
+            &keys,
+            vec!["Blossom.Primal.Net".to_string(), "blossom.band".to_string()],
+            Timestamp::from_secs(2_000_000_000),
+            "List files",
+        )
+        .await
+        .unwrap();
+        let raw = header.to_str().unwrap();
+        let token = raw.strip_prefix("Nostr ").expect("Nostr prefix expected");
+        let decoded = STANDARD.decode(token.as_bytes()).expect("valid standard base64");
+        let event = Event::from_json(&decoded).expect("valid nostr event JSON");
+        assert_eq!(event.kind, Kind::BlossomAuth);
+        let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(tags.contains(&vec!["server".to_string(), "blossom.primal.net".to_string()]));
+        assert!(tags.contains(&vec!["server".to_string(), "blossom.band".to_string()]));
+        assert!(tags.contains(&vec!["t".to_string(), "list".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn list_retries_with_url_safe_no_pad_on_400_without_resigning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut seen_auths = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("accept deadline elapsed")
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8(req).unwrap();
+                let auth_line = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                seen_auths.push(auth_line);
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 400 Bad Request\r\nX-Reason: base64url required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen_auths
+        });
+
+        let keys = Keys::generate();
+        // Force a JSON payload containing characters whose standard Base64 has `+`/`/`/`=`.
+        let pre_signed = BlossomClient::sign_list_authorization(
+            &keys,
+            vec!["127.0.0.1".to_string()],
+            Timestamp::from_secs(2_000_000_000),
+            "??>>==+/_PAD",
+        )
+        .await
+        .unwrap();
+        assert!(
+            BlossomClient::reencode_auth_header_url_safe_no_pad(&pre_signed).is_some(),
+            "test fixture must exercise standard->base64url re-encoding"
+        );
+
+        let base_url = Url::parse(&format!("http://{address}")).unwrap();
+        let page = BlossomClient::new(base_url)
+            .list_blobs_page(
+                &keys.public_key(),
+                BlossomListOptions::default(),
+                Some(BlossomAuthorizationOptions {
+                    pre_signed_auth: Some(pre_signed),
+                    ..Default::default()
+                }),
+                None::<&Keys>,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(page.is_empty());
+
+        let auths = handle.await.unwrap();
+        assert_eq!(auths.len(), 2);
+        let second_token = auths[1]
+            .split_once("Nostr ")
+            .map(|(_, t)| t.trim())
+            .unwrap();
+        assert!(
+            !second_token.contains('+') && !second_token.contains('/') && !second_token.contains('='),
+            "retry header must use URL_SAFE_NO_PAD, got {second_token}"
+        );
     }
 }

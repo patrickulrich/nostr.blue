@@ -316,11 +316,16 @@ pub fn remove_account(pubkey_hex: &str) {
     ));
     let _ = storage::delete(&format!("nostr_blue_redeemed_nutzaps_{pk}"));
     let _ = storage::delete(&format!("nostr_blue_unsent_nutzaps_{pk}"));
+    let _ = storage::delete(&format!("scruple_terms_accepted/{pk}"));
     let state_key = format!("marmot_mls_state_{pk}");
     let msgs_key = format!("marmot_mls_messages_{pk}");
+    #[cfg(feature = "scruple")]
+    let scruple_pk = pk.clone();
     crate::platform::spawn::spawn_detached(async move {
         let _ = secure_storage::delete_blob(&state_key).await;
         let _ = secure_storage::delete_blob(&msgs_key).await;
+        #[cfg(feature = "scruple")]
+        crate::stores::scruple::purge_account_blobs(&scruple_pk).await;
     });
 }
 

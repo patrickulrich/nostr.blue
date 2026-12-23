@@ -50,6 +50,9 @@ jobs:
       - name: Cargo check
         run: cargo check --workspace --target wasm32-unknown-unknown
 
+      - name: Cargo check (lazy Scruple STARK prover WASM)
+        run: cargo check --manifest-path crates/scruple-prover-wasm/Cargo.toml --target wasm32-unknown-unknown
+
       - name: Clippy
         run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 
@@ -332,6 +335,7 @@ jobs:
           cargo test -p nostrblue-protocol --all-features
           cargo test -p nostrblue-platform --no-default-features --features desktop
           cargo test -p nostrblue-services-api --no-default-features --features desktop
+          cargo test -p nostrblue-scruple --features native-prover
           # A fully-parallel `cargo test` runs the crate's big rustc units
           # (lib rlib + lib test binary) side by side: the SUMMED resident
           # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),
@@ -582,6 +586,14 @@ jobs:
       - name: Build CSS and JS assets
         run: npm run build:all
 
+      - name: Build lazy Scruple STARK prover WASM
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1; then
+            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+          fi
+          npm run scruple-prover:build
+
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
@@ -607,7 +619,8 @@ jobs:
 
       - name: Enforce WASM gzip bundle size budget
         env:
-          # Baseline measured on release WASM build: 14,238,862 B gzip (13.58 MiB; 37.58 MiB raw).
-          # Budget allows +5% headroom (14,960,000 B ~= 14.27 MiB gzip).
-          WASM_MAX_GZIP_BYTES: "14960000"
+          # Baseline measured on release WASM build (with Scruple eCash + SQIsign L1,
+          # lazy STARK prover kept out of main bundle): 19,233,342 B gzip (18.34 MiB; 49.71 MiB raw).
+          # Budget allows ~5% headroom (20,200,000 B ~= 19.26 MiB gzip).
+          WASM_MAX_GZIP_BYTES: "20200000"
         run: ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public

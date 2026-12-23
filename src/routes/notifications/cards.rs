@@ -5,7 +5,7 @@ use super::NotificationType;
 use crate::components::icons::{
     AlertTriangleIcon, AtSignIcon, AwardIcon, BoltIcon, CalendarIcon, ChevronDownIcon,
     ChevronUpIcon, GitMergeIcon, HeartIcon, HighlighterIcon, LockIcon, MessageCircleIcon,
-    QuoteIcon, Repeat2Icon, ShieldIcon,
+    QuoteIcon, Repeat2Icon, ScrupleIcon, ShieldIcon,
 };
 use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::{
@@ -358,6 +358,12 @@ fn render_notification(
         #[cfg(feature = "cashu")]
         NotificationType::Nutzap(event) => rsx! {
             NutzapNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::ScrupleTip(event) => rsx! {
+            ScrupleTipNotification {
                 key: "{event.id}",
                 event: event.clone(),
             }
@@ -1510,6 +1516,104 @@ fn NutzapNotification(event: NostrEvent) -> Element {
                     to: Route::CashuWallet {},
                     class: "inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline",
                     "View in Cashu Wallet"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ScrupleTipNotification(event: NostrEvent) -> Element {
+    let sender_pk = event.pubkey.to_hex();
+    let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(&event).ok();
+    let grains = parsed.as_ref().map(|p| p.total_grains);
+    let validated_eid = first_e_tag_validated(&event);
+    let meta = profiles::get_profile_tracked(&sender_pk);
+    let pk_for_queue = sender_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let target_post = validated_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let display_name = display_name_for_tracked(&sender_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let comment = event.content.trim();
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(sender_pk.clone()),
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        ScrupleIcon { class: "w-4 h-4 text-teal-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: sender_pk.clone() }
+                        span { class: "text-muted-foreground", "sent you a Scruple tip" }
+                        if let Some(g) = grains {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-700 dark:text-teal-300 text-xs font-mono font-semibold tabular-nums",
+                                "{nostrblue_protocol::scruple_tips::format_scruple_auto(g)}"
+                            }
+                        }
+                        span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-teal-500/10 text-teal-700 dark:text-teal-300 text-[11px] font-medium",
+                            "Scruple"
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !comment.is_empty() {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-teal-500/50 pl-2.5",
+                        "{comment}"
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+            {
+                #[cfg(feature = "scruple")]
+                {
+                    rsx! {
+                        div { class: "pl-11 mt-2",
+                            Link {
+                                to: Route::ScrupleWallet { tab: None },
+                                class: "inline-flex items-center gap-1.5 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
+                                "View in Scruple Wallet"
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "scruple"))]
+                {
+                    rsx! {}
                 }
             }
         }

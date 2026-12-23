@@ -166,6 +166,8 @@ pub fn ShopShippingNew() -> Element {
                                 option { value: "USD", "USD" }
                                 option { value: "EUR", "EUR" }
                                 option { value: "sats", "Sats" }
+                                option { value: "XSL", "XSL (Scruple)" }
+                                option { value: "grains", "Grains (Scruple)" }
                             }
                         }
                     }

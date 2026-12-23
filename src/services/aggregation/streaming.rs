@@ -164,6 +164,12 @@ fn counter_delta(
                 delta.zap_amount_sats += amount;
             }
         }
+        Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+            delta.scruple_tips += 1;
+            if let Some(grains) = zap_amount {
+                delta.scruple_tip_grains = delta.scruple_tip_grains.saturating_add(grains);
+            }
+        }
         _ => {}
     }
     delta
@@ -223,6 +229,9 @@ pub fn increment_cached_counts(
                 }
                 Kind::ZapReceipt => {
                     cached.counts.user_zapped = Some(true);
+                }
+                Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+                    cached.counts.user_scruple_tipped = Some(true);
                 }
                 _ => {}
             }
@@ -384,6 +393,9 @@ async fn stream_interaction_counts_since_inner(
     ];
     if include_zaps {
         kinds.push(Kind::ZapReceipt);
+        kinds.push(Kind::Custom(
+            nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
+        ));
     }
     let interaction_filter = Filter::new()
         .kinds(kinds)
@@ -569,6 +581,50 @@ async fn stream_interaction_counts_since_inner(
                         .sender
                         .is_some_and(|sender| current_user_pk == Some(sender));
                     (sender_is_me, Some(zap.amount_sats()))
+                } else if event.kind
+                    == Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP)
+                {
+                    if is_quote {
+                        continue;
+                    }
+                    let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(&event)
+                    else {
+                        continue;
+                    };
+                    if parsed.target_event_id.as_deref() != Some(referenced_id.as_str()) {
+                        continue;
+                    }
+                    let Some(target) = nostr::event::EventId::from_hex(&referenced_id).ok() else {
+                        continue;
+                    };
+                    let allowed = if let Some(cached) = anchor_recipients_cache.get(&referenced_id)
+                    {
+                        cached.as_slice()
+                    } else {
+                        let resolved = crate::stores::event_cache::get_note(&target)
+                            .map(|n| (*n.event).clone());
+                        let anchor_event = match resolved {
+                            Some(ev) => Some(ev),
+                            None => client.database().event_by_id(&target).await.ok().flatten(),
+                        };
+                        if let Some(ev) = anchor_event {
+                            let list = super::counting::allowed_zap_recipients(&ev);
+                            anchor_recipients_cache.insert(referenced_id.clone(), list);
+                            anchor_recipients_cache
+                                .get(&referenced_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    if !allowed
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                    {
+                        continue;
+                    }
+                    (base_is_current_user, Some(parsed.total_grains))
                 } else {
                     (base_is_current_user, None)
                 };

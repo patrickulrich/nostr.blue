@@ -18,10 +18,10 @@ use crate::stores::nostr_client;
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{
     parse_collection, parse_product, parse_review, parse_shipping, CartItem, OrderItem,
-    OrderMessageType, OrderStatus, Product, ProductCollection, ProductFormat, ProductReview,
-    ProductType, ProductVisibility, ShippingOption, ShippingService, ShippingStatus, ShopOrder,
-    KIND_COLLECTION,
-    KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT, KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
+    OrderMessageType, OrderPaymentOption, OrderStatus, Product, ProductCollection, ProductFormat,
+    ProductReview, ProductType, ProductVisibility, ShippingOption, ShippingService,
+    ShippingStatus, ShopOrder, KIND_COLLECTION, KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT,
+    KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -165,8 +165,11 @@ pub async fn fetch_trusted_merchants(
 /// Shopping cart items (local, not persisted to Nostr)
 pub static CART_ITEMS: GlobalSignal<Vec<CartItem>> = GlobalSignal::new(Vec::new);
 
-/// Cart total in sats (computed from items)
+/// Cart total in sats (computed from Bitcoin/fiat items)
 pub static CART_TOTAL_SATS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
+/// Cart total in Scruple grains (computed from XSL/grains items; never cross-converted with sats)
+pub static CART_TOTAL_GRAINS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
 /// Orders where current user is the buyer
 pub static BUYER_ORDERS: GlobalSignal<Vec<ShopOrder>> = GlobalSignal::new(Vec::new);
@@ -579,6 +582,7 @@ pub fn clear_caches() {
     *CART_DRAWER_OPEN.write() = false;
     HANDLER_RECS_PUBLISHED.store(false, AtomicOrdering::SeqCst);
     *CART_TOTAL_SATS.write() = 0;
+    *CART_TOTAL_GRAINS.write() = 0;
     *SHOP_INITIALIZED.write() = false;
     crate::stores::shop_database::clear_persisted_cart();
 }
