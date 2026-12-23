@@ -1,6 +1,6 @@
 //! Modal for customizing preferred reaction emojis
 //! Supports drag-to-reorder and adding both standard unicode and NIP-30 custom emojis
-use crate::components::icons::SettingsIcon;
+use crate::components::icons::{SettingsIcon, XIcon};
 use crate::components::EmojiPicker;
 use crate::stores::emoji_store::{CustomEmojisStoreStoreExt, CUSTOM_EMOJIS};
 use crate::stores::reactions_store::{
@@ -116,30 +116,32 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "bg-white dark:bg-gray-800 p-6 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "p-6 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*saving.read() {
-                props.on_close.call(());
+                    props.on_close.call(());
                 }
             })),
             div { class: "flex items-center justify-between mb-4",
                 div { class: "flex items-center gap-2",
-                    SettingsIcon { class: "w-5 h-5 text-gray-500" }
-                    DialogTitle { class: "text-xl font-semibold text-gray-900 dark:text-white",
+                    SettingsIcon { class: "w-5 h-5 text-muted-foreground" }
+                    DialogTitle { class: "text-xl font-semibold text-foreground",
                         "Customize Reactions"
                     }
                 }
                 button {
-                    class: "text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 text-xl font-bold",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
                     onclick: move |_| props.on_close.call(()),
                     disabled: *saving.read(),
-                    "×"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
+            p { class: "text-sm text-muted-foreground mb-4",
                 "Drag to reorder (touch and hold on mobile). First emoji is your default reaction."
             }
-            div { class: "flex flex-wrap gap-2 p-3 bg-gray-100 dark:bg-gray-700 rounded-lg mb-4 min-h-[60px]",
+            div { class: "flex flex-wrap gap-2 p-3 bg-muted/60 border border-border rounded-xl mb-4 min-h-[60px]",
                 for (index , reaction) in local_reactions.read().iter().cloned().enumerate() {
                     div {
                         key: "{reaction.display()}",
@@ -256,7 +258,7 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                         },
                         div {
                             class: format!(
-                                "p-2 bg-white dark:bg-gray-600 rounded cursor-move transition-all {} {}",
+                                "p-2 bg-card border border-border rounded-lg cursor-move transition-all {} {}",
                                 if dragging_index() == Some(index) || touch_dragging_index() == Some(index) {
                                     "opacity-50 scale-95"
                                 } else {
@@ -282,7 +284,7 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                 },
                                 PreferredReaction::Custom { shortcode, url } => rsx! {
                                     if url.is_empty() {
-                                        span { class: "text-sm text-gray-500", ":{shortcode}:" }
+                                        span { class: "text-sm text-muted-foreground", ":{shortcode}:" }
                                     } else {
                                         img {
                                             class: "w-7 h-7 object-contain",
@@ -294,27 +296,29 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                                 },
                             }
                             button {
-                                class: "absolute -top-1 -right-1 w-5 h-5 bg-red-500 hover:bg-red-600 text-white rounded-full text-xs opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center shadow",
+                                r#type: "button",
+                                aria_label: "Remove reaction",
+                                class: "absolute -top-1 -right-1 w-5 h-5 bg-destructive text-destructive-foreground hover:opacity-90 rounded-full opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center shadow cursor-pointer",
                                 onclick: move |e| {
                                     e.stop_propagation();
                                     local_reactions.write().remove(index);
                                 },
-                                "×"
+                                XIcon { class: "w-3 h-3".to_string() }
                             }
                         }
                     }
                 }
                 if local_reactions.read().is_empty() {
-                    div { class: "w-full text-center text-gray-400 py-4",
+                    div { class: "w-full text-center text-muted-foreground py-4 text-sm",
                         "No reactions added. Add some below!"
                     }
                 }
             }
-            div { class: "text-xs text-gray-500 dark:text-gray-400 mb-3 text-right",
+            div { class: "text-xs text-muted-foreground mb-3 text-right tabular-nums",
                 "{reactions_count} / {MAX_REACTIONS} reactions"
             }
             div { class: "mb-4",
-                label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                label { class: "block text-sm font-medium text-foreground mb-2",
                     "Add emoji:"
                 }
                 div { class: "flex gap-2",
@@ -323,7 +327,7 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                         icon_only: true,
                     }
                     input {
-                        class: "flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "flex-1 px-3 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         placeholder: "Type emoji or :shortcode:",
                         value: "{new_emoji_input}",
                         disabled: !can_add_more,
@@ -335,24 +339,26 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                         },
                     }
                     button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded font-medium disabled:opacity-50 disabled:cursor-not-allowed",
+                        r#type: "button",
+                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer",
                         disabled: !can_add_more || new_emoji_input.read().trim().is_empty(),
                         onclick: move |_| add_emoji_from_input(()),
                         "Add"
                     }
                 }
-                p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
+                p { class: "text-xs text-muted-foreground mt-1",
                     "Use :shortcode: format for custom emojis from your emoji list"
                 }
             }
             if let Some(err) = error_msg.read().as_ref() {
-                div { class: "bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded p-3 mb-4",
-                    p { class: "text-red-600 dark:text-red-400 text-sm", "{err}" }
+                div { class: "bg-destructive/10 border border-destructive/25 rounded-xl p-3 mb-4",
+                    p { class: "text-destructive text-sm", "{err}" }
                 }
             }
-            div { class: "flex justify-between items-center pt-2 border-t border-gray-200 dark:border-gray-700",
+            div { class: "flex justify-between items-center pt-3 border-t border-border",
                 button {
-                    class: "text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300",
+                    r#type: "button",
+                    class: "text-sm text-muted-foreground hover:text-foreground transition cursor-pointer",
                     onclick: move |_| {
                         local_reactions.set(crate::stores::reactions_store::default_reactions());
                     },
@@ -361,13 +367,15 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
                 }
                 div { class: "flex gap-2",
                     button {
-                        class: "px-4 py-2 text-gray-600 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200",
+                        r#type: "button",
+                        class: "px-4 py-2 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full transition cursor-pointer",
                         onclick: move |_| props.on_close.call(()),
                         disabled: *saving.read(),
                         "Cancel"
                     }
                     button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded font-medium disabled:opacity-50",
+                        r#type: "button",
+                        class: "px-5 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-full font-semibold disabled:opacity-50 cursor-pointer",
                         disabled: *saving.read() || local_reactions.read().is_empty(),
                         onclick: handle_save,
                         if *saving.read() {

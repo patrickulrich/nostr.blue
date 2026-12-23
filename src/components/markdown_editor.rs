@@ -159,7 +159,7 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
                     },
                     EditorMode::Preview => rsx! {
                         div {
-                            class: "w-full h-full p-4 overflow-y-auto prose prose-lg prose-neutral dark:prose-invert max-w-none
+                            class: "w-full h-full p-4 overflow-y-auto scrollbar-styled prose prose-lg prose-neutral dark:prose-invert max-w-none
                                                                                                                                                                                                                                                                                                                                                                                    [&_h1]:text-4xl [&_h1]:font-bold [&_h1]:mt-8 [&_h1]:mb-4
                                                                                                                                                                                                                                                                                                                                                                                    [&_h2]:text-3xl [&_h2]:font-bold [&_h2]:mt-6 [&_h2]:mb-3
                                                                                                                                                                                                                                                                                                                                                                                    [&_h3]:text-2xl [&_h3]:font-semibold [&_h3]:mt-5 [&_h3]:mb-2
@@ -190,7 +190,7 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
                                     onkeydown: handle_keydown,
                                 }
                             }
-                            div { class: "w-1/2 overflow-y-auto",
+                            div { class: "w-1/2 overflow-y-auto scrollbar-styled",
                                 div {
                                     class: "p-4 prose prose-lg prose-neutral dark:prose-invert max-w-none
                                                                                                                                                                                                                                                                                                                                                                                            [&_h1]:text-4xl [&_h1]:font-bold [&_h1]:mt-8 [&_h1]:mb-4

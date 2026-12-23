@@ -5,6 +5,7 @@ use self::data::{
     is_subdivisions_loaded, native_emoji_categories, subdivision_index, NativeEmojiEntry,
 };
 
+use crate::components::icons::{ClockIcon, GlobeIcon, LayersIcon, StarIcon, XIcon};
 use crate::components::EmojiPackManagerModal;
 use crate::hooks::{use_infinite_scroll_with_generation, DEFAULT_LONG_PRESS_MS};
 use crate::platform::timer::sleep_ms;
@@ -688,12 +689,14 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                         div { class: "flex items-center justify-between p-3 border-b border-border",
                             h3 { class: "text-sm font-semibold", "Select Emoji" }
                             button {
-                                class: "text-muted-foreground hover:text-foreground",
+                                r#type: "button",
+                                aria_label: "Close",
+                                class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                 onclick: move |_| {
                                     tone_menu.set(None);
                                     show_picker.set(false);
                                 },
-                                "✕"
+                                XIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                         div { class: "p-2 border-b border-border",
@@ -708,17 +711,21 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                         if !is_searching {
                             div {
                                 id: "emoji-category-strip",
-                                class: "flex gap-1 p-2 border-b border-border overflow-x-auto overscroll-contain",
+                                class: "flex gap-1 p-2 border-b border-border overflow-x-auto scrollbar-hide overscroll-contain",
                                 button {
-                                    class: if *selected_category.read() == EmojiCategory::Recent { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0" },
+                                    r#type: "button",
+                                    class: if *selected_category.read() == EmojiCategory::Recent { "inline-flex items-center gap-1 px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active cursor-pointer" } else { "inline-flex items-center gap-1 px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer" },
                                     onclick: move |_| selected_category.set(EmojiCategory::Recent),
-                                    "🕐 Recent"
+                                    ClockIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Recent"
                                 }
                                 if !custom_emojis.data().read().is_empty() || !emoji_sets.data().read().is_empty() {
                                     button {
-                                        class: if *selected_category.read() == EmojiCategory::Custom { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0" },
+                                        r#type: "button",
+                                        class: if *selected_category.read() == EmojiCategory::Custom { "inline-flex items-center gap-1 px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active cursor-pointer" } else { "inline-flex items-center gap-1 px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer" },
                                         onclick: move |_| selected_category.set(EmojiCategory::Custom),
-                                        "⭐ Custom"
+                                        StarIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Custom"
                                     }
                                 }
                                 for set in emoji_sets.data().read().iter() {
@@ -728,29 +735,34 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                         rsx! {
                                             button {
                                                 key: "set-{coordinate}",
-                                                class: if *selected_category.read() == EmojiCategory::Set(coordinate.clone()) { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium truncate max-w-[8rem] shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium truncate max-w-[8rem] shrink-0" },
+                                                r#type: "button",
+                                                class: if *selected_category.read() == EmojiCategory::Set(coordinate.clone()) { "inline-flex items-center gap-1 px-2 py-1 bg-accent text-foreground rounded text-xs font-medium truncate max-w-[8rem] shrink-0 emoji-tab-active cursor-pointer" } else { "inline-flex items-center gap-1 px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium truncate max-w-[8rem] shrink-0 cursor-pointer" },
                                                 onclick: move |_| selected_category.set(EmojiCategory::Set(coordinate.clone())),
-                                                "📦 {display_name}"
+                                                LayersIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                span { class: "truncate", "{display_name}" }
                                             }
                                         }
                                     }
                                 }
                                 button {
-                                    class: if *selected_category.read() == EmojiCategory::All { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0" },
+                                    r#type: "button",
+                                    class: if *selected_category.read() == EmojiCategory::All { "inline-flex items-center gap-1 px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active cursor-pointer" } else { "inline-flex items-center gap-1 px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer" },
                                     onclick: move |_| selected_category.set(EmojiCategory::All),
-                                    "🌐 All"
+                                    GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "All"
                                 }
                                 for (idx, (category_name, _)) in native_emoji_categories().iter().enumerate() {
                                     button {
                                         key: "std-{idx}",
-                                        class: if *selected_category.read() == EmojiCategory::Standard(idx) { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0" },
+                                        r#type: "button",
+                                        class: if *selected_category.read() == EmojiCategory::Standard(idx) { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active cursor-pointer" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer" },
                                         onclick: move |_| selected_category.set(EmojiCategory::Standard(idx)),
                                         "{category_name}"
                                     }
                                 }
                             }
                         }
-                        div { class: "flex-1 overflow-y-auto p-3",
+                        div { class: "flex-1 overflow-y-auto scrollbar-styled p-3",
                             if is_searching {
                                 if search_results.read().is_empty() {
                                     div { class: "py-8 text-center text-sm text-muted-foreground",
@@ -1213,7 +1225,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                             button {
                                 class: "w-full rounded-xl border border-border px-4 py-3 text-sm font-medium hover:bg-accent transition flex items-center justify-center gap-2",
                                 onclick: move |_| show_manage_modal.set(true),
-                                span { "📦" }
+                                LayersIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Manage Emoji Packs"
                             }
                         }
@@ -1225,7 +1237,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                     class: "bg-background border border-border rounded-lg shadow-xl p-3 max-w-[18rem] mx-4",
                                     onclick: move |e| e.stop_propagation(),
                                     p { class: "text-xs text-muted-foreground mb-2 text-center", "Choose a skin tone" }
-                                    div { class: "flex flex-wrap gap-1 justify-center max-h-[16rem] overflow-y-auto",
+                                    div { class: "flex flex-wrap gap-1 justify-center max-h-[16rem] overflow-y-auto scrollbar-styled",
                                         for (tone_idx, tone) in tones.iter().enumerate() {
                                             {
                                                 let tone_glyph = tone.clone();

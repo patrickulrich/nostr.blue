@@ -9,6 +9,7 @@
 //! a passphrase or PIN in Settings, which derives the AES-GCM-256 key via
 //! PBKDF2-HMAC-SHA256 and deletes the unguarded device key from IndexedDB.
 
+use crate::components::icons::{EyeIcon, EyeOffIcon, LockIcon};
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::platform::secure_storage;
 use crate::stores::{auth_store, nostr_client, nwc_store};
@@ -161,24 +162,24 @@ fn WebVaultUnlockModalInner() -> Element {
             open,
             on_close: None,
             class: "relative w-full max-w-md p-6".to_string(),
-            DialogTitle { class: "flex items-center gap-2 text-lg font-bold",
-                span { class: "text-2xl", "🔐" }
+            DialogTitle { class: "flex items-center gap-2 text-lg font-bold text-foreground",
+                LockIcon { class: "w-5 h-5 text-blue-500".to_string() }
                 "Unlock Local Browser Vault"
             }
             DialogDescription { class: "text-muted-foreground text-sm mt-2",
                 "Enter your passphrase or PIN to unlock your encrypted browser vault (saved wallet, bunker, AI, and MLS group keys)."
             }
             if let Some(err) = error.read().as_ref() {
-                div { class: "mt-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg",
-                    p { class: "text-sm text-red-800 dark:text-red-200", "{err}" }
+                div { class: "mt-4 p-3 bg-destructive/10 border border-destructive/25 rounded-xl",
+                    p { class: "text-sm text-destructive", "{err}" }
                 }
             }
             div { class: "mt-5 space-y-4",
                 div {
-                    label { class: "block text-sm font-medium mb-1", "Passphrase or PIN" }
+                    label { class: "block text-sm font-medium text-foreground mb-1", "Passphrase or PIN" }
                     div { class: "relative",
                         input {
-                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background pr-12 focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground pr-12 focus:outline-hidden focus:ring-2 focus:ring-primary",
                             r#type: if *show_secret.read() { "text" } else { "password" },
                             placeholder: "Enter vault passphrase or PIN",
                             value: "{passphrase}",
@@ -188,19 +189,24 @@ fn WebVaultUnlockModalInner() -> Element {
                             autofocus: true,
                         }
                         button {
-                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors text-sm",
+                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer",
                             r#type: "button",
+                            aria_label: if *show_secret.read() { "Hide passphrase" } else { "Show passphrase" },
                             onclick: move |_| {
                                 let next = !*show_secret.read();
                                 show_secret.set(next);
                             },
-                            if *show_secret.read() { "🙈" } else { "👁️" }
+                            if *show_secret.read() {
+                                EyeOffIcon { class: "w-4 h-4".to_string() }
+                            } else {
+                                EyeIcon { class: "w-4 h-4".to_string() }
+                            }
                         }
                     }
                 }
                 button {
                     r#type: "button",
-                    class: "w-full px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed",
+                    class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer",
                     disabled: !can_submit,
                     onclick: move |_| do_unlock(),
                     if *loading.read() { "Unlocking..." } else { "Unlock Vault" }
@@ -210,27 +216,27 @@ fn WebVaultUnlockModalInner() -> Element {
                 if !*confirm_reset.read() {
                     button {
                         r#type: "button",
-                        class: "text-xs text-muted-foreground hover:text-red-600 dark:hover:text-red-400 underline",
+                        class: "text-xs text-muted-foreground hover:text-destructive underline cursor-pointer",
                         disabled: *loading.read(),
                         onclick: move |_| confirm_reset.set(true),
                         "Forgot passphrase or PIN? Reset local browser vault"
                     }
                 } else {
-                    div { class: "p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2",
-                        p { class: "text-xs text-amber-900 dark:text-amber-200",
+                    div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2",
+                        p { class: "text-xs text-amber-700 dark:text-amber-300",
                             "Resetting clears locally cached browser vault secrets (NWC URI, bunker app keys, local MLS cache) on this browser only. Your Nostr keys/backups elsewhere are unaffected."
                         }
                         div { class: "flex gap-2",
                             button {
                                 r#type: "button",
-                                class: "px-3 py-1.5 text-xs rounded border border-border hover:bg-accent",
+                                class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent cursor-pointer",
                                 disabled: *loading.read(),
                                 onclick: move |_| confirm_reset.set(false),
                                 "Cancel"
                             }
                             button {
                                 r#type: "button",
-                                class: "px-3 py-1.5 text-xs rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50",
+                                class: "px-3 py-1.5 text-xs rounded-lg bg-destructive text-destructive-foreground hover:opacity-90 disabled:opacity-50 cursor-pointer",
                                 disabled: *loading.read(),
                                 onclick: do_reset,
                                 "Confirm Reset"
@@ -403,24 +409,25 @@ pub fn WebVaultSettingsCard() -> Element {
     };
 
     rsx! {
-        div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
+        div { class: "bg-card border border-border rounded-2xl shadow-xs p-5",
             div { class: "flex items-center justify-between mb-3 gap-2 flex-wrap",
-                h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
-                    "🔐 Browser Vault Encryption"
+                h3 { class: "text-base font-semibold text-foreground flex items-center gap-2",
+                    LockIcon { class: "w-4 h-4 text-blue-500".to_string() }
+                    "Browser Vault Encryption"
                 }
-                span { class: "text-xs px-2 py-0.5 rounded-full bg-green-100 dark:bg-green-900/40 text-green-800 dark:text-green-200",
+                span { class: "text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-medium",
                     if passphrase_enabled { "Passphrase / PIN Lock Active" } else { "WebCrypto Device Key Active" }
                 }
             }
-            p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
+            p { class: "text-sm text-muted-foreground mb-4",
                 "Local secrets (bunker transport keys, NWC wallet URI, AI API keys, recovery phrases, and encrypted MLS group state) are encrypted in IndexedDB using a non-extractable WebCrypto AES-GCM key. Optionally add a passphrase or PIN to require unlocking when this browser starts."
             }
             if let Some((ok, msg)) = status_msg.read().as_ref() {
                 div {
                     class: if *ok {
-                        "mb-4 p-3 rounded-lg text-sm bg-green-50 dark:bg-green-900/30 text-green-800 dark:text-green-200 border border-green-200 dark:border-green-800"
+                        "mb-4 p-3 rounded-xl text-sm bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
                     } else {
-                        "mb-4 p-3 rounded-lg text-sm bg-red-50 dark:bg-red-900/30 text-red-800 dark:text-red-200 border border-red-200 dark:border-red-800"
+                        "mb-4 p-3 rounded-xl text-sm bg-destructive/10 text-destructive border border-destructive/25"
                     },
                     "{msg}"
                 }
@@ -430,7 +437,7 @@ pub fn WebVaultSettingsCard() -> Element {
                     if !passphrase_enabled {
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition",
+                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
                             onclick: move |_| {
                                 status_msg.set(None);
                                 clear_inputs();
@@ -441,13 +448,13 @@ pub fn WebVaultSettingsCard() -> Element {
                     } else {
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-sm font-medium transition",
+                            class: "px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
                             onclick: on_lock_now,
                             "Lock Vault Now"
                         }
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-900 dark:text-white rounded-lg text-sm font-medium transition",
+                            class: "px-4 py-2 bg-muted hover:bg-accent text-foreground border border-border rounded-xl text-sm font-medium transition cursor-pointer",
                             onclick: move |_| {
                                 status_msg.set(None);
                                 clear_inputs();
@@ -457,7 +464,7 @@ pub fn WebVaultSettingsCard() -> Element {
                         }
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg text-sm font-medium transition",
+                            class: "px-4 py-2 border border-destructive/30 text-destructive hover:bg-destructive/10 rounded-xl text-sm font-medium transition cursor-pointer",
                             onclick: move |_| {
                                 status_msg.set(None);
                                 clear_inputs();
@@ -468,14 +475,14 @@ pub fn WebVaultSettingsCard() -> Element {
                     }
                 }
             } else {
-                div { class: "space-y-3 p-4 rounded-lg bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-700",
+                div { class: "space-y-3 p-4 rounded-xl bg-muted/40 border border-border",
                     if matches!(*action_mode.read(), VaultActionMode::Change | VaultActionMode::Disable) {
                         div {
-                            label { class: "block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1",
+                            label { class: "block text-xs font-medium text-foreground mb-1",
                                 "Current Passphrase or PIN"
                             }
                             input {
-                                class: "w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white",
+                                class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                                 r#type: "password",
                                 placeholder: "Enter current passphrase or PIN",
                                 value: "{current_secret}",
@@ -486,11 +493,11 @@ pub fn WebVaultSettingsCard() -> Element {
                     }
                     if matches!(*action_mode.read(), VaultActionMode::Enable | VaultActionMode::Change) {
                         div {
-                            label { class: "block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1",
+                            label { class: "block text-xs font-medium text-foreground mb-1",
                                 "New Passphrase or PIN (min 4 characters)"
                             }
                             input {
-                                class: "w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white",
+                                class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                                 r#type: "password",
                                 placeholder: "Enter passphrase or PIN",
                                 value: "{new_secret}",
@@ -499,11 +506,11 @@ pub fn WebVaultSettingsCard() -> Element {
                             }
                         }
                         div {
-                            label { class: "block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1",
+                            label { class: "block text-xs font-medium text-foreground mb-1",
                                 "Confirm Passphrase or PIN"
                             }
                             input {
-                                class: "w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white",
+                                class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                                 r#type: "password",
                                 placeholder: "Re-enter passphrase or PIN",
                                 value: "{confirm_secret}",
@@ -515,7 +522,7 @@ pub fn WebVaultSettingsCard() -> Element {
                     div { class: "flex gap-2 pt-1",
                         button {
                             r#type: "button",
-                            class: "px-3 py-1.5 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-600 transition",
+                            class: "px-3 py-1.5 text-sm rounded-lg border border-border hover:bg-accent text-foreground transition cursor-pointer",
                             disabled: *busy.read(),
                             onclick: move |_| {
                                 clear_inputs();
@@ -527,7 +534,7 @@ pub fn WebVaultSettingsCard() -> Element {
                             VaultActionMode::Enable => rsx! {
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-1.5 text-sm rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition disabled:opacity-50",
+                                    class: "px-4 py-1.5 text-sm rounded-lg bg-blue-500 hover:bg-blue-600 text-white font-semibold transition disabled:opacity-50 cursor-pointer",
                                     disabled: *busy.read(),
                                     onclick: on_enable,
                                     if *busy.read() { "Encrypting..." } else { "Save Passphrase / PIN" }
@@ -536,7 +543,7 @@ pub fn WebVaultSettingsCard() -> Element {
                             VaultActionMode::Change => rsx! {
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-1.5 text-sm rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition disabled:opacity-50",
+                                    class: "px-4 py-1.5 text-sm rounded-lg bg-blue-500 hover:bg-blue-600 text-white font-semibold transition disabled:opacity-50 cursor-pointer",
                                     disabled: *busy.read(),
                                     onclick: on_change,
                                     if *busy.read() { "Re-encrypting..." } else { "Update Passphrase / PIN" }
@@ -545,7 +552,7 @@ pub fn WebVaultSettingsCard() -> Element {
                             VaultActionMode::Disable => rsx! {
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-1.5 text-sm rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium transition disabled:opacity-50",
+                                    class: "px-4 py-1.5 text-sm rounded-lg bg-destructive text-destructive-foreground hover:opacity-90 font-semibold transition disabled:opacity-50 cursor-pointer",
                                     disabled: *busy.read(),
                                     onclick: on_disable,
                                     if *busy.read() { "Updating..." } else { "Disable Lock" }

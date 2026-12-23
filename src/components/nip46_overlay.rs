@@ -100,10 +100,11 @@ pub fn Nip46Overlay() -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "text-muted-foreground hover:text-foreground text-sm px-1",
+                    aria_label: "Dismiss",
+                    class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     title: "Dismiss",
                     onclick: move |_| auth_store::set_bunker_reconnect_error(None),
-                    "×"
+                    crate::components::icons::XIcon { class: "w-4 h-4".to_string() }
                 }
             }
         }

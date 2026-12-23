@@ -10,7 +10,7 @@
 use crate::utils::event::{first_tag_value, imeta_fields, imeta_tags};
 use crate::components::icons::{
     ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, ImageAltIcon,
-    Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon,
+    Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon, XIcon,
 };
 use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
 use crate::components::{
@@ -581,15 +581,16 @@ pub fn ShareModal(
                     }
                 }
                 button {
+                    r#type: "button",
                     class: if *is_publishing.read() {
-                        "text-muted-foreground transition opacity-50 cursor-not-allowed"
+                        "p-1.5 rounded-full text-muted-foreground transition opacity-50 cursor-not-allowed"
                     } else {
-                        "text-muted-foreground hover:text-foreground transition"
+                        "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
                     },
                     disabled: *is_publishing.read(),
                     aria_label: "Close share modal",
                     onclick: move |_| on_close.call(()),
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-4",

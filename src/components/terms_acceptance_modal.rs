@@ -7,6 +7,11 @@
 //!
 //! It cannot be dismissed: the only ways out are to accept, or to leave.
 
+#[cfg(feature = "cashu")]
+use crate::components::icons::AlertTriangleIcon;
+use crate::components::icons::FileTextIcon;
+#[cfg(feature = "mostro")]
+use crate::components::icons::UsersIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 #[cfg(feature = "mostro")]
 use crate::stores::mostro::nip78;
@@ -34,11 +39,20 @@ pub enum TermsWarning {
     Danger,
 }
 
+/// Which icon badge sits above the terms dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermsIcon {
+    Document,
+    #[cfg(feature = "cashu")]
+    Warning,
+    #[cfg(feature = "mostro")]
+    Handshake,
+}
+
 /// What one set of terms says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermsCopy {
-    pub icon: &'static str,
-    pub icon_class: &'static str,
+    pub icon: TermsIcon,
     pub title: &'static str,
     pub title_class: &'static str,
     /// The terms, paragraph by paragraph.
@@ -84,8 +98,7 @@ impl Terms {
     fn copy(self) -> TermsCopy {
         match self {
             Self::AppWide => TermsCopy {
-                icon: "📜",
-                icon_class: "text-center text-5xl mb-4",
+                icon: TermsIcon::Document,
                 title: "nostr.blue — Terms of Use",
                 title_class: "text-xl font-bold text-center mb-4 text-foreground",
                 paragraphs: vec![
@@ -117,8 +130,7 @@ impl Terms {
             },
             #[cfg(feature = "cashu")]
             Self::CashuWallet => TermsCopy {
-                icon: "⚠️",
-                icon_class: "text-center text-6xl mb-4",
+                icon: TermsIcon::Warning,
                 title: "Experimental Wallet - Read Carefully",
                 title_class: "text-xl font-bold text-center mb-4 text-destructive",
                 paragraphs: vec![
@@ -149,8 +161,7 @@ impl Terms {
             },
             #[cfg(feature = "mostro")]
             Self::MostroTrading => TermsCopy {
-                icon: "🤝",
-                icon_class: "text-center text-5xl mb-4",
+                icon: TermsIcon::Handshake,
                 title: "P2P Trading — Terms of Use",
                 title_class: "text-xl font-bold text-center mb-4 text-foreground",
                 paragraphs: vec![
@@ -244,8 +255,28 @@ pub fn TermsAcceptanceModal(terms: Terms, on_accept: EventHandler<()>) -> Elemen
         Modal {
             open,
             dismissible: false,
-            class: "w-full max-w-md p-6 rounded-xl",
-            div { class: "{copy.icon_class}", "{copy.icon}" }
+            class: "w-full max-w-md p-6 rounded-2xl".to_string(),
+            div { class: "flex justify-center mb-4",
+                match copy.icon {
+                    TermsIcon::Document => rsx! {
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                            FileTextIcon { class: "w-7 h-7".to_string() }
+                        }
+                    },
+                    #[cfg(feature = "cashu")]
+                    TermsIcon::Warning => rsx! {
+                        div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
+                            AlertTriangleIcon { class: "w-7 h-7".to_string() }
+                        }
+                    },
+                    #[cfg(feature = "mostro")]
+                    TermsIcon::Handshake => rsx! {
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                            UsersIcon { class: "w-7 h-7".to_string() }
+                        }
+                    },
+                }
+            }
             DialogTitle { class: "{copy.title_class}", "{copy.title}" }
             DialogDescription { class: "sr-only", "The terms, and a warning. Read them before accepting." }
             div { class: "{copy.paragraphs_class}",

@@ -307,7 +307,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
                             }
                         }
                     }
-                    div { class: "flex-1 overflow-y-auto",
+                    div { class: "flex-1 overflow-y-auto scrollbar-styled",
                         match *active_tab.read() {
                             MentionTab::Users => {
                                 let results = &user_results;

@@ -1,3 +1,4 @@
+use crate::components::icons::XIcon;
 use crate::components::login_section::AuthSignInCard;
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
@@ -19,17 +20,18 @@ pub fn LoginModal(props: LoginModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 props.on_close.call(());
             })),
-            div { class: "sticky top-0 z-10 bg-card border-b border-border px-6 py-4 flex items-center justify-between",
+            div { class: "sticky top-0 z-10 bg-card/95 backdrop-blur-md border-b border-border px-6 py-4 flex items-center justify-between",
                 DialogTitle { class: "text-xl font-bold text-foreground", "Sign In" }
                 button {
                     r#type: "button",
-                    class: "text-muted-foreground hover:text-foreground text-2xl",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| props.on_close.call(()),
-                    "×"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             AuthSignInCard {

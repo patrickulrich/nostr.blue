@@ -6,6 +6,7 @@
 //! detection against the section's current list, and a suggestion dropdown
 //! sourced from [`crate::stores::relay::suggestions::RELAY_SUGGESTIONS`].
 
+use crate::components::icons::PlusIcon;
 use crate::stores::relay::suggestions::{self, RelaySuggestion, MAX_DROPDOWN_SUGGESTIONS};
 use crate::utils::format_bytes;
 use crate::utils::relay::normalize_known_relay_url;
@@ -181,7 +182,7 @@ pub fn RelayUrlInput(props: RelayUrlInputProps) -> Element {
         div { class: "flex gap-2",
             div { class: "flex-1 relative",
                 input {
-                    class: "w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                    class: "w-full px-3 py-2 border border-border rounded-xl bg-background text-foreground placeholder:text-muted-foreground text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                     r#type: "text",
                     placeholder: "{placeholder}",
                     value: "{text}",
@@ -195,7 +196,7 @@ pub fn RelayUrlInput(props: RelayUrlInputProps) -> Element {
                     onblur: move |_| focused.set(false),
                 }
                 if focused() && !filtered.read().is_empty() {
-                    div { class: "absolute z-20 left-0 right-0 mt-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                    div { class: "absolute z-20 left-0 right-0 mt-1 bg-card border border-border rounded-xl shadow-xl max-h-60 overflow-y-auto scrollbar-styled",
                         for suggestion in filtered.read().iter() {
                             SuggestionRow {
                                 key: "{suggestion.url}",
@@ -210,13 +211,15 @@ pub fn RelayUrlInput(props: RelayUrlInputProps) -> Element {
                 }
             }
             button {
-                class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium text-sm transition",
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold text-sm transition cursor-pointer shrink-0",
                 onclick: add_from_click,
-                "+ Add"
+                PlusIcon { class: "w-4 h-4".to_string() }
+                "Add"
             }
         }
         if let Some(err) = error.read().as_ref() {
-            div { class: "mt-2 p-2 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded text-sm",
+            div { class: "mt-2 p-2.5 bg-destructive/10 border border-destructive/25 text-destructive rounded-xl text-sm",
                 "{err}"
             }
         }
@@ -243,13 +246,14 @@ fn SuggestionRow(props: SuggestionRowProps) -> Element {
     };
     rsx! {
         button {
-            class: "w-full text-left px-3 py-2 hover:bg-gray-100 dark:hover:bg-gray-700 text-sm flex items-center justify-between gap-2",
+            r#type: "button",
+            class: "w-full text-left px-3 py-2 hover:bg-accent text-sm flex items-center justify-between gap-2 cursor-pointer transition",
             onmousedown: move |evt| evt.prevent_default(),
             onclick: move |_| {
                 props.on_select.call(props.suggestion.url.clone());
             },
-            span { class: "font-mono text-gray-900 dark:text-white truncate", "{props.suggestion.label}" }
-            span { class: "flex items-center gap-2 shrink-0 text-xs text-gray-500 dark:text-gray-400",
+            span { class: "font-mono text-foreground truncate", "{props.suggestion.label}" }
+            span { class: "flex items-center gap-2 shrink-0 text-xs text-muted-foreground tabular-nums",
                 if !traffic.is_empty() {
                     span { "{traffic}" }
                 }

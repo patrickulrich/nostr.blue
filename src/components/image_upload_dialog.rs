@@ -4,6 +4,7 @@
 //! for better accessibility and SEO.
 use super::media_uploader::MediaUploader;
 use super::modal::{Modal, ModalBody, ModalFooter, ModalHeader};
+use crate::components::icons::AlertTriangleIcon;
 use crate::stores::blossom_store;
 use dioxus::prelude::*;
 /// Data returned when inserting an image
@@ -91,7 +92,8 @@ pub fn ImageUploadDialog(props: ImageUploadDialogProps) -> Element {
                                     }
                                     div { class: "absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2",
                                         button {
-                                            class: "px-3 py-1.5 text-sm font-medium rounded bg-white text-black hover:bg-gray-200 transition",
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-sm font-medium rounded-lg bg-card/95 text-foreground hover:bg-card transition cursor-pointer",
                                             onclick: move |_| {
                                                 uploaded_url.set(String::new());
                                                 image_error.set(false);
@@ -101,9 +103,11 @@ pub fn ImageUploadDialog(props: ImageUploadDialogProps) -> Element {
                                     }
                                 }
                             } else if *image_error.read() {
-                                div { class: "p-8 text-center",
-                                    div { class: "text-4xl mb-2", "⚠️" }
-                                    p { class: "text-sm text-muted-foreground mb-2",
+                                div { class: "p-8 text-center flex flex-col items-center gap-2",
+                                    div { class: "w-12 h-12 rounded-full bg-amber-500/12 border border-amber-500/25 flex items-center justify-center text-amber-500",
+                                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                                    }
+                                    p { class: "text-sm text-muted-foreground",
                                         "Failed to load image preview"
                                     }
                                     p { class: "text-xs text-muted-foreground font-mono break-all",

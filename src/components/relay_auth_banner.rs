@@ -107,14 +107,14 @@ pub fn RelayAuthBanner() -> Element {
                     button {
                         r#type: "button",
                         aria_label: "Dismiss relay authentication request",
-                        class: "px-1.5 py-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent text-xs transition",
+                        class: "p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                         onclick: move |_| {
                             auth_coordinator::resolve_auth_request(
                                 &relay_key_dismiss,
                                 RelayAuthDecision::DenyOnce,
                             );
                         },
-                        "×"
+                        crate::components::icons::XIcon { class: "w-3.5 h-3.5".to_string() }
                     }
                 }
             }

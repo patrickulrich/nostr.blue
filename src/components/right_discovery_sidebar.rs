@@ -1,4 +1,5 @@
 use crate::components::icons::{ArrowLeftIcon, TrendingUpIcon};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::search::sidebar_discovery::{
     self, load_hot_post_source, load_trend_source, save_hot_post_source, save_trend_source,
@@ -23,23 +24,40 @@ pub fn RightDiscoverySidebar() -> Element {
     let mut tag_sparklines = use_signal(std::collections::HashMap::<String, Vec<u32>>::new);
     let mut tags_loading = use_signal(|| true);
     let mut tags_error = use_signal(|| None::<String>);
+    let hot_guard = use_stale_guard();
+    let trend_guard = use_stale_guard();
 
     use_effect(move || {
         if !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
         }
         let source = *hot_post_source.read();
+        let stamp = hot_guard.bump();
         spawn(async move {
             hot_posts_loading.set(true);
             hot_posts_error.set(None);
             match sidebar_discovery::get_hot_posts(source, MAX_HOT_POSTS).await {
                 Ok(items) => {
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
                     sidebar_discovery::prefetch_author_profiles(&items).await;
-                    hot_posts.set(filter_hot_posts(items).await);
+                    let filtered = filter_hot_posts(items).await;
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
+                    hot_posts.set(filtered);
                 }
-                Err(err) => hot_posts_error.set(Some(format_sidebar_error(source.label(), &err))),
+                Err(err) => {
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
+                    hot_posts_error.set(Some(format_sidebar_error(source.label(), &err)));
+                }
             }
-            hot_posts_loading.set(false);
+            if !hot_guard.is_stale(stamp) {
+                hot_posts_loading.set(false);
+            }
         });
     });
 
@@ -48,6 +66,7 @@ pub fn RightDiscoverySidebar() -> Element {
             return;
         }
         let source = *trend_source.read();
+        let stamp = trend_guard.bump();
         spawn(async move {
             tags_loading.set(true);
             tags_error.set(None);
@@ -55,6 +74,9 @@ pub fn RightDiscoverySidebar() -> Element {
                 TrendSource::Ditto => {
                     match sidebar_discovery::get_ditto_trending_tags(MAX_TAGS).await {
                         Ok(result) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             let tag_names: Vec<String> =
                                 result.tags.iter().map(|tag| tag.tag.clone()).collect();
                             let sparklines = sidebar_discovery::get_ditto_tag_sparklines(
@@ -63,6 +85,9 @@ pub fn RightDiscoverySidebar() -> Element {
                             )
                             .await
                             .unwrap_or_default();
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             tag_sparklines.set(sparklines);
                             trend_items.set(
                                 result
@@ -73,6 +98,9 @@ pub fn RightDiscoverySidebar() -> Element {
                             );
                         }
                         Err(err) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             tags_error.set(Some(format_sidebar_error(source.label(), &err)));
                         }
                     }
@@ -81,6 +109,9 @@ pub fn RightDiscoverySidebar() -> Element {
                     tag_sparklines.set(std::collections::HashMap::new());
                     match sidebar_discovery::get_nostrarchives_trending_tags(MAX_TAGS).await {
                         Ok(tags) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             trend_items.set(
                                 tags.into_iter()
                                     .map(TrendItem::Nostrarchives)
@@ -88,11 +119,17 @@ pub fn RightDiscoverySidebar() -> Element {
                             );
                         }
                         Err(err) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             log::warn!(
                                 "Nostrarchives trends unavailable ({err}); falling back to Ditto"
                             );
                             match sidebar_discovery::get_ditto_trending_tags(MAX_TAGS).await {
                                 Ok(result) if !result.tags.is_empty() => {
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
                                     let tag_names: Vec<String> =
                                         result.tags.iter().map(|tag| tag.tag.clone()).collect();
                                     let sparklines = sidebar_discovery::get_ditto_tag_sparklines(
@@ -101,6 +138,9 @@ pub fn RightDiscoverySidebar() -> Element {
                                     )
                                     .await
                                     .unwrap_or_default();
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
                                     tag_sparklines.set(sparklines);
                                     trend_items.set(
                                         result
@@ -111,6 +151,9 @@ pub fn RightDiscoverySidebar() -> Element {
                                     );
                                 }
                                 _ => {
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
                                     tags_error.set(Some(format_sidebar_error(
                                         source.label(),
                                         &err,
@@ -121,12 +164,14 @@ pub fn RightDiscoverySidebar() -> Element {
                     }
                 }
             }
-            tags_loading.set(false);
+            if !trend_guard.is_stale(stamp) {
+                tags_loading.set(false);
+            }
         });
     });
 
     rsx! {
-        div { class: "h-full min-h-0 overflow-y-auto scrollbar-hide pr-1 space-y-3",
+        div { class: "h-full min-h-0 overflow-y-auto scrollbar-minimal pr-1 space-y-3",
             HotPostsPanel {
                 source: *hot_post_source.read(),
                 items: hot_posts.read().clone(),

@@ -158,32 +158,32 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Xl,
-            class: "bg-white dark:bg-gray-900 rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto".to_string(),
+            class: "rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             dismissible: false,
             div { class: "p-6 border-b border-border",
-                DialogTitle { class: "text-xl font-semibold text-gray-900 dark:text-white",
+                DialogTitle { class: "text-xl font-semibold text-foreground",
                     "{modal_title}"
                 }
-                p { class: "mt-2 text-sm text-gray-600 dark:text-gray-400",
+                p { class: "mt-2 text-sm text-muted-foreground",
                     "This flow publishes a kind 62 event to the relays configured for this account."
                 }
             }
             div { class: "p-6 space-y-5",
                 match *step.read() {
                     VanishModalStep::Warning => rsx! {
-                        div { class: "rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-4 space-y-3",
-                            p { class: "text-sm text-red-900 dark:text-red-200 font-medium",
+                        div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-4 space-y-3",
+                            p { class: "text-sm text-destructive font-semibold",
                                 "This action is irreversible."
                             }
-                            p { class: "text-sm text-red-800 dark:text-red-300",
+                            p { class: "text-sm text-destructive/90",
                                 "Participating relays will be asked to delete all of your events up to the timestamp of this request."
                             }
-                            p { class: "text-sm text-red-800 dark:text-red-300",
+                            p { class: "text-sm text-destructive/90",
                                 "Your keys are not destroyed. Anyone with those keys can publish again later."
                             }
                         }
                         div { class: "rounded-xl border border-border bg-muted/40 p-4",
-                            p { class: "text-sm text-gray-700 dark:text-gray-300",
+                            p { class: "text-sm text-foreground",
                                 if relay_count > 0 {
                                     {format!("Current relay universe: {} relay(s) from your user and app-managed relay sets.", relay_count)}
                                 } else {
@@ -196,70 +196,74 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                         div { class: "space-y-4",
                             div { class: "grid gap-3 md:grid-cols-2",
                                 button {
+                                    r#type: "button",
                                     class: if *scope.read() == VanishRelayScope::AllRelays {
-                                        "rounded-xl border-2 border-red-500 bg-red-50 dark:bg-red-900/20 p-4 text-left"
+                                        "rounded-xl border-2 border-destructive bg-destructive/10 p-4 text-left cursor-pointer"
                                     } else {
-                                        "rounded-xl border border-border bg-muted/30 p-4 text-left hover:bg-muted/50 transition"
+                                        "rounded-xl border border-border bg-muted/30 p-4 text-left hover:bg-muted/50 transition cursor-pointer"
                                     },
                                     onclick: move |_| {
                                         scope.set(VanishRelayScope::AllRelays);
                                         publish_error.set(None);
                                         logout_error.set(None);
                                     },
-                                    p { class: "font-medium text-gray-900 dark:text-white", "All Relays" }
-                                    p { class: "mt-1 text-sm text-gray-600 dark:text-gray-400",
+                                    p { class: "font-medium text-foreground", "All Relays" }
+                                    p { class: "mt-1 text-sm text-muted-foreground",
                                         "Use your general, DM, search, local, and broadcast relay sets, excluding blocked relays."
                                     }
                                 }
                                 button {
+                                    r#type: "button",
                                     class: if *scope.read() == VanishRelayScope::SelectedRelays {
-                                        "rounded-xl border-2 border-red-500 bg-red-50 dark:bg-red-900/20 p-4 text-left"
+                                        "rounded-xl border-2 border-destructive bg-destructive/10 p-4 text-left cursor-pointer"
                                     } else {
-                                        "rounded-xl border border-border bg-muted/30 p-4 text-left hover:bg-muted/50 transition"
+                                        "rounded-xl border border-border bg-muted/30 p-4 text-left hover:bg-muted/50 transition cursor-pointer"
                                     },
                                     onclick: move |_| {
                                         scope.set(VanishRelayScope::SelectedRelays);
                                         publish_error.set(None);
                                         logout_error.set(None);
                                     },
-                                    p { class: "font-medium text-gray-900 dark:text-white", "Selected Relays" }
-                                    p { class: "mt-1 text-sm text-gray-600 dark:text-gray-400",
+                                    p { class: "font-medium text-foreground", "Selected Relays" }
+                                    p { class: "mt-1 text-sm text-muted-foreground",
                                         "Choose a subset from the same relay universe."
                                     }
                                 }
                             }
                             div { class: "rounded-xl border border-border bg-muted/30 p-4",
-                                p { class: "text-sm font-medium text-gray-900 dark:text-white",
+                                p { class: "text-sm font-medium text-foreground",
                                     "Target Summary"
                                 }
-                                p { class: "mt-1 text-sm text-gray-600 dark:text-gray-400",
+                                p { class: "mt-1 text-sm text-muted-foreground",
                                     {format!("{} relay(s) will receive this request.", targeted_count)}
                                 }
                             }
                             if *scope.read() == VanishRelayScope::SelectedRelays {
                                 div { class: "space-y-3",
                                     div { class: "flex items-center justify-between gap-3",
-                                        p { class: "text-sm font-medium text-gray-900 dark:text-white",
+                                        p { class: "text-sm font-medium text-foreground",
                                             "Select relays"
                                         }
                                         div { class: "flex gap-2",
                                             button {
-                                                class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition",
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
                                                 onclick: move |_| selected_relays.set(select_all_relay_candidates.clone()),
                                                 disabled: relay_candidates.is_empty(),
                                                 "Select All"
                                             }
                                             button {
-                                                class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition",
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
                                                 onclick: move |_| selected_relays.set(Vec::new()),
                                                 disabled: selected_count == 0,
                                                 "Clear"
                                             }
                                         }
                                     }
-                                    div { class: "max-h-64 overflow-y-auto space-y-2 pr-1",
+                                    div { class: "max-h-64 overflow-y-auto scrollbar-styled space-y-2 pr-1",
                                         if relay_candidates.is_empty() {
-                                            p { class: "text-sm text-gray-600 dark:text-gray-400",
+                                            p { class: "text-sm text-muted-foreground",
                                                 "No relay targets are available."
                                             }
                                         } else {
@@ -269,10 +273,11 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                                 rsx! {
                                                     button {
                                                         key: "{relay_url_value}",
+                                                        r#type: "button",
                                                         class: if relay_is_selected {
-                                                            "w-full rounded-xl border-2 border-red-500 bg-red-50 dark:bg-red-900/20 px-4 py-3 text-left"
+                                                            "w-full rounded-xl border-2 border-destructive bg-destructive/10 px-4 py-3 text-left cursor-pointer"
                                                         } else {
-                                                            "w-full rounded-xl border border-border bg-muted/30 px-4 py-3 text-left hover:bg-muted/50 transition"
+                                                            "w-full rounded-xl border border-border bg-muted/30 px-4 py-3 text-left hover:bg-muted/50 transition cursor-pointer"
                                                         },
                                                         onclick: move |_| {
                                                             let mut relays = selected_relays.write();
@@ -283,10 +288,10 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                                             }
                                                         },
                                                         div { class: "flex items-center justify-between gap-3",
-                                                            p { class: "font-mono text-xs text-gray-900 dark:text-white break-all",
+                                                            p { class: "font-mono text-xs text-foreground break-all",
                                                                 "{relay_url}"
                                                             }
-                                                            span { class: if relay_is_selected { "text-xs font-medium text-red-700 dark:text-red-300" } else { "text-xs text-gray-500 dark:text-gray-400" },
+                                                            span { class: if relay_is_selected { "text-xs font-medium text-destructive" } else { "text-xs text-muted-foreground" },
                                                                 if relay_is_selected { "Selected" } else { "Select" }
                                                             }
                                                         }
@@ -298,11 +303,11 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                 }
                             }
                             div { class: "space-y-2",
-                                label { class: "text-sm font-medium text-gray-900 dark:text-white",
+                                label { class: "text-sm font-medium text-foreground",
                                     "Optional reason"
                                 }
                                 textarea {
-                                    class: "w-full min-h-28 rounded-xl border border-border bg-background px-4 py-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-500",
+                                    class: "w-full min-h-28 rounded-xl border border-border bg-background px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-destructive",
                                     placeholder: "Optional reason to include in the vanish request",
                                     value: "{reason}",
                                     oninput: move |evt| reason.set(evt.value()),
@@ -314,11 +319,11 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                         if let Some(summary) = publish_summary.read().as_ref() {
                             div { class: "space-y-4",
                                 div { class: if summary.any_accepted() {
-                                    "rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/20 p-4"
+                                    "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4"
                                 } else {
-                                    "rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-4"
+                                    "rounded-xl border border-destructive/30 bg-destructive/10 p-4"
                                 },
-                                    p { class: "text-sm font-medium text-gray-900 dark:text-white",
+                                    p { class: "text-sm font-medium text-foreground",
                                         if summary.any_accepted() {
                                             {format!(
                                                 "Vanish request acknowledged by {} of {} relay(s).",
@@ -335,11 +340,11 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                         p { class: "text-xs font-medium text-emerald-700 dark:text-emerald-300",
                                             "Accepted"
                                         }
-                                        div { class: "max-h-36 overflow-y-auto space-y-1 pr-1",
+                                        div { class: "max-h-36 overflow-y-auto scrollbar-styled space-y-1 pr-1",
                                             for relay_url in summary.accepted_relays.iter() {
                                                 div {
                                                     key: "ok-{relay_url}",
-                                                    class: "rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 px-3 py-1.5 font-mono text-xs text-gray-900 dark:text-white break-all",
+                                                    class: "rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-1.5 font-mono text-xs text-foreground break-all",
                                                     "OK  {relay_url}"
                                                 }
                                             }
@@ -348,27 +353,27 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                 }
                                 if !summary.failed_relays.is_empty() {
                                     div { class: "space-y-1.5",
-                                        p { class: "text-xs font-medium text-red-700 dark:text-red-300",
+                                        p { class: "text-xs font-medium text-destructive",
                                             "Not acknowledged"
                                         }
-                                        div { class: "max-h-36 overflow-y-auto space-y-1 pr-1",
+                                        div { class: "max-h-36 overflow-y-auto scrollbar-styled space-y-1 pr-1",
                                             for (relay_url, err) in summary.failed_relays.iter() {
                                                 div {
                                                     key: "err-{relay_url}",
-                                                    class: "rounded-lg border border-red-200 dark:border-red-800/60 bg-red-50/50 dark:bg-red-950/20 px-3 py-1.5 text-xs space-y-0.5",
-                                                    p { class: "font-mono text-gray-900 dark:text-white break-all", "{relay_url}" }
-                                                    p { class: "text-red-700 dark:text-red-300 break-words", "{err}" }
+                                                    class: "rounded-lg border border-destructive/25 bg-destructive/8 px-3 py-1.5 text-xs space-y-0.5",
+                                                    p { class: "font-mono text-foreground break-all", "{relay_url}" }
+                                                    p { class: "text-destructive break-words", "{err}" }
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 if summary.any_accepted() {
-                                    p { class: "text-sm text-gray-600 dark:text-gray-400",
+                                    p { class: "text-sm text-muted-foreground",
                                         "The remote request has been acknowledged and recorded locally. Continue to clear local auth state and log out of this device."
                                     }
                                 } else {
-                                    p { class: "text-sm text-gray-600 dark:text-gray-400",
+                                    p { class: "text-sm text-muted-foreground",
                                         "You are still signed in so you can adjust the relay selection and retry."
                                     }
                                 }
@@ -377,12 +382,12 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                     },
                 }
                 if let Some(error) = publish_error.read().as_ref() {
-                    div { class: "rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-4 text-sm text-red-700 dark:text-red-300",
+                    div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive",
                         "{error}"
                     }
                 }
                 if let Some(error) = logout_error.read().as_ref() {
-                    div { class: "rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-4 text-sm text-red-700 dark:text-red-300",
+                    div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive",
                         "{error}"
                     }
                 }

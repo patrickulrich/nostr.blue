@@ -1,3 +1,4 @@
+use crate::components::icons::XIcon;
 use crate::stores::auth_store;
 use crate::stores::emoji_store::{
     fetch_discoverable_emoji_packs, is_pack_installed, should_refresh_discoverable_emoji_packs,
@@ -120,9 +121,11 @@ pub fn EmojiPackManagerModal(props: EmojiPackManagerModalProps) -> Element {
                         }
                     }
                     button {
-                        class: "rounded-full p-2 text-muted-foreground hover:bg-accent hover:text-foreground transition",
+                        r#type: "button",
+                        aria_label: "Close",
+                        class: "rounded-full p-2 text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer",
                         onclick: move |_| props.on_close.call(()),
-                        "✕"
+                        XIcon { class: "w-5 h-5".to_string() }
                     }
                 }
                 div { class: "border-b border-border px-5 py-4",
@@ -134,7 +137,7 @@ pub fn EmojiPackManagerModal(props: EmojiPackManagerModalProps) -> Element {
                         oninput: move |evt| search_query.set(evt.value()),
                     }
                 }
-                div { class: "flex-1 overflow-y-auto px-5 py-4 space-y-6",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled px-5 py-4 space-y-6",
                     if let Some(error) = error_message.read().clone() {
                         div { class: "rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-500",
                             "{error}"

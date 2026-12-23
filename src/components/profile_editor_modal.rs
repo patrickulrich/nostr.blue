@@ -1,3 +1,4 @@
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, EditIcon, PlusIcon, XIcon};
 use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, nostr_client, payto_targets_cache, profiles};
@@ -413,7 +414,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Xl,
-            class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
@@ -422,31 +423,35 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                 show_picture_uploader.set(false);
                 show_banner_uploader.set(false);
             })),
-            div { class: "sticky top-0 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 p-6 flex items-center justify-between z-10",
-                DialogTitle { class: "text-2xl font-bold text-gray-900 dark:text-white",
-                    "✏️ Edit Profile"
+            div { class: "sticky top-0 bg-card/95 backdrop-blur-md border-b border-border px-6 py-4 flex items-center justify-between z-10",
+                DialogTitle { class: "text-xl font-bold text-foreground flex items-center gap-2",
+                    EditIcon { class: "w-5 h-5 text-blue-500".to_string() }
+                    "Edit Profile"
                 }
                 button {
-                    class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 text-2xl",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: close_modal,
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-6",
                 div { class: "space-y-3",
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                    label { class: "block text-sm font-medium text-foreground",
                         "Profile Picture"
                     }
                     if !picture.read().is_empty() {
                         div { class: "flex items-center gap-4",
                             img {
-                                class: "w-24 h-24 rounded-full object-cover",
+                                class: "w-24 h-24 rounded-full object-cover border border-border",
                                 src: "{picture}",
                                 alt: "Profile picture",
                                 loading: "lazy",
                             }
                             button {
-                                class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
+                                r#type: "button",
+                                class: "px-3 py-1 text-sm text-destructive hover:bg-destructive/10 rounded-lg transition cursor-pointer",
                                 onclick: move |_| {
                                     picture.set(String::new());
                                     show_picture_uploader.set(true);
@@ -463,26 +468,28 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                     } else {
                         button {
-                            class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
+                            r#type: "button",
+                            class: "px-3 py-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition cursor-pointer",
                             onclick: move |_| show_picture_uploader.set(true),
                             "Change Picture"
                         }
                     }
                 }
                 div { class: "space-y-3",
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                    label { class: "block text-sm font-medium text-foreground",
                         "Banner Image"
                     }
                     if !banner.read().is_empty() {
                         div { class: "space-y-2",
                             img {
-                                class: "w-full h-32 rounded-lg object-cover",
+                                class: "w-full h-32 rounded-lg object-cover border border-border",
                                 src: "{banner}",
                                 alt: "Banner",
                                 loading: "lazy",
                             }
                             button {
-                                class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
+                                r#type: "button",
+                                class: "px-3 py-1 text-sm text-destructive hover:bg-destructive/10 rounded-lg transition cursor-pointer",
                                 onclick: move |_| {
                                     banner.set(String::new());
                                     show_banner_uploader.set(true);
@@ -499,18 +506,19 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                     } else {
                         button {
-                            class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
+                            r#type: "button",
+                            class: "px-3 py-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition cursor-pointer",
                             onclick: move |_| show_banner_uploader.set(true),
                             "Change Banner"
                         }
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "Name"
                     }
                     input {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         r#type: "text",
                         placeholder: "Your name",
                         value: "{name}",
@@ -518,11 +526,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "Display Name"
                     }
                     input {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         r#type: "text",
                         placeholder: "Display name",
                         value: "{display_name}",
@@ -530,11 +538,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "About"
                     }
                     textarea {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground resize-none focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         rows: "4",
                         placeholder: "Tell us about yourself...",
                         value: "{about}",
@@ -542,11 +550,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "Website"
                     }
                     input {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         r#type: "url",
                         placeholder: "https://example.com",
                         value: "{website}",
@@ -554,11 +562,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "NIP-05 Identifier"
                     }
                     input {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         r#type: "text",
                         placeholder: "user@domain.com",
                         value: "{nip05}",
@@ -566,11 +574,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "Lightning Address"
                     }
                     input {
-                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                         r#type: "text",
                         placeholder: "user@getalby.com",
                         value: "{lud16}",
@@ -578,10 +586,10 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div { class: "space-y-2",
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1",
+                    label { class: "block text-sm font-medium text-foreground mb-1",
                         "Payment Addresses (NIP-A3)"
                     }
-                    p { class: "text-xs text-gray-500 dark:text-gray-400 mb-2",
+                    p { class: "text-xs text-muted-foreground mb-2",
                         "Declare payment addresses for other networks (Bitcoin, Monero, Ethereum, Cash App, …) so others can pay you directly."
                     }
                     for row in payto_rows.read().iter() {
@@ -595,7 +603,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             rsx! {
                                 div { key: "{row_key}", class: "flex flex-wrap items-center gap-2",
                                     select {
-                                        class: "w-36 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                                        class: "w-36 px-3 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                                         aria_label: "Payment method",
                                         onchange: {
                                             let key = row_key;
@@ -623,7 +631,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                     }
                                     if is_custom {
                                         input {
-                                            class: "w-28 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                                            class: "w-28 px-3 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                                             r#type: "text",
                                             placeholder: "e.g. bitcoin",
                                             value: "{row.payto_type}",
@@ -641,7 +649,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                         }
                                     }
                                     input {
-                                        class: "flex-1 min-w-40 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 font-mono text-xs",
+                                        class: "flex-1 min-w-40 px-3 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-mono text-xs",
                                         r#type: "text",
                                         placeholder: "{placeholder}",
                                         value: "{row.address}",
@@ -658,7 +666,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                         },
                                     }
                                     button {
-                                        class: "p-2 text-gray-400 hover:text-red-500 transition",
+                                        class: "p-2 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                         r#type: "button",
                                         title: "Remove payment method",
                                         aria_label: "Remove payment method",
@@ -670,45 +678,46 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                                 });
                                             }
                                         },
-                                        "✕"
+                                        XIcon { class: "w-4 h-4".to_string() }
                                     }
                                 }
                             }
                         }
                     }
                     button {
-                        class: "px-3 py-1.5 text-sm border border-dashed border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-400 hover:border-blue-500 hover:text-blue-500 rounded-lg transition",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-sm border border-dashed border-border text-muted-foreground hover:border-blue-500 hover:text-blue-500 rounded-lg transition cursor-pointer",
                         r#type: "button",
                         onclick: add_payto_row,
-                        "+ Add payment method"
+                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Add payment method"
                     }
                 }
                 div { class: "flex items-center justify-between",
                     div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                        label { class: "block text-sm font-medium text-foreground",
                             "Bot Account"
                         }
-                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                        p { class: "text-xs text-muted-foreground",
                             "Mark this account as a bot or automated account"
                         }
                     }
                     button {
-                        class: if *is_bot.read() { "relative inline-flex h-6 w-11 items-center rounded-full bg-blue-600 transition" } else { "relative inline-flex h-6 w-11 items-center rounded-full bg-gray-300 dark:bg-gray-600 transition" },
+                        class: if *is_bot.read() { "relative inline-flex h-6 w-11 items-center rounded-full bg-blue-500 transition cursor-pointer" } else { "relative inline-flex h-6 w-11 items-center rounded-full bg-muted border border-border transition cursor-pointer" },
                         r#type: "button",
                         onclick: move |_| {
                             let current = *is_bot.read();
                             is_bot.set(!current);
                         },
-                        span { class: if *is_bot.read() { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-6" } else { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-1" } }
+                        span { class: if *is_bot.read() { "inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition translate-x-6" } else { "inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition translate-x-1" } }
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "Birthday (optional)"
                     }
                     div { class: "flex gap-2",
                         select {
-                            class: "flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            class: "flex-1 px-3 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                             onchange: move |evt| {
                                 let val = evt.value();
                                 birthday_month.set(val.parse::<u8>().ok());
@@ -780,7 +789,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             }
                         }
                         select {
-                            class: "w-20 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            class: "w-20 px-3 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                             onchange: move |evt| {
                                 let val = evt.value();
                                 birthday_day.set(val.parse::<u8>().ok());
@@ -795,7 +804,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             })}
                         }
                         select {
-                            class: "w-24 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            class: "w-24 px-3 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                             onchange: move |evt| {
                                 let val = evt.value();
                                 birthday_year.set(val.parse::<u16>().ok());
@@ -812,18 +821,18 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 div { class: "space-y-3",
-                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                    label { class: "block text-sm font-medium text-foreground",
                         "External Identities"
                     }
-                    p { class: "text-xs text-gray-500 dark:text-gray-400",
+                    p { class: "text-xs text-muted-foreground",
                         "Link your external accounts to verify your identity"
                     }
                     div {
-                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                        label { class: "block text-xs text-muted-foreground mb-1",
                             "GitHub Proof URL"
                         }
                         input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                             r#type: "url",
                             placeholder: "https://gist.github.com/<user>/<gist>",
                             value: "{github_proof}",
@@ -831,11 +840,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                     }
                     div {
-                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                        label { class: "block text-xs text-muted-foreground mb-1",
                             "X (Twitter) Proof URL"
                         }
                         input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                             r#type: "url",
                             placeholder: "https://x.com/<user>/status/<proof>",
                             value: "{twitter_proof}",
@@ -843,11 +852,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                     }
                     div {
-                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                        label { class: "block text-xs text-muted-foreground mb-1",
                             "Mastodon Proof URL"
                         }
                         input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                             r#type: "url",
                             placeholder: "https://<server>/@<user>/<post>",
                             value: "{mastodon_proof}",
@@ -856,25 +865,29 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
                 if let Some(err) = error.read().as_ref() {
-                    div { class: "p-3 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg",
-                        "❌ {err}"
+                    div { class: "p-3 bg-destructive/10 border border-destructive/25 text-destructive rounded-xl text-sm flex items-center gap-2",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "{err}" }
                     }
                 }
                 if *success.read() {
-                    div { class: "p-3 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded-lg",
-                        "✅ Profile updated successfully!"
+                    div { class: "p-3 bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-xl text-sm flex items-center gap-2",
+                        CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Profile updated successfully!" }
                     }
                 }
             }
-            div { class: "sticky bottom-0 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 p-6 flex gap-3 justify-end",
+            div { class: "sticky bottom-0 bg-card/95 backdrop-blur-md border-t border-border px-6 py-4 flex gap-3 justify-end",
                 button {
-                    class: "px-6 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg font-medium hover:bg-gray-50 dark:hover:bg-gray-700 transition",
+                    r#type: "button",
+                    class: "px-5 py-2 border border-border text-foreground rounded-full font-medium hover:bg-accent transition cursor-pointer disabled:opacity-50",
                     onclick: close_modal,
                     disabled: *saving.read(),
                     "Cancel"
                 }
                 button {
-                    class: "px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
+                    r#type: "button",
+                    class: "px-6 py-2 bg-blue-500 hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-full font-semibold transition cursor-pointer",
                     disabled: *saving.read(),
                     onclick: handle_save,
                     if *saving.read() {

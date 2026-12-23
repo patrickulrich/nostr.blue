@@ -1,10 +1,10 @@
-use crate::components::icons::CameraIcon;
+use crate::components::icons::{CameraIcon, XIcon};
 use crate::components::{EmojiPicker, GifPicker, MediaUploader, MentionAutocomplete, RichContent};
 use crate::hooks::use_composer_editor::{use_composer_editor, ComposerConfig};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::edit_cache;
 use crate::stores::nostr_client::{edits, HAS_SIGNER};
-use crate::utils::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
@@ -61,15 +61,15 @@ pub fn EditPostView(
     let can_publish = char_count > 0 && !is_over_limit && !*is_publishing.read() && has_signer;
 
     let counter_color = if is_over_limit {
-        "text-red-500"
+        "text-destructive"
     } else if show_warning {
-        "text-yellow-500"
+        "text-amber-500"
     } else {
-        "text-gray-500"
+        "text-muted-foreground"
     };
 
     let author_pubkey = original_event.pubkey.to_hex();
-    let short_author = truncate_pubkey(&author_pubkey);
+    let short_author = format_npub_short(&author_pubkey);
     let reply_content = original_event.content.clone();
     let reply_tags: Vec<_> = original_event.tags.iter().cloned().collect();
 
@@ -211,24 +211,26 @@ pub fn EditPostView(
             open: open,
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
-            class: "bg-white dark:bg-gray-800".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 unsaved.reset();
                 on_close.call(());
             })),
             div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "text-lg font-bold", "{title}" }
+                DialogTitle { class: "text-lg font-bold text-foreground", "{title}" }
                 button {
-                    class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full transition cursor-pointer",
                     onclick: handle_cancel,
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
-                div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
+            div { class: "p-4 bg-muted/40 border-b border-border",
+                div { class: "text-sm text-muted-foreground mb-2",
                     "{subtitle}"
                 }
-                div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
+                div { class: "text-sm text-foreground/85 line-clamp-3 overflow-hidden",
                     RichContent {
                         content: reply_content.clone(),
                         tags: reply_tags.clone(),
@@ -288,7 +290,8 @@ pub fn EditPostView(
                                         "{url}"
                                     }
                                     button {
-                                        class: "px-2 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300",
+                                        r#type: "button",
+                                        class: "px-2 py-1 text-xs text-destructive hover:bg-destructive/10 rounded transition cursor-pointer",
                                         onclick: move |_| handle_remove_media(index),
                                         "Remove"
                                     }

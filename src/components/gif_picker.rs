@@ -1,4 +1,5 @@
 use crate::components::gif_upload_modal::GifUploadModal;
+use crate::components::icons::{ClockIcon, DownloadIcon, FilmIcon, SearchIcon, UploadIcon, XIcon};
 use crate::stores::gif_store::{
     add_recent_gif, load_initial_gifs, load_more_gifs, search_gifs, GifResultsStoreStoreExt,
     RecentGifsStoreStoreExt, GIF_LOADING, GIF_RESULTS, RECENT_GIFS,
@@ -83,37 +84,42 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                 if props.icon_only {
                     "GIF"
                 } else {
-                    "🎬 GIF"
+                    span { class: "inline-flex items-center gap-1.5",
+                        FilmIcon { class: "w-4 h-4".to_string() }
+                        "GIF"
+                    }
                 }
             }
             if *show_picker.read() {
                 Modal {
                     open: open,
-                    class: "bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl flex flex-col sm:w-[500px] md:w-[700px] max-h-[80vh]".to_string(),
+                    class: "flex flex-col sm:w-[500px] md:w-[700px] max-h-[80vh] overflow-hidden".to_string(),
                     on_close: Some(EventHandler::new(move |_| {
                         show_picker.set(false);
                         show_upload_modal.set(false);
                     })),
-                    div { class: "shrink-0 flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 rounded-t-xl",
-                        DialogTitle { class: "text-base font-bold text-gray-900 dark:text-gray-100",
-                            "🎬 Select GIF"
+                    div { class: "shrink-0 flex items-center justify-between p-4 border-b border-border bg-muted/40 rounded-t-2xl",
+                        DialogTitle { class: "text-base font-bold text-foreground flex items-center gap-2",
+                            FilmIcon { class: "w-4 h-4 text-blue-500".to_string() }
+                            "Select GIF"
                         }
                         button {
                             r#type: "button",
-                            class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-600 rounded-full p-1 transition",
+                            aria_label: "Close",
+                            class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                             onclick: move |_| {
                                 show_picker.set(false);
                                 show_upload_modal.set(false);
                             },
-                            "✕"
+                            XIcon { class: "w-5 h-5".to_string() }
                         }
                     }
-                    div { class: "shrink-0 p-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750",
+                    div { class: "shrink-0 p-4 border-b border-border bg-muted/20",
                         div { class: "flex gap-2",
                             div { class: "relative flex-1",
                                 input {
                                     r#type: "text",
-                                    class: "w-full rounded-lg border border-border bg-background px-4 py-2.5 pl-10 text-sm text-foreground shadow-xs placeholder:text-muted-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    class: "w-full rounded-lg border border-border bg-background px-4 py-2.5 pl-10 text-sm text-foreground shadow-xs placeholder:text-muted-foreground focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
                                     placeholder: "Search GIFs (powered by NIP-50)...",
                                     value: "{search_query}",
                                     oninput: move |evt| {
@@ -126,13 +132,11 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                                         }
                                     },
                                 }
-                                span { class: "absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400",
-                                    "🔍"
-                                }
+                                SearchIcon { class: "w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none".to_string() }
                             }
                             button {
                                 r#type: "button",
-                                class: "rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-accent-foreground shadow-xs transition-colors hover:bg-accent/80 disabled:cursor-not-allowed disabled:opacity-50",
+                                class: "rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-accent-foreground shadow-xs transition-colors hover:bg-accent/80 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
                                 disabled: *gif_loading,
                                 onclick: move |_| handle_search(()),
                                 if *gif_loading {
@@ -143,14 +147,14 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                             }
                         }
                     }
-                    div { class: "flex-1 min-h-0 overflow-y-auto",
+                    div { class: "flex-1 min-h-0 overflow-y-auto scrollbar-styled",
                         if !recent_gifs.data().read().is_empty() && search_query.read().is_empty() {
-                            div { class: "p-4 border-b border-gray-200 dark:border-gray-700 bg-gradient-to-r from-gray-50 to-white dark:from-gray-750 dark:to-gray-800",
-                                h4 { class: "text-xs font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wide mb-3 flex items-center gap-2",
-                                    span { "⏱️" }
+                            div { class: "p-4 border-b border-border bg-muted/20",
+                                h4 { class: "text-xs font-bold text-muted-foreground uppercase tracking-wide mb-3 flex items-center gap-1.5",
+                                    ClockIcon { class: "w-3.5 h-3.5".to_string() }
                                     "Recent"
                                 }
-                                div { class: "flex gap-3 overflow-x-auto pb-2",
+                                div { class: "flex gap-3 overflow-x-auto scrollbar-hide pb-1",
                                     for (idx , gif) in recent_gifs.data().read().iter().take(10).enumerate() {
                                         {
                                             let gif_url = gif.url.clone();
@@ -162,7 +166,7 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                                                 button {
                                                     r#type: "button",
                                                     key: "recent-{idx}",
-                                                    class: "shrink-0 relative group",
+                                                    class: "shrink-0 relative group cursor-pointer",
                                                     title: "{gif_url}",
                                                     onclick: move |_| {
                                                         register_gif_imeta(&gif_clone);
@@ -186,19 +190,21 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                         }
                         div { class: "p-4",
                             if *gif_loading && gif_results.data().read().is_empty() {
-                                div { class: "flex flex-col items-center justify-center py-16 text-gray-500 dark:text-gray-400",
-                                    div { class: "animate-spin rounded-full h-12 w-12 border-4 border-blue-500 border-t-transparent mb-4" }
-                                    p { class: "text-base font-medium", "Loading GIFs..." }
-                                    p { class: "text-xs mt-1 text-gray-400",
+                                div { class: "flex flex-col items-center justify-center py-16 text-muted-foreground",
+                                    div { class: "animate-spin rounded-full h-10 w-10 border-4 border-blue-500 border-t-transparent mb-4" }
+                                    p { class: "text-sm font-medium text-foreground", "Loading GIFs..." }
+                                    p { class: "text-xs mt-1 text-muted-foreground",
                                         "Searching Nostr relays"
                                     }
                                 }
                             }
                             if !*gif_loading && gif_results.data().read().is_empty() {
-                                div { class: "flex flex-col items-center justify-center py-16 text-gray-500 dark:text-gray-400",
-                                    span { class: "text-5xl mb-4", "🔍" }
-                                    p { class: "text-base font-medium", "No GIFs found" }
-                                    p { class: "text-xs mt-2 text-gray-400 text-center max-w-xs",
+                                div { class: "flex flex-col items-center justify-center py-14 text-center gap-3",
+                                    div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center",
+                                        SearchIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                                    }
+                                    p { class: "text-sm font-medium text-foreground", "No GIFs found" }
+                                    p { class: "text-xs text-muted-foreground max-w-xs",
                                         "Try a different search term or wait for GIFs to load from Nostr relays"
                                     }
                                 }
@@ -221,7 +227,7 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                                                 button {
                                                     r#type: "button",
                                                     key: "gif-{idx}",
-                                                    class: "relative group aspect-square overflow-hidden rounded-lg bg-muted",
+                                                    class: "relative group aspect-square overflow-hidden rounded-lg bg-muted cursor-pointer",
                                                     title: "{title_text}",
                                                     onclick: move |_| {
                                                         register_gif_imeta(&gif_clone);
@@ -246,11 +252,11 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                         }
                     }
                     if !gif_results.data().read().is_empty() {
-                        div { class: "shrink-0 p-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 rounded-b-xl",
+                        div { class: "shrink-0 p-4 border-t border-border bg-muted/40 rounded-b-2xl",
                             div { class: "flex gap-2",
                                 button {
                                     r#type: "button",
-                                    class: "flex-1 px-4 py-3 bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white rounded-lg text-sm font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-xs hover:shadow-md flex items-center justify-center gap-2",
+                                    class: "flex-1 px-4 py-2.5 bg-blue-500 hover:bg-blue-600 text-white rounded-full text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed shadow-xs inline-flex items-center justify-center gap-2 cursor-pointer",
                                     disabled: *gif_loading,
                                     onclick: move |_| {
                                         spawn(async move {
@@ -261,17 +267,17 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                                         span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
                                         "Loading..."
                                     } else {
-                                        span { "⬇️" }
+                                        DownloadIcon { class: "w-4 h-4".to_string() }
                                         "Load More"
                                     }
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "flex-1 px-4 py-3 bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 text-white rounded-lg text-sm font-semibold transition-all shadow-xs hover:shadow-md flex items-center justify-center gap-2",
+                                    class: "flex-1 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full text-sm font-semibold transition shadow-xs inline-flex items-center justify-center gap-2 cursor-pointer",
                                     onclick: move |_| {
                                         show_upload_modal.set(true);
                                     },
-                                    span { "⬆️" }
+                                    UploadIcon { class: "w-4 h-4".to_string() }
                                     "Upload GIF"
                                 }
                             }

@@ -276,7 +276,7 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                         let shortcode_display = format!(":{}:", shortcode);
                         rsx! {
                             if *custom_emoji_failed.read() {
-                                span { class: "{icon_class} flex items-center justify-center text-xs text-gray-500",
+                                span { class: "{icon_class} flex items-center justify-center text-xs text-muted-foreground",
                                     "{shortcode_display}"
                                 }
                             } else {

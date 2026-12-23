@@ -545,7 +545,7 @@ fn passphrase_fields(
 ) -> Element {
     rsx! {
         div { class: "space-y-2",
-            label { class: "block text-xs font-medium text-gray-700 dark:text-gray-300",
+            label { class: "block text-xs font-medium text-foreground",
                 "Passphrase"
             }
             input {
@@ -555,7 +555,7 @@ fn passphrase_fields(
                 value: "{pass}",
                 oninput: move |evt| pass.set(ZeroizeString(evt.value())),
             }
-            label { class: "block text-xs font-medium text-gray-700 dark:text-gray-300",
+            label { class: "block text-xs font-medium text-foreground",
                 "Confirm passphrase"
             }
             input {
@@ -565,11 +565,11 @@ fn passphrase_fields(
                 value: "{confirm}",
                 oninput: move |evt| confirm.set(ZeroizeString(evt.value())),
             }
-            p { class: "text-xs text-gray-500 dark:text-gray-400",
+            p { class: "text-xs text-muted-foreground",
                 "Never stored or uploaded — without it the backup cannot be decrypted."
             }
             if let Some(msg) = error.read().clone() {
-                p { class: "text-xs text-red-700 dark:text-red-300", "{msg}" }
+                p { class: "text-xs text-destructive", "{msg}" }
             }
         }
     }

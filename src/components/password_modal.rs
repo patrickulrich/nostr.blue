@@ -2,6 +2,7 @@
 //!
 //! Modal for entering password to decrypt encrypted private keys or
 //! to set a password for migrating unencrypted keys.
+use crate::components::icons::{EyeIcon, EyeOffIcon, KeyIcon, LockIcon, XIcon};
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::auth_store::{cancel_password_prompt, restore_with_password, PASSWORD_PROMPT};
 use crate::utils::zeroize_string::ZeroizeString;
@@ -80,23 +81,19 @@ fn PasswordModalInner() -> Element {
             })),
             class: "relative w-full max-w-md p-6".to_string(),
             button {
-                class: "absolute top-4 right-4 text-muted-foreground hover:text-foreground transition-colors",
+                r#type: "button",
+                class: "absolute top-4 right-4 p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer",
                 onclick: handle_cancel,
                 "aria-label": "Close",
                 disabled: prompt_state.loading,
-                crate::components::icons::XIcon { class: "w-5 h-5" }
+                XIcon { class: "w-5 h-5".to_string() }
             }
-            DialogTitle { class: "flex items-center gap-2 text-lg font-bold",
-                span { class: "text-2xl",
-                    if is_migration {
-                        "🔐"
-                    } else {
-                        "🔓"
-                    }
-                }
+            DialogTitle { class: "flex items-center gap-2 text-lg font-bold text-foreground",
                 if is_migration {
+                    LockIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     "Secure Your Private Key"
                 } else {
+                    KeyIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     "Unlock Your Account"
                 }
             }
@@ -108,8 +105,8 @@ fn PasswordModalInner() -> Element {
                 }
             }
             if let Some(err) = prompt_state.error.as_ref() {
-                div { class: "mt-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg",
-                    p { class: "text-sm text-red-800 dark:text-red-200", "{err}" }
+                div { class: "mt-4 p-3 bg-destructive/10 border border-destructive/25 rounded-xl",
+                    p { class: "text-sm text-destructive", "{err}" }
                 }
             }
             div { class: "mt-6 space-y-4",
@@ -127,16 +124,17 @@ fn PasswordModalInner() -> Element {
                             autofocus: true,
                         }
                         button {
-                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors text-sm",
+                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer",
                             r#type: "button",
+                            aria_label: if *show_password.read() { "Hide password" } else { "Show password" },
                             onclick: move |_| {
                                 let current = *show_password.read();
                                 show_password.set(!current);
                             },
                             if *show_password.read() {
-                                "🙈"
+                                EyeOffIcon { class: "w-4 h-4".to_string() }
                             } else {
-                                "👁️"
+                                EyeIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }

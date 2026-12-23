@@ -8,7 +8,17 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn FundsKeyModal() -> Element {
-    let is_open = *FUNDS_KEY_MODAL_OPEN.read();
+    if !*FUNDS_KEY_MODAL_OPEN.read() {
+        return rsx! {};
+    }
+    rsx! {
+        FundsKeyModalInner {}
+    }
+}
+
+#[component]
+fn FundsKeyModalInner() -> Element {
+    let open_sig = use_signal(|| true);
     let mut mode = use_signal(|| "generate"); // "generate" | "import"
     let mut generated_phrase = use_signal(|| {
         onboarding::generate_funds_mnemonic()
@@ -21,11 +31,6 @@ pub fn FundsKeyModal() -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut copied = use_signal(|| false);
 
-    if !is_open {
-        return rsx! {};
-    }
-
-    let open_sig = use_signal(|| true);
     let words: Vec<String> = generated_phrase
         .read()
         .split_whitespace()
@@ -79,7 +84,7 @@ pub fn FundsKeyModal() -> Element {
             on_close: move |_| {
                 *FUNDS_KEY_MODAL_OPEN.write() = false;
             },
-            class: "w-full max-w-lg p-6 rounded-xl space-y-4",
+            class: "w-full max-w-lg max-h-[90vh] overflow-y-auto scrollbar-styled p-6 rounded-2xl space-y-4".to_string(),
             DialogTitle { class: "text-xl font-bold text-foreground",
                 "Set Up Your Funds Recovery Phrase"
             }
