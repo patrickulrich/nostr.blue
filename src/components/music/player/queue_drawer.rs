@@ -148,7 +148,7 @@ pub fn QueueSheet() -> Element {
                         icons::XIcon { class: "w-4 h-4" }
                     }
                 }
-                div { class: "p-5 overflow-y-auto",
+                div { class: "p-5 overflow-y-auto scrollbar-minimal",
                     QueueListBody {}
                 }
             }

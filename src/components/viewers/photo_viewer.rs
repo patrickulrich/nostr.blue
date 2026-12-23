@@ -32,7 +32,7 @@ pub fn PhotoViewer(photo_id: String) -> Element {
             title: "Photo".to_string(),
             max_width: "max-w-[600px]",
             what: "photo".to_string(),
-            not_found_picture: "📷".to_string(),
+            not_found_picture: String::new(),
             on_retry: Some(viewer.refresh),
             loading: viewer.loading,
             error: viewer.error,

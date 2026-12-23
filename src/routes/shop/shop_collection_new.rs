@@ -196,7 +196,7 @@ pub fn ShopCollectionNew() -> Element {
                             }
                         }
                     } else {
-                        div { class: "border border-border rounded-xl max-h-64 overflow-y-auto divide-y divide-border",
+                        div { class: "border border-border rounded-xl max-h-64 overflow-y-auto scrollbar-styled divide-y divide-border",
                             for product in available_products.read().iter() {
                                 {
                                     let coord = product.coordinate.clone();

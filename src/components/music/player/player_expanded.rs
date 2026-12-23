@@ -269,7 +269,7 @@ pub fn PlayerExpanded() -> Element {
             }
 
             // Scrollable Main Content + Lower Tabbed Drawer
-            div { class: "relative z-10 flex-1 overflow-y-auto",
+            div { class: "relative z-10 flex-1 overflow-y-auto scrollbar-minimal",
                 div { class: "max-w-lg mx-auto w-full px-6 py-6 flex flex-col items-center",
                     // Artwork (swaps smoothly to chapter image when active)
                     div { class: "w-60 h-60 sm:w-72 sm:h-72 rounded-2xl overflow-hidden bg-muted shadow-2xl border border-border/50 mb-6 shrink-0",
@@ -685,7 +685,7 @@ pub fn PlayerExpanded() -> Element {
                                 }
                             }
                         }
-                        div { class: "p-4 max-h-80 overflow-y-auto",
+                        div { class: "p-4 max-h-80 overflow-y-auto scrollbar-styled",
                             match *drawer_tab.read() {
                                 DrawerTab::Queue => rsx! { QueueListBody {} },
                                 DrawerTab::Chapters => rsx! { ExpandedMarkersList {} },

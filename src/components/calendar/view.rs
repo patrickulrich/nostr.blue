@@ -278,7 +278,7 @@ fn DayView(props: DayViewProps) -> Element {
             }
             div {
                 id: "{scroll_id}",
-                class: "flex-1 overflow-y-auto",
+                class: "flex-1 overflow-y-auto scrollbar-minimal",
                 div {
                     class: "relative",
                     style: "height: {24.0 * HOUR_HEIGHT_PX}px;",
@@ -458,7 +458,7 @@ fn WeekView(props: WeekViewProps) -> Element {
             // Scrollable 24-hour grid
             div {
                 id: "{scroll_id}",
-                class: "flex-1 overflow-y-auto",
+                class: "flex-1 overflow-y-auto scrollbar-minimal",
                 div {
                     class: "relative flex",
                     style: "height: {24.0 * HOUR_HEIGHT_PX}px;",

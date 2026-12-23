@@ -155,7 +155,7 @@ pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
                     }
                 }
             } else {
-                div { class: "flex-1 overflow-y-auto space-y-2",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled space-y-2",
                     for member in members.read().iter() {
                         {
                             let member_pk = member.pubkey.clone();

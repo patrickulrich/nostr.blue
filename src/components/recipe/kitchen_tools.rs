@@ -160,7 +160,7 @@ pub fn KitchenToolsModal(
         Modal {
             open: use_signal(|| true),
             size: ModalSize::Md,
-            class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto".to_string(),
+            class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "space-y-4",
                 div { class: "flex items-center justify-between gap-2",
@@ -334,7 +334,7 @@ pub fn KitchenToolsModal(
                             value: "{swap_filter}",
                             oninput: move |e| swap_filter.set(e.value()),
                         }
-                        div { class: "space-y-2 max-h-64 overflow-y-auto",
+                        div { class: "space-y-2 max-h-64 overflow-y-auto scrollbar-styled",
                             for swap in matching_swaps {
                                 div {
                                     key: "{swap.keyword}",

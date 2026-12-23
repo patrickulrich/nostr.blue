@@ -285,7 +285,7 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
                     div { class: "w-7 h-7 border-2 border-primary border-t-transparent rounded-full animate-spin" }
                 }
             } else {
-                div { class: "overflow-y-auto flex-1 -mx-1 px-1 space-y-4",
+                div { class: "overflow-y-auto scrollbar-styled flex-1 -mx-1 px-1 space-y-4",
                     // Curator tasting notes
                     div {
                         label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1.5",

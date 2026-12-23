@@ -143,7 +143,7 @@ pub fn PhotosHeader(
                                 on_close: move |_| menu_open.set(false),
                             }
                             div {
-                                class: "absolute left-0 mt-2 w-72 max-h-[72vh] overflow-y-auto bg-background border border-border rounded-2xl shadow-xl z-50 py-1.5",
+                                class: "absolute left-0 mt-2 w-72 max-h-[72vh] overflow-y-auto scrollbar-styled bg-background border border-border rounded-2xl shadow-xl z-50 py-1.5",
                                 role: "menu",
                                 aria_label: "Choose photo circle",
 

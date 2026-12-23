@@ -339,7 +339,7 @@ pub fn SettingsPayments() -> Element {
                                         } else if transactions.read().is_empty() {
                                             p { class: "text-xs text-muted-foreground", "No recent transactions." }
                                         } else {
-                                            div { class: "max-h-52 overflow-y-auto divide-y divide-border/60",
+                                            div { class: "max-h-52 overflow-y-auto scrollbar-styled divide-y divide-border/60",
                                                 for tx in transactions.read().iter() {
                                                     {
                                                         let is_in = matches!(

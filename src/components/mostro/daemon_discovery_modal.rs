@@ -351,7 +351,7 @@ pub fn DaemonDiscoveryModal(
             }
 
             // Scrollable Body
-            div { class: "p-5 overflow-y-auto flex-1 space-y-3",
+            div { class: "p-5 overflow-y-auto scrollbar-styled flex-1 space-y-3",
                 if has_active_guard {
                     div { class: "flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 dark:text-amber-300",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }

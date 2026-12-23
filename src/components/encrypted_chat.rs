@@ -147,7 +147,7 @@ pub fn EncryptedChat(
             if locked {
                 p { class: "text-xs text-muted-foreground mb-3", "{flavor.locked_text()}" }
             }
-            div { class: "max-h-72 overflow-y-auto space-y-2 mb-3",
+            div { class: "max-h-72 overflow-y-auto scrollbar-styled space-y-2 mb-3",
                 for msg in &messages {
                     {
                         // One's own messages are the page's colour; everyone else keeps theirs.

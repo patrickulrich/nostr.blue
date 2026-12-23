@@ -189,7 +189,7 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                 }
             }
 
-            div { class: "p-4 space-y-4 max-h-[70vh] overflow-y-auto",
+            div { class: "p-4 space-y-4 max-h-[70vh] overflow-y-auto scrollbar-styled",
                 if current_tab == OpmlTab::Import {
                     div { class: "space-y-3",
                         div { class: "flex flex-wrap items-center justify-between gap-2",
@@ -252,7 +252,7 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                                         }
                                     }
                                 }
-                                div { class: "max-h-52 overflow-y-auto divide-y divide-border/60",
+                                div { class: "max-h-52 overflow-y-auto scrollbar-styled divide-y divide-border/60",
                                     for feed in &feeds_snapshot {
                                         {
                                             let url = feed.xml_url.clone();

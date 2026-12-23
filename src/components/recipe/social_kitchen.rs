@@ -623,7 +623,7 @@ pub fn HostDinnerPartyModal(
         Modal {
             open: use_signal(|| true),
             size: ModalSize::Md,
-            class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto".to_string(),
+            class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "space-y-4",
                 div { class: "flex items-center justify-between",

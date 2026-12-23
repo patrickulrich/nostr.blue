@@ -663,7 +663,7 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
                     {
                         let tracks_rc = Rc::new(tracks);
                         rsx! {
-                    div { class: "divide-y divide-border max-h-96 overflow-y-auto",
+                    div { class: "divide-y divide-border max-h-96 overflow-y-auto scrollbar-styled",
                         for (index , track_data) in playlist.tracks.iter().enumerate() {
                             {
                                 let track_clone = tracks_rc[index].clone();

@@ -225,7 +225,7 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
                     crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
                 }
             }
-            div { class: "p-4 space-y-4 max-h-[60vh] overflow-y-auto",
+            div { class: "p-4 space-y-4 max-h-[60vh] overflow-y-auto scrollbar-styled",
                 if let Some(err) = error_message.read().as_ref() {
                     div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
                         "{err}"

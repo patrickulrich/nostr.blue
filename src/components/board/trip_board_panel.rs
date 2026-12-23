@@ -330,7 +330,7 @@ pub fn TripBoardPanel(
                                     "No packing items yet."
                                 }
                             } else {
-                                div { class: "space-y-1.5 max-h-48 overflow-y-auto",
+                                div { class: "space-y-1.5 max-h-48 overflow-y-auto scrollbar-styled",
                                     for item in scratchpad.packing.iter() {
                                         {
                                             let item_id = item.id.clone();
@@ -455,7 +455,7 @@ pub fn TripBoardPanel(
                     }
 
                     // Numbered Route Itinerary
-                    div { class: "rounded-2xl border border-border/80 bg-card p-3.5 space-y-2 max-h-[28rem] overflow-y-auto",
+                    div { class: "rounded-2xl border border-border/80 bg-card p-3.5 space-y-2 max-h-[28rem] overflow-y-auto scrollbar-styled",
                         h3 { class: "text-xs font-bold uppercase tracking-wide text-muted-foreground px-1",
                             "Route Itinerary"
                         }

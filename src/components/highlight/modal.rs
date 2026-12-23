@@ -97,7 +97,7 @@ pub fn HighlightModal(props: HighlightModalProps) -> Element {
                     crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-4 space-y-4 overflow-y-auto",
+            div { class: "p-4 space-y-4 overflow-y-auto scrollbar-styled",
                 div { class: "border-l-4 border-primary pl-4 py-2",
                     p { class: "italic text-foreground leading-relaxed", "{props.content}" }
                     p { class: "text-sm text-muted-foreground mt-2", "— {props.reference}" }

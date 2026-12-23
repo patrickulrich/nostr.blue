@@ -76,7 +76,7 @@ pub fn AudioControlsSheet() -> Element {
                         icons::XIcon { class: "w-4 h-4" }
                     }
                 }
-                div { class: "p-5 space-y-5 overflow-y-auto",
+                div { class: "p-5 space-y-5 overflow-y-auto scrollbar-styled",
                     if caps.supports_variable_speed {
                         div { class: "space-y-3",
                             div { class: "flex items-center justify-between",

@@ -456,7 +456,7 @@ fn ShopCartSheet() -> Element {
                     }
                 }
 
-                div { class: "flex-1 overflow-y-auto p-4 space-y-4",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled p-4 space-y-4",
                     if grouped.is_empty() {
                         div { class: "py-14 text-center space-y-3",
                             ShoppingBagIcon { class: "w-10 h-10 text-muted-foreground/50 mx-auto" }

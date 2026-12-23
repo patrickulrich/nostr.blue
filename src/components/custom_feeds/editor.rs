@@ -460,7 +460,7 @@ pub(super) fn CustomFeedEditor(
                                     }
                                 }
                                 if !hits.is_empty() {
-                                    div { class: "max-h-40 overflow-y-auto divide-y divide-border rounded-md border border-border bg-background",
+                                    div { class: "max-h-40 overflow-y-auto scrollbar-styled divide-y divide-border rounded-md border border-border bg-background",
                                         for hit in hits.into_iter() {
                                             {
                                                 let hex = hit.pubkey.to_hex();
@@ -900,7 +900,7 @@ pub(super) fn CustomFeedEditor(
                             let hits = exclude_typeahead.results();
                             if !hits.is_empty() {
                                 rsx! {
-                                    div { class: "max-h-32 overflow-y-auto divide-y divide-border rounded-md border border-border bg-background",
+                                    div { class: "max-h-32 overflow-y-auto scrollbar-styled divide-y divide-border rounded-md border border-border bg-background",
                                         for hit in hits.into_iter() {
                                             {
                                                 let hex = hit.pubkey.to_hex();
@@ -994,7 +994,7 @@ pub(super) fn CustomFeedEditor(
                             "No matching posts found right now. Try broadening your sources or content types."
                         }
                     } else {
-                        div { class: "max-h-56 overflow-y-auto divide-y divide-border rounded-lg border border-border bg-muted/20",
+                        div { class: "max-h-56 overflow-y-auto scrollbar-styled divide-y divide-border rounded-lg border border-border bg-muted/20",
                             for item in preview_items.read().iter() {
                                 {
                                     let ev = item.event();

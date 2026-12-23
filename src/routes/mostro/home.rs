@@ -526,7 +526,7 @@ pub fn MostroHome() -> Element {
                                 CloseIcon { class: "w-4 h-4".to_string() }
                             }
                         }
-                        div { class: "flex-1 overflow-y-auto",
+                        div { class: "flex-1 overflow-y-auto scrollbar-minimal",
                             P2POrderFilters {
                                 filters,
                                 on_apply: move |_| show_filters.set(false),

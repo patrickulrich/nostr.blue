@@ -10,7 +10,7 @@ use crate::components::icons::{
     MapPinIcon, ShoppingBagIcon, StarFilledIcon,
 };
 use crate::components::shop::PriceDisplay;
-use crate::components::{ResilientImage, WotAuthorCue};
+use crate::components::{PinSaveButton, ResilientImage, WotAuthorCue};
 use crate::routes::Route;
 use crate::stores::{profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
@@ -125,6 +125,23 @@ pub fn ProductCard(
                         },
                         ShoppingBagIcon { class: "w-4 h-4" }
                     }
+                }
+            }
+
+            // Top-right Wishlist pin save button (outside <Link> for clean HTML & no accidental navigation)
+            div { class: "absolute top-2.5 right-2.5 z-10",
+                PinSaveButton {
+                    content_type: crate::stores::pin_boards_store::PinContentType::Product,
+                    reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                        address: product.coordinate.clone(),
+                        relay_hint: None,
+                    },
+                    title: Some(product.title.clone()),
+                    image: image_url.clone(),
+                    domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Wishlist),
+                    label: Some("Save to Wishlist".to_string()),
+                    icon_only: true,
+                    class: Some("w-8 h-8 rounded-full bg-background/85 hover:bg-background text-foreground border border-border/60 shadow-xs backdrop-blur-sm flex items-center justify-center transition cursor-pointer".to_string()),
                 }
             }
 

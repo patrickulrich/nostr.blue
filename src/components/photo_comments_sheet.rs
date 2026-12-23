@@ -252,7 +252,7 @@ fn PublicCommentsBody(
         }
 
         // Scrollable comments list
-        div { class: "flex-1 overflow-y-auto px-4 py-3 space-y-3",
+        div { class: "flex-1 overflow-y-auto scrollbar-styled px-4 py-3 space-y-3",
             if wot_active && outside_count > 0 {
                 div { class: "flex items-center justify-between gap-2 pb-1",
                     span { class: "text-[11px] text-muted-foreground",
@@ -444,7 +444,7 @@ fn PrivateCommentsBody(post: PhotoPost, on_close: EventHandler<()>) -> Element {
         }
 
         // Scrollable private comments list
-        div { class: "flex-1 overflow-y-auto px-4 py-3 space-y-3",
+        div { class: "flex-1 overflow-y-auto scrollbar-styled px-4 py-3 space-y-3",
             if comments.is_empty() {
                 div { class: "py-12 text-center space-y-1",
                     p { class: "text-sm font-medium text-foreground", "No private replies yet" }

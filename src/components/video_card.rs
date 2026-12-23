@@ -10,8 +10,8 @@ use crate::components::icons::{
 };
 use crate::components::video::{VideoPreloadMode, VideoSurface, VideoSurfaceMode};
 use crate::components::{
-    NoteFollowReportBanner, ReactionButton, ResilientImage, SensitiveGuard, UserAvatar,
-    WotAuthorCue, ZapModal,
+    NoteFollowReportBanner, PinSaveButton, ReactionButton, ResilientImage, SensitiveGuard,
+    UserAvatar, WotAuthorCue, ZapModal,
 };
 use crate::hooks::{
     get_global_interaction, use_author_metadata, use_reaction, UseGlobalInteraction,
@@ -414,17 +414,42 @@ pub fn VideoCard(event: Event) -> Element {
                         span { class: "text-xs tabular-nums", "{format_sats_compact(*zap_amount_sats.read())}" }
                     }
                 }
-                button {
-                    r#type: "button",
-                    aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark video" },
-                    class: if is_bookmarked {
-                        "inline-flex items-center gap-1.5 text-primary transition cursor-pointer ml-auto"
-                    } else {
-                        "inline-flex items-center gap-1.5 hover:text-primary transition cursor-pointer ml-auto"
-                    },
-                    disabled: *is_bookmarking.read() || !has_signer,
-                    onclick: handle_bookmark,
-                    BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                div { class: "ml-auto flex items-center gap-2",
+                    {
+                        let pin_ref = if identity_key.contains(':') {
+                            crate::stores::pin_boards_store::PinReference::Coordinate {
+                                address: identity_key.clone(),
+                                relay_hint: None,
+                            }
+                        } else {
+                            crate::stores::pin_boards_store::PinReference::Event {
+                                id: event_id.clone(),
+                                relay_hint: None,
+                            }
+                        };
+                        rsx! {
+                            PinSaveButton {
+                                content_type: crate::stores::pin_boards_store::PinContentType::Video,
+                                reference: pin_ref,
+                                title: title.clone(),
+                                image: parsed.thumbnail.clone(),
+                                label: Some("Save to Board".to_string()),
+                                icon_only: true,
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark video" },
+                        class: if is_bookmarked {
+                            "inline-flex items-center gap-1.5 text-primary transition cursor-pointer"
+                        } else {
+                            "inline-flex items-center gap-1.5 hover:text-primary transition cursor-pointer"
+                        },
+                        disabled: *is_bookmarking.read() || !has_signer,
+                        onclick: handle_bookmark,
+                        BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                    }
                 }
             }
         }

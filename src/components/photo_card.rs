@@ -17,8 +17,8 @@ use crate::components::icons::{
 };
 use crate::components::{
     ActionMenuPanel, ActionMenuTrigger, AuthorHeader, EncryptedMediaImage, NoteFollowReportBanner,
-    ReactionButton, ReportModal, ResilientImage, RichContent, SensitiveGuard, WotAuthorCue,
-    ZapModal,
+    PinSaveButton, ReactionButton, ReportModal, ResilientImage, RichContent, SensitiveGuard,
+    WotAuthorCue, ZapModal,
 };
 use crate::hooks::{
     apply_global_interaction_delta, get_global_interaction, use_author_metadata, use_follow_action,
@@ -941,35 +941,52 @@ fn MomentCardInner(
                                     }
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                class: if is_bookmarked {
-                                    "ml-auto inline-flex items-center gap-1 text-primary transition cursor-pointer"
-                                } else {
-                                    "ml-auto inline-flex items-center gap-1 text-foreground/80 hover:text-primary transition cursor-pointer"
-                                },
-                                disabled: !has_signer || *is_bookmarking.read(),
-                                aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark photo" },
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    if !has_signer || *is_bookmarking.peek() {
-                                        return;
-                                    }
-                                    let eid = eid_bookmark.clone();
-                                    is_bookmarking.set(true);
-                                    spawn(async move {
-                                        let res = if bookmarks::is_bookmarked(&eid) {
-                                            bookmarks::unbookmark_event(eid).await
-                                        } else {
-                                            bookmarks::bookmark_event(eid).await
-                                        };
-                                        if let Err(err) = res {
-                                            toast.error(format!("Bookmark failed: {err}"), ToastOptions::new());
+                            div { class: "ml-auto flex items-center gap-2",
+                                PinSaveButton {
+                                    content_type: crate::stores::pin_boards_store::PinContentType::Image,
+                                    reference: crate::stores::pin_boards_store::PinReference::Event {
+                                        id: event_id.clone(),
+                                        relay_hint: None,
+                                    },
+                                    title: post.title.clone().or_else(|| {
+                                        let c = post.caption.trim();
+                                        (!c.is_empty()).then(|| crate::utils::format::safe_slice(c, 80).to_string())
+                                    }),
+                                    image: first_public_url.clone(),
+                                    domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Moodboard),
+                                    label: Some("Save to Moodboard".to_string()),
+                                    icon_only: true,
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if is_bookmarked {
+                                        "inline-flex items-center gap-1 text-primary transition cursor-pointer"
+                                    } else {
+                                        "inline-flex items-center gap-1 text-foreground/80 hover:text-primary transition cursor-pointer"
+                                    },
+                                    disabled: !has_signer || *is_bookmarking.read(),
+                                    aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark photo" },
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        if !has_signer || *is_bookmarking.peek() {
+                                            return;
                                         }
-                                        is_bookmarking.set(false);
-                                    });
-                                },
-                                BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                                        let eid = eid_bookmark.clone();
+                                        is_bookmarking.set(true);
+                                        spawn(async move {
+                                            let res = if bookmarks::is_bookmarked(&eid) {
+                                                bookmarks::unbookmark_event(eid).await
+                                            } else {
+                                                bookmarks::bookmark_event(eid).await
+                                            };
+                                            if let Err(err) = res {
+                                                toast.error(format!("Bookmark failed: {err}"), ToastOptions::new());
+                                            }
+                                            is_bookmarking.set(false);
+                                        });
+                                    },
+                                    BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                                }
                             }
                         }
                     }

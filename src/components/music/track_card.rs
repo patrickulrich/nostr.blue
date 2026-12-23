@@ -2,7 +2,7 @@
 //! Both are drawn from one state: whether the track is the one playing,
 //! who its artist is, where its links lead, and the library.
 
-use crate::components::{icons, WotAuthorCue};
+use crate::components::{icons, PinSaveButton, WotAuthorCue};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::music_library;
@@ -395,6 +395,20 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     AddToPlaylistButton {
                         on_open: move |_| sheet_open.set(true),
                         class: "p-2 hover:bg-muted rounded-full transition text-sm leading-none",
+                    }
+                    if let TrackSource::Nostr { ref coordinate, .. } = track.source {
+                        PinSaveButton {
+                            content_type: crate::stores::pin_boards_store::PinContentType::Music,
+                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                address: coordinate.clone(),
+                                relay_hint: None,
+                            },
+                            title: Some(track.title.clone()),
+                            image: track.album_art_url.clone(),
+                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Mixtape),
+                            label: Some("Save to Mixtape".to_string()),
+                            icon_only: true,
+                        }
                     }
                 }
                 if !track.is_live_stream {

@@ -1,7 +1,7 @@
 use crate::components::icons::{
     AlertTriangleIcon, BookmarkIcon, ClockIcon, HeartIcon, MessageCircleIcon, ZapIcon,
 };
-use crate::components::{AuthorHeader, ResilientImage, SensitiveGuard};
+use crate::components::{AuthorHeader, PinSaveButton, ResilientImage, SensitiveGuard};
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
@@ -250,12 +250,20 @@ pub fn ArticleCard(
 
     let show_progress = progress_pct.filter(|p| (4..95).contains(p));
     let counts_ref = counts.clone();
+    let pin_coord = coordinate.clone();
+    let pin_eid = event_id_hex.clone();
+    let pin_title = title.clone();
+    let pin_image = image_url.clone();
 
-    // Shared mini engagement counters + bookmark action row.
+    // Shared mini engagement counters + bookmark & pinboard action row.
     let render_meta_actions = |compact: bool| {
         let counts_inner = counts_ref.clone();
+        let p_coord = pin_coord.clone();
+        let p_eid = pin_eid.clone();
+        let p_title = pin_title.clone();
+        let p_image = pin_image.clone();
         rsx! {
-            div { class: "flex items-center gap-2.5 text-xs text-muted-foreground shrink-0",
+            div { class: "flex items-center gap-2 text-xs text-muted-foreground shrink-0",
                 if let Some(ref c) = counts_inner {
                     if c.zap_amount_sats > 0 {
                         span { class: "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium tabular-nums",
@@ -281,6 +289,25 @@ pub fn ArticleCard(
                     "{read_time}m"
                 }
                 if show_bookmark && has_signer {
+                    PinSaveButton {
+                        content_type: crate::stores::pin_boards_store::PinContentType::Article,
+                        reference: if let Some(addr) = p_coord {
+                            crate::stores::pin_boards_store::PinReference::Coordinate {
+                                address: addr,
+                                relay_hint: None,
+                            }
+                        } else {
+                            crate::stores::pin_boards_store::PinReference::Event {
+                                id: p_eid,
+                                relay_hint: None,
+                            }
+                        },
+                        title: Some(p_title),
+                        image: p_image,
+                        domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Reading),
+                        label: Some("Save to Reading Board".to_string()),
+                        icon_only: true,
+                    }
                     button {
                         r#type: "button",
                         "aria-label": if is_bookmarked { "Remove from reading list" } else { "Save to reading list" },

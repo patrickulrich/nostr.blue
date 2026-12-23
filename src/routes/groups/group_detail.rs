@@ -1230,7 +1230,7 @@ pub fn GroupWorkspace(
                     on_open_change: move |open: bool| show_pins_sheet.set(open),
                     SheetContent {
                         side: SheetSide::Right,
-                        class: Some("w-full max-w-md overflow-y-auto".to_string()),
+                        class: Some("w-full max-w-md overflow-y-auto scrollbar-minimal".to_string()),
                         SheetHeader {
                             SheetTitle { "Pinned Messages ({pinned.len()})" }
                         }

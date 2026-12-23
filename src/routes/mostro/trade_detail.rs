@@ -234,7 +234,7 @@ fn PayoutProofCard(proof: PayoutProofRecord) -> Element {
                             if *copied_field.read() == Some("invoice") { "Copied" } else { "Copy" }
                         }
                     }
-                    div { class: "p-2 rounded-lg bg-muted/70 font-mono text-[11px] break-all max-h-20 overflow-y-auto select-all",
+                    div { class: "p-2 rounded-lg bg-muted/70 font-mono text-[11px] break-all max-h-20 overflow-y-auto scrollbar-styled select-all",
                         "{proof.payment_request}"
                     }
                 }

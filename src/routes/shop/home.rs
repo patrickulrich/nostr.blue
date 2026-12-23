@@ -651,7 +651,7 @@ pub fn ShopHome() -> Element {
                                 CloseIcon { class: "w-4 h-4" }
                             }
                         }
-                        div { class: "flex-1 overflow-y-auto p-4 space-y-5 text-xs",
+                        div { class: "flex-1 overflow-y-auto scrollbar-minimal p-4 space-y-5 text-xs",
                             // Fulfillment Format
                             div { class: "space-y-2",
                                 span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Product Format" }

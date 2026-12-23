@@ -489,7 +489,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 Modal {
                     open: open,
                     size: ModalSize::Md,
-                    class: "bg-background p-6 shadow-lg max-h-[90vh] overflow-y-auto".to_string(),
+                    class: "bg-background p-6 shadow-lg max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
                     on_close: Some(EventHandler::new(move |_| {
                         if !*fork_loading.peek() {
                             show_fork_modal.set(false);

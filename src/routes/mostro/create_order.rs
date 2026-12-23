@@ -1160,7 +1160,7 @@ pub fn MostroCreateOrder() -> Element {
                                             PopoverBackdrop {
                                                 on_close: move |_| show_suggestions.set(false),
                                             }
-                                            div { class: "absolute z-30 w-full mt-1 bg-card border border-border rounded-xl shadow-lg max-h-44 overflow-y-auto",
+                                            div { class: "absolute z-30 w-full mt-1 bg-card border border-border rounded-xl shadow-lg max-h-44 overflow-y-auto scrollbar-styled",
                                                 for sug in &suggestions {
                                                     {
                                                         let s_click = sug.clone();

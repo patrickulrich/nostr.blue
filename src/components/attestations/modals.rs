@@ -125,7 +125,7 @@ pub fn AttestModal(
         Modal {
             open,
             size: ModalSize::Md,
-            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto".to_string(),
+            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold",
@@ -339,7 +339,7 @@ pub fn RequestAttestationModal(
         Modal {
             open,
             size: ModalSize::Md,
-            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto".to_string(),
+            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold", "Request Attestation" }
@@ -390,7 +390,7 @@ pub fn RequestAttestationModal(
                         oninput: move |e| query.set(e.value()),
                     }
                     if show_dropdown {
-                        div { class: "mt-1 max-h-48 overflow-y-auto rounded-lg border border-border bg-card shadow-lg divide-y divide-border",
+                        div { class: "mt-1 max-h-48 overflow-y-auto scrollbar-styled rounded-lg border border-border bg-card shadow-lg divide-y divide-border",
                             for hit in search_hits.into_iter().take(6) {
                                 {
                                     let pk_hex = hit.pubkey.to_hex();

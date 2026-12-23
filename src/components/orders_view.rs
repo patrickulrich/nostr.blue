@@ -253,7 +253,7 @@ pub fn OrderDetailsModal(
         Modal {
             open,
             size: ModalSize::Lg,
-            class: "bg-background max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
                 DialogTitle { class: "text-lg font-semibold", "Order Details" }

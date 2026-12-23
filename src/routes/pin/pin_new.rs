@@ -618,7 +618,7 @@ pub fn PinNew() -> Element {
                     } else {
                         div { class: "space-y-2.5",
                             if !boards.read().is_empty() {
-                                div { class: "space-y-2 max-h-60 overflow-y-auto",
+                                div { class: "space-y-2 max-h-60 overflow-y-auto scrollbar-styled",
                                     for board in boards.read().iter() {
                                         BoardCheckbox {
                                             key: "{board.d_tag}",

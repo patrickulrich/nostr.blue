@@ -30,8 +30,8 @@ use crate::components::video::{
 use crate::components::viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
 use crate::components::viewers::CommentThreadSection;
 use crate::components::{
-    Nip05Badge, NoteFollowReportBanner, PublishQueueIndicator, ReplyComposer, ReportModal,
-    ResilientImage, SensitiveGuard, ShareModal, ShareTarget, UserAvatar, ZapModal,
+    Nip05Badge, NoteFollowReportBanner, PinSaveButton, PublishQueueIndicator, ReplyComposer,
+    ReportModal, ResilientImage, SensitiveGuard, ShareModal, ShareTarget, UserAvatar, ZapModal,
 };
 use crate::hooks::{
     use_author_metadata, use_comment_thread_for_coordinate, use_follow_action, use_stale_guard,
@@ -866,6 +866,30 @@ pub fn LandscapePlayer(event: Event) -> Element {
                                         onclick: move |_| show_save_list_modal.set(true),
                                         ListIcon { class: "w-4 h-4".to_string() }
                                         span { class: "hidden md:inline", "List" }
+                                    }
+
+                                    // Save to Pinboard
+                                    {
+                                        let pin_ref = if identity_key.contains(':') {
+                                            crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                address: identity_key.clone(),
+                                                relay_hint: None,
+                                            }
+                                        } else {
+                                            crate::stores::pin_boards_store::PinReference::Event {
+                                                id: event_id_hex.clone(),
+                                                relay_hint: None,
+                                            }
+                                        };
+                                        rsx! {
+                                            PinSaveButton {
+                                                content_type: crate::stores::pin_boards_store::PinContentType::Video,
+                                                reference: pin_ref,
+                                                title: parsed.title.clone(),
+                                                image: parsed.thumbnail.clone(),
+                                                label: Some("Pin".to_string()),
+                                            }
+                                        }
                                     }
                                 }
 

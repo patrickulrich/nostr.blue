@@ -4,7 +4,7 @@
 use crate::components::icons::{
     BookmarkIcon, LockIcon, MessageCircleIcon, QuoteIcon, ShareIcon, ZapIcon,
 };
-use crate::components::{ReactionButton, UserAvatar};
+use crate::components::{PinSaveButton, ReactionButton, UserAvatar};
 use crate::hooks::{use_author_metadata, use_reaction, use_stale_guard};
 use crate::routes::Route;
 use crate::services::aggregation::{
@@ -12,7 +12,7 @@ use crate::services::aggregation::{
     verified_zap_with_comment_for_coordinate,
 };
 use crate::stores::{bookmarks, nostr_client};
-use crate::utils::article_meta::get_coordinate;
+use crate::utils::article_meta::{get_coordinate, get_image, get_title};
 use crate::utils::{format_sats_compact, is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind, SingleLetterTag};
@@ -387,6 +387,25 @@ pub fn ArticleEngagementBar(
                             },
                             onclick: toggle_private_bookmark,
                             LockIcon { class: "w-4 h-4".to_string() }
+                        }
+
+                        PinSaveButton {
+                            content_type: crate::stores::pin_boards_store::PinContentType::Article,
+                            reference: if let Some(ref c) = coord {
+                                crate::stores::pin_boards_store::PinReference::Coordinate {
+                                    address: c.clone(),
+                                    relay_hint: None,
+                                }
+                            } else {
+                                crate::stores::pin_boards_store::PinReference::Event {
+                                    id: event_id_hex.clone(),
+                                    relay_hint: None,
+                                }
+                            },
+                            title: Some(get_title(&event)),
+                            image: get_image(&event),
+                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Reading),
+                            label: Some("Pin".to_string()),
                         }
                     }
 

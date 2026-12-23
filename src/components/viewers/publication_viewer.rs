@@ -29,8 +29,8 @@ use crate::components::viewers::article_viewer::display_modal::{
 };
 use crate::components::viewers::CommentThreadSection;
 use crate::components::{
-    CitationMetadata, Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge, ProfileTrustSheet,
-    PublicationDownloadMenu, PublicationProgress, PublicationSectionContent,
+    CitationMetadata, Nip05Badge, NoteFollowReportBanner, PinSaveButton, ProfileTrustBadge,
+    ProfileTrustSheet, PublicationDownloadMenu, PublicationProgress, PublicationSectionContent,
     PublicationSectionSkeleton, PublicationTocDynamic, PublicationTocHorizontal,
     PublicationTocSkeleton, ReactionButton, RelatedEmbeddingsPanel, ReplyComposer, SectionMetadata,
     SectionNavigation, SectionOutline, ShareModal, ShareTarget, Sheet, SheetContent, SheetHeader,
@@ -631,6 +631,18 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                 });
                                             },
                                             BookmarkIcon { class: "w-4.5 h-4.5".to_string(), filled: on_shelf }
+                                        }
+                                        PinSaveButton {
+                                            content_type: crate::stores::pin_boards_store::PinContentType::Publication,
+                                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                address: pub_tree.root.a_tag.clone(),
+                                                relay_hint: None,
+                                            },
+                                            title: Some(pub_tree.root.title.clone()),
+                                            image: pub_tree.root.cover_image.clone(),
+                                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Reading),
+                                            label: Some("Save to Reading Board".to_string()),
+                                            icon_only: true,
                                         }
                                     }
                                 }

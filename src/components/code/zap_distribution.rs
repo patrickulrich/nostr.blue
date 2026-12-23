@@ -462,7 +462,7 @@ pub fn ZapDistribution(
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "max-h-[80vh] overflow-y-auto".to_string(),
+            class: "max-h-[80vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*is_sending.peek() {
                     timed_out_pubkeys.set(HashSet::new());

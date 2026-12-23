@@ -27,8 +27,8 @@ use crate::components::video::{
 };
 use crate::components::viewers::CommentThreadSection;
 use crate::components::{
-    PopoverBackdrop, ReplyComposer, ReportModal, ShareModal, ShareTarget, Sheet, SheetContent,
-    SheetSide, UserAvatar, WotTogglePill, ZapModal,
+    PinSaveButton, PopoverBackdrop, ReplyComposer, ReportModal, ShareModal, ShareTarget, Sheet,
+    SheetContent, SheetSide, UserAvatar, WotTogglePill, ZapModal,
 };
 use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
 use crate::hooks::{
@@ -1537,6 +1537,32 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                                         "w-11 h-11 rounded-full bg-black/45 hover:bg-white/20 text-white flex items-center justify-center backdrop-blur-md transition"
                                                     },
                                                     BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                                                }
+                                            }
+                                            if !active_identity.is_empty() {
+                                                {
+                                                    let pin_ref = if active_identity.contains(':') {
+                                                        crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                            address: active_identity.clone(),
+                                                            relay_hint: None,
+                                                        }
+                                                    } else {
+                                                        crate::stores::pin_boards_store::PinReference::Event {
+                                                            id: active_id_hex.clone(),
+                                                            relay_hint: None,
+                                                        }
+                                                    };
+                                                    rsx! {
+                                                        PinSaveButton {
+                                                            content_type: crate::stores::pin_boards_store::PinContentType::Video,
+                                                            reference: pin_ref,
+                                                            title: active_parsed.as_ref().and_then(|p| p.title.clone()),
+                                                            image: active_parsed.as_ref().and_then(|p| p.thumbnail.clone()),
+                                                            label: Some("Save to Board".to_string()),
+                                                            icon_only: true,
+                                                            class: Some("w-11 h-11 rounded-full bg-black/45 hover:bg-white/20 text-white flex items-center justify-center backdrop-blur-md transition cursor-pointer".to_string()),
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

@@ -57,7 +57,7 @@ pub fn StoryViewersSheet(
                     }
                 }
 
-                div { class: "flex-1 overflow-y-auto px-4 py-3 space-y-2",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled px-4 py-3 space-y-2",
                     if viewers.is_empty() {
                         div { class: "py-8 text-center space-y-2",
                             p { class: "text-sm font-medium text-foreground",

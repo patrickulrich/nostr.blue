@@ -187,7 +187,7 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
         Modal {
             open: modal_shown,
             size: ModalSize::Md,
-            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*loading.read() {
                 props.on_close.call(());

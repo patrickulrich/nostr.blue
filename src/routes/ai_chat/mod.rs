@@ -1701,7 +1701,7 @@ fn ConversationRailBody(
                 }
             }
         }
-        div { class: "flex-1 overflow-y-auto px-2.5 py-2 space-y-1.5",
+        div { class: "flex-1 overflow-y-auto scrollbar-minimal px-2.5 py-2 space-y-1.5",
             if filtered.is_empty() {
                 p { class: "px-2 py-4 text-center text-xs text-muted-foreground",
                     if query.is_empty() {
@@ -2003,7 +2003,7 @@ fn ModelPickerModal(
                 }
             }
 
-            div { class: "flex-1 overflow-y-auto p-3 space-y-4",
+            div { class: "flex-1 overflow-y-auto scrollbar-minimal p-3 space-y-4",
                 if !pinned_models.is_empty() {
                     div { class: "space-y-1.5",
                         p { class: "px-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground",
@@ -2660,7 +2660,7 @@ fn McpApprovalModal(approval: PendingMcpApproval, on_done: EventHandler<()>) -> 
             DialogDescription { class: "text-sm text-muted-foreground",
                 "The assistant requested to invoke custom MCP tool(s). Review the server, endpoint, and arguments carefully before allowing execution."
             }
-            div { class: "max-h-72 overflow-y-auto space-y-3",
+            div { class: "max-h-72 overflow-y-auto scrollbar-styled space-y-3",
                 for call in approval.calls.iter() {
                     div {
                         key: "{call.call_id}",

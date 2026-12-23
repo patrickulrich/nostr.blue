@@ -661,7 +661,7 @@ fn AttestationsTrustTab() -> Element {
                             oninput: move |e| attestor_query.set(e.value()),
                         }
                         if show_hits {
-                            div { class: "max-h-44 overflow-y-auto rounded-lg border border-border bg-background divide-y divide-border",
+                            div { class: "max-h-44 overflow-y-auto scrollbar-styled rounded-lg border border-border bg-background divide-y divide-border",
                                 for hit in search_hits.into_iter().take(6) {
                                     {
                                         let pk_hex = hit.pubkey.to_hex();

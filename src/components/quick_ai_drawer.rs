@@ -421,7 +421,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                 }
 
                 // Scrollable body
-                div { class: "flex-1 overflow-y-auto px-4 py-4 space-y-4",
+                div { class: "flex-1 overflow-y-auto scrollbar-minimal px-4 py-4 space-y-4",
                     // Attached Context Card
                     div { class: "rounded-2xl border border-border bg-card p-3.5 space-y-2 shadow-xs",
                         div { class: "flex items-start justify-between gap-2",

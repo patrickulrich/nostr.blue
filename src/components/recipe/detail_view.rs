@@ -852,7 +852,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                             size: ModalSize::Md,
                             class: "bg-background p-5 mx-4".to_string(),
                             on_close: Some(EventHandler::new(move |_| show_grocery_modal.set(false))),
-                            div { class: "space-y-4 max-h-[80vh] overflow-y-auto",
+                            div { class: "space-y-4 max-h-[80vh] overflow-y-auto scrollbar-styled",
                                 div { class: "flex items-center justify-between gap-2",
                                     DialogTitle { class: "text-base font-bold flex items-center gap-2",
                                         ShoppingBagIcon { class: "w-5 h-5 text-primary".to_string() }

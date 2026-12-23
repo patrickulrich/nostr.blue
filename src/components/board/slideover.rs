@@ -203,7 +203,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                 side: SheetSide::Right,
                 class: "p-0 overflow-hidden bg-background shadow-2xl border-l border-border".to_string(),
                 style: "width: min(64rem, 100vw); gap: 0;",
-                div { class: "h-full overflow-y-auto",
+                div { class: "h-full overflow-y-auto scrollbar-minimal",
                     div { class: "sticky top-0 z-10 bg-background/95 backdrop-blur-sm border-b border-border",
                         div { class: "px-4 py-3 flex items-center justify-between",
                             SheetTitle {

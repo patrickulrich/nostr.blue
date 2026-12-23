@@ -239,7 +239,7 @@ pub fn CloseFriendsModal(show: Signal<bool>) -> Element {
                             "No one in Close Friends yet. Add trusted people below to share private moments."
                         }
                     } else {
-                        div { class: "space-y-1.5 max-h-56 overflow-y-auto pr-1",
+                        div { class: "space-y-1.5 max-h-56 overflow-y-auto scrollbar-styled pr-1",
                             for pk in members.iter() {
                                 CloseFriendMemberRow {
                                     key: "{pk}",
@@ -276,7 +276,7 @@ pub fn CloseFriendsModal(show: Signal<bool>) -> Element {
                             }
                         }
                     } else {
-                        div { class: "space-y-1 max-h-56 overflow-y-auto pr-1",
+                        div { class: "space-y-1 max-h-56 overflow-y-auto scrollbar-styled pr-1",
                             for pk in suggestions.iter() {
                                 CloseFriendCandidateRow {
                                     key: "{pk}",

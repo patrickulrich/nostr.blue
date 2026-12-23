@@ -732,7 +732,7 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                 }
             } else {
                 // Full-width spacious scrollable directory view
-                div { class: "flex-1 overflow-y-auto",
+                div { class: "flex-1 overflow-y-auto scrollbar-minimal",
                     div { class: "max-w-6xl mx-auto px-3 sm:px-5 py-4 space-y-5",
                         // Spin Nearby roulette spotlight
                         if let Some(ref pick) = *spun_place.read() {
@@ -1202,7 +1202,7 @@ fn TripBoardsBrowser() -> Element {
     let items = boards.read().clone();
 
     rsx! {
-        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto",
+        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto scrollbar-minimal",
             div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
                 div {
                     h2 { class: "text-lg font-bold text-foreground flex items-center gap-2",
@@ -1376,7 +1376,7 @@ fn TravelPassportTab() -> Element {
     });
 
     rsx! {
-        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto",
+        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto scrollbar-minimal",
             div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-2",
                 div {
                     h2 { class: "text-lg font-bold text-foreground flex items-center gap-2",

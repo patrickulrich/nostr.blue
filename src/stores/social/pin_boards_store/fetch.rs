@@ -407,12 +407,44 @@ pub async fn fetch_my_pins() -> std::result::Result<Vec<Pin>, String> {
     Ok(pins)
 }
 
+/// RAII single-flight lock guard for [`hydrate_user_pins_if_needed`].
+/// Automatically releases [`USER_PINS_HYDRATING`] on completion, error, cancellation, or panic.
+struct HydrationFlightGuard;
+
+impl HydrationFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        USER_PINS_HYDRATING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for HydrationFlightGuard {
+    fn drop(&mut self) {
+        USER_PINS_HYDRATING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Hydrate `USER_PINS_BY_TARGET` once per signed-in session (O(1) saved-state checks).
+/// Single-flight guarded so mounting many feed cards with `PinSaveButton` at once
+/// issues at most one `fetch_my_pins()` request.
 pub async fn hydrate_user_pins_if_needed() {
     if !*nostr_client::CLIENT_INITIALIZED.peek()
         || !*nostr_client::HAS_SIGNER.peek()
         || *USER_PINS_HYDRATED.peek()
     {
+        return;
+    }
+    let Some(_flight_guard) = HydrationFlightGuard::try_acquire() else {
+        return;
+    };
+    if *USER_PINS_HYDRATED.peek() {
         return;
     }
     if let Err(e) = fetch_my_pins().await {
@@ -685,4 +717,33 @@ pub async fn fetch_board_by_naddr(naddr: &str) -> std::result::Result<Option<Pin
 /// Alias for old fetch function name
 pub async fn fetch_my_boards() -> std::result::Result<Vec<Pinboard>, String> {
     fetch_my_pinboards().await
+}
+
+#[cfg(test)]
+mod hydration_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn single_flight_guard_deduplicates_and_resets_on_drop_and_logout() {
+        clear_cache();
+        assert!(!USER_PINS_HYDRATING.load(Ordering::Acquire));
+
+        let first = HydrationFlightGuard::try_acquire();
+        assert!(first.is_some(), "first caller should acquire the single-flight lock");
+        assert!(USER_PINS_HYDRATING.load(Ordering::Acquire));
+
+        let second = HydrationFlightGuard::try_acquire();
+        assert!(second.is_none(), "concurrent caller must not acquire duplicate flight");
+
+        drop(first);
+        assert!(!USER_PINS_HYDRATING.load(Ordering::Acquire), "dropping guard must release lock");
+
+        let after_drop = HydrationFlightGuard::try_acquire();
+        assert!(after_drop.is_some(), "next caller after drop should acquire lock");
+
+        clear_cache();
+        assert!(!USER_PINS_HYDRATING.load(Ordering::Acquire), "logout clear_cache must reset flag");
+        std::mem::forget(after_drop);
+    }
 }

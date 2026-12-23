@@ -249,7 +249,7 @@ pub fn AttestationDetailModal(
         Modal {
             open,
             size: ModalSize::Lg,
-            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto".to_string(),
+            class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "flex items-center justify-between mb-4",
                 div {

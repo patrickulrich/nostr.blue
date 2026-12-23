@@ -67,7 +67,7 @@ pub fn ClipMakerSheet() -> Element {
                         icons::XIcon { class: "w-4 h-4" }
                     }
                 }
-                div { class: "p-5 space-y-5 overflow-y-auto",
+                div { class: "p-5 space-y-5 overflow-y-auto scrollbar-styled",
                     div { class: "p-3.5 rounded-xl bg-muted/40 border border-border/70 flex items-center justify-between",
                         div {
                             p { class: "text-xs text-muted-foreground", "Clip window" }

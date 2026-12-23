@@ -291,7 +291,7 @@ pub fn ShopEvents() -> Element {
                         }
                     }
 
-                    div { class: "p-5 overflow-y-auto space-y-3.5 text-xs",
+                    div { class: "p-5 overflow-y-auto scrollbar-styled space-y-3.5 text-xs",
                         if let Some(ref err) = *form_error.read() {
                             div { class: "p-3 rounded-xl bg-destructive/10 text-destructive border border-destructive/30",
                                 "{err}"

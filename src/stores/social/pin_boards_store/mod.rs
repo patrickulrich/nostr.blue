@@ -316,6 +316,10 @@ pub static USER_PINS_BY_TARGET: GlobalEntityStore<String, Vec<String>> =
     Global::new(|| EntityMap::new(1000));
 /// Whether `USER_PINS_BY_TARGET` has been hydrated for the current session.
 pub static USER_PINS_HYDRATED: GlobalSignal<bool> = GlobalSignal::new(|| false);
+/// Single-flight in-flight guard preventing concurrent `PinSaveButton` mounts
+/// from issuing duplicate `fetch_my_pins()` network requests.
+pub(crate) static USER_PINS_HYDRATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Record or update a signed-in user's pin membership in the O(1) reactive store.
 pub fn record_user_pin(d_tag: String, board_addresses: Vec<String>) {
@@ -430,6 +434,7 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    USER_PINS_HYDRATING.store(false, std::sync::atomic::Ordering::Release);
     if dioxus_core::Runtime::try_current().is_some() {
         *PINBOARDS_INITIALIZED.write() = false;
         *USER_PINS_HYDRATED.write() = false;

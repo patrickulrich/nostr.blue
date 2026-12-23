@@ -1073,7 +1073,7 @@ pub fn Welcome() -> Element {
                                         }
                                     }
                                 } else {
-                                    div { class: "space-y-2.5 max-h-80 overflow-y-auto pr-1",
+                                    div { class: "space-y-2.5 max-h-80 overflow-y-auto scrollbar-styled pr-1",
                                         for pack in filtered_packs.iter() {
                                             {
                                                 let pack_naddr = pack.naddr.clone();
@@ -1147,7 +1147,7 @@ pub fn Welcome() -> Element {
                                                             }
                                                         }
                                                         if is_expanded {
-                                                            div { class: "pt-2 border-t border-border/60 grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto",
+                                                            div { class: "pt-2 border-t border-border/60 grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto scrollbar-styled",
                                                                 for member in pack_members.iter() {
                                                                     {
                                                                         let pk = member.pubkey.clone();

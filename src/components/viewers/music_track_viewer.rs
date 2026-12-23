@@ -12,7 +12,7 @@
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
 use crate::components::viewers::ViewerHeader;
-use crate::components::{icons};
+use crate::components::{icons, PinSaveButton};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
@@ -309,7 +309,7 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                     }
                                 }
 
-                                // Add to Playlist (Nostr tracks)
+                                // Add to Playlist & Mixtape Board (Nostr tracks)
                                 if can_add_to_playlist {
                                     button {
                                         r#type: "button",
@@ -317,6 +317,19 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                         onclick: move |_| show_playlist_sheet.set(true),
                                         icons::MusicIcon { class: "w-4 h-4" }
                                         "Playlist"
+                                    }
+                                    if let nostr_music::TrackSource::Nostr { ref coordinate, .. } = track.source {
+                                        PinSaveButton {
+                                            content_type: crate::stores::pin_boards_store::PinContentType::Music,
+                                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                address: coordinate.clone(),
+                                                relay_hint: None,
+                                            },
+                                            title: Some(track.title.clone()),
+                                            image: track.album_art_url.clone(),
+                                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Mixtape),
+                                            label: Some("Mixtape".to_string()),
+                                        }
                                     }
                                 }
 

@@ -154,7 +154,7 @@ pub fn TopicsHeader(
                                 if !subscribed.is_empty() {
                                     div { class: "space-y-1.5",
                                         p { class: "text-[11px] font-semibold text-muted-foreground", "Subscribed" }
-                                        div { class: "flex flex-wrap gap-1.5 max-h-28 overflow-y-auto",
+                                        div { class: "flex flex-wrap gap-1.5 max-h-28 overflow-y-auto scrollbar-styled",
                                             for name in subscribed.iter() {
                                                 Link {
                                                     key: "sw-sub-{name}",
@@ -170,7 +170,7 @@ pub fn TopicsHeader(
                                 if !trending.is_empty() {
                                     div { class: "space-y-1.5",
                                         p { class: "text-[11px] font-semibold text-muted-foreground", "Active Boards" }
-                                        div { class: "flex flex-wrap gap-1.5 max-h-36 overflow-y-auto",
+                                        div { class: "flex flex-wrap gap-1.5 max-h-36 overflow-y-auto scrollbar-styled",
                                             for info in trending.iter() {
                                                 Link {
                                                     key: "sw-tr-{info.name}",

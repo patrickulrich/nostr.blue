@@ -131,7 +131,7 @@ pub fn AddToPlaylistSheet(props: AddToPlaylistSheetProps) -> Element {
                     SheetTitle { "Add to Playlist" }
                     SheetDescription { "{track_title}" }
                 }
-                div { class: "p-4 space-y-4 overflow-y-auto",
+                div { class: "p-4 space-y-4 overflow-y-auto scrollbar-styled",
                     if let Some(err) = error_msg.read().clone() {
                         div { class: "p-3 bg-destructive/10 border border-destructive rounded-lg text-destructive text-sm",
                             "{err}"

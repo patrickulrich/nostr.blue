@@ -184,7 +184,7 @@ pub fn PinDetailModal(props: PinDetailModalProps) -> Element {
             }
 
             // Split-pane body
-            div { class: "overflow-y-auto flex-1 grid grid-cols-1 md:grid-cols-12",
+            div { class: "overflow-y-auto scrollbar-styled flex-1 grid grid-cols-1 md:grid-cols-12",
                 // Left: Visual preview
                 div { class: "md:col-span-6 bg-muted/30 flex flex-col justify-between border-b md:border-b-0 md:border-r border-border/60",
                     if let Some(ref img_url) = image_url {

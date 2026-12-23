@@ -33,7 +33,7 @@ use crate::components::viewers::article_viewer::toc_rail::{
 };
 use crate::components::viewers::comment_thread_section::CommentThreadSection;
 use crate::components::{
-    Modal, Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge, ProfileTrustSheet,
+    Modal, Nip05Badge, NoteFollowReportBanner, PinSaveButton, ProfileTrustBadge, ProfileTrustSheet,
     ReplyComposer, ShareModal, ShareTarget, Sheet, SheetContent, SheetHeader, SheetSide,
     SheetTitle, UserAvatar, WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard,
     WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton, WotAuthorCue, ZapModal,
@@ -568,6 +568,21 @@ pub fn WikiViewer(
                                 Repeat2Icon { class: "w-3.5 h-3.5".to_string() }
                                 span { class: "hidden sm:inline", "Fork" }
                             }
+                        }
+                    }
+
+                    // Save Wiki Page to Reading Board (NBIP-01)
+                    if let Some(ref p) = page_opt {
+                        PinSaveButton {
+                            content_type: crate::stores::pin_boards_store::PinContentType::Wiki,
+                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                address: format!("{}:{}:{}", p.event.kind.as_u16(), p.event.pubkey.to_hex(), p.article.identifier),
+                                relay_hint: None,
+                            },
+                            title: Some(p.article.title.clone()),
+                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Reading),
+                            label: Some("Save to Reading Board".to_string()),
+                            icon_only: true,
                         }
                     }
 

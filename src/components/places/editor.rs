@@ -160,7 +160,7 @@ pub fn PlaceEditorModal(
         Modal {
             open,
             size: ModalSize::Lg,
-            class: "rounded-xl max-h-[85vh] overflow-y-auto".to_string(),
+            class: "rounded-xl max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "p-4 space-y-3",
                 DialogTitle { class: "text-xl font-semibold",

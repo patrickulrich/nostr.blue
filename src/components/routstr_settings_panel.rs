@@ -508,7 +508,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                         } else if discovered_nodes.read().is_empty() {
                             p { class: "text-xs text-muted-foreground", "No Kind 38421 provider announcements found on connected relays." }
                         } else {
-                            div { class: "max-h-64 overflow-y-auto space-y-2 pr-1",
+                            div { class: "max-h-64 overflow-y-auto scrollbar-styled space-y-2 pr-1",
                                 for node in discovered_nodes.read().iter() {
                                     {
                                         let prefer_onion = platform::http::is_proxy_active() && node.endpoints.is_empty();
@@ -1002,7 +1002,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                 } else if history_entries.read().is_empty() {
                                     p { class: "text-xs text-muted-foreground", "No balance history returned by this node." }
                                 } else {
-                                    div { class: "max-h-48 overflow-y-auto divide-y divide-border/50",
+                                    div { class: "max-h-48 overflow-y-auto scrollbar-styled divide-y divide-border/50",
                                         for item in history_entries.read().iter().take(25) {
                                             div {
                                                 key: "{item.id}",

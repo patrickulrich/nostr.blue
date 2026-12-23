@@ -157,7 +157,7 @@ pub fn DvmJobRunnerSheet(
                     }
                 }
 
-                div { class: "flex-1 overflow-y-auto px-5 py-4 space-y-4",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled px-5 py-4 space-y-4",
                     if let Some(about) = &provider.about {
                         p { class: "text-xs text-muted-foreground leading-relaxed", "{about}" }
                     }
@@ -376,7 +376,7 @@ pub fn DvmJobRunnerSheet(
                                             class: "w-full rounded-xl border border-border/60 object-contain max-h-80 bg-muted/40",
                                         }
                                     }
-                                    pre { class: "text-xs font-mono whitespace-pre-wrap break-words bg-muted/40 rounded-xl p-3 max-h-72 overflow-y-auto text-foreground",
+                                    pre { class: "text-xs font-mono whitespace-pre-wrap break-words bg-muted/40 rounded-xl p-3 max-h-72 overflow-y-auto scrollbar-styled text-foreground",
                                         "{trimmed}"
                                     }
                                 }

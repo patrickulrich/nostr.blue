@@ -77,7 +77,7 @@ pub fn DvmSelectorModal(
                 }
             }
 
-            div { class: "overflow-y-auto max-h-[54vh] divide-y divide-border/50",
+            div { class: "overflow-y-auto scrollbar-styled max-h-[54vh] divide-y divide-border/50",
                 button {
                     r#type: "button",
                     class: "w-full px-4 py-3 text-left hover:bg-accent/60 transition flex items-center justify-between gap-3 cursor-pointer",

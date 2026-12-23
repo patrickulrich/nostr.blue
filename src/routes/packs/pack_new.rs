@@ -310,7 +310,7 @@ pub fn PackNew() -> Element {
 
                         // Search results dropdown
                         if !search_results.is_empty() && !search_query.read().is_empty() {
-                            div { class: "absolute top-full left-0 right-0 mt-1 bg-card border border-border rounded-xl shadow-lg z-10 max-h-64 overflow-y-auto",
+                            div { class: "absolute top-full left-0 right-0 mt-1 bg-card border border-border rounded-xl shadow-lg z-10 max-h-64 overflow-y-auto scrollbar-styled",
                                 for result in search_results.iter() {
                                     {
                                         let hex = result.pubkey.to_hex();

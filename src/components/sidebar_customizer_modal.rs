@@ -71,7 +71,7 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "p-6 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "p-6 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*saving.read() {
                 props.on_close.call(());

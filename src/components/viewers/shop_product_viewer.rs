@@ -22,7 +22,7 @@ use crate::components::shop::{
 };
 use crate::components::viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
 use crate::components::wot::wot_author_tier;
-use crate::components::{NoteFollowReportBanner, WotAuthorCue, ZapModal};
+use crate::components::{NoteFollowReportBanner, PinSaveButton, WotAuthorCue, ZapModal};
 use crate::hooks::use_stale_guard;
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::{MapQuery, Route};
@@ -430,8 +430,19 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
-                                        // Secondary Actions (Message Seller + Zap)
+                                        // Secondary Actions (Message Seller + Wishlist + Zap)
                                         div { class: "pt-3 border-t border-border/60 flex flex-wrap items-center gap-2",
+                                            PinSaveButton {
+                                                content_type: crate::stores::pin_boards_store::PinContentType::Product,
+                                                reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                    address: prod.coordinate.clone(),
+                                                    relay_hint: None,
+                                                },
+                                                title: Some(prod.title.clone()),
+                                                image: prod.images.first().map(|img| img.url.clone()),
+                                                domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Wishlist),
+                                                label: Some("Wishlist".to_string()),
+                                            }
                                             if !is_owner {
                                                 button {
                                                     r#type: "button",

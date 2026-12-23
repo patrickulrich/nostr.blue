@@ -85,7 +85,7 @@ pub fn DeflockFilterBar() -> Element {
                     summary { class: "text-xs text-muted-foreground cursor-pointer hover:text-foreground",
                         "Operators ({operators.len()})"
                     }
-                    div { class: "mt-1 max-h-32 overflow-y-auto",
+                    div { class: "mt-1 max-h-32 overflow-y-auto scrollbar-styled",
                         for op in operators {
                             {
                                 let is_active = current_filters.operators.contains(&op);
