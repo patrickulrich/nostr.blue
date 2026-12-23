@@ -21,6 +21,8 @@ use crate::components::icons::{
     BibleIcon, BookOpenIcon, HighlighterIcon, ImageAltIcon, QuranIcon, SearchCircleIcon,
     SparklesIcon,
 };
+use crate::components::PublishQueueIndicator;
+use crate::routes::MobileMenuAvatarTrigger;
 use crate::components::scripture::{
     ChipStanding, ScriptureHighlightDraft, ScriptureHighlightModal, TranslationChip,
     TranslationChipGroup, VerseCardModal,
@@ -208,7 +210,33 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
     };
 
     rsx! {
-        div { class: "max-w-5xl mx-auto px-4 py-5 pb-24 space-y-6",
+        div { class: "min-h-screen",
+            div { class: "lg:hidden sticky top-0 pt-safe-top z-20 bg-background/85 backdrop-blur-xl border-b border-border",
+                div { class: "px-4 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        MobileMenuAvatarTrigger {}
+                        div {
+                            class: if bible_only {
+                                "w-7 h-7 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0"
+                            } else if quran_only {
+                                "w-7 h-7 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0"
+                            } else {
+                                "w-7 h-7 rounded-full bg-primary/12 text-primary flex items-center justify-center shrink-0"
+                            },
+                            if bible_only {
+                                BibleIcon { class: "w-4 h-4".to_string() }
+                            } else if quran_only {
+                                QuranIcon { class: "w-4 h-4".to_string() }
+                            } else {
+                                BookOpenIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                        span { class: "text-base font-bold text-foreground truncate", "{page_title}" }
+                    }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "max-w-5xl mx-auto px-4 py-5 pb-24 space-y-6",
             // Activation prompt if user arrived directly without enabling Faith yet
             if !faith.enabled && !*dismiss_enable_banner.read() {
                 div { class: "p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 via-primary/5 to-emerald-500/10 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3",
@@ -414,6 +442,7 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                 journal::FaithJournalPanel { faith: faith.clone() }
             } else if current_tab == "topics" {
                 BibleTopicsPanel { accent_pill }
+            }
             }
         }
     }

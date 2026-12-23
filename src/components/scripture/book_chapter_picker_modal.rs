@@ -129,8 +129,8 @@ pub fn BibleJumpModal(
                     }
                 }
             }
-            div { class: "flex-1 overflow-y-auto scrollbar-hide p-4 grid grid-cols-1 md:grid-cols-2 gap-4",
-                div { class: "space-y-1 max-h-80 overflow-y-auto scrollbar-hide pr-1",
+            div { class: "flex-1 overflow-y-auto scrollbar-styled p-4 grid grid-cols-1 md:grid-cols-2 gap-4",
+                div { class: "space-y-1 max-h-80 overflow-y-auto scrollbar-styled pr-1",
                     for b in filtered_books {
                         {
                             let bid = b.id.clone();
@@ -157,7 +157,7 @@ pub fn BibleJumpModal(
                         p { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
                             "{book.common_name} — Chapters"
                         }
-                        div { class: "grid grid-cols-5 sm:grid-cols-6 gap-1.5 max-h-72 overflow-y-auto scrollbar-hide",
+                        div { class: "grid grid-cols-5 sm:grid-cols-6 gap-1.5 max-h-72 overflow-y-auto scrollbar-styled",
                             for ch in 1..=book.number_of_chapters {
                                 Link {
                                     key: "{book.id}-{ch}",
@@ -253,7 +253,7 @@ pub fn QuranJumpModal(
                     }
                 }
             }
-            div { class: "flex-1 overflow-y-auto scrollbar-hide p-3 space-y-1",
+            div { class: "flex-1 overflow-y-auto scrollbar-styled p-3 space-y-1",
                 for s in filtered {
                     {
                         let is_cur = s.number == current_surah;

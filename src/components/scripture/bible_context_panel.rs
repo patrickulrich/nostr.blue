@@ -359,7 +359,7 @@ fn EntityDetailModal(
                     crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-4 overflow-y-auto scrollbar-hide space-y-4 text-sm",
+            div { class: "p-4 overflow-y-auto scrollbar-styled space-y-4 text-sm",
                 if loading {
                     div { class: "space-y-3 animate-pulse",
                         div { class: "h-4 bg-muted rounded w-2/3" }

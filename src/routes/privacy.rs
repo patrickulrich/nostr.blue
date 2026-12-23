@@ -1,9 +1,27 @@
+use crate::components::icons::ArrowLeftIcon;
+use crate::components::PublishQueueIndicator;
+use crate::routes::Route;
 use dioxus::prelude::*;
 #[component]
 pub fn Privacy() -> Element {
     rsx! {
-        div { class: "max-w-4xl mx-auto px-6 py-12",
-            h1 { class: "text-4xl font-bold mb-8", "Privacy Policy" }
+        div { class: "min-h-screen",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-xl border-b border-border",
+                div { class: "max-w-4xl mx-auto px-4 sm:px-6 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::About {},
+                            aria_label: "Back to About",
+                            class: "p-2 -ml-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                        }
+                        span { class: "text-base sm:text-lg font-bold text-foreground truncate", "Privacy Policy" }
+                    }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-10",
+                h1 { class: "text-3xl sm:text-4xl font-bold mb-6", "Privacy Policy" }
             div { class: "prose dark:prose-invert max-w-none space-y-6",
                 p { class: "text-lg text-muted-foreground", "Last updated: May 18, 2026" }
                 section { class: "space-y-4",
@@ -341,6 +359,7 @@ pub fn Privacy() -> Element {
                     }
                 }
             }
+        }
         }
     }
 }

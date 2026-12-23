@@ -366,7 +366,7 @@ fn MapPage(query: MapQuery) -> Element {
     };
     let can_locate = ready();
     rsx! {
-        div { class: "relative isolate w-full h-[calc(100dvh-7rem)] md:h-[calc(100dvh-4rem)] min-h-96 bg-muted overflow-hidden",
+        div { class: "relative isolate w-full h-[calc(100dvh-4rem)] lg:h-[100dvh] min-h-96 bg-muted overflow-hidden",
             MapCanvas {
                 handle,
                 center,
@@ -374,8 +374,11 @@ fn MapPage(query: MapQuery) -> Element {
                 interactive: true,
                 on_event,
             }
-            div { class: "absolute inset-x-3 top-3 sm:max-w-md flex flex-col gap-2 pointer-events-none",
-                div { class: "{PANEL} flex gap-1 p-1 pointer-events-auto",
+            div { class: "absolute inset-x-3 top-3 pt-safe-top lg:pt-0 sm:max-w-md flex flex-col gap-2 pointer-events-none",
+                div { class: "{PANEL} flex items-center gap-1 p-1 pointer-events-auto",
+                    div { class: "lg:hidden shrink-0",
+                        crate::routes::MobileMenuAvatarTrigger {}
+                    }
                     MapSearchBar { on_search: move |s| search(s, false, None) }
                     button {
                         class: BUTTON,
@@ -541,7 +544,7 @@ fn MapPage(query: MapQuery) -> Element {
                 }
             }
             if let Some(pin) = selection() {
-                div { class: "absolute bottom-7 inset-x-3 sm:right-auto sm:w-96 max-h-[48%] sm:max-h-[60%] overflow-auto {PANEL}",
+                div { class: "absolute bottom-7 inset-x-3 sm:right-auto sm:w-96 max-h-[48%] sm:max-h-[60%] overflow-y-auto scrollbar-styled {PANEL}",
                     MapInspectorSheet {
                         pin: pin.clone(),
                         on_close: move |_| choose(None),
@@ -586,10 +589,11 @@ fn MapInspectorSheet(
                     p { class: "text-sm text-muted-foreground tabular-nums", "{coords}" }
                 }
                 button {
-                    class: BUTTON,
+                    r#type: "button",
+                    class: "{BUTTON} inline-flex items-center justify-center cursor-pointer",
                     aria_label: "Close pin",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    crate::components::icons::XIcon { class: "w-4 h-4".to_string() }
                 }
             }
             if let Some((layer, id)) = &pin.feature {
@@ -756,9 +760,11 @@ fn DirectionsPanel(
                     }
                 }
                 button {
+                    r#type: "button",
+                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer ml-auto",
                     aria_label: "Close directions",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    crate::components::icons::XIcon { class: "w-4 h-4".to_string() }
                 }
             }
             form {
@@ -967,7 +973,7 @@ fn OfflineMapsDrawer(
     let busy = planning() || progress.is_some();
 
     rsx! {
-        div { class: "{PANEL} p-3 space-y-3 text-sm pointer-events-auto max-h-[65dvh] overflow-y-auto",
+        div { class: "{PANEL} p-3 space-y-3 text-sm pointer-events-auto max-h-[65dvh] overflow-y-auto scrollbar-styled",
             div { class: "flex items-center justify-between gap-2",
                 h3 { class: "font-semibold", "Offline Maps" }
                 button {

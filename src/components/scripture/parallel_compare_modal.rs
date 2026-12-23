@@ -113,7 +113,7 @@ pub fn ParallelCompareModal(
                     crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-4 overflow-y-auto scrollbar-hide space-y-3",
+            div { class: "p-4 overflow-y-auto scrollbar-styled space-y-3",
                 if *loading.read() {
                     div { class: "space-y-3 animate-pulse",
                         for i in 0..4 {

@@ -118,10 +118,15 @@ fn TranslationChipButton(
     };
     rsx! {
         button {
-            class: chip.class(selected),
+            r#type: "button",
+            class: "{chip.class(selected)} inline-flex items-center gap-1 cursor-pointer",
             onclick: move |_| on_select.call(id.clone()),
-            if is_downloaded { span { class: "mr-1", "✓" } }
-            if is_favorite { span { class: "mr-1", "★" } }
+            if is_downloaded {
+                crate::components::icons::CheckIcon { class: "w-3 h-3 text-emerald-500".to_string() }
+            }
+            if is_favorite {
+                crate::components::icons::StarFilledIcon { class: "w-3 h-3 text-amber-500".to_string() }
+            }
             "{chip.label}"
         }
     }

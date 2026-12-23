@@ -555,7 +555,7 @@ pub fn FaithBibleChapter(
     rsx! {
         div { class: "flex flex-col min-h-screen",
             // Sticky Top Bar
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 bg-background/85 backdrop-blur-xl z-20 border-b border-border",
                 div { class: "max-w-4xl mx-auto px-3 sm:px-4 py-2.5",
                     div { class: "flex items-center justify-between gap-2",
                         // Back to /faith
@@ -906,9 +906,9 @@ pub fn FaithBibleChapter(
                                                             }
                                                             if is_private_hl && !is_selected {
                                                                 span {
-                                                                    class: "ml-0.5 text-[10px] opacity-75 select-none",
+                                                                    class: "ml-0.5 inline-flex align-middle text-muted-foreground opacity-75 select-none",
                                                                     title: "Private encrypted highlight",
-                                                                    "🔒"
+                                                                    crate::components::icons::LockIcon { class: "w-3 h-3".to_string() }
                                                                 }
                                                             }
                                                             if show_badges && highlight_count > 0 && !is_selected {

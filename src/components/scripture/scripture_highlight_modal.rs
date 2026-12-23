@@ -174,7 +174,7 @@ pub fn ScriptureHighlightModal(props: ScriptureHighlightModalProps) -> Element {
                 }
             }
 
-            div { class: "p-5 space-y-4 overflow-y-auto scrollbar-hide",
+            div { class: "p-5 space-y-4 overflow-y-auto scrollbar-styled",
                 // Live ribbon preview of the highlighted passage
                 div {
                     class: "border-l-4 {active_color.border_class()} {active_color.ribbon_bg_class()} rounded-r-xl pl-4 pr-3 py-3",
@@ -203,7 +203,7 @@ pub fn ScriptureHighlightModal(props: ScriptureHighlightModalProps) -> Element {
                                 },
                                 onclick: move |_| is_private.set(false),
                                 div { class: "flex items-center gap-1.5 text-xs font-semibold text-foreground",
-                                    span { "🌐" }
+                                    crate::components::icons::GlobeIcon { class: "w-3.5 h-3.5 text-blue-500".to_string() }
                                     span { "Public (Nostr)" }
                                 }
                                 p { class: "text-[11px] text-muted-foreground mt-0.5",
@@ -223,7 +223,7 @@ pub fn ScriptureHighlightModal(props: ScriptureHighlightModalProps) -> Element {
                                 },
                                 onclick: move |_| is_private.set(true),
                                 div { class: "flex items-center gap-1.5 text-xs font-semibold text-foreground",
-                                    span { "🔒" }
+                                    crate::components::icons::LockIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
                                     span { "Private (Only You)" }
                                 }
                                 p { class: "text-[11px] text-muted-foreground mt-0.5",
@@ -361,7 +361,7 @@ pub fn ScriptureHighlightModal(props: ScriptureHighlightModalProps) -> Element {
                                                 .retain(|t| !t.eq_ignore_ascii_case(&tag_to_remove));
                                         },
                                         "#{custom_tag}"
-                                        span { class: "opacity-75 text-[10px]", "×" }
+                                        crate::components::icons::XIcon { class: "w-3 h-3 opacity-80".to_string() }
                                     }
                                 }
                             }

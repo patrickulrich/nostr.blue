@@ -189,7 +189,7 @@ pub fn BibleInterlinearPanel(
                 },
                 SheetContent {
                     side: SheetSide::Right,
-                    class: "w-full sm:max-w-md overflow-y-auto scrollbar-hide p-5".to_string(),
+                    class: "w-full sm:max-w-md overflow-y-auto scrollbar-styled p-5".to_string(),
                     SheetHeader {
                         SheetTitle {
                             if let Some((ref code, ref preview)) = *active_strongs.read() {

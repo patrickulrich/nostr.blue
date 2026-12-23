@@ -5,10 +5,11 @@
 //! Quran-only, or switchable when both are enabled).
 use crate::components::{
     ClientInitializing, FeedTypeDropdown, FeedTypeOption, HighlightCard, HighlightCardSkeleton,
-    LoadMoreNotice, MenuAlign,
+    LoadMoreNotice, MenuAlign, WotTogglePill,
 };
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::settings_store::{FaithSettings, FaithTradition};
+use crate::stores::social::wot_store;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip84::{self, Highlight, SCRIPTURE_MOOD_TAGS};
 use dioxus::prelude::*;
@@ -44,14 +45,7 @@ struct FeedQueryKey {
     tradition: TraditionFilter,
     mood: Option<String>,
     with_reflections_only: bool,
-}
-
-fn highlights_page(highlights: Vec<Highlight>) -> FeedPage<Highlight> {
-    FeedPage::sized(
-        highlights,
-        |h: &Highlight| h.created_at.saturating_sub(1),
-        PAGE_SIZE,
-    )
+    wot_only: bool,
 }
 
 #[component]
@@ -70,6 +64,7 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
     let mut tradition_filter = use_signal(move || default_tradition);
     let mut selected_mood = use_signal(|| None::<String>);
     let mut reflections_only = use_signal(|| false);
+    let mut wot_only = use_signal(|| false);
 
     // Sync default tradition when FaithSettings changes
     use_effect(use_reactive(&default_tradition, move |def| {
@@ -83,6 +78,7 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
         tradition: *tradition_filter.read(),
         mood: selected_mood.read().clone(),
         with_reflections_only: *reflections_only.read(),
+        wot_only: *wot_only.read(),
     };
 
     let feed = use_paginated_feed(
@@ -105,36 +101,73 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
                 };
 
                 if fell_back_to_global && until.is_some() {
-                    return Ok(highlights_page(Vec::new()));
+                    return Ok(FeedPage {
+                        items: Vec::new(),
+                        next: None,
+                        more: Some(false),
+                        keep_painted: false,
+                    });
                 }
 
-                let raw = nip84::fetch_scripture_highlights_feed(
-                    tradition_tags,
-                    authors,
-                    key.mood.as_deref(),
-                    PAGE_SIZE,
-                    until,
-                )
-                .await?;
-
-                let filtered: Vec<Highlight> = if key.with_reflections_only {
-                    raw.into_iter()
-                        .filter(|h| h.comment.as_deref().is_some_and(|c| !c.trim().is_empty()))
-                        .collect()
+                let eff_scope = if fell_back_to_global {
+                    CommunityScope::Global
                 } else {
-                    raw
+                    key.scope
                 };
+                let apply_wot = eff_scope == CommunityScope::Global
+                    && key.wot_only
+                    && wot_store::is_wot_active();
+                let max_walks = if apply_wot { 3 } else { 1 };
+                let mut cursor = until;
+                let mut last_raw_next = None;
+                let mut raw_has_more = false;
+                let mut kept: Vec<Highlight> = Vec::new();
+
+                for _ in 0..max_walks {
+                    let raw = nip84::fetch_scripture_highlights_feed(
+                        tradition_tags,
+                        authors.clone(),
+                        key.mood.as_deref(),
+                        PAGE_SIZE,
+                        cursor,
+                    )
+                    .await?;
+                    let raw_len = raw.len();
+                    let next_cursor = raw
+                        .iter()
+                        .map(|h| h.created_at)
+                        .min()
+                        .map(|ts| ts.saturating_sub(1));
+                    last_raw_next = next_cursor;
+                    raw_has_more = raw_len >= PAGE_SIZE;
+
+                    for h in raw {
+                        if key.with_reflections_only
+                            && !h.comment.as_deref().is_some_and(|c| !c.trim().is_empty())
+                        {
+                            continue;
+                        }
+                        if apply_wot && !wot_store::is_known_or_trusted(&h.event.pubkey.to_hex()) {
+                            continue;
+                        }
+                        kept.push(h);
+                    }
+                    if !raw_has_more || !kept.is_empty() || next_cursor.is_none() {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
 
                 if until.is_none() {
-                    let eff = if fell_back_to_global {
-                        CommunityScope::Global
-                    } else {
-                        key.scope
-                    };
-                    paint.if_current(|| effective_scope.set(eff));
+                    paint.if_current(|| effective_scope.set(eff_scope));
                 }
 
-                Ok(highlights_page(filtered))
+                Ok(FeedPage {
+                    items: kept,
+                    next: last_raw_next,
+                    more: Some(raw_has_more),
+                    keep_painted: false,
+                })
             }
         },
         |h: &Highlight| h.event.id,
@@ -169,21 +202,33 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
                         "Passages, prayers, and reflections shared on Nostr (NIP-84)"
                     }
                 }
-                FeedTypeDropdown {
-                    selected: *effective_scope.read(),
-                    align: MenuAlign::Right,
-                    trigger_class: "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/80 flex items-center gap-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer".to_string(),
-                    options: vec![
-                        FeedTypeOption::new(CommunityScope::Global, CommunityScope::Global.label()),
-                        FeedTypeOption::new(
-                            CommunityScope::Following,
-                            CommunityScope::Following.label(),
-                        ),
-                    ],
-                    on_select: move |next: CommunityScope| {
-                        requested_scope.set(next);
-                        effective_scope.set(next);
-                    },
+                div { class: "flex items-center gap-2 shrink-0",
+                    if *effective_scope.read() == CommunityScope::Global {
+                        WotTogglePill {
+                            active: *wot_only.read(),
+                            compact: true,
+                            on_toggle: move |_| {
+                                let cur = *wot_only.peek();
+                                wot_only.set(!cur);
+                            },
+                        }
+                    }
+                    FeedTypeDropdown {
+                        selected: *effective_scope.read(),
+                        align: MenuAlign::Right,
+                        trigger_class: "px-3 py-1.5 rounded-full bg-accent hover:bg-accent/80 flex items-center gap-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer".to_string(),
+                        options: vec![
+                            FeedTypeOption::new(CommunityScope::Global, CommunityScope::Global.label()),
+                            FeedTypeOption::new(
+                                CommunityScope::Following,
+                                CommunityScope::Following.label(),
+                            ),
+                        ],
+                        on_select: move |next: CommunityScope| {
+                            requested_scope.set(next);
+                            effective_scope.set(next);
+                        },
+                    }
                 }
             }
 
@@ -263,12 +308,24 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
                     }
                 }
             } else if feed.items.read().is_empty() {
-                div { class: "text-center py-14 rounded-2xl border border-dashed border-border space-y-2",
+                div { class: "text-center py-14 rounded-2xl border border-dashed border-border space-y-3",
                     p { class: "text-base font-semibold text-foreground",
-                        "No reflections found for this filter yet"
+                        if *effective_scope.read() == CommunityScope::Global && *wot_only.read() && wot_store::is_wot_active() {
+                            "No reflections from your Web of Trust match this filter"
+                        } else {
+                            "No reflections found for this filter yet"
+                        }
                     }
                     p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
                         "Open any chapter, tap verses that speak to you, and share your first reflection with the Nostr community."
+                    }
+                    if *effective_scope.read() == CommunityScope::Global && *wot_only.read() && wot_store::is_wot_active() {
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-1.5 rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-xs font-semibold transition cursor-pointer",
+                            onclick: move |_| wot_only.set(false),
+                            "Show all reflections"
+                        }
                     }
                 }
             } else {
@@ -277,6 +334,7 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
                         HighlightCard {
                             key: "{hl.event.id}",
                             event: hl.event.clone(),
+                            show_wot_cue: *effective_scope.read() == CommunityScope::Global,
                         }
                     }
                     if feed.load_more_error.read().is_some() {

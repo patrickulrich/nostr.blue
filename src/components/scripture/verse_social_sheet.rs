@@ -62,7 +62,7 @@ pub fn VerseSocialSheet(
             },
             SheetContent {
                 side: SheetSide::Right,
-                class: "w-full sm:max-w-lg overflow-y-auto scrollbar-hide p-5 flex flex-col gap-4".to_string(),
+                class: "w-full sm:max-w-lg overflow-y-auto scrollbar-styled p-5 flex flex-col gap-4".to_string(),
                 SheetHeader {
                     SheetTitle { "{reference}" }
                     SheetDescription {
@@ -156,7 +156,8 @@ pub fn VerseSocialSheet(
                                             class: "p-3.5 rounded-xl bg-card border border-border border-l-4 {priv_h.color.border_class()} space-y-2",
                                             div { class: "flex items-center justify-between gap-2 text-xs",
                                                 span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted font-medium text-foreground",
-                                                    "🔒 Private Note"
+                                                    crate::components::icons::LockIcon { class: "w-3 h-3".to_string() }
+                                                    "Private Note"
                                                 }
                                                 span { class: "text-muted-foreground", "{ts}" }
                                             }
@@ -181,7 +182,7 @@ pub fn VerseSocialSheet(
                                                     button {
                                                         r#type: "button",
                                                         disabled: is_promoting,
-                                                        class: "px-2.5 py-1 rounded-lg bg-primary/10 text-primary hover:bg-primary/20 text-xs font-medium transition disabled:opacity-50",
+                                                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 text-primary hover:bg-primary/20 text-xs font-medium transition disabled:opacity-50 cursor-pointer",
                                                         onclick: move |_| {
                                                             let item = item_for_promote.clone();
                                                             let id = item.id.clone();
@@ -204,7 +205,12 @@ pub fn VerseSocialSheet(
                                                                 promoting_id.set(None);
                                                             });
                                                         },
-                                                        if is_promoting { "Sharing..." } else { "🌐 Share to Nostr" }
+                                                        if is_promoting {
+                                                            "Sharing..."
+                                                        } else {
+                                                            crate::components::icons::GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            "Share to Nostr"
+                                                        }
                                                     }
                                                 }
                                                 button {

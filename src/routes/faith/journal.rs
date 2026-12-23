@@ -235,18 +235,23 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                 div { class: "flex gap-1 bg-muted/50 p-1 rounded-lg shrink-0",
                     for (mode, label, count) in [
                         (PrivacyFilter::All, "All", priv_count + pub_count),
-                        (PrivacyFilter::Private, "Private 🔒", priv_count),
-                        (PrivacyFilter::Public, "Public 🌐", pub_count),
+                        (PrivacyFilter::Private, "Private", priv_count),
+                        (PrivacyFilter::Public, "Public", pub_count),
                     ] {
                         button {
                             key: "{label}",
                             r#type: "button",
                             class: if cur_privacy == mode {
-                                "px-2.5 py-1.5 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold transition"
+                                "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold transition cursor-pointer"
                             } else {
-                                "px-2.5 py-1.5 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium transition"
+                                "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium transition cursor-pointer"
                             },
                             onclick: move |_| privacy.set(mode),
+                            if mode == PrivacyFilter::Private {
+                                crate::components::icons::LockIcon { class: "w-3 h-3".to_string() }
+                            } else if mode == PrivacyFilter::Public {
+                                crate::components::icons::GlobeIcon { class: "w-3 h-3".to_string() }
+                            }
                             "{label} ({count})"
                         }
                     }

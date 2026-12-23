@@ -1,6 +1,9 @@
+use crate::components::icons::{RefreshIcon, SearchIcon, XIcon, ZapIcon};
 use crate::components::{
-    ClientInitializing, LoadMoreNotice, NewItemsNotice, ZapGoalCard, ZapModal,
+    ClientInitializing, LoadMoreNotice, NewItemsNotice, PublishQueueIndicator, WotTogglePill,
+    ZapGoalCard, ZapModal,
 };
+use crate::routes::MobileMenuAvatarTrigger;
 use crate::hooks::{
     calculate_multi_hash, use_new_feed_items_typed, use_paginated_feed, use_unsaved_changes,
     FeedPage, LiveSubscriptionFilter, Paint,
@@ -8,6 +11,7 @@ use crate::hooks::{
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client};
 use crate::stores::profiles;
+use crate::stores::social::wot_store;
 use crate::stores::zap_goals_store::{
     self, fetch_global_goals, fetch_goal_progress_batch, fetch_goals_for_authors,
     fetch_project_goals, publish_zap_goal_tracked, ZapGoal, ZapGoalProgress, ZapGoalsFeedType,
@@ -126,19 +130,24 @@ pub fn ZapGoalsHome() -> Element {
         ZapGoalsFeedType::Global
     };
     let mut feed_type = use_signal(|| default_feed);
+    let mut wot_only = use_signal(|| false);
     let mut search_query = use_signal(String::new);
     let empty_message = use_signal(|| None::<String>);
     let mut selected_goal = use_signal(|| None::<ZapGoalProgress>);
-    let mut open_goal_request = use_signal(|| 0u32);
+    let open_goal_guard = use_stale_guard();
 
     // The goals of the chosen feed, their progress beside them. The first
     // page leads with the pinned project goals; the next starts at the
     // oldest goal of the page before it.
     let current_feed = *feed_type.read();
+    let current_wot = *wot_only.read();
+    let feed_key = (current_feed, current_wot);
     let feed = use_paginated_feed(
-        current_feed,
+        feed_key,
         || true,
-        move |current: ZapGoalsFeedType, until: Option<u64>, paint: Paint<ZapGoalProgress>| {
+        move |(current, filter_wot): (ZapGoalsFeedType, bool),
+              until: Option<u64>,
+              paint: Paint<ZapGoalProgress>| {
             let mut empty_message = empty_message;
             async move {
                 let first = until.is_none();
@@ -152,21 +161,50 @@ pub fn ZapGoalsHome() -> Element {
                 } else {
                     Vec::new()
                 };
-                let (page, message) = fetch_feed_page(current, until).await?;
-                let next = page
-                    .iter()
-                    .map(|goal| goal.created_at)
-                    .min()
-                    .map(|ts| ts.saturating_sub(1));
-                let more = page.len() >= PAGE_SIZE;
-                goals.extend(page);
+                let apply_wot =
+                    current == ZapGoalsFeedType::Global && filter_wot && wot_store::is_wot_active();
+                let max_walks = if apply_wot { 3 } else { 1 };
+                let mut cursor = until;
+                let mut last_raw_next = None;
+                let mut raw_has_more = false;
+                let mut last_message = None;
+                let mut kept_page: Vec<ZapGoal> = Vec::new();
+                for _ in 0..max_walks {
+                    let (page, message) = fetch_feed_page(current, cursor).await?;
+                    last_message = message;
+                    let raw_len = page.len();
+                    let next_cursor = page
+                        .iter()
+                        .map(|goal| goal.created_at)
+                        .min()
+                        .map(|ts| ts.saturating_sub(1));
+                    last_raw_next = next_cursor;
+                    raw_has_more = raw_len >= PAGE_SIZE;
+                    if apply_wot {
+                        kept_page.extend(page.into_iter().filter(|g| {
+                            g.is_project_goal || wot_store::is_known_or_trusted(&g.author_pubkey)
+                        }));
+                    } else {
+                        kept_page.extend(page);
+                    }
+                    if !raw_has_more || !kept_page.is_empty() || next_cursor.is_none() {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                goals.extend(kept_page);
                 zap_goals_store::dedupe_goals(&mut goals);
                 let mut progress = enrich_progress(goals).await?;
                 sort_progress(&mut progress);
                 if first {
-                    paint.if_current(|| empty_message.set(message));
+                    paint.if_current(|| empty_message.set(last_message));
                 }
-                Ok(FeedPage::ending_at(progress, |_: &ZapGoalProgress| 0, Some(more)).with_next(next))
+                Ok(FeedPage {
+                    items: progress,
+                    next: last_raw_next,
+                    more: Some(raw_has_more),
+                    keep_painted: false,
+                })
             }
         },
         |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
@@ -176,13 +214,25 @@ pub fn ZapGoalsHome() -> Element {
         Some(LiveSubscriptionFilter::Global(
             nostr::filter::Filter::new().kind(nostr::event::Kind::from(9041)),
         )),
-        current_feed,
+        feed_key,
         |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
         |event: &nostr::event::Event| event.id.to_hex(),
         move |event: &nostr::event::Event| {
-            event.kind == nostr::event::Kind::from(9041)
-                && (*feed_type.peek() == ZapGoalsFeedType::Global
-                    || nostr_client::is_following_cached(&event.pubkey.to_hex()))
+            if event.kind != nostr::event::Kind::from(9041) {
+                return false;
+            }
+            match *feed_type.peek() {
+                ZapGoalsFeedType::Following => {
+                    nostr_client::is_following_cached(&event.pubkey.to_hex())
+                }
+                ZapGoalsFeedType::Global => {
+                    if *wot_only.peek() && wot_store::is_wot_active() {
+                        wot_store::is_known_or_trusted(&event.pubkey.to_hex())
+                    } else {
+                        true
+                    }
+                }
+            }
         },
     );
     let refresh = feed.refresh;
@@ -205,14 +255,13 @@ pub fn ZapGoalsHome() -> Element {
     let filtered_goals =
         zap_goals_store::filter_goals_by_query(&goals.read(), &search_query.read());
 
-    let mut open_goal_modal = {
+    let open_goal_modal = {
         move |goal: ZapGoalProgress| {
             let goal_clone = goal.clone();
-            let request_token = open_goal_request.peek().wrapping_add(1);
-            open_goal_request.set(request_token);
+            let request_token = open_goal_guard.bump();
             spawn(async move {
                 if goal_clone.goal.is_project_goal {
-                    if *open_goal_request.peek() != request_token {
+                    if open_goal_guard.is_stale(request_token) {
                         return;
                     }
                     selected_goal.set(Some(goal_clone));
@@ -221,7 +270,7 @@ pub fn ZapGoalsHome() -> Element {
 
                 if let Some(profile) = profiles::get_cached_profile_tracked(&goal_clone.goal.author_pubkey)
                     && (profile.lud16.is_some() || profile.lud06.is_some()) {
-                        if *open_goal_request.peek() != request_token {
+                        if open_goal_guard.is_stale(request_token) {
                             return;
                         }
                         selected_goal.set(Some(goal_clone));
@@ -230,7 +279,7 @@ pub fn ZapGoalsHome() -> Element {
 
                 match profiles::fetch_profile(goal_clone.goal.author_pubkey.clone()).await {
                     Ok(profile) => {
-                        if *open_goal_request.peek() != request_token {
+                        if open_goal_guard.is_stale(request_token) {
                             return;
                         }
                         if profile.lud16.is_some() || profile.lud06.is_some() {
@@ -243,7 +292,7 @@ pub fn ZapGoalsHome() -> Element {
                         }
                     }
                     Err(error) => {
-                        if *open_goal_request.peek() != request_token {
+                        if open_goal_guard.is_stale(request_token) {
                             return;
                         }
                         toast.error(
@@ -256,35 +305,42 @@ pub fn ZapGoalsHome() -> Element {
         }
     };
 
+    let show_wot_cue = current_feed == ZapGoalsFeedType::Global;
+
     rsx! {
         if !*ready.read() {
             ClientInitializing {}
         } else {
             div { class: "min-h-screen",
-                div { class: "sticky top-0 z-20 border-b border-border bg-background/90 backdrop-blur-sm",
-                    div { class: "mx-auto max-w-5xl px-4 py-4",
-                        div { class: "flex flex-wrap items-center justify-between gap-3",
-                            div {
-                                h1 { class: "flex items-center gap-2 text-2xl font-bold text-foreground",
-                                    crate::components::icons::ZapIcon { class: "h-6 w-6 text-sky-500".to_string() }
+                div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 border-b border-border bg-background/85 backdrop-blur-xl",
+                    div { class: "mx-auto max-w-5xl px-4",
+                        div { class: "flex items-center justify-between gap-2 h-[52px]",
+                            div { class: "flex items-center gap-2.5 min-w-0",
+                                div { class: "lg:hidden shrink-0",
+                                    MobileMenuAvatarTrigger {}
+                                }
+                                div { class: "w-7 h-7 rounded-full bg-sky-500/12 text-sky-500 flex items-center justify-center shrink-0",
+                                    ZapIcon { class: "w-4 h-4".to_string() }
+                                }
+                                h1 { class: "text-base sm:text-lg font-bold text-foreground truncate",
                                     "Zap Goals"
                                 }
-                                p { class: "mt-1 text-sm text-muted-foreground",
-                                    "Fund people and projects on Nostr with transparent progress tracking."
-                                }
                             }
-                            div { class: "flex flex-wrap items-center gap-2",
-                                button {
-                                    class: "rounded-lg border border-border px-3 py-2 text-sm transition hover:bg-accent",
-                                    onclick: move |_| {
-                                        refresh.call(());
-                                    },
-                                    "Refresh"
+                            div { class: "flex items-center gap-1.5 shrink-0",
+                                if current_feed == ZapGoalsFeedType::Global {
+                                    WotTogglePill {
+                                        active: current_wot,
+                                        compact: true,
+                                        on_toggle: move |_| {
+                                            let cur = *wot_only.peek();
+                                            wot_only.set(!cur);
+                                        },
+                                    }
                                 }
                                 crate::components::FeedTypeDropdown {
-                                    selected: *feed_type.read(),
+                                    selected: current_feed,
                                     align: crate::components::MenuAlign::Right,
-                                    trigger_class: "rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium flex items-center gap-2 hover:bg-accent transition cursor-pointer".to_string(),
+                                    trigger_class: "rounded-full border border-border bg-muted/60 px-3 py-1.5 text-xs sm:text-sm font-medium flex items-center gap-1.5 hover:bg-accent transition cursor-pointer".to_string(),
                                     options: vec![
                                         crate::components::FeedTypeOption::new(
                                             ZapGoalsFeedType::Following,
@@ -297,15 +353,38 @@ pub fn ZapGoalsHome() -> Element {
                                     ],
                                     on_select: move |next: ZapGoalsFeedType| feed_type.set(next),
                                 }
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Refresh zap goals",
+                                    title: "Refresh",
+                                    class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                    onclick: move |_| {
+                                        refresh.call(());
+                                    },
+                                    RefreshIcon { class: "w-4 h-4".to_string() }
+                                }
+                                PublishQueueIndicator {}
                             }
                         }
-                        div { class: "mt-3",
-                            input {
-                                class: "w-full rounded-xl border border-border bg-background px-4 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "Search goal summaries, descriptions, or authors...",
-                                value: "{search_query}",
-                                oninput: move |evt| search_query.set(evt.value()),
+                        div { class: "pb-2.5",
+                            div { class: "relative",
+                                SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                input {
+                                    class: "w-full rounded-full border border-border bg-muted/70 pl-9 pr-8 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                                    r#type: "text",
+                                    placeholder: "Search goal summaries, descriptions, or authors...",
+                                    value: "{search_query}",
+                                    oninput: move |evt| search_query.set(evt.value()),
+                                }
+                                if !search_query.read().is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        aria_label: "Clear search",
+                                        class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                        onclick: move |_| search_query.set(String::new()),
+                                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                                    }
+                                }
                             }
                         }
                     }
@@ -328,27 +407,62 @@ pub fn ZapGoalsHome() -> Element {
                     if *loading.read() || (!*settled.read() && error_message.read().is_none() && filtered_goals.is_empty()) {
                         div { class: "space-y-4",
                             for idx in 0..3 {
-                                div { key: "goal-skeleton-{idx}", class: "rounded-2xl border border-border bg-card p-4 animate-pulse",
-                                    div { class: "mb-4 h-6 w-40 rounded bg-muted" }
-                                    div { class: "mb-2 h-4 w-full rounded bg-muted" }
-                                    div { class: "mb-2 h-4 w-3/4 rounded bg-muted" }
-                                    div { class: "mt-4 h-3 w-full rounded bg-muted" }
+                                div { key: "goal-skeleton-{idx}", class: "rounded-2xl border border-border bg-card p-4 animate-pulse space-y-4",
+                                    div { class: "flex items-center justify-between gap-4",
+                                        div { class: "flex items-center gap-3",
+                                            div { class: "h-11 w-11 rounded-full bg-muted shrink-0" }
+                                            div { class: "space-y-1.5",
+                                                div { class: "h-4 w-32 rounded bg-muted" }
+                                                div { class: "h-3 w-24 rounded bg-muted" }
+                                            }
+                                        }
+                                        div { class: "h-9 w-24 rounded-lg bg-muted shrink-0" }
+                                    }
+                                    div { class: "space-y-2",
+                                        div { class: "h-5 w-2/3 rounded bg-muted" }
+                                        div { class: "h-4 w-full rounded bg-muted" }
+                                    }
+                                    div { class: "rounded-xl border border-border/60 p-3 space-y-2",
+                                        div { class: "flex justify-between",
+                                            div { class: "h-4 w-24 rounded bg-muted" }
+                                            div { class: "h-4 w-24 rounded bg-muted" }
+                                        }
+                                        div { class: "h-2.5 w-full rounded-full bg-muted" }
+                                    }
                                 }
                             }
                         }
                     } else if filtered_goals.is_empty() {
-                        div { class: "rounded-2xl border border-dashed border-border bg-card px-6 py-12 text-center",
-                            h2 { class: "text-lg font-semibold text-foreground", "No zap goals to show" }
-                            p { class: "mt-2 text-sm text-muted-foreground",
-                                "{empty_message.read().clone().unwrap_or_else(|| \"Try switching feeds or publish the first goal.\".to_string())}"
+                        div { class: "rounded-2xl border border-dashed border-border bg-card px-6 py-12 text-center flex flex-col items-center gap-3",
+                            div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center",
+                                ZapIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
                             }
-                            if *crate::stores::nostr_client::HAS_SIGNER.read() {
-                                button {
-                                    class: "mt-5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90",
-                                    onclick: move |_| {
-                                        navigator.push(Route::ZapGoalsNew {});
-                                    },
-                                    "Create your first zap goal"
+                            h2 { class: "text-lg font-semibold text-foreground", "No zap goals to show" }
+                            p { class: "text-sm text-muted-foreground max-w-md",
+                                if current_feed == ZapGoalsFeedType::Global && current_wot && wot_store::is_wot_active() {
+                                    "No zap goals from your Web of Trust match this view."
+                                } else {
+                                    "{empty_message.read().clone().unwrap_or_else(|| \"Try switching feeds or publish the first goal.\".to_string())}"
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center justify-center gap-2 mt-2",
+                                if current_feed == ZapGoalsFeedType::Global && current_wot && wot_store::is_wot_active() {
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 px-4 py-2 text-xs font-semibold transition cursor-pointer",
+                                        onclick: move |_| wot_only.set(false),
+                                        "Show all zap goals"
+                                    }
+                                }
+                                if *crate::stores::nostr_client::HAS_SIGNER.read() {
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-full bg-blue-500 hover:bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition cursor-pointer",
+                                        onclick: move |_| {
+                                            navigator.push(Route::ZapGoalsNew {});
+                                        },
+                                        "Create your first zap goal"
+                                    }
                                 }
                             }
                         }
@@ -361,6 +475,7 @@ pub fn ZapGoalsHome() -> Element {
                                         ZapGoalCard {
                                             key: "{goal.goal.event_id}",
                                             progress: goal,
+                                            show_wot_cue,
                                             on_contribute: move |_| open_goal_modal(goal_for_click.clone()),
                                         }
                                     }

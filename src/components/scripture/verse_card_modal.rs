@@ -246,7 +246,7 @@ pub fn VerseCardModal(
                     crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-5 overflow-y-auto scrollbar-hide space-y-4",
+            div { class: "p-5 overflow-y-auto scrollbar-styled space-y-4",
                 // Live visual card preview
                 div {
                     class: "rounded-2xl p-8 sm:p-10 shadow-md border border-black/10 dark:border-white/10 space-y-5 {theme.preview_class}",

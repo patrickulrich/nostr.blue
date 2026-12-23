@@ -2,6 +2,7 @@
 //!
 //! Full view of a starter pack with follow-all, edit, delete, and share actions.
 
+use crate::components::icons::{AlertTriangleIcon, LayersIcon};
 use crate::components::viewers::ViewerHeader;
 use crate::components::CopyButton;
 use std::time::Duration;
@@ -183,12 +184,14 @@ pub fn PackViewer(naddr: String) -> Element {
                     }
                 }
             } else if let Some(e) = error.read().as_ref() {
-                div { class: "flex flex-col items-center justify-center py-16 text-center p-4",
-                    div { class: "text-6xl mb-4", "⚠️" }
-                    p { class: "text-muted-foreground", "{e}" }
+                div { class: "flex flex-col items-center justify-center py-16 text-center p-4 gap-3",
+                    div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
+                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-muted-foreground text-sm", "{e}" }
                     Link {
                         to: Route::PacksHome {},
-                        class: "text-primary hover:underline mt-4 inline-block",
+                        class: "text-primary hover:underline text-sm font-medium mt-1 inline-block",
                         "← Back to Packs"
                     }
                 }
@@ -203,8 +206,10 @@ pub fn PackViewer(naddr: String) -> Element {
                                 class: "w-full h-full object-cover",
                             }
                         } else {
-                            div { class: "w-full h-full flex items-center justify-center",
-                                span { class: "text-6xl", "📦" }
+                            div { class: "w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-500/10 via-primary/5 to-transparent",
+                                div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center",
+                                    LayersIcon { class: "w-8 h-8 text-blue-500".to_string() }
+                                }
                             }
                         }
                     }

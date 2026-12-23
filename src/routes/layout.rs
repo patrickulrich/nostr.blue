@@ -298,6 +298,17 @@ pub fn Layout() -> Element {
     let is_cashu_custom_header = matches!(current_route, Route::CashuWallet {});
     #[cfg(not(feature = "cashu"))]
     let is_cashu_custom_header = false;
+    #[cfg(feature = "scripture")]
+    let is_faith_custom_header = matches!(
+        current_route,
+        Route::FaithHome { .. }
+            | Route::FaithBibleChapter { .. }
+            | Route::FaithBibleSearch {}
+            | Route::FaithQuranSurah { .. }
+            | Route::FaithQuranSearch {}
+    );
+    #[cfg(not(feature = "scripture"))]
+    let is_faith_custom_header = false;
     let is_address_full_viewport_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_FULL_VIEWPORT_MODE.read();
     let is_address_custom_header_page = matches!(current_route, Route::AddressViewer { .. })
@@ -364,9 +375,19 @@ pub fn Layout() -> Element {
             | Route::GamesHub {}
             | Route::GameDetail { .. }
             | Route::GameSubmit {}
+            | Route::PacksHome {}
+            | Route::ZapGoalsHome {}
+            | Route::Maps { .. }
+            | Route::About {}
+            | Route::AboutDonate {}
+            | Route::Terms {}
+            | Route::Privacy {}
+            | Route::Cookies {}
+            | Route::Csae {}
     ) || current_route.is_composer()
         || matches!(section, Section::Settings | Section::Relays)
         || is_cashu_custom_header
+        || is_faith_custom_header
         || is_weather_custom_header
         || is_ai_chat_custom_header
         || is_nests_custom_header
