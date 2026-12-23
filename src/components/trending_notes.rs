@@ -1,14 +1,17 @@
-use crate::components::SensitiveContent;
+use crate::components::icons::{BarChartIcon, HeartIcon, MessageCircleIcon};
+use crate::components::{SensitiveContent, UserAvatar, WotAuthorCue};
 use crate::routes::Route;
 use crate::services::trending::{get_trending_notes, truncate_content, TrendingNote};
 use crate::stores::{nostr_client, profiles};
-use crate::utils::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
+
 #[component]
 pub fn TrendingNotes() -> Element {
     let mut trending_notes = use_signal(Vec::<TrendingNote>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| false);
+
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -24,13 +27,8 @@ pub fn TrendingNotes() -> Element {
                     let filtered_notes: Vec<TrendingNote> = notes
                         .into_iter()
                         .filter(|note| {
-                            if blocked_users.contains(&note.event.pubkey) {
-                                return false;
-                            }
-                            if muted_posts.contains(&note.event.id) {
-                                return false;
-                            }
-                            true
+                            !blocked_users.contains(&note.event.pubkey)
+                                && !muted_posts.contains(&note.event.id)
                         })
                         .take(10)
                         .collect();
@@ -56,18 +54,29 @@ pub fn TrendingNotes() -> Element {
             }
         });
     });
+
     rsx! {
-        div { class: "border border-border rounded-lg bg-card overflow-hidden flex flex-col h-full",
-            div { class: "px-4 py-3 border-b border-border shrink-0",
-                h3 { class: "text-xl font-bold flex items-center gap-2",
-                    span { "📈" }
-                    "Trending | nostr.wine"
+        div { class: "border border-border/60 rounded-2xl bg-card shadow-xs overflow-hidden flex flex-col h-full",
+            div { class: "px-4 py-3 border-b border-border/70 shrink-0 flex items-center gap-2",
+                BarChartIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                h3 { class: "text-base font-bold tracking-tight text-foreground",
+                    "Trending"
                 }
+                span { class: "text-xs text-muted-foreground ml-auto", "nostr.wine" }
             }
-            div { class: "flex-1 overflow-y-auto scrollbar-hide",
+            div { class: "flex-1 overflow-y-auto scrollbar-minimal",
                 if *loading.read() {
-                    div { class: "flex items-center justify-center py-8",
-                        span { class: "inline-block w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" }
+                    div { class: "divide-y divide-border/60",
+                        for idx in 0..4 {
+                            div { key: "tn-sk-{idx}", class: "px-4 py-3 flex gap-3 animate-pulse",
+                                div { class: "w-9 h-9 rounded-full bg-muted shrink-0" }
+                                div { class: "flex-1 space-y-2",
+                                    div { class: "h-3 w-24 bg-muted rounded-full" }
+                                    div { class: "h-3 w-full bg-muted/70 rounded-full" }
+                                    div { class: "h-3 w-2/3 bg-muted/60 rounded-full" }
+                                }
+                            }
+                        }
                     }
                 } else if *error.read() {
                     div { class: "px-4 py-8 text-center text-sm text-muted-foreground",
@@ -84,10 +93,10 @@ pub fn TrendingNotes() -> Element {
                 }
             }
             if !*loading.read() && !*error.read() && !trending_notes.read().is_empty() {
-                div { class: "border-t border-border shrink-0",
+                div { class: "border-t border-border/70 shrink-0",
                     Link {
                         to: Route::Trending { source: None },
-                        class: "block w-full px-4 py-3 text-blue-500 hover:bg-accent/50 transition-colors text-left text-sm",
+                        class: "block w-full px-4 py-3 text-blue-600 dark:text-blue-400 hover:bg-accent/50 transition-colors text-left text-sm font-medium",
                         "Show more"
                     }
                 }
@@ -95,12 +104,11 @@ pub fn TrendingNotes() -> Element {
         }
     }
 }
-/// Individual trending note item that fetches its own profile from the store
+
 #[component]
 fn TrendingNoteItem(note: TrendingNote) -> Element {
     let author_pubkey = note.event.pubkey.clone();
-    let author_pubkey_for_profile = author_pubkey.clone();
-    let profile = use_memo(move || profiles::get_profile(&author_pubkey_for_profile));
+    let profile = profiles::get_profile_tracked(&author_pubkey);
     let note_id = &note.event.id;
     let note_bech32 = match nostr::event::EventId::from_hex(note_id) {
         Ok(id) => {
@@ -109,45 +117,41 @@ fn TrendingNoteItem(note: TrendingNote) -> Element {
         }
         Err(_) => note_id.clone(),
     };
-    let author_name = {
-        let p = profile.read();
-        if let Some(ref prof) = *p {
-            prof.display_name
-                .clone()
-                .or_else(|| prof.name.clone())
-                .unwrap_or_else(|| truncate_pubkey(&author_pubkey))
-        } else {
-            truncate_pubkey(&author_pubkey)
-        }
-    };
-    let picture = {
-        let p = profile.read();
-        p.as_ref()
-            .and_then(|prof| prof.picture.clone())
-            .unwrap_or_else(|| {
-                nostrblue_protocol::identicon::identicon_data_url(&author_pubkey)
-            })
-    };
-    let content_warning: Option<Option<String>> = note.event.tags.iter().find(|t| t.first().map(|s| s.as_str()) == Some("content-warning")).map(|t| t.get(1).cloned());
+    let author_name = profile
+        .as_ref()
+        .and_then(|prof| prof.display_name.clone().or_else(|| prof.name.clone()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format_npub_short(&author_pubkey));
+    let picture = profile.as_ref().and_then(|prof| prof.picture.clone());
+    let content_warning: Option<Option<String>> = note
+        .event
+        .tags
+        .iter()
+        .find(|t| t.first().map(|s| s.as_str()) == Some("content-warning"))
+        .map(|t| t.get(1).cloned());
     let content = truncate_content(&note.event.content, 100);
+
     rsx! {
         Link {
             to: Route::AddressViewer {
                 address: crate::utils::nips::nip19_urls::note_route_id(&note_bech32, Some(&author_pubkey)),
             },
-            class: "block px-4 py-3 hover:bg-accent/50 transition-colors border-b border-border last:border-0",
+            class: "block px-4 py-3 hover:bg-accent/50 transition-colors border-b border-border/60 last:border-0",
             div { class: "flex gap-3",
-                img {
-                    src: "{picture}",
-                    alt: "{author_name}",
-                    class: "w-10 h-10 rounded-full shrink-0 object-cover",
-                    loading: "lazy",
+                UserAvatar {
+                    picture,
+                    name: author_name.clone(),
+                    class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                    author_pubkey: Some(author_pubkey.clone()),
                 }
                 div { class: "flex-1 min-w-0",
-                    div { class: "text-sm font-semibold truncate mb-1", "{author_name}" }
+                    div { class: "text-sm font-semibold text-foreground flex items-center gap-1.5 mb-1 min-w-0",
+                        span { class: "truncate", "{author_name}" }
+                        WotAuthorCue { author_pubkey: author_pubkey.clone() }
+                    }
                     {
                         let content_el = rsx! {
-                            div { class: "text-sm mb-2 line-clamp-2", "{content}" }
+                            div { class: "text-sm text-foreground/90 mb-2 line-clamp-2", "{content}" }
                         };
                         if let Some(reason) = content_warning {
                             rsx! { SensitiveContent { reason, {content_el} } }
@@ -159,12 +163,18 @@ fn TrendingNoteItem(note: TrendingNote) -> Element {
                         div { class: "flex items-center gap-3 text-xs text-muted-foreground",
                             if let Some(reactions) = stats.reactions {
                                 if reactions > 0 {
-                                    span { class: "flex items-center gap-1", "❤️ {reactions}" }
+                                    span { class: "inline-flex items-center gap-1",
+                                        HeartIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "{reactions}"
+                                    }
                                 }
                             }
                             if let Some(replies) = stats.replies {
                                 if replies > 0 {
-                                    span { class: "flex items-center gap-1", "💬 {replies}" }
+                                    span { class: "inline-flex items-center gap-1",
+                                        MessageCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "{replies}"
+                                    }
                                 }
                             }
                         }

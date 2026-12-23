@@ -38,8 +38,7 @@ impl ProfileSearchResult {
             && !name.is_empty() {
                 return name.clone();
             }
-        let hex = self.pubkey.to_hex();
-        format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
+        crate::utils::format::format_npub_short(&self.pubkey.to_hex())
     }
     /// Get the username (name field) or None
     pub fn get_username(&self) -> Option<String> {

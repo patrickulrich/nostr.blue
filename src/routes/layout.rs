@@ -308,6 +308,9 @@ pub fn Layout() -> Element {
             | Route::VideosLive {}
             | Route::Bookmarks {}
             | Route::DMs {}
+            | Route::Search { .. }
+            | Route::Hashtag { .. }
+            | Route::Trending { .. }
             | Route::Highlights { .. }
             | Route::Chats {}
             | Route::ChatDetail { .. }
