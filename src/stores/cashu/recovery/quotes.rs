@@ -524,7 +524,7 @@ pub(crate) async fn recover_melt_change_deduplicated(
         .iter()
         .map(|p| super::super::proofs::cdk_proof_to_proof_data(p))
         .collect();
-    let unit = get_unit_for_proofs(&request.mint_url, &proof_data);
+    let unit = wallet.unit.to_string();
     match super::super::events::publish_orphaned_proofs_event(&request.mint_url, &proof_data, &unit).await
     {
         Ok(event_id) => {

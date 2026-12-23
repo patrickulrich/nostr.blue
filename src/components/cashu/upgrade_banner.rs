@@ -366,10 +366,16 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                                                             },
                                                         }
                                                         span { class: "text-muted-foreground",
-                                                            if is_checked {
-                                                                "Sweep now ({est.estimated_fee_sats} sats)"
+                                                            if let Some(fee) = est.estimated_fee_sats {
+                                                                if is_checked {
+                                                                    "Sweep now ({fee} sats)"
+                                                                } else {
+                                                                    "Roll on spend (0 fee) — or sweep ({fee} sats)"
+                                                                }
+                                                            } else if is_checked {
+                                                                "Sweep now (fee unknown)"
                                                             } else {
-                                                                "Roll on spend (0 fee) — or sweep ({est.estimated_fee_sats} sats)"
+                                                                "Roll on spend (0 fee) — or sweep (fee unknown)"
                                                             }
                                                         }
                                                     }

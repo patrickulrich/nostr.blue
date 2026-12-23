@@ -245,7 +245,7 @@ pub fn create_transaction(
     memo: Option<String>,
 ) -> u64 {
     let id = TRANSACTION_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = crate::platform::timestamp::now_secs();
     let tx = ActiveTransaction {
         id,
         tx_type,
@@ -279,7 +279,7 @@ pub fn update_transaction_status(
 ) {
     let mut transactions = ACTIVE_TRANSACTIONS.write();
     if let Some(tx) = transactions.iter_mut().find(|t| t.id == tx_id) {
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = crate::platform::timestamp::now_secs();
         tx.status = status.clone();
         tx.updated_at = now;
         tx.history.push(TransactionStatusUpdate {
@@ -315,7 +315,7 @@ pub fn get_pending_transactions() -> Vec<ActiveTransaction> {
 }
 /// Remove completed/reverted transactions older than 1 hour (cleanup)
 pub fn cleanup_old_transactions() {
-    let one_hour_ago = chrono::Utc::now().timestamp() as u64 - 3600;
+    let one_hour_ago = crate::platform::timestamp::now_secs().saturating_sub(3600);
     ACTIVE_TRANSACTIONS.write().retain(|tx| {
         matches!(
             tx.status,

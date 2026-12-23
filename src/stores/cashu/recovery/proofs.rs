@@ -19,28 +19,6 @@ use crate::utils::format::safe_slice;
 use cdk::nuts::State;
 use dioxus::prelude::*;
 
-/// Get unit for proofs from keyset cache, defaulting to "sat"
-///
-/// CDK pattern: unit is associated with keyset, not proofs directly.
-/// Looks up first proof's keyset ID in MINT_CACHE to get unit.
-pub(super) fn get_unit_for_proofs(mint_url: &str, proofs: &[ProofData]) -> String {
-    use super::super::cache::MINT_CACHE;
-    let keyset_id = match proofs.first() {
-        Some(p) => &p.id,
-        None => return "sat".to_string(),
-    };
-    let cache = MINT_CACHE.read();
-    if let Some(entry) = cache.get_mint(mint_url)
-        && let Some(keyset) = entry.keysets.get(keyset_id) {
-            return keyset.unit.clone();
-        }
-    log::debug!(
-        "Keyset {} not in cache for {}, defaulting to sat",
-        keyset_id,
-        mint_url
-    );
-    "sat".to_string()
-}
 /// Refresh wallet data by re-fetching tokens and history from Nostr
 pub async fn refresh_wallet() -> Result<(), String> {
     if !is_wallet_initialized() {
@@ -430,13 +408,13 @@ pub async fn recover_pending_operations() -> CashuResult<()> {
     log::info!("Recovering pending operations...");
     let pending_txs = get_pending_transactions();
     if pending_txs.is_empty() {
-        log::debug!("No pending transactions to recover");
-        return Ok(());
+        log::debug!("No app-level pending transactions; proceeding to Stage S2 native-ledger sweep");
+    } else {
+        log::info!(
+            "Found {} pending transactions to recover",
+            pending_txs.len()
+        );
     }
-    log::info!(
-        "Found {} pending transactions to recover",
-        pending_txs.len()
-    );
     for tx in pending_txs {
         match tx.tx_type {
             TransactionType::Topup => {
@@ -737,7 +715,7 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
             .iter()
             .map(cdk_proof_to_proof_data)
             .collect();
-        let unit = get_unit_for_proofs(&mint_url, &proof_data);
+        let unit = wallet.unit.to_string();
         match super::super::events::publish_orphaned_proofs_event(&mint_url, &proof_data, &unit).await {
             Ok(event_id) => {
                 log::info!("Published orphaned proofs to Nostr: {}", event_id);
@@ -792,11 +770,18 @@ pub(super) fn select_unrecorded_proofs(
 /// Returns the signed event id.
 pub(super) async fn publish_recovered_proofs_token(
     mint_url: &str,
+    unit: &str,
     proofs: &[ProofData],
 ) -> Result<String, String> {
     use super::super::utils::normalize_mint_url;
-    super::super::events::publish_token_event(&normalize_mint_url(mint_url), "sat", proofs, vec![], None)
-        .await
+    super::super::events::publish_token_event(
+        &normalize_mint_url(mint_url),
+        unit,
+        proofs,
+        vec![],
+        None,
+    )
+    .await
 }
 /// Attribute freshly recovered proofs to their new token event, exactly once.
 ///
@@ -809,7 +794,12 @@ pub(super) async fn publish_recovered_proofs_token(
 /// the event that really carries them. Should the sync have failed, nothing is
 /// stripped and the proofs are simply added. Same `TokenData` shape as the
 /// post-cleanup bookkeeping in `internal.rs`.
-pub(super) fn record_recovered_token(event_id: &str, mint_url: &str, proofs: &[ProofData]) {
+pub(super) fn record_recovered_token(
+    event_id: &str,
+    mint_url: &str,
+    unit: &str,
+    proofs: &[ProofData],
+) {
     use super::super::signals::{update_wallet_balances, WALLET_TOKENS};
     use super::super::utils::{mint_matches, normalize_mint_url};
     let recovered_secrets: std::collections::HashSet<&str> =
@@ -828,9 +818,9 @@ pub(super) fn record_recovered_token(event_id: &str, mint_url: &str, proofs: &[P
         tokens.push(TokenData {
             event_id: event_id.to_string(),
             mint: normalize_mint_url(mint_url),
-            unit: "sat".to_string(),
+            unit: unit.to_string(),
             proofs: proofs.to_vec(),
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: now_secs(),
         });
     }
     super::super::proofs::register_proofs_in_event_map(event_id, proofs);
@@ -871,9 +861,10 @@ pub(super) async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<Rec
     // The proofs now exist only in this device's local state. Publish them as a
     // token event (NIP-60 source of truth) and attribute them to it locally.
     let proof_data: Vec<ProofData> = recovered.iter().map(cdk_proof_to_proof_data).collect();
-    let publish_note = match publish_recovered_proofs_token(mint_url, &proof_data).await {
+    let unit = wallet.unit.to_string();
+    let publish_note = match publish_recovered_proofs_token(mint_url, &unit, &proof_data).await {
         Ok(event_id) => {
-            record_recovered_token(&event_id, mint_url, &proof_data);
+            record_recovered_token(&event_id, mint_url, &unit, &proof_data);
             log::info!(
                 "Published {} recovered proofs ({} sats) as token event {}",
                 proof_data.len(),
@@ -950,7 +941,7 @@ pub(super) async fn recover_unrecorded_proofs_internal(mint_url: &str) -> Result
         .map(|p| u64::from(p.amount))
         .fold(0u64, |acc, amt| acc.saturating_add(amt));
     let proof_data: Vec<ProofData> = missing.iter().map(|p| cdk_proof_to_proof_data(p)).collect();
-    let unit = get_unit_for_proofs(mint_url, &proof_data);
+    let unit = wallet.unit.to_string();
     match super::super::events::publish_orphaned_proofs_event(mint_url, &proof_data, &unit).await {
         Ok(event_id) => {
             log::info!(
@@ -1246,5 +1237,29 @@ pub async fn check_cdk_orphan_proofs() -> (usize, u64) {
         );
     }
     (wallets_checked, total_pending_sats)
+}
+
+#[cfg(test)]
+mod stage_s2_tests {
+    use super::super::super::recovery_union::{
+        merge_pending_operations, native_only_quote_ops, NativeTxRef,
+    };
+
+    #[test]
+    fn stage_s2_surfaces_native_only_ops_when_active_transactions_empty() {
+        let merged = merge_pending_operations(
+            &[],
+            &[],
+            &[],
+            &[NativeTxRef {
+                mint_url: "https://mint.example.com".to_string(),
+                quote_id: Some("quote-native-1".to_string()),
+                direction_incoming: true,
+            }],
+        );
+        let uncovered = native_only_quote_ops(&merged);
+        assert_eq!(uncovered.len(), 1);
+        assert_eq!(uncovered[0].quote_id.as_deref(), Some("quote-native-1"));
+    }
 }
 

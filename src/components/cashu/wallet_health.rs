@@ -112,8 +112,10 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                                         },
                                         if is_busy {
                                             "Sweeping..."
+                                        } else if let Some(fee_sats) = fee {
+                                            "Sweep now ({fee_sats} sats fee)"
                                         } else {
-                                            "Sweep now ({fee} sats fee)"
+                                            "Sweep now (fee unknown)"
                                         }
                                     }
                                 }

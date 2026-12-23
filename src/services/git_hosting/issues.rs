@@ -180,65 +180,6 @@ pub async fn search_issues(query: Option<&str>, limit: usize) -> Result<Vec<Issu
         .collect())
 }
 
-/// Publish a new issue (Kind 1621) including `r` EUC tag when cached on the repo.
-pub async fn publish_issue(
-    repository: &Coordinate,
-    subject: Option<&str>,
-    content: &str,
-    labels: &[&str],
-    assignees: &[&str],
-) -> Result<EventId, String> {
-    use nostr::nips::nip34::GitIssue;
-    let issue = GitIssue {
-        repository: repository.clone(),
-        content: content.to_string(),
-        subject: subject.map(|s| s.to_string()),
-        labels: labels
-            .iter()
-            .map(|l| l.trim().to_ascii_lowercase())
-            .filter(|l| !l.is_empty())
-            .collect(),
-    };
-    let mut builder = issue.into_event_builder();
-
-    // Include `r` EUC tag if present on cached repo announcement.
-    let coord_key = format!(
-        "{}:{}:{}",
-        repository.kind.as_u16(),
-        repository.public_key.to_hex(),
-        repository.identifier
-    );
-    if let Some(repo) = get_cached_repo(&coord_key)
-        && let Some(ref euc) = repo.euc
-    {
-        builder = builder.tag(Tag::custom("r", [euc.clone()]));
-    }
-
-    // Validate all assignees upfront
-    let mut invalid_assignees = Vec::new();
-    let mut parsed_assignees = Vec::new();
-    for assignee_hex in assignees {
-        match PublicKey::parse(assignee_hex) {
-            Ok(pk) => parsed_assignees.push(pk),
-            Err(_) => invalid_assignees.push(*assignee_hex),
-        }
-    }
-    if !invalid_assignees.is_empty() {
-        return Err(format!(
-            "Invalid assignee keys: {}",
-            invalid_assignees.join(", ")
-        ));
-    }
-    for pk in &parsed_assignees {
-        builder = builder.tag(Tag::public_key(*pk));
-    }
-    builder = builder.tag(Tag::custom(
-        "alt",
-        [format!("Git issue: {}", subject.unwrap_or("Untitled"))],
-    ));
-    publish_issue_builder(repository, builder).await
-}
-
 async fn publish_issue_builder(
     repository: &Coordinate,
     builder: EventBuilder,
@@ -249,7 +190,56 @@ async fn publish_issue_builder(
     Ok(event.id)
 }
 
-/// Publish a new issue with additional Nostr options tags (CW, NIP-70 protected, zap splits, etc.)
+/// Build a NIP-34 Git issue (`Kind 1621`) event builder via typed `nostr::nips::nip34::GitIssue`,
+/// attaching the repository's `r` EUC tag (when provided), assignees, `alt`, and extra tags.
+fn build_issue_event_builder(
+    repository: &Coordinate,
+    subject: Option<&str>,
+    content: &str,
+    labels: &[&str],
+    assignees: &[PublicKey],
+    euc: Option<&str>,
+    extra_tags: &[Tag],
+) -> EventBuilder {
+    use nostr::nips::nip34::{GitIssue, Nip34Tag};
+    let clean_subject = subject
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let issue = GitIssue {
+        repository: repository.clone(),
+        content: content.to_string(),
+        subject: clean_subject.clone(),
+        labels: labels
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    };
+    let mut builder = issue.into_event_builder();
+
+    if let Some(euc_val) = euc.map(str::trim).filter(|s| !s.is_empty()) {
+        let euc_tag = std::str::FromStr::from_str(euc_val)
+            .map(|sha1| Tag::from(Nip34Tag::Reference(sha1)))
+            .unwrap_or_else(|_| Tag::custom("r", [euc_val.to_string()]));
+        builder = builder.tag(euc_tag);
+    }
+    for pk in assignees {
+        builder = builder.tag(Tag::public_key(*pk));
+    }
+    builder
+        .tag(Tag::custom(
+            "alt",
+            [format!(
+                "Git issue: {}",
+                clean_subject.as_deref().unwrap_or("Untitled")
+            )],
+        ))
+        .tags(extra_tags.iter().cloned())
+}
+
+/// Publish a new issue (Kind 1621) including the cached repository's `r` EUC tag
+/// and optional Nostr options tags (CW, NIP-70 protected, zap splits, etc.).
 pub async fn publish_issue_with_tags(
     repository: &Coordinate,
     subject: Option<&str>,
@@ -269,29 +259,23 @@ pub async fn publish_issue_with_tags(
         parsed_assignees.push(pk);
     }
 
-    let mut builder = EventBuilder::new(Kind::GitIssue, content)
-        .tag(Tag::coordinate(repository.clone(), None))
-        .tag(Tag::public_key(repository.public_key));
+    let coord_key = format!(
+        "{}:{}:{}",
+        repository.kind.as_u16(),
+        repository.public_key.to_hex(),
+        repository.identifier
+    );
+    let euc = get_cached_repo(&coord_key).and_then(|repo| repo.euc);
 
-    if let Some(s) = subject.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.tag(Tag::custom("subject", [s]));
-    }
-    for label in labels {
-        let cleaned = label.trim().to_ascii_lowercase();
-        if !cleaned.is_empty() {
-            builder = builder.tag(Tag::hashtag(cleaned));
-        }
-    }
-    for pk in &parsed_assignees {
-        builder = builder.tag(Tag::public_key(*pk));
-    }
-    builder = builder
-        .tag(Tag::custom(
-            "alt",
-            [format!("Git issue: {}", subject.unwrap_or("Untitled"))],
-        ))
-        .tags(extra_tags.iter().cloned());
-
+    let builder = build_issue_event_builder(
+        repository,
+        subject,
+        content,
+        labels,
+        &parsed_assignees,
+        euc.as_deref(),
+        extra_tags,
+    );
     publish_issue_builder(repository, builder).await
 }
 
@@ -462,4 +446,47 @@ pub async fn fetch_comments_by_id(event_ref: &str) -> Result<Vec<GitComment>, St
     let event_id =
         decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     fetch_issue_comments(event_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_issue_event_builder_includes_euc_and_git_issue_tags() {
+        let owner_keys = Keys::generate();
+        let owner = owner_keys.public_key();
+        let assignee = Keys::generate().public_key();
+        let repo = Coordinate::new(Kind::GitRepoAnnouncement, owner).identifier("demo-repo");
+        let euc = "0123456789abcdef0123456789abcdef01234567";
+        let extra = Tag::custom("content-warning", ["spoiler"]);
+
+        let builder = build_issue_event_builder(
+            &repo,
+            Some("  Bug report  "),
+            "Steps to reproduce",
+            &[" Bug ", ""],
+            &[assignee],
+            Some(euc),
+            &[extra],
+        );
+        let signed = builder.finalize(&owner_keys).unwrap();
+        assert_eq!(signed.kind, Kind::GitIssue);
+        assert_eq!(signed.content, "Steps to reproduce");
+
+        let tags: Vec<Vec<String>> = signed
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("subject")
+            && t.get(1).map(String::as_str) == Some("Bug report")));
+        assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("t")
+            && t.get(1).map(String::as_str) == Some("bug")));
+        assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("r")
+            && t.get(1).map(String::as_str) == Some(euc)));
+        assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("p")
+            && t.get(1).map(String::as_str) == Some(&assignee.to_hex())));
+        assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("content-warning")));
+    }
 }

@@ -201,7 +201,7 @@ pub async fn execute_swap(
 /// This is the safe version that updates both CDK and Nostr state.
 /// Use this for UI-facing operations.
 ///
-/// # Pattern (from send.rs + minibits)
+/// # Pattern (atomic local-first NIP-60 swap)
 ///
 /// 1. Acquire mint lock
 /// 2. Get event IDs for input proofs (for del tags)
